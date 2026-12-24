@@ -13,8 +13,8 @@ use r9_gpui::composition::{
 };
 use r9_gpui::scene::{Quad, Scene, ScenePrimitive};
 use r9_gpui::{
-    MaliBo, MaliDevice, MaliDeviceInfo, MaliSubmit, MaliWindowFactory,
-    PresenterError, ScenePresenter, SoftwareScenePresenter, SoftwareSurface,
+    MaliBo, MaliDevice, MaliDeviceInfo, MaliSubmit, MaliWindowFactory, PresenterError,
+    ScenePresenter, SoftwareScenePresenter, SoftwareSurface,
 };
 use rio::gpui_compositor::{
     GpuiCompositor, GpuiOverlay, GpuiStyle, RioPresenterState, RioScenePresenter,
@@ -26,8 +26,11 @@ const SCREEN: Rectangle = Rectangle::from_coords(0, 0, 320, 240);
 
 fn dark_compositor(screen: Rectangle) -> (GpuiCompositor, Theme) {
     let theme = Theme::from_palette(&Palette::preset(Preset::Dark), 4);
-    let style = GpuiStyle::new(theme.clone());
-    (GpuiCompositor::with_style(screen, style, r9_gpui::presenter::PresenterCapabilities::ALL), theme)
+    let style = GpuiStyle::new(theme);
+    (
+        GpuiCompositor::with_style(screen, style, r9_gpui::presenter::PresenterCapabilities::ALL),
+        theme,
+    )
 }
 
 fn quad_color(primitive: &ScenePrimitive) -> Option<Color> {
@@ -37,10 +40,7 @@ fn quad_color(primitive: &ScenePrimitive) -> Option<Color> {
     }
 }
 
-fn window_layer<'a>(
-    model: &'a r9_gpui::CompositionModel,
-    id: u32,
-) -> &'a r9_gpui::CompositionLayer {
+fn window_layer(model: &r9_gpui::CompositionModel, id: u32) -> &r9_gpui::CompositionLayer {
     model.layers.iter().find(|layer| layer.id == id).expect("window layer")
 }
 
@@ -66,13 +66,8 @@ fn layered_rio_composition_culls_fully_occluded_windows_and_preserves_stacking()
     assert!(layered.composed.stats.culled_layers >= 1, "{:?}", layered.composed.stats);
     let unfocused_border = to_draw_color(theme.border(false));
     let focused_border = to_draw_color(theme.border(true));
-    let colors: Vec<Color> = layered
-        .composed
-        .scene
-        .primitives()
-        .iter()
-        .filter_map(quad_color)
-        .collect();
+    let colors: Vec<Color> =
+        layered.composed.scene.primitives().iter().filter_map(quad_color).collect();
     assert!(!colors.contains(&unfocused_border), "occluded window emits no draw work");
     assert!(colors.contains(&focused_border));
 
@@ -82,13 +77,8 @@ fn layered_rio_composition_culls_fully_occluded_windows_and_preserves_stacking()
     let order: Vec<u32> = model.layers.iter().map(|layer| layer.id).collect();
     assert!(order.iter().position(|id| *id == upper) < order.iter().position(|id| *id == lower));
     let layered = comp.build_layered_frame(&wm, &overlay);
-    let colors: Vec<Color> = layered
-        .composed
-        .scene
-        .primitives()
-        .iter()
-        .filter_map(quad_color)
-        .collect();
+    let colors: Vec<Color> =
+        layered.composed.scene.primitives().iter().filter_map(quad_color).collect();
     let focused_at = colors.iter().position(|c| *c == focused_border).unwrap();
     let unfocused_at = colors.iter().position(|c| *c == unfocused_border).unwrap();
     assert!(unfocused_at < focused_at, "back-to-front stacking order respected");
@@ -109,10 +99,7 @@ fn layered_rio_composition_culls_fully_occluded_windows_and_preserves_stacking()
         };
         assert!(SCREEN.contains_rect(clip), "clip {clip:?} outside screen");
     }
-    assert_eq!(
-        layered.frame.scene,
-        comp.build_composition_model(&wm, &overlay).compose().scene
-    );
+    assert_eq!(layered.frame.scene, comp.build_composition_model(&wm, &overlay).compose().scene);
 }
 
 #[test]
@@ -194,22 +181,13 @@ fn layered_rio_cursor_composes_over_scene_and_damage_tracks_moves() {
     let mut wm = WindowManager::new(SCREEN);
     let _ = wm.alloc_window("one", "-r 20 20 180 140");
     let (comp, _theme) = dark_compositor(SCREEN);
-    let tile = AtlasTile {
-        kind: AtlasKind::Polychrome,
-        rect: AtlasRect::new(2, 2, 4, 4),
-        image: 9,
-    };
-    let cursor = SoftwareCursor::new(
-        CursorImage::solid(4, 4, [255, 0, 0, 255]),
-        Point::new(40, 40),
-        SCREEN,
-    )
-    .with_alpha(0.75)
-    .with_tile(Some(tile));
-    let overlay = GpuiOverlay {
-        cursor: Some(cursor.clone()),
-        ..GpuiOverlay::default()
-    };
+    let tile =
+        AtlasTile { kind: AtlasKind::Polychrome, rect: AtlasRect::new(2, 2, 4, 4), image: 9 };
+    let cursor =
+        SoftwareCursor::new(CursorImage::solid(4, 4, [255, 0, 0, 255]), Point::new(40, 40), SCREEN)
+            .with_alpha(0.75)
+            .with_tile(Some(tile));
+    let overlay = GpuiOverlay { cursor: Some(cursor.clone()), ..GpuiOverlay::default() };
     let model = comp.build_composition_model(&wm, &overlay);
     let layered = comp.build_layered_frame(&wm, &overlay);
     let placement = layered.composed.cursor.clone().expect("cursor placement");
@@ -237,8 +215,14 @@ fn layered_rio_cursor_composes_over_scene_and_damage_tracks_moves() {
         },
     );
     let damage = tracker.update(&moved);
-    assert!(damage.iter().any(|r| r.intersect(Rectangle::from_coords(40, 40, 44, 44)).is_some()), "{damage:?}");
-    assert!(damage.iter().any(|r| r.intersect(Rectangle::from_coords(200, 120, 204, 124)).is_some()), "{damage:?}");
+    assert!(
+        damage.iter().any(|r| r.intersect(Rectangle::from_coords(40, 40, 44, 44)).is_some()),
+        "{damage:?}"
+    );
+    assert!(
+        damage.iter().any(|r| r.intersect(Rectangle::from_coords(200, 120, 204, 124)).is_some()),
+        "{damage:?}"
+    );
 
     // Hidden under an exclusive overlay emits nothing and restores background.
     let hidden = comp.build_composition_model(
@@ -278,12 +262,18 @@ fn layered_rio_window_resize_relayouts_bounds_clips_and_damage() {
     assert_eq!(layer.bounds, resized_rect);
     assert_eq!(layer.clip, resized_rect);
     let damage = tracker.update(&resized);
-    assert!(damage.iter().any(|r| r.intersect(Rectangle::from_coords(40, 40, 200, 160)).is_some()), "{damage:?}");
+    assert!(
+        damage.iter().any(|r| r.intersect(Rectangle::from_coords(40, 40, 200, 160)).is_some()),
+        "{damage:?}"
+    );
     assert!(damage.iter().any(|r| r.intersect(resized_rect).is_some()), "{damage:?}");
     let frame = resized.compose();
     for primitive in frame.scene.primitives() {
         if let ScenePrimitive::Quad(q) = primitive
-            && layer.primitives.iter().any(|p| matches!(p, ScenePrimitive::Quad(l) if l.background == q.background))
+            && layer
+                .primitives
+                .iter()
+                .any(|p| matches!(p, ScenePrimitive::Quad(l) if l.background == q.background))
         {
             assert!(SCREEN.contains_rect(q.clip));
         }
@@ -453,10 +443,7 @@ fn simple_model(screen: Rectangle, color: Color) -> r9_gpui::CompositionModel {
     base.push(ScenePrimitive::Quad(Quad::new(screen, Color::BLACK)));
     base.revision = 1;
     let mut win = r9_gpui::CompositionLayer::new(1, Rectangle::from_coords(40, 40, 180, 140));
-    win.push(ScenePrimitive::Quad(Quad::new(
-        Rectangle::from_coords(40, 40, 180, 140),
-        color,
-    )));
+    win.push(ScenePrimitive::Quad(Quad::new(Rectangle::from_coords(40, 40, 180, 140), color)));
     win.revision = 1;
     model.push_layer(base).push_layer(win);
     model
@@ -475,13 +462,16 @@ fn rio_mali_presenter_recovers_to_software_on_init_render_and_reset_failures() {
         );
         assert!(!presenter.uses_gpu());
         match presenter.state() {
-            RioPresenterState::SoftwareFallback { reason } => assert!(reason.contains("NoGpu"), "{reason}"),
+            RioPresenterState::SoftwareFallback { reason } => {
+                assert!(reason.contains("NoGpu"), "{reason}")
+            }
             other => panic!("unexpected state {other:?}"),
         }
         assert_eq!(presenter.stats().fallbacks, 1);
         let model = simple_model(SCREEN, Color::RED);
         let mut tracker = CompositionTracker::with_default_policy(SCREEN);
-        let frame = presenter.render_model(&model, &mut tracker).expect("fallback render").expect("frame");
+        let frame =
+            presenter.render_model(&model, &mut tracker).expect("fallback render").expect("frame");
         assert!(frame.software);
         assert_eq!(presenter.stats().software_frames, 1);
         assert_eq!(presenter.stats().full_repaints, 1);
@@ -502,7 +492,9 @@ fn rio_mali_presenter_recovers_to_software_on_init_render_and_reset_failures() {
             240,
         );
         match presenter.state() {
-            RioPresenterState::SoftwareFallback { reason } => assert!(reason.contains("mock alloc failure"), "{reason}"),
+            RioPresenterState::SoftwareFallback { reason } => {
+                assert!(reason.contains("mock alloc failure"), "{reason}")
+            }
             other => panic!("unexpected state {other:?}"),
         }
     }
@@ -523,7 +515,8 @@ fn rio_mali_presenter_recovers_to_software_on_init_render_and_reset_failures() {
         assert!(matches!(presenter.state(), RioPresenterState::Mali));
         let mut tracker = CompositionTracker::with_default_policy(SCREEN);
         let mut model = simple_model(SCREEN, Color::RED);
-        let first = presenter.render_model(&model, &mut tracker).expect("mali frame").expect("frame");
+        let first =
+            presenter.render_model(&model, &mut tracker).expect("mali frame").expect("frame");
         assert!(!first.software);
         assert!(first.uses_gpu());
         assert_eq!(presenter.stats().mali_frames, 1);
@@ -541,7 +534,8 @@ fn rio_mali_presenter_recovers_to_software_on_init_render_and_reset_failures() {
         win.clip = win.bounds;
         model.layers[1] = win;
         state.borrow_mut().fail_submit = true;
-        let frame = presenter.render_model(&model, &mut tracker).expect("recovered render").expect("frame");
+        let frame =
+            presenter.render_model(&model, &mut tracker).expect("recovered render").expect("frame");
         assert!(frame.software);
         match presenter.state() {
             RioPresenterState::SoftwareFallback { reason } => {
@@ -564,7 +558,8 @@ fn rio_mali_presenter_recovers_to_software_on_init_render_and_reset_failures() {
             Color::BLUE,
         ))];
         model.layers[1] = win;
-        let frame = presenter.render_model(&model, &mut tracker).expect("software frame").expect("frame");
+        let frame =
+            presenter.render_model(&model, &mut tracker).expect("software frame").expect("frame");
         assert!(frame.software);
         assert_eq!(presenter.stats().software_frames, 2);
         assert_eq!(presenter.stats().mali_frames, 1);
@@ -588,7 +583,8 @@ fn rio_mali_presenter_recovers_to_software_on_init_render_and_reset_failures() {
         assert!(presenter.fallback("mali reset failed: mock reset failure"));
         assert!(!presenter.uses_gpu());
         assert_eq!(presenter.stats().fallbacks, 1);
-        let frame = presenter.render_model(&model, &mut tracker).expect("full repaint").expect("frame");
+        let frame =
+            presenter.render_model(&model, &mut tracker).expect("full repaint").expect("frame");
         assert!(frame.software);
         assert_eq!(presenter.stats().full_repaints, 1);
         assert_eq!(surface.snapshot(), render_full(&model.compose().scene, 320, 240));
@@ -621,7 +617,8 @@ fn rio_mali_presenter_resize_failure_falls_back_and_repaints_full() {
     let model = simple_model(SCREEN, Color::RED);
     let mut tracker = CompositionTracker::with_default_policy(SCREEN);
     // No model change: the pending full repaint still forces one software frame.
-    let frame = presenter.render_model(&model, &mut tracker).expect("resize repaint").expect("frame");
+    let frame =
+        presenter.render_model(&model, &mut tracker).expect("resize repaint").expect("frame");
     assert!(frame.software);
     assert_eq!(presenter.stats().full_repaints, 1);
     assert_eq!(surface.snapshot(), render_full(&model.compose().scene, 320, 240));
@@ -644,23 +641,17 @@ fn rio_sustained_layered_composition_is_bounded_and_matches_a_full_redraw() {
             color: r9_desktop_config::Rgba { r: 0, g: 0, b: 0, a: 120 },
         }))
         .with_opacity(100, 100);
-    let comp = GpuiCompositor::with_style(SCREEN, style, r9_gpui::presenter::PresenterCapabilities::ALL);
+    let comp =
+        GpuiCompositor::with_style(SCREEN, style, r9_gpui::presenter::PresenterCapabilities::ALL);
     let surface = Rc::new(TestSurface::new(320, 240));
-    let mut presenter = RioScenePresenter::new(
-        None,
-        surface.clone() as Rc<dyn SoftwareSurface>,
-        320,
-        240,
-    );
+    let mut presenter =
+        RioScenePresenter::new(None, surface.clone() as Rc<dyn SoftwareSurface>, 320, 240);
     let mut tracker = CompositionTracker::new(SCREEN, DamagePolicy::default());
     let cursor_image = CursorImage::solid(4, 4, [255, 255, 255, 255]);
-    let cursor_tile = AtlasTile {
-        kind: AtlasKind::Polychrome,
-        rect: AtlasRect::new(4, 4, 4, 4),
-        image: 5,
-    };
-    let mut cursor = SoftwareCursor::new(cursor_image, Point::new(30, 30), SCREEN)
-        .with_tile(Some(cursor_tile));
+    let cursor_tile =
+        AtlasTile { kind: AtlasKind::Polychrome, rect: AtlasRect::new(4, 4, 4, 4), image: 5 };
+    let mut cursor =
+        SoftwareCursor::new(cursor_image, Point::new(30, 30), SCREEN).with_tile(Some(cursor_tile));
     let mut frames = 0usize;
     let mut primitives = 0usize;
     let mut max_damage_rects = 0usize;
@@ -690,11 +681,13 @@ fn rio_sustained_layered_composition_is_bounded_and_matches_a_full_redraw() {
                 overlay.sweep_color = Some(Color::GREEN);
             }
             7 => {
-                cursor.position = Point::new(30 + (frame_idx * 3 % 240), 30 + (frame_idx * 5 % 160));
+                cursor.position =
+                    Point::new(30 + (frame_idx * 3 % 240), 30 + (frame_idx * 5 % 160));
                 overlay.cursor = Some(cursor.clone());
             }
             8 => {
-                cursor.position = Point::new(30 + (frame_idx * 3 % 240), 30 + (frame_idx * 5 % 160));
+                cursor.position =
+                    Point::new(30 + (frame_idx * 3 % 240), 30 + (frame_idx * 5 % 160));
                 overlay.cursor = Some(cursor.clone());
             }
             9 => {
@@ -713,7 +706,11 @@ fn rio_sustained_layered_composition_is_bounded_and_matches_a_full_redraw() {
         max_damage_rects = max_damage_rects.max(damage.len());
         assert!(damage.len() <= 8 || damage == vec![SCREEN], "{damage:?}");
         let composed = model.compose();
-        assert!(composed.scene.primitives().len() <= 64, "draw list bounded: {}", composed.scene.primitives().len());
+        assert!(
+            composed.scene.primitives().len() <= 64,
+            "draw list bounded: {}",
+            composed.scene.primitives().len()
+        );
         assert_eq!(composed.scene, comp.build_layered_frame(&wm, &overlay).frame.scene);
         let frame = presenter
             .render_damaged(&composed.scene, &damage)

@@ -3712,11 +3712,14 @@ struct Native {
     watcher: ConfigWatcher<PreparedStyle>,
     plumb: PlumbPort,
     v3d: v3d_present::V3dRecovery,
+    mali: v3d_present::MaliRecovery,
 }
 
 mod session_view;
 mod v3d_present;
-pub use v3d_present::{V3dDesktopDiagnostics, V3dDiagnostics, V3dState};
+pub use v3d_present::{
+    MaliDiagnostics, MaliState, V3dDesktopDiagnostics, V3dDiagnostics, V3dState,
+};
 
 pub fn serve_session(selection: Selection, detached: bool) -> io::Result<()> {
     serve(selection, Some(session_view::Seat::open(detached)?))
@@ -3778,6 +3781,27 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
         };
         v3d_present::V3dRecovery::unavailable(reason)
     };
+    let mali = if physical
+        && std::env::var_os("R9_RIO_NO_MALI").is_none()
+        && v3d.state() != &V3dState::Hardware
+    {
+        let (sw, sh) = screen_size(screen);
+        v3d_present::MaliRecovery::open_system(
+            sw,
+            sh,
+            v3d_present::MaliRecoveryConfig::from_env(),
+            elapsed_ms(clock),
+        )
+    } else {
+        let reason = if !physical {
+            "software-only session or console input disabled"
+        } else if v3d.state() == &V3dState::Hardware {
+            "v3d hardware presenter active"
+        } else {
+            "disabled by R9_RIO_NO_MALI"
+        };
+        v3d_present::MaliRecovery::unavailable(reason)
+    };
     let mut native = Native {
         managed: seat.is_some(),
         display,
@@ -3789,11 +3813,13 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
         watcher,
         plumb,
         v3d,
+        mali,
     };
     let mut presenter = Presenter::new(composite.mode());
     let stats = std::env::var_os("R9_RIO_STATS").is_some_and(|v| v == "1");
     let mut last_perf = PerfCounters::default();
     let mut last_v3d_state_line: Option<String> = None;
+    let mut last_mali_state_line: Option<String> = None;
     let mut next_hw_stats_at = 0u64;
     let mut last_pointer: Option<PointerKey> = None;
 
@@ -3835,6 +3861,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
             native.watcher.next_deadline(),
             composite.deadline(gui_active),
             native.v3d.next_deadline(),
+            native.mali.next_deadline(),
             seat.as_ref().map(|_| elapsed_ms(clock) + 40),
         ]
         .into_iter()
@@ -3889,6 +3916,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                         presenter.invalidate_all();
                         let (sw, sh) = screen_size(rect);
                         native.v3d.resize(sw, sh, elapsed_ms(clock));
+                        native.mali.resize(sw, sh, elapsed_ms(clock));
                     }
                     native.run(&mut desktop, fb.actions);
                 }
@@ -4002,6 +4030,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                     if dirty {
                         presenter.invalidate_all();
                         native.v3d.invalidate_all();
+                        native.mali.invalidate_all();
                     }
                 }
                 InputEvent::Screen(reply) => {
@@ -4039,6 +4068,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
         for rect in composite.poll(now, desktop.terms.values().any(|t| t.gui_active)) {
             presenter.invalidate(rect);
             native.v3d.invalidate(rect);
+            native.mali.invalidate(rect);
         }
         native.sync_live_windows(&mut desktop);
         native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at, now)?;
@@ -4077,6 +4107,11 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
             if state_changed {
                 eprintln!("rio: v3d {v3d_line}");
                 last_v3d_state_line = Some(v3d_line);
+            }
+            let mali_line = native.mali.state_log_line();
+            if last_mali_state_line.as_deref() != Some(mali_line.as_str()) {
+                eprintln!("rio: mali {mali_line}");
+                last_mali_state_line = Some(mali_line);
             }
             if state_changed || now >= next_hw_stats_at {
                 if let Some(hw) = native.v3d.device_stats() {
@@ -4133,6 +4168,20 @@ impl Native {
         if invalidate_software {
             presenter.invalidate_all();
         }
+        let outcome = self
+            .mali
+            .present(renderer, desktop, &gui, at, now_ms)
+            .map_err(io::Error::other)?;
+        let invalidate_software = self.mali.take_software_invalidate();
+        if outcome == v3d_present::V3dPresentOutcome::Hardware {
+            if invalidate_software {
+                presenter.invalidate_all();
+            }
+            return Ok(());
+        }
+        if invalidate_software {
+            presenter.invalidate_all();
+        }
         let gui = self.windows.iter().filter_map(|(&id, l)| Some((id, l.draw_img.as_ref()?))).collect();
         let mut target = DrawTarget::new(device, &mut self.display, gui);
         let frames_before = presenter.counters.frames;
@@ -4143,6 +4192,7 @@ impl Native {
                 || presenter.counters.cursor_moves != cursor_before)
         {
             self.v3d.note_software_frame(now_ms);
+            self.mali.note_software_frame(now_ms);
         }
         result
     }

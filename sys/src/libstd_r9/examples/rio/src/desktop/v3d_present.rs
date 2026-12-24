@@ -16,9 +16,12 @@ use r9_draw::{Color, Point, Rectangle};
 use r9_gpui::atlas::{AtlasError, AtlasKind, AtlasTile, GlyphKey};
 use r9_gpui::scene::{MonochromeSprite, PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow};
 use r9_gpui::{
+    GlyphAtlas, MaliDevice, MaliPresenter, MaliPresenterConfig, MaliPresenterStats, MaliWaitMode,
     PresentedFrame, PresenterError, ScenePresenter, V3dDevice, V3dDeviceInfo, V3dPresenter,
     V3dPresenterStats, V3dStats,
 };
+#[cfg(target_os = "r9")]
+use r9_gpui::MaliWindowFactory;
 
 use super::{
     AssetSource, ConsoleLayout, Image, MENU_ITEM_H, Px, SMALL_CHAR_W, SceneRenderer,
@@ -228,10 +231,54 @@ pub(super) enum V3dPresentOutcome {
     Software,
 }
 
-pub(super) struct V3dDesktop {
-    #[allow(dead_code)]
-    device: Rc<RefCell<Box<dyn V3dDevice>>>,
-    presenter: V3dPresenter,
+pub(super) trait DesktopScenePresenter: ScenePresenter {
+    fn atlas_mut(&mut self) -> &mut GlyphAtlas;
+    fn presenter_size(&self) -> (u32, u32);
+
+    fn render_damaged(
+        &mut self,
+        scene: &Scene,
+        damage: &[Rectangle],
+    ) -> Result<PresentedFrame, PresenterError> {
+        let _ = damage;
+        self.render(scene)
+    }
+}
+
+impl DesktopScenePresenter for V3dPresenter {
+    fn atlas_mut(&mut self) -> &mut GlyphAtlas {
+        V3dPresenter::atlas_mut(self)
+    }
+
+    fn presenter_size(&self) -> (u32, u32) {
+        let info = self.device_info();
+        (info.width, info.height)
+    }
+}
+
+impl DesktopScenePresenter for MaliPresenter {
+    fn atlas_mut(&mut self) -> &mut GlyphAtlas {
+        MaliPresenter::atlas_mut(self)
+    }
+
+    fn presenter_size(&self) -> (u32, u32) {
+        let info = self.device_info();
+        (info.width, info.height)
+    }
+
+    fn render_damaged(
+        &mut self,
+        scene: &Scene,
+        damage: &[Rectangle],
+    ) -> Result<PresentedFrame, PresenterError> {
+        MaliPresenter::render_damaged(self, scene, damage)
+    }
+}
+
+pub(super) type MaliDesktop = V3dDesktop<MaliPresenter>;
+
+pub(super) struct V3dDesktop<P = V3dPresenter> {
+    presenter: P,
     snapshot: Option<SceneSnapshot>,
     cursor: Option<(Point, Image)>,
     cursor_tile: Option<(u32, u32, GlyphKey, AtlasTile, Vec<u8>)>,
@@ -254,7 +301,7 @@ pub(super) struct V3dDesktop {
     terminal_emits: u64,
 }
 
-impl V3dDesktop {
+impl V3dDesktop<V3dPresenter> {
     #[allow(dead_code)]
     pub(super) fn from_shared_device(
         device: Rc<RefCell<Box<dyn V3dDevice>>>,
@@ -262,7 +309,7 @@ impl V3dDesktop {
         height: u32,
     ) -> Result<Self, PresenterError> {
         let presenter = V3dPresenter::from_shared(Rc::clone(&device), width, height)?;
-        Ok(Self::with_presenter_device(presenter, device))
+        Ok(Self::from_presenter(presenter))
     }
 
     #[allow(dead_code)]
@@ -277,16 +324,75 @@ impl V3dDesktop {
 
     #[allow(dead_code)]
     pub(super) fn with_presenter(presenter: V3dPresenter) -> Self {
-        let device = presenter.shared_device();
-        Self::with_presenter_device(presenter, device)
+        Self::from_presenter(presenter)
     }
 
-    fn with_presenter_device(
-        presenter: V3dPresenter,
-        device: Rc<RefCell<Box<dyn V3dDevice>>>,
-    ) -> Self {
+    pub(super) fn device_info(&self) -> V3dDeviceInfo {
+        self.presenter.device_info()
+    }
+
+    pub(super) fn presenter_stats(&self) -> V3dPresenterStats {
+        self.presenter.stats()
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn diagnostics(&self) -> V3dDesktopDiagnostics {
+        V3dDesktopDiagnostics {
+            presenter: self.presenter.stats(),
+            mono_resets: self.mono_resets,
+            poly_resets: self.poly_resets,
+            gui_full_reads: self.gui_full_reads,
+            gui_partial_reads: self.gui_partial_reads,
+            gui_read_pixels: self.gui_read_pixels,
+            gui_oversized_fallbacks: self.gui_oversized_fallbacks,
+            scene_rebuilds: self.scene_rebuilds,
+            pointer_only_frames: self.pointer_only_frames,
+            terminal_emits: self.terminal_emits,
+        }
+    }
+}
+
+impl V3dDesktop<MaliPresenter> {
+    #[allow(dead_code)]
+    pub(super) fn from_shared_mali_device(
+        device: Rc<RefCell<Box<dyn MaliDevice>>>,
+        width: u32,
+        height: u32,
+        target_count: u8,
+    ) -> Result<Self, PresenterError> {
+        let wait_mode = if target_count > 1 {
+            MaliWaitMode::Deferred
+        } else {
+            MaliWaitMode::WaitBeforeFlip
+        };
+        let presenter = MaliPresenter::from_shared_with_config(
+            Rc::clone(&device),
+            width,
+            height,
+            MaliPresenterConfig { target_count, wait_mode },
+        )?;
+        Ok(Self::from_presenter(presenter))
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn from_mali_device(
+        device: Box<dyn MaliDevice>,
+        width: u32,
+        height: u32,
+        target_count: u8,
+    ) -> Result<Self, PresenterError> {
+        let shared: Rc<RefCell<Box<dyn MaliDevice>>> = Rc::new(RefCell::new(device));
+        Self::from_shared_mali_device(shared, width, height, target_count)
+    }
+
+    pub(super) fn presenter_stats(&self) -> MaliPresenterStats {
+        self.presenter.stats()
+    }
+}
+
+impl<P: DesktopScenePresenter> V3dDesktop<P> {
+    fn from_presenter(presenter: P) -> Self {
         Self {
-            device,
             presenter,
             snapshot: None,
             cursor: None,
@@ -333,34 +439,7 @@ impl V3dDesktop {
 
     #[allow(dead_code)]
     pub(super) fn size(&self) -> (u32, u32) {
-        self.last_size.unwrap_or_else(|| {
-            let info = self.presenter.device_info();
-            (info.width, info.height)
-        })
-    }
-
-    pub(super) fn device_info(&self) -> V3dDeviceInfo {
-        self.presenter.device_info()
-    }
-
-    pub(super) fn presenter_stats(&self) -> V3dPresenterStats {
-        self.presenter.stats()
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn diagnostics(&self) -> V3dDesktopDiagnostics {
-        V3dDesktopDiagnostics {
-            presenter: self.presenter.stats(),
-            mono_resets: self.mono_resets,
-            poly_resets: self.poly_resets,
-            gui_full_reads: self.gui_full_reads,
-            gui_partial_reads: self.gui_partial_reads,
-            gui_read_pixels: self.gui_read_pixels,
-            gui_oversized_fallbacks: self.gui_oversized_fallbacks,
-            scene_rebuilds: self.scene_rebuilds,
-            pointer_only_frames: self.pointer_only_frames,
-            terminal_emits: self.terminal_emits,
-        }
+        self.last_size.unwrap_or_else(|| self.presenter.presenter_size())
     }
 
     pub(super) fn present<S: AssetSource>(
@@ -399,6 +478,29 @@ impl V3dDesktop {
             .cursor
             .as_ref()
             .is_none_or(|(old, image)| *old != origin || image.pixels != pointer.pixels);
+        let mut cursor_damage = Vec::new();
+        if moved {
+            if let Some((old, image)) = &self.cursor {
+                let rect = Rectangle::from_coords(
+                    old.x,
+                    old.y,
+                    old.x + image.width as i32,
+                    old.y + image.height as i32,
+                );
+                if let Some(clipped) = rect.canonical().intersect(screen) {
+                    cursor_damage.push(clipped);
+                }
+            }
+            let rect = Rectangle::from_coords(
+                origin.x,
+                origin.y,
+                origin.x + pointer.width as i32,
+                origin.y + pointer.height as i32,
+            );
+            if let Some(clipped) = rect.canonical().intersect(screen) {
+                cursor_damage.push(clipped);
+            }
+        }
 
         if damaged_rects.is_empty() && !moved && !full {
             self.snapshot = Some(snap);
@@ -418,7 +520,7 @@ impl V3dDesktop {
             {
                 let mut scene = base.clone();
                 self.append_pointer(&mut scene, screen, origin, &pointer, cursor_tile);
-                let presented = self.presenter.render(&scene)?;
+                let presented = self.presenter.render_damaged(&scene, &cursor_damage)?;
                 self.frames += 1;
                 self.pointer_only_frames += 1;
                 self.last_size = Some((presented.width, presented.height));
@@ -606,7 +708,8 @@ impl V3dDesktop {
         // Pointer cursor on top.
         self.append_pointer(&mut scene, screen, origin, &pointer, cursor_tile);
 
-        let presented = self.presenter.render(&scene)?;
+        let display_damage: Vec<Rectangle> = damaged_rects.iter().chain(&cursor_damage).copied().collect();
+        let presented = self.presenter.render_damaged(&scene, &display_damage)?;
         self.frames += 1;
         self.last_size = Some((presented.width, presented.height));
         self.cursor = Some((origin, pointer));
@@ -1725,6 +1828,540 @@ impl V3dRecovery {
     }
 }
 
+/// Mali presenter state for the native rio desktop.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MaliState {
+    Hardware,
+    TemporarySoftware { reason: String, attempts: u32, next_retry_at: u64 },
+    PersistentSoftware { reason: String, attempts: u32 },
+    Unavailable { reason: String },
+}
+
+impl MaliState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Hardware => "hardware",
+            Self::TemporarySoftware { .. } => "temporary_software",
+            Self::PersistentSoftware { .. } => "persistent_software",
+            Self::Unavailable { .. } => "unavailable",
+        }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Hardware => None,
+            Self::TemporarySoftware { reason, .. }
+            | Self::PersistentSoftware { reason, .. }
+            | Self::Unavailable { reason } => Some(reason),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct MaliRecoveryConfig {
+    pub max_attempts: u32,
+    pub backoff_ms: Vec<u64>,
+    /// 1 = single buffer, 2/3 = pipelined double/triple buffering.
+    pub target_count: u8,
+}
+
+impl Default for MaliRecoveryConfig {
+    fn default() -> Self {
+        Self { max_attempts: 3, backoff_ms: vec![500, 1000, 2000], target_count: 3 }
+    }
+}
+
+impl MaliRecoveryConfig {
+    pub(super) fn from_env() -> Self {
+        let retry_max = std::env::var("R9_RIO_MALI_RETRY_MAX").ok();
+        let retry_ms = std::env::var("R9_RIO_MALI_RETRY_MS").ok();
+        let targets = std::env::var("R9_RIO_MALI_TARGETS").ok();
+        Self::from_values(retry_max.as_deref(), retry_ms.as_deref(), targets.as_deref())
+    }
+
+    fn from_values(retry_max: Option<&str>, retry_ms: Option<&str>, targets: Option<&str>) -> Self {
+        let mut config = Self::default();
+        if let Some(value) = retry_max
+            && let Ok(attempts) = value.trim().parse::<u32>()
+        {
+            config.max_attempts = attempts;
+        }
+        if let Some(value) = retry_ms {
+            let parsed: Vec<u64> = value
+                .split(',')
+                .filter_map(|part| part.trim().parse::<u64>().ok())
+                .collect();
+            if !parsed.is_empty() {
+                config.backoff_ms = parsed;
+            }
+        }
+        if let Some(value) = targets
+            && let Ok(count) = value.trim().parse::<u8>()
+        {
+            config.target_count = count.clamp(1, 3);
+        }
+        config
+    }
+
+    fn delay_ms(&self, attempt: u32) -> u64 {
+        if self.backoff_ms.is_empty() {
+            return 0;
+        }
+        let index = (attempt as usize).min(self.backoff_ms.len() - 1);
+        self.backoff_ms[index]
+    }
+}
+
+/// Point-in-time diagnostics for the Mali desktop presenter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaliDiagnostics {
+    pub state: MaliState,
+    pub reason: String,
+    pub hardware_reason: String,
+    pub hardware_frames: u64,
+    pub software_frames: u64,
+    pub temporary_software_frames: u64,
+    pub persistent_software_frames: u64,
+    pub unavailable_software_frames: u64,
+    pub resets: u64,
+    pub retries: u64,
+    pub recoveries: u64,
+    pub first_hardware_frame_at_ms: Option<u64>,
+    pub presenter: MaliPresenterStats,
+}
+
+pub(super) struct MaliRecovery {
+    device: Option<Rc<RefCell<Box<dyn MaliDevice>>>>,
+    desktop: Option<MaliDesktop>,
+    state: MaliState,
+    config: MaliRecoveryConfig,
+    width: u32,
+    height: u32,
+    attempts: u32,
+    retired: MaliPresenterStats,
+    hardware_frames: u64,
+    software_frames: u64,
+    temporary_software_frames: u64,
+    persistent_software_frames: u64,
+    unavailable_software_frames: u64,
+    resets: u64,
+    retries: u64,
+    recoveries: u64,
+    first_hardware_frame_at_ms: Option<u64>,
+    hardware_reason: String,
+    software_invalidate: bool,
+    software_frame_logged: bool,
+}
+
+impl MaliRecovery {
+    fn new_base(width: u32, height: u32, config: MaliRecoveryConfig) -> Self {
+        Self {
+            device: None,
+            desktop: None,
+            state: MaliState::Unavailable { reason: String::new() },
+            config,
+            width: width.max(1),
+            height: height.max(1),
+            attempts: 0,
+            retired: MaliPresenterStats::default(),
+            hardware_frames: 0,
+            software_frames: 0,
+            temporary_software_frames: 0,
+            persistent_software_frames: 0,
+            unavailable_software_frames: 0,
+            resets: 0,
+            retries: 0,
+            recoveries: 0,
+            first_hardware_frame_at_ms: None,
+            hardware_reason: String::from("initial"),
+            software_invalidate: false,
+            software_frame_logged: false,
+        }
+    }
+
+    pub(super) fn unavailable(reason: impl Into<String>) -> Self {
+        let mut recovery = Self::new_base(1, 1, MaliRecoveryConfig::default());
+        recovery.enter_unavailable(reason.into());
+        recovery
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn from_device(
+        device: Box<dyn MaliDevice>,
+        width: u32,
+        height: u32,
+        config: MaliRecoveryConfig,
+        now_ms: u64,
+    ) -> Self {
+        let shared: Rc<RefCell<Box<dyn MaliDevice>>> = Rc::new(RefCell::new(device));
+        Self::open_with(width, height, config, now_ms, move || Ok(shared))
+    }
+
+    pub(super) fn open_with<F>(
+        width: u32,
+        height: u32,
+        config: MaliRecoveryConfig,
+        now_ms: u64,
+        probe: F,
+    ) -> Self
+    where
+        F: FnOnce() -> Result<Rc<RefCell<Box<dyn MaliDevice>>>, PresenterError>,
+    {
+        let mut recovery = Self::new_base(width, height, config);
+        match probe() {
+            Ok(shared) => recovery.start_shared(shared, width, height),
+            Err(err) => {
+                let reason = match err {
+                    PresenterError::NoGpu => "mali hardware unavailable (NoGpu)".to_owned(),
+                    other => format!("mali probe failed: {other}"),
+                };
+                recovery.enter_unavailable(reason);
+            }
+        }
+        let _ = now_ms;
+        recovery
+    }
+
+    pub(super) fn open_system(
+        width: u32,
+        height: u32,
+        config: MaliRecoveryConfig,
+        now_ms: u64,
+    ) -> Self {
+        #[cfg(target_os = "r9")]
+        {
+            Self::open_with(width, height, config, now_ms, || {
+                let factory = MaliWindowFactory::system();
+                factory
+                    .device()
+                    .cloned()
+                    .ok_or(PresenterError::NoGpu)
+            })
+        }
+        #[cfg(not(target_os = "r9"))]
+        {
+            let _ = (width, height, config, now_ms);
+            Self::unavailable("mali is not supported on this host")
+        }
+    }
+
+    fn start_shared(
+        &mut self,
+        shared: Rc<RefCell<Box<dyn MaliDevice>>>,
+        width: u32,
+        height: u32,
+    ) {
+        match Self::build_hardware(&shared, width, height, self.config.target_count) {
+            Ok(desktop) => {
+                let info = desktop.presenter.device_info();
+                eprintln!(
+                    "rio: mali presenter active ({}x{} targets={} {})",
+                    info.width,
+                    info.height,
+                    self.config.target_count,
+                    if self.config.target_count > 1 { "deferred" } else { "synchronous" }
+                );
+                crate::timing::mark("rio-mali-ready");
+                self.device = Some(shared);
+                self.desktop = Some(desktop);
+                self.attempts = 0;
+                self.enter_hardware("initial");
+            }
+            Err(reason) => self.enter_unavailable(format!("mali init failed: {reason}")),
+        }
+    }
+
+    fn build_hardware(
+        device: &Rc<RefCell<Box<dyn MaliDevice>>>,
+        width: u32,
+        height: u32,
+        target_count: u8,
+    ) -> Result<MaliDesktop, String> {
+        MaliDesktop::from_shared_mali_device(Rc::clone(device), width, height, target_count)
+            .map_err(|err| format!("presenter init failed: {err}"))
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn state(&self) -> &MaliState {
+        &self.state
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn state_label(&self) -> &'static str {
+        self.state.label()
+    }
+
+    pub(super) fn reason(&self) -> &str {
+        match &self.state {
+            MaliState::Hardware => &self.hardware_reason,
+            MaliState::TemporarySoftware { reason, .. }
+            | MaliState::PersistentSoftware { reason, .. }
+            | MaliState::Unavailable { reason } => reason,
+        }
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<u64> {
+        match &self.state {
+            MaliState::TemporarySoftware { next_retry_at, .. } => Some(*next_retry_at),
+            _ => None,
+        }
+    }
+
+    pub(super) fn state_log_line(&self) -> String {
+        match &self.state {
+            MaliState::Hardware => format!(
+                "state=hardware reason={:?} attempts={}",
+                self.hardware_reason, self.attempts
+            ),
+            MaliState::TemporarySoftware { reason, attempts, next_retry_at } => format!(
+                "state=temporary_software reason={reason:?} attempts={attempts} next_retry_at_ms={next_retry_at}"
+            ),
+            MaliState::PersistentSoftware { reason, attempts } => format!(
+                "state=persistent_software reason={reason:?} attempts={attempts}"
+            ),
+            MaliState::Unavailable { reason } => {
+                format!("state=unavailable reason={reason:?}")
+            }
+        }
+    }
+
+    fn enter_hardware(&mut self, reason: &str) {
+        self.hardware_reason = reason.to_owned();
+        self.software_frame_logged = false;
+        let line = format!(
+            "state=hardware reason={:?} attempts={}",
+            self.hardware_reason, self.attempts
+        );
+        eprintln!("rio: mali {line}");
+        self.state = MaliState::Hardware;
+    }
+
+    fn enter_temporary(&mut self, reason: String, attempts: u32, next_retry_at: u64) {
+        self.software_frame_logged = false;
+        let state = MaliState::TemporarySoftware { reason, attempts, next_retry_at };
+        eprintln!("rio: mali {}", self.line_for(&state));
+        self.state = state;
+    }
+
+    fn enter_persistent(&mut self, reason: String, attempts: u32) {
+        self.software_frame_logged = false;
+        let state = MaliState::PersistentSoftware { reason, attempts };
+        eprintln!("rio: mali {}", self.line_for(&state));
+        self.state = state;
+    }
+
+    fn enter_unavailable(&mut self, reason: String) {
+        self.software_frame_logged = false;
+        let state = MaliState::Unavailable { reason };
+        eprintln!("rio: mali {}; using /dev/draw software presenter", self.line_for(&state));
+        self.state = state;
+    }
+
+    fn line_for(&self, state: &MaliState) -> String {
+        match state {
+            MaliState::Hardware => {
+                format!("state=hardware reason={:?} attempts={}", self.hardware_reason, self.attempts)
+            }
+            MaliState::TemporarySoftware { reason, attempts, next_retry_at } => format!(
+                "state=temporary_software reason={reason:?} attempts={attempts} next_retry_at_ms={next_retry_at}"
+            ),
+            MaliState::PersistentSoftware { reason, attempts } => format!(
+                "state=persistent_software reason={reason:?} attempts={attempts}"
+            ),
+            MaliState::Unavailable { reason } => format!("state=unavailable reason={reason:?}"),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn diagnostics(&self) -> MaliDiagnostics {
+        MaliDiagnostics {
+            state: self.state.clone(),
+            reason: self.reason().to_owned(),
+            hardware_reason: self.hardware_reason.clone(),
+            hardware_frames: self.hardware_frames,
+            software_frames: self.software_frames,
+            temporary_software_frames: self.temporary_software_frames,
+            persistent_software_frames: self.persistent_software_frames,
+            unavailable_software_frames: self.unavailable_software_frames,
+            resets: self.resets,
+            retries: self.retries,
+            recoveries: self.recoveries,
+            first_hardware_frame_at_ms: self.first_hardware_frame_at_ms,
+            presenter: self.presenter_totals(),
+        }
+    }
+
+    fn presenter_totals(&self) -> MaliPresenterStats {
+        let mut total = self.retired.clone();
+        if let Some(desktop) = &self.desktop {
+            total.merge(&desktop.presenter_stats());
+        }
+        total
+    }
+
+    pub(super) fn take_software_invalidate(&mut self) -> bool {
+        std::mem::take(&mut self.software_invalidate)
+    }
+
+    pub(super) fn invalidate(&mut self, rect: Rectangle) {
+        if let Some(desktop) = self.desktop.as_mut() {
+            desktop.invalidate(rect);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn invalidate_all(&mut self) {
+        if let Some(desktop) = self.desktop.as_mut() {
+            desktop.invalidate_all();
+        }
+    }
+
+    pub(super) fn resize(&mut self, width: u32, height: u32, now_ms: u64) {
+        self.width = width.max(1);
+        self.height = height.max(1);
+        let result = match self.desktop.as_mut() {
+            Some(desktop) => desktop.resize(self.width, self.height),
+            None => Ok(()),
+        };
+        if let Err(err) = result {
+            self.fail_hardware(format!("resize failed: {err}"), now_ms);
+        }
+    }
+
+    pub(super) fn present<S: AssetSource>(
+        &mut self,
+        renderer: &mut SceneRenderer<S>,
+        desk: &WindowedDesktop,
+        gui: &dyn GuiPixels,
+        at: Point,
+        now_ms: u64,
+    ) -> Result<V3dPresentOutcome, PresenterError> {
+        self.maybe_retry(now_ms);
+        let result = self
+            .desktop
+            .as_mut()
+            .map(|desktop| desktop.present(renderer, desk, gui, at));
+        if let Some(result) = result {
+            match result {
+                Ok(presented) => {
+                    if let Some(frame) = presented {
+                        self.note_hardware_frame(&frame, now_ms);
+                    }
+                    return Ok(V3dPresentOutcome::Hardware);
+                }
+                Err(err) => self.fail_hardware(format!("render failed: {err}"), now_ms),
+            }
+        }
+        Ok(V3dPresentOutcome::Software)
+    }
+
+    fn maybe_retry(&mut self, now_ms: u64) {
+        let due = matches!(
+            &self.state,
+            MaliState::TemporarySoftware { next_retry_at, .. } if now_ms >= *next_retry_at
+        );
+        if due {
+            self.attempt_retry(now_ms);
+        }
+    }
+
+    fn attempt_retry(&mut self, now_ms: u64) {
+        let Some(device) = self.device.clone() else { return };
+        let attempts = self.attempts.saturating_add(1);
+        self.attempts = attempts;
+        self.retries += 1;
+        match Self::build_hardware(&device, self.width, self.height, self.config.target_count) {
+            Ok(desktop) => {
+                let info = desktop.presenter.device_info();
+                eprintln!(
+                    "rio: mali presenter reconstructed ({}x{} targets={})",
+                    info.width, info.height, self.config.target_count
+                );
+                self.desktop = Some(desktop);
+                let reason = format!("reconstructed after failure attempt {attempts}");
+                self.enter_hardware(&reason);
+            }
+            Err(reason) => {
+                let full = format!("reconstruction failed: {reason}");
+                if attempts >= self.config.max_attempts {
+                    self.enter_persistent(full, attempts);
+                } else {
+                    let delay = self.config.delay_ms(attempts);
+                    let next_retry_at = now_ms.saturating_add(delay);
+                    self.enter_temporary(full, attempts, next_retry_at);
+                }
+            }
+        }
+    }
+
+    fn fail_hardware(&mut self, mut reason: String, now_ms: u64) {
+        eprintln!("rio: mali hardware presenter failed: {reason}");
+        if let Some(desktop) = self.desktop.take() {
+            let stats = desktop.presenter_stats();
+            self.retired.merge(&stats);
+        }
+        self.software_invalidate = true;
+        self.software_frame_logged = false;
+        if let Some(device) = self.device.clone() {
+            let result = { device.borrow_mut().reset() };
+            self.resets += 1;
+            if let Err(err) = result {
+                eprintln!("rio: mali reset failed: {err}");
+                reason = format!("{reason}; reset failed: {err}");
+            }
+        }
+        let attempts = self.attempts;
+        if attempts >= self.config.max_attempts {
+            self.enter_persistent(reason, attempts);
+            return;
+        }
+        let delay = self.config.delay_ms(attempts);
+        let next_retry_at = now_ms.saturating_add(delay);
+        self.enter_temporary(reason, attempts, next_retry_at);
+    }
+
+    fn note_hardware_frame(&mut self, frame: &PresentedFrame, now_ms: u64) {
+        if frame.software {
+            return;
+        }
+        self.hardware_frames += 1;
+        if self.first_hardware_frame_at_ms.is_none() {
+            self.first_hardware_frame_at_ms = Some(now_ms);
+            crate::timing::mark("rio-first-mali-frame");
+            eprintln!(
+                "rio: first-mali-frame at_ms={now_ms} frame={} fence={:?}",
+                self.hardware_frames, frame.fence
+            );
+        }
+        if self.attempts > 0 {
+            let attempts = self.attempts;
+            self.attempts = 0;
+            self.recoveries += 1;
+            self.hardware_reason = String::from("recovered");
+            eprintln!("rio: mali state=hardware reason=\"recovered\" attempts={attempts}");
+        }
+    }
+
+    pub(super) fn note_software_frame(&mut self, now_ms: u64) {
+        self.software_frames += 1;
+        match &self.state {
+            MaliState::TemporarySoftware { .. } => self.temporary_software_frames += 1,
+            MaliState::PersistentSoftware { .. } => self.persistent_software_frames += 1,
+            MaliState::Unavailable { .. } => self.unavailable_software_frames += 1,
+            MaliState::Hardware => {}
+        }
+        if !self.software_frame_logged {
+            self.software_frame_logged = true;
+            let label = self.state.label();
+            let reason = self.reason().to_owned();
+            eprintln!(
+                "rio: mali software-frame at_ms={now_ms} state={label} reason={reason:?} hardware_frames={}",
+                self.hardware_frames
+            );
+        }
+    }
+}
+
 fn merge_gui_damage(mut rects: Vec<Rectangle>) -> Vec<Rectangle> {
     let mut out: Vec<Rectangle> = Vec::new();
     for mut r in rects.drain(..) {
@@ -1863,7 +2500,7 @@ fn make_shadow(window: Rectangle, spec: &ShadowSpec, corner_radius: u32) -> Opti
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::rc::Rc;
 
     use r9_gpui::{PresenterError, V3dBo, V3dDevice, V3dDeviceInfo, V3dSubmit};
@@ -2892,6 +3529,351 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[derive(Default)]
+    struct MockMaliState {
+        next_id: u32,
+        next_fence: u64,
+        bos: HashSet<u32>,
+        busy: Vec<(u32, u64)>,
+        submits: u32,
+        flips: u32,
+        reset_calls: u32,
+        damage: Vec<Rectangle>,
+        fail_alloc: bool,
+        fail_submit: bool,
+        fail_submit_remaining: u32,
+        fail_reset: bool,
+    }
+
+    struct MockMali(Rc<RefCell<MockMaliState>>);
+
+    impl MaliDevice for MockMali {
+        fn info(&mut self) -> Result<r9_gpui::MaliDeviceInfo, PresenterError> {
+            Ok(r9_gpui::MaliDeviceInfo {
+                width: 800,
+                height: 600,
+                pitch: 800 * 4,
+                refresh_hz: 60,
+            })
+        }
+
+        fn alloc_bo(&mut self, size: u32, _align: u32) -> Result<r9_gpui::MaliBo, PresenterError> {
+            let mut st = self.0.borrow_mut();
+            if st.fail_alloc {
+                return Err(PresenterError::Io(std::io::Error::other("mock alloc failure")));
+            }
+            st.next_id += 1;
+            let id = st.next_id;
+            st.bos.insert(id);
+            Ok(r9_gpui::MaliBo { id, size })
+        }
+
+        fn free_bo(&mut self, bo: &r9_gpui::MaliBo) -> Result<(), PresenterError> {
+            if !self.0.borrow_mut().bos.remove(&bo.id) {
+                return Err(PresenterError::Io(std::io::Error::other("mock: free unknown BO")));
+            }
+            Ok(())
+        }
+
+        fn write_bo(
+            &mut self,
+            _bo: &r9_gpui::MaliBo,
+            _offset: u32,
+            _data: &[u8],
+        ) -> Result<(), PresenterError> {
+            Ok(())
+        }
+
+        fn read_bo(
+            &mut self,
+            _bo: &r9_gpui::MaliBo,
+            _offset: u32,
+            _out: &mut [u8],
+        ) -> Result<(), PresenterError> {
+            Ok(())
+        }
+
+        fn submit(&mut self, submit: &r9_gpui::MaliSubmit) -> Result<u64, PresenterError> {
+            let mut st = self.0.borrow_mut();
+            st.submits += 1;
+            if st.fail_submit {
+                return Err(PresenterError::Io(std::io::Error::other("mock submit failure")));
+            }
+            if st.fail_submit_remaining > 0 {
+                st.fail_submit_remaining -= 1;
+                return Err(PresenterError::Io(std::io::Error::other("mock submit failure")));
+            }
+            if st.busy.iter().any(|(id, _)| *id == submit.target.id) {
+                return Err(PresenterError::Io(std::io::Error::other("mock target reused before fence")));
+            }
+            st.next_fence += 1;
+            let fence = st.next_fence;
+            st.busy.push((submit.target.id, fence));
+            Ok(fence)
+        }
+
+        fn wait_fence(&mut self, fence: u64) -> Result<(), PresenterError> {
+            let mut st = self.0.borrow_mut();
+            st.busy.retain(|(_, pending)| *pending > fence);
+            Ok(())
+        }
+
+        fn flip(&mut self, _slot: u32, _fence: u64) -> Result<(), PresenterError> {
+            self.0.borrow_mut().flips += 1;
+            Ok(())
+        }
+
+        fn present_damage(&mut self, rect: Rectangle) -> Result<(), PresenterError> {
+            self.0.borrow_mut().damage.push(rect);
+            Ok(())
+        }
+
+        fn reset(&mut self) -> Result<(), PresenterError> {
+            let mut st = self.0.borrow_mut();
+            st.reset_calls += 1;
+            st.busy.clear();
+            if st.fail_reset {
+                return Err(PresenterError::Io(std::io::Error::other("mock reset failure")));
+            }
+            Ok(())
+        }
+    }
+
+    fn mali_config(max_attempts: u32, backoff_ms: &[u64], target_count: u8) -> MaliRecoveryConfig {
+        MaliRecoveryConfig {
+            max_attempts,
+            backoff_ms: backoff_ms.to_vec(),
+            target_count,
+        }
+    }
+
+    #[test]
+    fn mali_desktop_renders_terminal_and_gui_and_skips_idle_frames() {
+        let state = Rc::new(RefCell::new(MockMaliState::default()));
+        let mut mali = MaliRecovery::from_device(
+            Box::new(MockMali(Rc::clone(&state))),
+            800,
+            600,
+            mali_config(3, &[100, 200, 400], 3),
+            0,
+        );
+        assert_eq!(mali.state(), &MaliState::Hardware);
+        assert_eq!(mali.state_label(), "hardware");
+        let (mut renderer, desk, gui) = test_env();
+        let first = mali
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 0)
+            .expect("present");
+        assert_eq!(first, V3dPresentOutcome::Hardware);
+        assert_eq!(state.borrow().submits, 1);
+        assert_eq!(state.borrow().flips, 1);
+        assert!(
+            state.borrow().damage.contains(&Rectangle::from_coords(0, 0, 800, 600)),
+            "first frame reports full-screen damage: {:?}",
+            state.borrow().damage
+        );
+        state.borrow_mut().damage.clear();
+        let d = mali.diagnostics();
+        assert_eq!(d.hardware_frames, 1);
+        assert_eq!(d.software_frames, 0);
+        assert_eq!(d.presenter.frames_rendered, 1);
+
+        // Idle frame: same scene and cursor -> no GPU submit or flip.
+        let idle = mali
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 5)
+            .expect("idle");
+        assert_eq!(idle, V3dPresentOutcome::Hardware);
+        assert_eq!(state.borrow().submits, 1);
+        assert_eq!(mali.diagnostics().hardware_frames, 1);
+
+        // Cursor move renders another hardware frame.
+        let moved = mali
+            .present(&mut renderer, &desk, &gui, Point::new(70, 60), 10)
+            .expect("moved");
+        assert_eq!(moved, V3dPresentOutcome::Hardware);
+        assert_eq!(state.borrow().submits, 2);
+        assert_eq!(mali.diagnostics().hardware_frames, 2);
+        let damage = state.borrow().damage.clone();
+        assert!(
+            damage.iter().any(|r| r.intersect(Rectangle::from_coords(40, 40, 52, 56)).is_some()),
+            "old cursor rect damaged: {damage:?}"
+        );
+        assert!(
+            damage.iter().any(|r| r.intersect(Rectangle::from_coords(70, 60, 82, 76)).is_some()),
+            "new cursor rect damaged: {damage:?}"
+        );
+        assert!(!state.borrow().bos.is_empty());
+    }
+
+    #[test]
+    fn mali_recovery_falls_back_then_recovers_from_transient_render_error() {
+        let state = Rc::new(RefCell::new(MockMaliState { fail_submit_remaining: 1, ..Default::default() }));
+        let mut mali = MaliRecovery::from_device(
+            Box::new(MockMali(Rc::clone(&state))),
+            800,
+            600,
+            mali_config(3, &[100, 200, 400], 3),
+            0,
+        );
+        let (mut renderer, desk, gui) = test_env();
+        let outcome = mali
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 0)
+            .expect("present");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        assert_eq!(state.borrow().reset_calls, 1);
+        assert!(mali.take_software_invalidate());
+        match mali.state() {
+            MaliState::TemporarySoftware { reason, attempts, next_retry_at } => {
+                assert!(reason.contains("render failed"), "{reason}");
+                assert!(reason.contains("mock submit failure"), "{reason}");
+                assert_eq!(*attempts, 0);
+                assert_eq!(*next_retry_at, 100);
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+        assert_eq!(mali.next_deadline(), Some(100));
+        mali.note_software_frame(0);
+        assert_eq!(mali.diagnostics().software_frames, 1);
+        assert_eq!(mali.diagnostics().temporary_software_frames, 1);
+
+        let outcome = mali
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 99)
+            .expect("software present");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        assert_eq!(state.borrow().reset_calls, 1);
+        assert_eq!(mali.diagnostics().retries, 0);
+
+        let outcome = mali
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 100)
+            .expect("retry");
+        assert_eq!(outcome, V3dPresentOutcome::Hardware);
+        assert_eq!(mali.state(), &MaliState::Hardware);
+        let d = mali.diagnostics();
+        assert_eq!(d.hardware_frames, 1);
+        assert_eq!(d.retries, 1);
+        assert_eq!(d.recoveries, 1);
+        assert_eq!(d.first_hardware_frame_at_ms, Some(100));
+        assert_eq!(d.presenter.frames_rendered, 1);
+    }
+
+    #[test]
+    fn mali_recovery_persistent_failure_is_bounded() {
+        let state = Rc::new(RefCell::new(MockMaliState { fail_submit: true, ..Default::default() }));
+        let mut mali = MaliRecovery::from_device(
+            Box::new(MockMali(Rc::clone(&state))),
+            800,
+            600,
+            mali_config(3, &[100, 200, 400], 3),
+            0,
+        );
+        let (mut renderer, desk, gui) = test_env();
+        let outcome = mali
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 0)
+            .expect("present");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        mali.note_software_frame(0);
+        assert_eq!(state.borrow().reset_calls, 1);
+        assert_eq!(mali.next_deadline(), Some(100));
+        let mut deadlines = Vec::new();
+        for _ in 0..3 {
+            let due = mali.next_deadline().expect("retry deadline");
+            deadlines.push(due);
+            let outcome = mali
+                .present(&mut renderer, &desk, &gui, Point::new(40, 40), due)
+                .expect("retry present");
+            assert_eq!(outcome, V3dPresentOutcome::Software);
+            mali.note_software_frame(due);
+        }
+        assert_eq!(deadlines, vec![100, 300, 700]);
+        match mali.state() {
+            MaliState::PersistentSoftware { reason, attempts } => {
+                assert!(reason.contains("mock submit failure"), "{reason}");
+                assert_eq!(*attempts, 3);
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+        assert_eq!(state.borrow().reset_calls, 4);
+        assert_eq!(state.borrow().submits, 4);
+        assert_eq!(mali.next_deadline(), None);
+        let d = mali.diagnostics();
+        assert_eq!(d.retries, 3);
+        assert_eq!(d.recoveries, 0);
+        assert_eq!(d.hardware_frames, 0);
+        assert_eq!(d.software_frames, 4);
+        assert_eq!(d.persistent_software_frames, 1);
+        assert!(state.borrow().bos.is_empty(), "failed presenters free their BOs");
+        let outcome = mali
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 100_000)
+            .expect("persistent software");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        assert_eq!(state.borrow().reset_calls, 4);
+        assert_eq!(state.borrow().submits, 4);
+    }
+
+    #[test]
+    fn mali_recovery_initial_and_reset_failures_use_software_fallback() {
+        let state = Rc::new(RefCell::new(MockMaliState { fail_alloc: true, ..Default::default() }));
+        let mali = MaliRecovery::from_device(
+            Box::new(MockMali(Rc::clone(&state))),
+            800,
+            600,
+            mali_config(3, &[100, 200, 400], 3),
+            0,
+        );
+        match mali.state() {
+            MaliState::Unavailable { reason } => {
+                assert!(reason.contains("mali init failed"), "{reason}");
+                assert!(reason.contains("mock alloc failure"), "{reason}");
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+        assert_eq!(mali.next_deadline(), None);
+        assert_eq!(state.borrow().bos.len(), 0);
+
+        let state = Rc::new(RefCell::new(MockMaliState {
+            fail_submit: true,
+            fail_reset: true,
+            ..Default::default()
+        }));
+        let mut mali = MaliRecovery::from_device(
+            Box::new(MockMali(Rc::clone(&state))),
+            800,
+            600,
+            mali_config(3, &[100, 200, 400], 3),
+            0,
+        );
+        let (mut renderer, desk, gui) = test_env();
+        let outcome = mali
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 0)
+            .expect("present");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        assert_eq!(state.borrow().reset_calls, 1);
+        match mali.state() {
+            MaliState::TemporarySoftware { reason, .. } => {
+                assert!(reason.contains("render failed"), "{reason}");
+                assert!(reason.contains("reset failed"), "{reason}");
+                assert!(reason.contains("mock reset failure"), "{reason}");
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+        assert!(mali.take_software_invalidate());
+        mali.note_software_frame(0);
+        assert_eq!(mali.diagnostics().software_frames, 1);
+    }
+
+    #[test]
+    fn mali_recovery_config_parses_env_overrides() {
+        let defaults = MaliRecoveryConfig::from_values(None, None, None);
+        assert_eq!(defaults.max_attempts, 3);
+        assert_eq!(defaults.backoff_ms, vec![500, 1000, 2000]);
+        assert_eq!(defaults.target_count, 3);
+        let tuned = MaliRecoveryConfig::from_values(Some("2"), Some("10, 20"), Some("9"));
+        assert_eq!(tuned.max_attempts, 2);
+        assert_eq!(tuned.backoff_ms, vec![10, 20]);
+        assert_eq!(tuned.target_count, 3, "targets clamp to triple buffering");
+        assert_eq!(tuned.delay_ms(0), 10);
+        assert_eq!(tuned.delay_ms(9), 20);
     }
 
 }
