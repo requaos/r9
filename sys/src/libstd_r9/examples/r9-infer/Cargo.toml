@@ -24,6 +24,10 @@ venti = { path = "../../../../../venti" }
 r9-venus = { path = "../../../lib/r9-venus" }
 r9-9p = { path = "../r9-9p" }
 
+[dev-dependencies]
+port = { path = "../../../../../port", features = ["test-support"] }
+drivers = { path = "../../../../../drivers", features = ["drv-rknn"] }
+
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
 
