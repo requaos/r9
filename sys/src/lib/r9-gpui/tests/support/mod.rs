@@ -147,6 +147,9 @@ pub struct GpuState {
     pub auto_complete: bool,
     pub blobs: BTreeMap<u32, (usize, u32)>,
     pub segments: BTreeMap<usize, Box<[u8]>>,
+    /// Copies of detached host-mappable segments, in detach order, so tests
+    /// can inspect staging bytes written before the mapping was torn down.
+    pub detached_segments: Vec<Vec<u8>>,
     pub seg_calls: Vec<(Vec<u8>, Handle)>,
     pub fail_cmd: bool,
     pub fail_blob: bool,
@@ -336,7 +339,10 @@ impl GpuTransport for MockGpu {
     }
 
     fn segdetach(&mut self, addr: usize) -> Result<(), VenusError> {
-        self.state.borrow_mut().segments.remove(&addr);
+        let mut state = self.state.borrow_mut();
+        if let Some(segment) = state.segments.remove(&addr) {
+            state.detached_segments.push(segment.into_vec());
+        }
         Ok(())
     }
 }
