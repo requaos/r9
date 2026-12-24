@@ -17,7 +17,6 @@ enum Event {
     CruWrite(usize),
     PmuRead(usize),
     PmuWrite(usize),
-    Delay(u32),
 }
 
 #[derive(Clone, Default)]
@@ -61,20 +60,10 @@ impl MockCru {
         }
     }
 
-    fn set_reg(&self, off: usize, val: u32) {
-        self.state.borrow_mut().regs.insert(off, val);
-    }
-
     fn set_bits(&self, off: usize, mask: u32) {
         let mut state = self.state.borrow_mut();
         let old = state.regs.get(&off).copied().unwrap_or(0);
         state.regs.insert(off, old | mask);
-    }
-
-    fn clear_bits(&self, off: usize, mask: u32) {
-        let mut state = self.state.borrow_mut();
-        let old = state.regs.get(&off).copied().unwrap_or(0);
-        state.regs.insert(off, old & !mask);
     }
 
     fn set_stuck(&self, off: usize) {
@@ -147,9 +136,12 @@ struct MockPmu {
 impl MockPmu {
     fn new_off(trace: &Trace) -> Self {
         let mock = Self { state: Rc::new(RefCell::new(PmuState::default())), trace: trace.clone() };
-        // Off: PD_GPU power-down bit set, repair-status power-good bit clear.
+        // Off: PD_GPU power-down bit set, repair-status power-good bit clear,
+        // idle request acknowledged as held from the prior power-down.
         mock.set_bits(PMU_PWR_OFFSET, 1 << 0);
         mock.clear_bits(PMU_REPAIR_STATUS_OFFSET, 1 << 1);
+        mock.set_bits(PMU_ACK_OFFSET, 1 << 0);
+        mock.set_bits(PMU_IDLE_OFFSET, 1 << 0);
         mock
     }
 
@@ -157,6 +149,8 @@ impl MockPmu {
         let mock = Self::new_off(trace);
         mock.clear_bits(PMU_PWR_OFFSET, 1 << 0);
         mock.set_bits(PMU_REPAIR_STATUS_OFFSET, 1 << 1);
+        mock.clear_bits(PMU_ACK_OFFSET, 1 << 0);
+        mock.clear_bits(PMU_IDLE_OFFSET, 1 << 0);
         mock
     }
 
@@ -247,7 +241,7 @@ impl RegMmio for MockPmu {
             if mask & 1 != 0 {
                 let idle = new & 1 != 0;
                 if !state.stuck_ack {
-                    let mut ack = state.regs.get(PMU_ACK_OFFSET).copied().unwrap_or(0);
+                    let mut ack = state.regs.get(&PMU_ACK_OFFSET).copied().unwrap_or(0);
                     if idle {
                         ack |= 1;
                     } else {
@@ -256,7 +250,7 @@ impl RegMmio for MockPmu {
                     state.regs.insert(PMU_ACK_OFFSET, ack);
                 }
                 if !state.stuck_idle {
-                    let mut idle_reg = state.regs.get(PMU_IDLE_OFFSET).copied().unwrap_or(0);
+                    let mut idle_reg = state.regs.get(&PMU_IDLE_OFFSET).copied().unwrap_or(0);
                     if idle {
                         idle_reg |= 1;
                     } else {
@@ -725,6 +719,7 @@ fn gpu_power_up_down_order_power_clocks_resets_and_roll_back_on_failure() {
     cru.init_gpu_gates_disabled();
     let clk = Rk3588GpuClk::new(&cru, &pmu).with_delay(no_delay, 4, 0);
     let rst = gpu_reset_line(SRST_SYS_GPU).expect("reset");
+    cru.set_bits(rst.reg, rst.mask());
     cru.set_stuck(rst.reg);
     let err = clk.power_up(&[SRST_GPU, SRST_SYS_GPU]).unwrap_err();
     assert!(err.contains("timeout"), "unexpected err: {err}");
