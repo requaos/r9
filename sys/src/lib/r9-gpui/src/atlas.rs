@@ -500,12 +500,26 @@ impl GlyphAtlas {
             AtlasKind::Polychrome => &mut self.poly,
         };
         let stride = plane.width as usize * bpp;
+        let row_bytes = tile.rect.width as usize * bpp;
+        let mut changed = false;
         for row in 0..tile.rect.height as usize {
-            let source = row * tile.rect.width as usize * bpp;
+            let source = row * row_bytes;
             let destination =
                 (tile.rect.y as usize + row) * stride + tile.rect.x as usize * bpp;
-            plane.pixels[destination..destination + tile.rect.width as usize * bpp]
-                .copy_from_slice(&pixels[source..source + tile.rect.width as usize * bpp]);
+            if plane.pixels[destination..destination + row_bytes] != pixels[source..source + row_bytes] {
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return Ok(tile);
+        }
+        for row in 0..tile.rect.height as usize {
+            let source = row * row_bytes;
+            let destination =
+                (tile.rect.y as usize + row) * stride + tile.rect.x as usize * bpp;
+            plane.pixels[destination..destination + row_bytes]
+                .copy_from_slice(&pixels[source..source + row_bytes]);
         }
         self.pending.push(AtlasUpload {
             image: plane.image,
@@ -553,11 +567,24 @@ impl GlyphAtlas {
         let stride = plane.width as usize * bpp;
         let dst_x = (tile.rect.x + x) as usize * bpp;
         let dst_y = tile.rect.y + y;
+        let row_bytes = width as usize * bpp;
+        let mut changed = false;
         for row in 0..height as usize {
-            let source = row * width as usize * bpp;
+            let source = row * row_bytes;
             let destination = (dst_y as usize + row) * stride + dst_x;
-            plane.pixels[destination..destination + width as usize * bpp]
-                .copy_from_slice(&pixels[source..source + width as usize * bpp]);
+            if plane.pixels[destination..destination + row_bytes] != pixels[source..source + row_bytes] {
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return Ok(tile);
+        }
+        for row in 0..height as usize {
+            let source = row * row_bytes;
+            let destination = (dst_y as usize + row) * stride + dst_x;
+            plane.pixels[destination..destination + row_bytes]
+                .copy_from_slice(&pixels[source..source + row_bytes]);
         }
         let upload_rect = AtlasRect::new(tile.rect.x + x, tile.rect.y + y, width, height);
         self.pending.push(AtlasUpload {

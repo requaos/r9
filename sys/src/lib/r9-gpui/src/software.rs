@@ -75,6 +75,7 @@ struct SharedBuffer {
     pixels: Vec<u8>,
     previous: Vec<u8>,
     image: Image,
+    force_full: bool,
 }
 
 impl SharedBuffer {
@@ -91,7 +92,24 @@ impl SharedBuffer {
             Color::TRANSPARENT,
         )?;
         let len = (w as usize) * (h as usize) * 4;
-        Ok(Self { screen, pixels: vec![0u8; len], previous: vec![0u8; len], image })
+        Ok(Self {
+            screen,
+            pixels: vec![0u8; len],
+            previous: vec![0u8; len],
+            image,
+            force_full: false,
+        })
+    }
+
+    fn matches_screen(&self, screen: Rectangle) -> bool {
+        self.screen.dx() == screen.dx() && self.screen.dy() == screen.dy()
+    }
+
+    fn reposition(&mut self, screen: Rectangle) {
+        if self.screen != screen {
+            self.screen = screen;
+            self.force_full = true;
+        }
     }
 
     fn fill_rect(&mut self, rect: Rectangle, color: Color) {
@@ -134,6 +152,9 @@ impl SharedBuffer {
         const TILE: usize = 64;
         let w = self.screen.dx().max(1) as usize;
         let h = self.screen.dy().max(1) as usize;
+        if self.force_full {
+            return vec![Rectangle::from_coords(0, 0, w as i32, h as i32)];
+        }
         let mut out = Vec::new();
         let mut ty = 0;
         while ty < h {
@@ -198,8 +219,10 @@ impl<T: DrawTransport + 'static> SoftwareSurface for SharedDisplay<T> {
         let mut display = self.display.borrow_mut();
         let screen = display.screen_rect();
         let mut slot = self.buffer.borrow_mut();
-        if slot.as_ref().is_none_or(|cached| cached.screen != screen) {
+        if slot.as_ref().is_none_or(|cached| !cached.matches_screen(screen)) {
             *slot = Some(SharedBuffer::new(&mut display, screen)?);
+        } else if let Some(cached) = slot.as_mut() {
+            cached.reposition(screen);
         }
         slot.as_mut().expect("buffer allocated above").fill_rect(rect, color);
         Ok(())
@@ -225,6 +248,7 @@ impl<T: DrawTransport + 'static> SoftwareSurface for SharedDisplay<T> {
             display.draw_screen(dst, &buf.image, None, Point::new(r.min.x, r.min.y))?;
         }
         buf.previous.copy_from_slice(&buf.pixels);
+        buf.force_full = false;
         Display::flush(&*display)
     }
 
@@ -246,11 +270,13 @@ impl<T: DrawTransport + 'static> SoftwareSurface for SharedDisplay<T> {
         let mut display = self.display.borrow_mut();
         let screen = display.screen_rect();
         let mut slot = self.buffer.borrow_mut();
-        if slot.as_ref().is_none_or(|cached| cached.screen != screen) {
+        if slot.as_ref().is_none_or(|cached| !cached.matches_screen(screen)) {
             match SharedBuffer::new(&mut display, screen) {
                 Ok(buf) => *slot = Some(buf),
                 Err(err) => return Some(Err(err)),
             }
+        } else if let Some(cached) = slot.as_mut() {
+            cached.reposition(screen);
         }
         let Some(buf) = slot.as_mut() else { return Some(Ok(())) };
         let w = buf.screen.dx().max(1);

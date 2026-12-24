@@ -68,6 +68,7 @@ struct CachedGui {
     rect: Rectangle,
     tiles: Vec<(Rectangle, GlyphKey, AtlasTile)>,
     oversized: bool,
+    needs_refresh: bool,
 }
 
 /// Bounded V3D software-to-hardware recovery state.
@@ -552,14 +553,73 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             let Some(publish) = desk.geometry(w.id).and_then(|g| g.publish()) else { continue };
             let cached = self.gui_cache.get(&w.id);
             let cache_matches = cached.is_some_and(|c| c.rect == publish);
-            if cache_matches && cached.is_some_and(|c| c.oversized) {
+            let needs_refresh = cached.is_some_and(|c| c.needs_refresh);
+            // Reuse cached client tiles while a window is dragged or
+            // resized: translate them on a move and stretch them to the new
+            // size during a resize.  The full client readback happens once
+            // the geometry stops changing (needs_refresh), not every frame.
+            let reused = if !full {
+                self.gui_cache.get(&w.id).and_then(|cached| {
+                    if cached.rect == publish {
+                        return None;
+                    }
+                    if cached.oversized {
+                        return Some(CachedGui {
+                            rect: publish,
+                            tiles: Vec::new(),
+                            oversized: true,
+                            needs_refresh: true,
+                        });
+                    }
+                    let old = cached.rect;
+                    let ow = old.dx().max(1);
+                    let oh = old.dy().max(1);
+                    let nw = publish.dx().max(1);
+                    let nh = publish.dy().max(1);
+                    let map_x = |x: i32| publish.min.x + ((x - old.min.x) * nw / ow);
+                    let map_y = |y: i32| publish.min.y + ((y - old.min.y) * nh / oh);
+                    let tiles = cached
+                        .tiles
+                        .iter()
+                        .map(|(rect, key, tile)| {
+                            let x0 = map_x(rect.min.x);
+                            let y0 = map_y(rect.min.y);
+                            let x1 = map_x(rect.max.x).max(x0 + 1);
+                            let y1 = map_y(rect.max.y).max(y0 + 1);
+                            (
+                                Rectangle::from_coords(x0, y0, x1, y1),
+                                *key,
+                                *tile,
+                            )
+                        })
+                        .collect();
+                    Some(CachedGui {
+                        rect: publish,
+                        tiles,
+                        oversized: false,
+                        needs_refresh: true,
+                    })
+                })
+            } else {
+                None
+            };
+            if let Some(entry) = reused {
+                self.gui_cache.insert(w.id, entry);
                 continue;
             }
-            if full || !cache_matches {
+            if cache_matches && cached.is_some_and(|c| c.oversized) && !needs_refresh {
+                continue;
+            }
+            if full || !cache_matches || needs_refresh {
                 if self.gui_window_oversized(publish) {
                     self.gui_cache.insert(
                         w.id,
-                        CachedGui { rect: publish, tiles: Vec::new(), oversized: true },
+                        CachedGui {
+                            rect: publish,
+                            tiles: Vec::new(),
+                            oversized: true,
+                            needs_refresh: false,
+                        },
                     );
                     self.gui_oversized_fallbacks += 1;
                     continue;
@@ -1302,7 +1362,10 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
                 self.presenter.atlas_mut().discard(key);
             }
             self.gui_cache
-                .insert(win_id, CachedGui { rect, tiles: Vec::new(), oversized: false });
+                .insert(
+                    win_id,
+                    CachedGui { rect, tiles: Vec::new(), oversized: false, needs_refresh: false },
+                );
             return false;
         }
         let used_keys: Vec<GlyphKey> = tiles.iter().map(|(_, key, _)| *key).collect();
@@ -1313,7 +1376,7 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         }
         self.gui_cache.insert(
             win_id,
-            CachedGui { rect, tiles, oversized: false },
+            CachedGui { rect, tiles, oversized: false, needs_refresh: false },
         );
         false
     }
