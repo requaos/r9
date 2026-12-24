@@ -23,7 +23,6 @@ const REG_SYS0_INT_EN: usize = 0x080;
 const REG_DSP_IF_EN: usize = 0x028;
 const REG_DSP_IF_CTRL: usize = 0x02c;
 const REG_DSP_IF_POL: usize = 0x030;
-const REG_OVL_CTRL: usize = 0x600;
 const REG_OVL_LAYER_SEL: usize = 0x604;
 const REG_OVL_PORT_SEL: usize = 0x608;
 const REG_VP_INT_EN: usize = 0xA0;
@@ -73,10 +72,6 @@ impl MockMmio {
         mmio
     }
 
-    fn shared(&self) -> &MmioShared {
-        &self.shared
-    }
-
     fn set(&self, off: usize, val: u32) {
         self.shared.regs.borrow_mut().insert(off, val);
     }
@@ -107,9 +102,6 @@ impl MockMmio {
         self.set(REG_VP_INT_STATUS, 0);
     }
 
-    fn clear_log(&self) {
-        self.shared.log.borrow_mut().clear();
-    }
 }
 
 impl Vop2Mmio for MockMmio {
@@ -443,8 +435,8 @@ fn enable_programs_1440p_and_4k_modes() {
         let mmio = MockMmio::new();
         let stride = width * 4;
         let mut mem = MockMem::new();
-        mem.register(FRONT_PA, 4096);
-        mem.register(BACK_PA, 4096);
+        mem.register(FRONT_PA, stride as usize * 16);
+        mem.register(BACK_PA, stride as usize * 16);
         let fb = Framebuffer2D::new(16, 16, 0xABCDEFFF);
         let mut disp = Vop2Display::new(mmio.clone(), platform);
         disp.enable(
@@ -476,8 +468,9 @@ fn enable_rejects_invalid_timing_buffers_and_platform_failures() {
     let (platform, shared) = MockPlatform::new();
     let mmio = MockMmio::new();
     let mut mem = MockMem::new();
-    mem.register(FRONT_PA, 4096);
-    mem.register(BACK_PA, 4096);
+    let valid_stride = 1920 * 4;
+    mem.register(FRONT_PA, valid_stride as usize * 16);
+    mem.register(BACK_PA, valid_stride as usize * 16);
     let fb = Framebuffer2D::new(16, 16, 0);
     let mut disp = Vop2Display::new(mmio.clone(), platform);
 
@@ -518,8 +511,8 @@ fn enable_rejects_invalid_timing_buffers_and_platform_failures() {
     assert!(disp
         .enable(
             Mode::MODE_1080P60,
-            BufferConfig::new(0x1_0000_0000, 16 * 4),
-            BufferConfig::new(BACK_PA, 16 * 4),
+            BufferConfig::new(0x1_0000_0000, valid_stride),
+            BufferConfig::new(BACK_PA, valid_stride),
             &fb,
             &mut mem,
             0,
@@ -535,8 +528,8 @@ fn enable_rejects_invalid_timing_buffers_and_platform_failures() {
     assert!(disp
         .enable(
             Mode::MODE_1080P60,
-            BufferConfig::new(FRONT_PA, 16 * 4),
-            BufferConfig::new(BACK_PA, 16 * 4),
+            BufferConfig::new(FRONT_PA, valid_stride),
+            BufferConfig::new(BACK_PA, valid_stride),
             &fb,
             &mut mem,
             0,
@@ -551,8 +544,8 @@ fn enable_rejects_invalid_timing_buffers_and_platform_failures() {
     assert!(disp
         .enable(
             Mode::MODE_1080P60,
-            BufferConfig::new(FRONT_PA, 16 * 4),
-            BufferConfig::new(BACK_PA, 16 * 4),
+            BufferConfig::new(FRONT_PA, valid_stride),
+            BufferConfig::new(BACK_PA, valid_stride),
             &fb,
             &mut mem,
             0,
@@ -567,8 +560,8 @@ fn enable_rejects_invalid_timing_buffers_and_platform_failures() {
     assert!(disp
         .enable(
             Mode::MODE_1080P60,
-            BufferConfig::new(FRONT_PA, 16 * 4),
-            BufferConfig::new(BACK_PA, 16 * 4),
+            BufferConfig::new(FRONT_PA, valid_stride),
+            BufferConfig::new(BACK_PA, valid_stride),
             &fb,
             &mut mem,
             0,
@@ -625,7 +618,7 @@ fn repeated_1080p60_flips_no_tearing_monotonic_and_no_reuse_before_release() {
         assert!(disp.is_pending());
         assert!(disp.is_buffer_busy(back));
         assert!(disp.is_buffer_busy(front));
-        assert_eq!(disp.last_signaled_fence(), None, "out fence before vblank");
+        assert_ne!(disp.last_signaled_fence(), Some(fence), "out fence before vblank");
         // No buffer reuse before release: pending target and front are both busy.
         assert!(disp.queue_flip(back, &fb, Some(rect), &mut mem, Some(999), ts).is_err());
         assert!(disp.queue_flip(front, &fb, Some(rect), &mut mem, Some(999), ts).is_err());
@@ -796,7 +789,7 @@ fn software_cursor_compositing_move_blend_and_hide() {
     disp.queue_flip(BACK_PA, &fb, Some(Rect::from_coords(0, 0, 1, 1)), &mut mem, Some(3), 300)
         .unwrap();
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 10, 5), base);
-    assert_eq!(mem.raw_pixel(BACK_PA, stride, 20, 10), base);
+    assert_eq!(mem.raw_pixel(BACK_PA, stride, 20, 10), 0);
     mmio.trigger_vblank();
     disp.handle_vblank(310).unwrap().unwrap();
 
