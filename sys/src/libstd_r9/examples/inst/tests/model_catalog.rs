@@ -319,6 +319,23 @@ fn package_removal_warns_and_removes_auto_start_entries() {
 }
 
 #[test]
+fn followed_contributors_do_not_enable_without_their_hardware() {
+    let mut hw = inventory();
+    hw.arch = "aarch64".to_owned();
+    hw.has_venus_gpu = false;
+    hw.has_audio = false;
+    let mut core = WizardCore::new(hw, temp_stage("no-audio"));
+    core.set_first_user_password("pw", "pw").unwrap();
+    core.apply_topology_preset(TopologyChoice::StandaloneFullNode);
+    assert!(core.contributor_enabled("desktop"));
+    assert!(!core.contributor_enabled("audio"));
+    assert!(!core.contributor_enabled("audio-mux"));
+    assert!(!core.contributor_enabled("audio-export"));
+    let warnings = core.role_warnings();
+    assert!(!warnings.iter().any(|warning| warning.contains("audio")), "{warnings:?}");
+}
+
+#[test]
 fn dynamic_defaults_and_migration_independence_reevaluate() {
     let mut core = WizardCore::new(inventory(), temp_stage("dynamic"));
     core.set_first_user_password("pw", "pw").unwrap();
