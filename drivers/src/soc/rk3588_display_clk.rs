@@ -569,10 +569,10 @@ impl<'a, C: RegMmio + ?Sized, P: RegMmio + ?Sized> Rk3588DisplayClk<'a, C, P> {
     pub fn disable_clocks(&self, ids: &[u32]) -> Result<()> {
         let mut first_err = None;
         for &id in ids.iter().rev() {
-            if let Err(err) = self.clock_disable(id) {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
+            if let Err(err) = self.clock_disable(id)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
             }
         }
         match first_err {
@@ -736,10 +736,10 @@ impl<'a, C: RegMmio + ?Sized, P: RegMmio + ?Sized> Rk3588DisplayClk<'a, C, P> {
     pub fn disable_display_power(&self) -> Result<()> {
         let mut first_err = None;
         for &id in DISPLAY_POWER_DOMAINS.iter().rev() {
-            if let Err(err) = self.power_domain_off(id) {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
+            if let Err(err) = self.power_domain_off(id)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
             }
         }
         match first_err {

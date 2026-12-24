@@ -104,6 +104,7 @@ impl RegMmio for MockCru {
     }
 }
 
+#[derive(Default)]
 struct PmuState {
     regs: BTreeMap<usize, u32>,
     writes: Vec<(usize, u32)>,
@@ -111,19 +112,6 @@ struct PmuState {
     stuck_ack: bool,
     stuck_idle: bool,
     stuck_power: bool,
-}
-
-impl Default for PmuState {
-    fn default() -> Self {
-        Self {
-            regs: BTreeMap::new(),
-            writes: Vec::new(),
-            reads: Vec::new(),
-            stuck_ack: false,
-            stuck_idle: false,
-            stuck_power: false,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -1060,6 +1048,7 @@ fn validate_dtb(spec: &DtbSpec) -> Result<()> {
 }
 
 #[test]
+#[allow(clippy::field_reassign_with_default)]
 fn fdt_validation_accepts_full_resources_and_rejects_disabled_or_malformed() {
     assert!(validate_dtb(&DtbSpec::default()).is_ok());
 
