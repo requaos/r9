@@ -641,11 +641,11 @@ fn autonomous_straps_need_no_i2c_and_dual_output_with_dp_core_is_independent() {
     assert!(R9_R17_R27_UNPOPULATED);
     assert!(I2C_ADDRESS_ABSENT.is_none());
 
-    let mut fx = DpFixture::with_modes(&[Mode::MODE_1080P60, Mode::MODE_1440P60, Mode::MODE_4K30]);
+    let fx = DpFixture::with_modes(&[Mode::MODE_1080P60, Mode::MODE_1440P60, Mode::MODE_4K30]);
     fx.set_hpd(true);
     let link = DpCoreBridgeLink { fx };
     let (line, power_log) = MockPowerLine::new(true);
-    let bridge = Lt8711uxdBridge::new(link, line, config(PowerActiveLevel::ActiveHigh)).unwrap();
+    let mut bridge = Lt8711uxdBridge::new(link, line, config(PowerActiveLevel::ActiveHigh)).unwrap();
 
     assert!(bridge.link().fx.dp.raw_hpd());
     assert_eq!(bridge.poll_hotplug(0).unwrap(), None);
@@ -733,7 +733,7 @@ fn fault_phy_lock_timeout_via_dp_core_enters_bridge_safe_mode_and_gpu_reset_isol
         }
     }
 
-    let mut fx = DpFixture::with_modes(&[Mode::MODE_1080P60]);
+    let fx = DpFixture::with_modes(&[Mode::MODE_1080P60]);
     fx.set_hpd(true);
     let link = DpCoreBridgeLink { fx };
     let (line, _) = MockPowerLine::new(true);
