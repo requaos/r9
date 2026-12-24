@@ -662,10 +662,10 @@ impl PresentQueue {
         now_ns: u64,
     ) -> Result<PumpReport> {
         let mut report = PumpReport::default();
-        loop {
-            let Some(head) = self.pending_gpu.front() else { break };
-            let fence = head.fence;
-            if now_ns.saturating_sub(head.submitted_at_ns) >= self.gpu_timeout_ns {
+        while let Some(&PendingGpuFrame { fence, submitted_at_ns, .. }) =
+            self.pending_gpu.front()
+        {
+            if now_ns.saturating_sub(submitted_at_ns) >= self.gpu_timeout_ns {
                 self.recover_cpu(RecoveryReason::FenceTimeout)?;
                 return Err(ERR_PRESENT_GPU_TIMEOUT);
             }
@@ -676,10 +676,10 @@ impl PresentQueue {
                 Ok(true) => {
                     let p = self.pending_gpu.pop_front().ok_or(ERR_PRESENT_GPU_TIMEOUT)?;
                     self.registry.signal_gpu_complete(self.owner, p.handle, p.fence)?;
-                    if let Some(slot) = self.slots.get_mut(p.slot) {
-                        if slot.state == SlotState::Submitted {
-                            slot.state = SlotState::Ready;
-                        }
+                    if let Some(slot) = self.slots.get_mut(p.slot)
+                        && slot.state == SlotState::Submitted
+                    {
+                        slot.state = SlotState::Ready;
                     }
                     self.ready.push_back(ReadyFrame {
                         slot: p.slot,
@@ -706,10 +706,10 @@ impl PresentQueue {
         now_ns: u64,
     ) -> Result<u32> {
         let mut completed = 0u32;
-        loop {
-            let Some(head) = self.pending_gpu.front() else { break };
-            let fence = head.fence;
-            if now_ns.saturating_sub(head.submitted_at_ns) >= self.gpu_timeout_ns {
+        while let Some(&PendingGpuFrame { fence, submitted_at_ns, .. }) =
+            self.pending_gpu.front()
+        {
+            if now_ns.saturating_sub(submitted_at_ns) >= self.gpu_timeout_ns {
                 self.recover_cpu(RecoveryReason::FenceTimeout)?;
                 return Err(ERR_PRESENT_GPU_TIMEOUT);
             }
@@ -718,10 +718,10 @@ impl PresentQueue {
                 Ok(()) => {
                     let p = self.pending_gpu.pop_front().ok_or(ERR_PRESENT_GPU_TIMEOUT)?;
                     self.registry.signal_gpu_complete(self.owner, p.handle, p.fence)?;
-                    if let Some(slot) = self.slots.get_mut(p.slot) {
-                        if slot.state == SlotState::Submitted {
-                            slot.state = SlotState::Ready;
-                        }
+                    if let Some(slot) = self.slots.get_mut(p.slot)
+                        && slot.state == SlotState::Submitted
+                    {
+                        slot.state = SlotState::Ready;
                     }
                     self.ready.push_back(ReadyFrame {
                         slot: p.slot,

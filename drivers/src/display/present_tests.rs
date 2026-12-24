@@ -432,12 +432,8 @@ fn damage_normalization_coalescing_and_occlusion_exclusion() {
 
 #[test]
 fn software_cursor_damage_and_blending() {
-    let mut pixels = Vec::new();
     // 2x2: red opaque, green opaque, blue translucent, transparent.
-    pixels.push(0xFF00_00FF);
-    pixels.push(0x00FF_00FF);
-    pixels.push(0x0000_FF80);
-    pixels.push(0x0000_0000);
+    let pixels = vec![0xFF00_00FF, 0x00FF_00FF, 0x0000_FF80, 0x0000_0000];
     assert_eq!(err(SoftwareCursor::new(0, 2, pixels.clone())), ERR_PRESENT_CURSOR);
     assert_eq!(err(SoftwareCursor::new(2, 2, pixels[..2].to_vec())), ERR_PRESENT_CURSOR);
     let mut cursor = SoftwareCursor::new(2, 2, pixels).expect("cursor");
@@ -539,7 +535,7 @@ fn double_buffering_vblank_no_tearing_and_release_fence_gating() {
     assert_eq!(target.pending_handle(), Some(a));
     assert_eq!(target.front_handle(), None, "no tearing before vblank");
     assert_eq!(present.slot_info(0).expect("slot0").state, SlotState::Queued);
-    assert_eq!(present.registry().fence_state(owner, a).expect("fence").display_release.is_some(), true);
+    assert!(present.registry().fence_state(owner, a).expect("fence").display_release.is_some());
 
     // While A is queued and B is acquired/ready, double buffering has no free
     // slot and overwrite/reuse attempts are rejected.
@@ -1325,7 +1321,6 @@ fn full_rio_like_sustained_composition_occlusion_sweep_resize_cursor_and_cache_s
         }
     }
     let mut cursor = SoftwareCursor::new(8, 8, cursor_pixels).expect("cursor");
-    let mut frame_id = 0u32;
     let mut last_expected: Option<Vec<u32>> = None;
     let mut ts = 0u64;
     let bounds = rect_bounds(mode.width, mode.height);
@@ -1365,7 +1360,7 @@ fn full_rio_like_sustained_composition_occlusion_sweep_resize_cursor_and_cache_s
         if use_cpu {
             let h = present.acquire_buffer().expect("acquire cpu");
             assert!(present.registry().is_reusable(owner, h).expect("cpu buffer reusable"));
-            mem.borrow_mut().insert(h, FrameContent::pixels(frame_id + 1, expected_pixels.clone()));
+            mem.borrow_mut().insert(h, FrameContent::pixels(i + 1, expected_pixels.clone()));
             let info = present.registry().info(owner, h).expect("info");
             present.cpu_write_sync(h, 0, info.size).expect("cpu write sync");
             let before_calls = sync_shared.calls.borrow().len();
@@ -1403,7 +1398,7 @@ fn full_rio_like_sustained_composition_occlusion_sweep_resize_cursor_and_cache_s
             assert!(!target.has_pending_flip());
             mem.borrow_mut().insert(
                 h,
-                FrameContent::pixels(frame_id + 1, expected_pixels.clone()),
+                FrameContent::pixels(i + 1, expected_pixels.clone()),
             );
             source.complete(fence);
             let report = present.pump(&mut source, &mut target, ts + 3).expect("pump gpu");
@@ -1449,7 +1444,6 @@ fn full_rio_like_sustained_composition_occlusion_sweep_resize_cursor_and_cache_s
             assert!(sync_shared.calls.borrow().iter().rev().any(|c| c.kind == SyncKind::ForCpu && c.handle == released && c.len == len));
         }
         last_expected = Some(expected_pixels);
-        frame_id += 1;
 
         // Occluded-only update is a no-op: no submission, no flip, no front change.
         if i == 4 {
