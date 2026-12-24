@@ -569,7 +569,8 @@ fn npu_models_tensors_jobs_fences_and_cross_context_denial() {
     devgpu::write(&mut model_a, format!("create 2 {}\n", MAX_NPU_MODEL_BYTES + 1).as_bytes(), 0)
         .unwrap_err();
     devgpu_write(&mut model_a, b"load 1 deadbeef\n");
-    assert_eq!(read_text(&mut model_a), "model 1 4096 loaded\n");
+    assert_eq!(read_text(&mut model_a), "model 1 4096 empty\n");
+    devgpu::write(&mut model_a, b"load 1 00\n", 0).unwrap_err();
     devgpu::write(&mut model_a, b"load 9 00\n", 0).unwrap_err();
 
     let mut tensor_a = open_ctx_node(&ctx_a, b"tensor", ORDWR);
@@ -612,10 +613,15 @@ fn npu_models_tensors_jobs_fences_and_cross_context_denial() {
         "devnpu: tensor is not owned by this context"
     );
 
-    // A submits its own model and tensor.
+    // A submits its own model and mapped tensor.
     let mut submit_a = open_ctx_node(&ctx_a, b"submit", ORDWR);
     devgpu::write(&mut submit_a, b"submit 99 7\n", 0).unwrap_err();
     devgpu::write(&mut submit_a, b"submit 1 99\n", 0).unwrap_err();
+    assert_eq!(
+        devgpu::write(&mut submit_a, b"submit 1 7\n", 0).unwrap_err(),
+        "devnpu: tensor is not mapped"
+    );
+    devgpu_write(&mut tensor_a, b"map 7\n");
     devgpu_write(&mut submit_a, b"submit 1 7\n");
     assert_eq!(read_text(&mut submit_a), "1\n");
     let mut fence_a = open_ctx_node(&ctx_a, b"fence", ORDWR);
@@ -640,14 +646,9 @@ fn npu_models_tensors_jobs_fences_and_cross_context_denial() {
 
     // Last close of A drains jobs before freeing tensors and unloading models.
     let base = npu_state.lock().unwrap().events.len();
-    let tensor_extra = {
-        let mut t = tensor_a;
-        devgpu_write(&mut t, b"map 7\n");
-        t
-    };
     devgpu::close(&clone_a);
     devgpu::close(&model_a);
-    devgpu::close(&tensor_extra);
+    devgpu::close(&tensor_a);
     devgpu::close(&submit_a);
     devgpu::close(&fence_a);
     devgpu::close(&info);

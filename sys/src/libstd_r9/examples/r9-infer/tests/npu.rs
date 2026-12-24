@@ -1,7 +1,12 @@
 //! Host tests for the compute-only `#G/npu` userland transport and
-//! `RknnBackend`.  The mock below speaks the devnpu text protocol over the
-//! `NpuFs` seam and executes model jobs against the same reference kernels
-//! the CPU backend uses.  No physical NPU is required or claimed.
+//! `RknnBackend`.
+//!
+//! The mock below is a **CPU oracle** over the `NpuFs` seam: it executes
+//! jobs with the CPU reference kernels to pin the text protocol and fallback
+//! accounting.  It is not an NPU implementation and does not satisfy any
+//! physical Orange Pi gate.  The cross-layer test at the end additionally
+//! drives the real `port::devnpu` namespace and `drivers::npu::rocket`
+//! control path with host mocks, still as host/CPU-oracle evidence only.
 
 mod common;
 
@@ -600,6 +605,9 @@ fn mock_submit(
     let desc = NpuModelDesc::decode(&model.data)?;
     let mut inputs = Vec::with_capacity(tensor_ids.len());
     for &id in tensor_ids {
+        if !ctx.mappings.contains(&id) {
+            return Err(NpuError::Device("CPU-oracle mock: tensor is not mapped".into()));
+        }
         let tensor = ctx.tensors.get(&id).ok_or(NpuError::Ownership("tensor not owned".into()))?;
         inputs.push((id, tensor.data.clone(), tensor.size));
     }
@@ -888,6 +896,9 @@ fn transport_client_round_trips_models_tensors_fences_and_bounds() {
     client.alloc_tensor(23, 4).unwrap();
     client.write_tensor(23, 0, &1e-5f32.to_le_bytes()).unwrap();
     // RmsNorm model metadata expects 4 tensors: input, weight, params, output.
+    for id in [20, 21, 22, 23] {
+        client.map_tensor(id).unwrap();
+    }
     let fence = client.submit(1, &[20, 21, 23, 22]).unwrap();
     assert!(fence > 0);
     client.wait_fence(fence).unwrap();
@@ -1354,3 +1365,384 @@ fn rknn_pipeline_mock_issues_only_compute_operations() {
                     .is_some_and(|name| NpuNode::from_name(name.as_bytes()).is_some()))
     }));
 }
+
+// ---------------------------------------------------------------------------
+// N0 cross-layer integration test: RknnBackend -> devnpu -> RocketNpu.
+// Host mocks only; this is CPU/host evidence, never physical NPU evidence.
+// ---------------------------------------------------------------------------
+
+use drivers::npu::rocket::{
+    PC_INTERRUPT_RAW_STATUS, PC_OPERATION_ENABLE, PC_VERSION, PC_VERSION_NUM, ROCKET_IMAGE_FIXUP_BYTES,
+    ROCKET_IMAGE_HEADER_BYTES, RocketBlock, RocketConfig, RocketDma, RocketIommu, RocketNpu,
+    RocketPlatform, RocketRegs, RocketRegisterImage, RocketTensorFixup, PC_INTERRUPT_DPU_0,
+};
+use r9_infer::pipeline::StageRange;
+use r9_infer::npu::NpuHandle;
+
+#[derive(Clone)]
+struct RocketMockRegs {
+    enabled: Rc<RefCell<Vec<bool>>>,
+}
+
+impl RocketMockRegs {
+    fn new(cores: usize) -> Self {
+        Self { enabled: Rc::new(RefCell::new(vec![false; cores])) }
+    }
+}
+
+impl RocketRegs for RocketMockRegs {
+    fn core_count(&self) -> usize {
+        self.enabled.borrow().len()
+    }
+
+    fn read32(&self, core: usize, block: RocketBlock, off: usize) -> u32 {
+        match (block, off) {
+            (RocketBlock::Pc, PC_VERSION) => 1,
+            (RocketBlock::Pc, PC_VERSION_NUM) => 0,
+            (RocketBlock::Pc, PC_INTERRUPT_RAW_STATUS) => {
+                if self.enabled.borrow()[core] { PC_INTERRUPT_DPU_0 } else { 0 }
+            }
+            _ => 0,
+        }
+    }
+
+    fn write32(&self, core: usize, block: RocketBlock, off: usize, val: u32) {
+        if block == RocketBlock::Pc && off == PC_OPERATION_ENABLE {
+            self.enabled.borrow_mut()[core] = val & 1 != 0;
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RocketMockDma {
+    state: Rc<RefCell<RocketMockDmaState>>,
+}
+
+struct RocketMockDmaState {
+    base: u64,
+    data: Vec<u8>,
+    next: usize,
+}
+
+impl RocketMockDma {
+    fn new(len: usize) -> Self {
+        Self {
+            state: Rc::new(RefCell::new(RocketMockDmaState {
+                base: 0x2000_0000,
+                data: vec![0u8; len],
+                next: 0,
+            })),
+        }
+    }
+
+    fn read_u64(&self, addr: u64) -> u64 {
+        let state = self.state.borrow();
+        let off = (addr - state.base) as usize;
+        u64::from_le_bytes(state.data[off..off + 8].try_into().unwrap())
+    }
+}
+
+impl RocketDma for RocketMockDma {
+    fn alloc(&mut self, len: usize, align: usize) -> Result<u64, &'static str> {
+        if len == 0 || len % 4096 != 0 {
+            return Err("mock dma: bad alloc");
+        }
+        let mut state = self.state.borrow_mut();
+        let align = align.max(1);
+        let start = (state.next + align - 1) & !(align - 1);
+        let end = start.checked_add(len).ok_or("mock dma: overflow")?;
+        if end > state.data.len() {
+            return Err("mock dma: out of memory");
+        }
+        state.next = end;
+        Ok(state.base + start as u64)
+    }
+
+    fn free(&mut self, _addr: u64, _len: usize) {}
+
+    fn write(&mut self, addr: u64, offset: usize, data: &[u8]) -> Result<(), &'static str> {
+        let mut state = self.state.borrow_mut();
+        let start = (addr - state.base) as usize + offset;
+        let end = start.checked_add(data.len()).ok_or("mock dma: overflow")?;
+        if end > state.data.len() {
+            return Err("mock dma: write range");
+        }
+        state.data[start..end].copy_from_slice(data);
+        Ok(())
+    }
+
+    fn read(&mut self, addr: u64, offset: usize, out: &mut [u8]) -> Result<(), &'static str> {
+        let state = self.state.borrow();
+        let start = (addr - state.base) as usize + offset;
+        let end = start.checked_add(out.len()).ok_or("mock dma: overflow")?;
+        if end > state.data.len() {
+            return Err("mock dma: read range");
+        }
+        out.copy_from_slice(&state.data[start..end]);
+        Ok(())
+    }
+
+    fn zero(&mut self, addr: u64, len: usize) -> Result<(), &'static str> {
+        let mut state = self.state.borrow_mut();
+        let start = (addr - state.base) as usize;
+        let end = start.checked_add(len).ok_or("mock dma: overflow")?;
+        if end > state.data.len() {
+            return Err("mock dma: zero range");
+        }
+        state.data[start..end].fill(0);
+        Ok(())
+    }
+
+    fn sync_for_device(&mut self, _addr: u64, _len: usize) {}
+    fn sync_for_cpu(&mut self, _addr: u64, _len: usize) {}
+}
+
+#[derive(Clone)]
+struct RocketMockIommu {
+    state: Rc<RefCell<RocketMockIommuState>>,
+}
+
+struct RocketMockIommuState {
+    domains: BTreeMap<u32, Vec<(u64, u64)>>,
+    next_domain: u32,
+    next_iova: u64,
+    attached: Vec<Option<u32>>,
+}
+
+impl RocketMockIommu {
+    fn new(cores: usize) -> Self {
+        Self {
+            state: Rc::new(RefCell::new(RocketMockIommuState {
+                domains: BTreeMap::new(),
+                next_domain: 1,
+                next_iova: 0x4000_0000,
+                attached: vec![None; cores],
+            })),
+        }
+    }
+
+    fn active_maps(&self) -> Vec<(u64, u64)> {
+        self.state
+            .borrow()
+            .domains
+            .values()
+            .flat_map(|maps| maps.iter().copied())
+            .collect()
+    }
+
+    fn domain_count(&self) -> usize {
+        self.state.borrow().domains.len()
+    }
+}
+
+impl RocketIommu for RocketMockIommu {
+    fn create_domain(&mut self) -> Result<u32, &'static str> {
+        let mut state = self.state.borrow_mut();
+        let id = state.next_domain;
+        state.next_domain += 1;
+        state.domains.insert(id, Vec::new());
+        Ok(id)
+    }
+
+    fn destroy_domain(&mut self, domain: u32) -> Result<(), &'static str> {
+        let mut state = self.state.borrow_mut();
+        let maps = state.domains.get(&domain).ok_or("mock iommu: unknown domain")?;
+        if !maps.is_empty() {
+            return Err("mock iommu: domain still mapped");
+        }
+        state.domains.remove(&domain);
+        Ok(())
+    }
+
+    fn map(
+        &mut self,
+        domain: u32,
+        pa: u64,
+        len: usize,
+        _writable: bool,
+    ) -> Result<u64, &'static str> {
+        let mut state = self.state.borrow_mut();
+        let iova = state.next_iova;
+        state.next_iova += len as u64;
+        if iova > u32::MAX as u64 {
+            return Err("mock iommu: iova range");
+        }
+        state.domains.get_mut(&domain).ok_or("mock iommu: unknown domain")?.push((iova, pa));
+        Ok(iova)
+    }
+
+    fn unmap(&mut self, domain: u32, iova: u64, _len: usize) -> Result<(), &'static str> {
+        let mut state = self.state.borrow_mut();
+        let maps = state.domains.get_mut(&domain).ok_or("mock iommu: unknown domain")?;
+        let index = maps.iter().position(|&(addr, _)| addr == iova).ok_or("mock iommu: unknown map")?;
+        maps.remove(index);
+        Ok(())
+    }
+
+    fn attach(&mut self, core: usize, domain: u32) -> Result<(), &'static str> {
+        let mut state = self.state.borrow_mut();
+        let slot = state.attached.get_mut(core).ok_or("mock iommu: bad core")?;
+        if slot.is_some() {
+            return Err("mock iommu: core attached");
+        }
+        *slot = Some(domain);
+        Ok(())
+    }
+
+    fn detach(&mut self, core: usize) -> Result<(), &'static str> {
+        let mut state = self.state.borrow_mut();
+        let slot = state.attached.get_mut(core).ok_or("mock iommu: bad core")?;
+        if slot.take().is_none() {
+            return Err("mock iommu: core not attached");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RocketMockPlatform;
+
+impl RocketPlatform for RocketMockPlatform {
+    fn enable_power(&mut self, _core: usize) -> Result<(), &'static str> {
+        Ok(())
+    }
+    fn disable_power(&mut self, _core: usize) -> Result<(), &'static str> {
+        Ok(())
+    }
+    fn enable_clocks(&mut self, _core: usize) -> Result<(), &'static str> {
+        Ok(())
+    }
+    fn disable_clocks(&mut self, _core: usize) -> Result<(), &'static str> {
+        Ok(())
+    }
+    fn assert_reset(&mut self, _core: usize) -> Result<(), &'static str> {
+        Ok(())
+    }
+    fn deassert_reset(&mut self, _core: usize) -> Result<(), &'static str> {
+        Ok(())
+    }
+    fn delay_us(&mut self, _us: u32) {}
+    fn now_ms(&mut self) -> u64 {
+        0
+    }
+}
+
+struct DevnpuFs {
+    next: NpuHandle,
+    chans: BTreeMap<NpuHandle, port::dat::Chan>,
+}
+
+impl DevnpuFs {
+    fn new() -> Self {
+        Self { next: 1, chans: BTreeMap::new() }
+    }
+}
+
+impl NpuFs for DevnpuFs {
+    fn open(&mut self, path: &[u8], _mode: u32) -> Result<NpuHandle, NpuError> {
+        let text = core::str::from_utf8(path)
+            .map_err(|_| NpuError::Protocol("npu path is not UTF-8".into()))?;
+        let trimmed = text.trim_end_matches('\0');
+        let rest = trimmed
+            .strip_prefix("/npu/")
+            .ok_or_else(|| NpuError::Protocol("path is not under /npu".into()))?;
+        let root = port::devgpu::attach().map_err(|e| NpuError::Io(e.to_string()))?;
+        let mut chan = port::devgpu::walk(&root, b"npu").map_err(|e| NpuError::Io(e.to_string()))?;
+        for component in rest.split('/') {
+            chan = port::devgpu::walk(&chan, component.as_bytes())
+                .map_err(|e| NpuError::Io(e.to_string()))?;
+        }
+        let opened = port::devgpu::open(&chan, port::dat::ORDWR)
+            .map_err(|e| NpuError::Io(e.to_string()))?;
+        let handle = self.next;
+        self.next += 1;
+        self.chans.insert(handle, opened);
+        Ok(handle)
+    }
+
+    fn read(&mut self, fd: NpuHandle, buf: &mut [u8]) -> Result<usize, NpuError> {
+        let chan = self.chans.get_mut(&fd).ok_or_else(|| NpuError::Io("bad fd".into()))?;
+        let n = port::devgpu::read(chan, buf, u64::MAX).map_err(|e| NpuError::Io(e.to_string()))?;
+        Ok(n as usize)
+    }
+
+    fn write(&mut self, fd: NpuHandle, buf: &[u8]) -> Result<usize, NpuError> {
+        let chan = self.chans.get_mut(&fd).ok_or_else(|| NpuError::Io("bad fd".into()))?;
+        let n = port::devgpu::write(chan, buf, 0).map_err(|e| NpuError::Io(e.to_string()))?;
+        Ok(n as usize)
+    }
+
+    fn close(&mut self, fd: NpuHandle) {
+        if let Some(chan) = self.chans.remove(&fd) {
+            port::devgpu::close(&chan);
+        }
+    }
+}
+
+#[test]
+fn integration_rknn_devnpu_rocket_enforces_mapping_and_rejects_operation_descriptors() {
+    let regs = RocketMockRegs::new(1);
+    let dma = RocketMockDma::new(2 * 1024 * 1024);
+    let iommu = RocketMockIommu::new(1);
+    let rocket = RocketNpu::new(regs, dma.clone(), iommu.clone(), RocketMockPlatform, RocketConfig::default())
+        .expect("rocket init");
+    port::devnpu::publish_npu(Box::new(rocket)).expect("publish rocket backend");
+    assert!(port::devnpu::npu_bound());
+
+    // RknnBackend still speaks high-level R9NPUOP1 descriptors.  Rocket must
+    // reject those as register images; the backend falls back to its CPU
+    // oracle and counts the refusal instead of silently dispatching.
+    let config = tiny_config();
+    let model = Arc::new(ModelWeights::synthetic(config, 0x9a9a).unwrap());
+    let view = model.stage_view(StageRange::whole(config.n_layers)).unwrap();
+    let mut backend = RknnBackend::with_fallback(
+        FsNpuTransport::with_base(DevnpuFs::new(), b"/npu"),
+        CpuBackend,
+    )
+    .unwrap();
+    backend.prepare_stage(&view).unwrap();
+    let x: Vec<f32> = (0..config.hidden).map(|index| (index as f32 - 2.0) * 0.1).collect();
+    let weight = &model.layers[0].attn_q;
+    let actual = backend.matvec(weight, config.hidden, config.hidden, &x).unwrap();
+    let expected = CpuBackend.matvec(weight, config.hidden, config.hidden, &x).unwrap();
+    assert_eq!(bits(&actual), bits(&expected));
+    let stats = backend.stats();
+    assert_eq!(stats.dispatches, 0, "R9NPUOP1 must never reach Rocket dispatch");
+    assert_eq!(stats.models_loaded, 0);
+    assert!(stats.fallbacks >= 1);
+    assert!(stats.npu_errors > 0);
+    drop(backend);
+    assert_eq!(iommu.domain_count(), 0, "last close retires the context domain");
+
+    // A compiled register image is accepted cumulatively across protocol
+    // chunks, mapped tensors link into the register command value field, and
+    // the job reaches completion through the real devnpu -> Rocket path.
+    let mut words = vec![0x0001u64; 8200];
+    words[0] = (0x0011u64 << 48) | (0xbeefu64 << 16) | 0x0044;
+    let image = RocketRegisterImage {
+        words,
+        fixups: vec![RocketTensorFixup { word_index: 0, tensor_id: 7 }],
+    }
+    .encode()
+    .expect("encode Rocket register image");
+    assert!(image.len() > MAX_NPU_TENSOR_LOAD_BYTES, "load must span chunks");
+    let mut client = NpuClient::open(FsNpuTransport::with_base(DevnpuFs::new(), b"/npu")).unwrap();
+    client.create_model(1, image.len() as u64).unwrap();
+    client.load_model(1, &image).unwrap();
+    client.alloc_tensor(7, 64).unwrap();
+    client.write_tensor(7, 0, &[0u8; 64]).unwrap();
+    client.map_tensor(7).unwrap();
+    let fence = client.submit(1, &[7]).unwrap();
+    client.wait_fence(fence).unwrap();
+
+    let maps = iommu.active_maps();
+    assert_eq!(maps.len(), 2);
+    let model_pa = maps[0].1;
+    let tensor_iova = maps[1].0;
+    let cmd_offset = (ROCKET_IMAGE_HEADER_BYTES + ROCKET_IMAGE_FIXUP_BYTES) as u64;
+    let linked = dma.read_u64(model_pa + cmd_offset);
+    assert_eq!(linked >> 48, 0x0011);
+    assert_eq!(linked & 0xffff, 0x0044);
+    assert_eq!((linked >> 16) & 0xffff_ffff, tensor_iova);
+}
+

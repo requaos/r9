@@ -797,9 +797,14 @@ fn build_npu(
     (npu, regs, dma, iommu, platform)
 }
 
-const SMALL_MODEL: [u8; 16] = [
-    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
+fn small_model() -> Vec<u8> {
+    RocketRegisterImage {
+        words: vec![0x0001_0000_0000_0001, 0x0001_0000_0000_0002],
+        fixups: Vec::new(),
+    }
+    .encode()
+    .expect("encode small register image")
+}
 
 fn job(tensors: &[u32]) -> NpuJobRequest {
     NpuJobRequest { job_id: 1, model_id: 1, tensors: tensors.to_vec() }
@@ -807,10 +812,18 @@ fn job(tensors: &[u32]) -> NpuJobRequest {
 
 fn prepare_ctx(npu: &mut impl NpuBackend, ctx: u32) {
     npu.create_model(ctx, 1, 64).expect("create model");
-    npu.load_model(ctx, 1, &SMALL_MODEL).expect("load model");
+    npu.load_model(ctx, 1, &small_model()).expect("load model");
     npu.alloc_tensor(ctx, 7, 16).expect("alloc tensor");
     npu.write_tensor(ctx, 7, 0, &[0u8; 16]).expect("write tensor");
     npu.map_tensor(ctx, 7).expect("map tensor");
+}
+
+fn encode_image_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
 }
 
 fn read_text(chan: &mut Chan) -> String {
@@ -933,6 +946,149 @@ fn rocket_registers_and_job_descriptor_match_mainline_rocket() {
     assert!(RocketJobDesc { tasks: vec![good], tensors: vec![0; 33] }.validate(64, 32).is_err());
 }
 
+fn register_image(words: Vec<u64>, fixups: Vec<RocketTensorFixup>) -> Vec<u8> {
+    RocketRegisterImage { words, fixups }.encode().expect("encode register image")
+}
+
+#[test]
+fn rocket_rejects_high_level_operation_descriptor_and_malformed_images() {
+    let (mut npu, _regs, _dma, _iommu, _platform) = build_npu(RocketConfig::default());
+    npu.create_model(1, 1, 128).expect("create model");
+
+    let mut high_level = b"R9NPUOP1".to_vec();
+    high_level.extend_from_slice(&[0u8; 16]);
+    let err = npu.load_model(1, 1, &high_level).unwrap_err();
+    assert!(err.contains("R9NPUOP1"), "{err}");
+    assert!(RocketRegisterImage::decode(&high_level).unwrap_err().contains("R9NPUOP1"));
+
+    let wrong_magic = [0u8; 24];
+    let err = npu.load_model(1, 1, &wrong_magic).unwrap_err();
+    assert!(err.contains("compiled Rocket register image"), "{err}");
+    assert!(RocketRegisterImage::decode(&[0u8; 8]).is_err());
+    assert!(RocketRegisterImage::decode(&[0u8; 12]).is_err());
+
+    let valid = register_image(
+        vec![0x1111, 0x2222],
+        vec![RocketTensorFixup { word_index: 0, tensor_id: 7 }],
+    );
+    assert_eq!(valid.len(), ROCKET_IMAGE_HEADER_BYTES + ROCKET_IMAGE_FIXUP_BYTES + 16);
+    assert_eq!(valid.len() % 16, 0);
+    let decoded = RocketRegisterImage::decode(&valid).expect("decode valid image");
+    assert_eq!(decoded.words, vec![0x1111, 0x2222]);
+    assert_eq!(decoded.fixups, vec![RocketTensorFixup { word_index: 0, tensor_id: 7 }]);
+
+    let mut bad_version = valid.clone();
+    bad_version[8..12].copy_from_slice(&(ROCKET_IMAGE_VERSION + 1).to_le_bytes());
+    assert!(RocketRegisterImage::decode(&bad_version).unwrap_err().contains("version"));
+
+    let mut short_words = valid.clone();
+    short_words.push(0);
+    assert!(RocketRegisterImage::decode(&short_words).is_err());
+
+    let mut zero_tensor = valid.clone();
+    zero_tensor[20..24].copy_from_slice(&0u32.to_le_bytes());
+    assert!(RocketRegisterImage::decode(&zero_tensor).unwrap_err().contains("zero tensor"));
+
+    let mut out_of_range = valid.clone();
+    out_of_range[16..20].copy_from_slice(&2u32.to_le_bytes());
+    assert!(RocketRegisterImage::decode(&out_of_range).unwrap_err().contains("word index"));
+
+    let mut reserved = valid.clone();
+    reserved[24] = 1;
+    assert!(RocketRegisterImage::decode(&reserved).unwrap_err().contains("reserved"));
+
+    let duplicate = RocketRegisterImage {
+        words: vec![0x1111],
+        fixups: vec![
+            RocketTensorFixup { word_index: 0, tensor_id: 7 },
+            RocketTensorFixup { word_index: 0, tensor_id: 8 },
+        ],
+    };
+    assert!(duplicate.encode().unwrap_err().contains("duplicate"));
+
+    let empty = RocketRegisterImage { words: Vec::new(), fixups: Vec::new() };
+    assert!(empty.encode().unwrap_err().contains("no register commands"));
+
+    let err = npu.load_model(1, 1, &high_level).unwrap_err();
+    assert!(err.contains("R9NPUOP1"), "{err}");
+    npu.load_model(1, 1, &valid).expect("valid image loads");
+}
+
+#[test]
+fn rocket_cumulative_model_load_appends_chunks_and_fails_closed() {
+    let (mut npu, regs, _dma, _iommu, _platform) = build_npu(RocketConfig::default());
+    let image = register_image(vec![0x1111, 0x2222, 0x3333], vec![]);
+    npu.create_model(1, 1, image.len() as u64).expect("create model");
+    npu.alloc_tensor(1, 7, 16).expect("alloc tensor");
+    npu.map_tensor(1, 7).expect("map tensor");
+
+    npu.load_model(1, 1, &image[..5]).expect("first partial chunk");
+    assert!(npu.submit(1, &job(&[])).unwrap_err().contains("not loaded"));
+    npu.load_model(1, 1, &image[5..11]).expect("second partial chunk");
+    assert!(npu.submit(1, &job(&[])).unwrap_err().contains("not loaded"));
+    npu.load_model(1, 1, &image[11..]).expect("final chunk completes image");
+    assert!(npu.load_model(1, 1, &[0u8; 8]).unwrap_err().contains("exceeds"));
+
+    let fence = npu.submit(1, &job(&[])).expect("submit after complete load");
+    regs.set_raw_status(0, PC_INTERRUPT_DPU_0);
+    assert!(npu.fence_completed(1, fence).expect("fence"));
+
+    let (mut rollback, _regs, _dma, _iommu, _platform2) = build_npu(RocketConfig::default());
+    rollback.create_model(1, 1, image.len() as u64).expect("create rollback model");
+    let mut bad = image.clone();
+    bad[0] = b'X';
+    assert!(rollback.load_model(1, 1, &bad).is_err());
+    rollback.load_model(1, 1, &image).expect("valid image after rollback");
+}
+
+#[test]
+fn rocket_links_logical_tensor_ids_to_mapped_iovas() {
+    let (mut npu, regs, dma, iommu, _platform) = build_npu(RocketConfig::default());
+    let word0 = (0x0011u64 << 48) | (0xdead_beefu64 << 16) | 0x0044;
+    let word1 = (0x0022u64 << 48) | (0x0123_4567u64 << 16) | 0x0088;
+    let image = register_image(
+        vec![word0, word1],
+        vec![
+            RocketTensorFixup { word_index: 0, tensor_id: 7 },
+            RocketTensorFixup { word_index: 1, tensor_id: 8 },
+        ],
+    );
+    npu.create_model(1, 1, image.len() as u64).expect("create model");
+    npu.load_model(1, 1, &image).expect("load model");
+    npu.alloc_tensor(1, 7, 16).expect("alloc tensor 7");
+    npu.alloc_tensor(1, 8, 16).expect("alloc tensor 8");
+    npu.write_tensor(1, 7, 0, &[0u8; 16]).expect("write tensor 7");
+    npu.write_tensor(1, 8, 0, &[0u8; 16]).expect("write tensor 8");
+    npu.map_tensor(1, 7).expect("map tensor 7");
+    npu.map_tensor(1, 8).expect("map tensor 8");
+
+    let domain = iommu.domain_ids()[0];
+    let maps = iommu.maps(domain);
+    assert_eq!(maps.len(), 3);
+    let model_pa = maps[0].1;
+    let iova7 = maps[1].0;
+    let iova8 = maps[2].0;
+
+    let err = npu.submit(1, &job(&[7])).unwrap_err();
+    assert!(err.contains("not in submit"), "{err}");
+    let fence = npu.submit(1, &job(&[7, 8])).expect("submit linked job");
+    let cmd_offset = (ROCKET_IMAGE_HEADER_BYTES + 2 * ROCKET_IMAGE_FIXUP_BYTES) as u64;
+    let raw = dma.read_raw(model_pa + cmd_offset, 16);
+    let linked0 = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let linked1 = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    assert_eq!(linked0 >> 48, 0x0011);
+    assert_eq!(linked0 & 0xffff, 0x0044);
+    assert_eq!((linked0 >> 16) & 0xffff_ffff, iova7);
+    assert_eq!(linked1 >> 48, 0x0022);
+    assert_eq!(linked1 & 0xffff, 0x0088);
+    assert_eq!((linked1 >> 16) & 0xffff_ffff, iova8);
+
+    regs.set_raw_status(0, PC_INTERRUPT_DPU_0);
+    assert!(npu.fence_completed(1, fence).expect("complete linked job"));
+    npu.unmap_tensor(1, 8).expect("unmap tensor 8");
+    assert_eq!(npu.submit(1, &job(&[7, 8])).unwrap_err(), "rocket: tensor is not mapped");
+}
+
 // ---------------------------------------------------------------------------
 // Backend lifecycle tests
 // ---------------------------------------------------------------------------
@@ -986,7 +1142,7 @@ fn rocket_model_tensor_submit_completion_and_readback() {
     let (mut npu, regs, dma, iommu, platform) = build_npu(config);
     assert_eq!(npu.info().unwrap(), NpuInfo { cores: 3, max_model_bytes, max_tensor_bytes });
     npu.create_model(1, 1, 64).expect("create model");
-    npu.load_model(1, 1, &SMALL_MODEL).expect("load model");
+    npu.load_model(1, 1, &small_model()).expect("load model");
     npu.alloc_tensor(1, 7, 16).expect("alloc tensor");
     npu.write_tensor(1, 7, 4, &[1, 2, 3, 4]).expect("write tensor");
     let mut out = [0u8; 4];
@@ -1001,7 +1157,7 @@ fn rocket_model_tensor_submit_completion_and_readback() {
     let model_iova = maps[0].0;
     let model_pa = maps[0].1;
     let tensor_pa = maps[1].1;
-    assert_eq!(dma.read_raw(model_pa, 8), SMALL_MODEL_PREFIX.to_vec());
+    assert_eq!(dma.read_raw(model_pa, 8), ROCKET_IMAGE_MAGIC.to_vec());
     assert_eq!(dma.read_raw(tensor_pa + 4, 4), vec![1, 2, 3, 4]);
     assert!(iommu.events().iter().any(|e| e.starts_with("map")));
 
@@ -1053,7 +1209,6 @@ fn rocket_model_tensor_submit_completion_and_readback() {
     assert!(!platform.events().is_empty());
 }
 
-const SMALL_MODEL_PREFIX: [u8; 8] = [0x01, 0, 0, 0, 0, 0, 0, 0];
 
 #[test]
 fn rocket_multi_task_job_advances_on_each_completion_irq() {
@@ -1174,7 +1329,7 @@ fn rocket_bounded_ownership_memory_contexts_and_in_use_checks() {
     assert!(npu.load_model(1, 1, &[0u8; 7]).is_err());
     assert!(npu.load_model(1, 1, &[0u8; 12]).is_err());
     assert!(npu.load_model(1, 1, &[0u8; 40]).is_err());
-    npu.load_model(1, 1, &SMALL_MODEL).expect("load model");
+    npu.load_model(1, 1, &small_model()).expect("load model");
     assert!(npu.submit(1, &job(&[10])).is_err());
 
     npu.alloc_tensor(1, 10, 32).expect("tensor 10");
@@ -1196,7 +1351,7 @@ fn rocket_bounded_ownership_memory_contexts_and_in_use_checks() {
     );
     assert!(npu.map_tensor(2, 10).is_err());
     assert!(npu.free_tensor(2, 10).is_err());
-    assert!(npu.load_model(2, 1, &SMALL_MODEL).is_err());
+    assert!(npu.load_model(2, 1, &small_model()).is_err());
     assert!(npu.unload_model(2, 1).is_err());
 
     assert_eq!(npu.submit(1, &job(&[10])).unwrap_err(), "rocket: tensor is not mapped");
@@ -1241,7 +1396,7 @@ fn rocket_bounded_queue_and_fence_ordering_per_context() {
     // Same-context second job waits behind the first even when a core is free.
     let (mut npu2, regs2, _dma2, iommu2, _platform2) = build_npu(RocketConfig::default());
     npu2.create_model(1, 1, 64).expect("model ctx1");
-    npu2.load_model(1, 1, &SMALL_MODEL).unwrap();
+    npu2.load_model(1, 1, &small_model()).unwrap();
     npu2.alloc_tensor(1, 7, 16).unwrap();
     npu2.map_tensor(1, 7).unwrap();
     let f1 = npu2.submit(1, &job(&[7])).unwrap();
@@ -1412,8 +1567,8 @@ fn port_devnpu_publishes_compute_only_rocket_backend() {
     let model = port::devgpu::walk(&ctx, b"model").expect("walk model");
     let mut model = port::devgpu::open(&model, ORDWR).expect("open model");
     port::devgpu::write(&mut model, b"create 1 64\n", 0).expect("create model");
-    port::devgpu::write(&mut model, b"load 1 01000000000000000200000000000000\n", 0)
-        .expect("load model");
+    let load_line = format!("load 1 {}\n", encode_image_hex(&small_model()));
+    port::devgpu::write(&mut model, load_line.as_bytes(), 0).expect("load model");
 
     let tensor = port::devgpu::walk(&ctx, b"tensor").expect("walk tensor");
     let mut tensor = port::devgpu::open(&tensor, ORDWR).expect("open tensor");
