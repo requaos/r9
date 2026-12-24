@@ -81,6 +81,8 @@ pub use soc::k1_aux;
 pub use soc::bcm2711_aux;
 #[cfg(any(test, feature = "drv-vop2", feature = "drv-rockchip-hdmi"))]
 pub use display::edid;
+#[cfg(any(test, feature = "drv-vop2"))]
+pub use display::vop2;
 #[cfg(any(test, feature = "drv-simplefb"))]
 pub use display::simplefb;
 #[cfg(any(test, feature = "drv-vc4-display"))]
