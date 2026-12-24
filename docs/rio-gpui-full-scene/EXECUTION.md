@@ -9,9 +9,9 @@ commits in dependency order and removes its checkout immediately afterward.
 | Workstream | Phase | Worktree / branch | Owned files | Status |
 |---|---|---|---|---|
 | Main integration | all | `/Users/neilskinner/code/r9` (`main`) | `docs/rio-gpui-full-scene/*`, `HowItWorks.md`, `UNSAFE-AUDIT.md`, merges, owner stops, final verification | active planning |
-| rio/CPU | P0/P1/P2/P5 | `/Users/neilskinner/code/r9-wt-rio-full-scene` (`feat/rio-full-scene`) | `sys/src/libstd_r9/examples/rio/src/desktop.rs`, `desktop/v3d_present.rs`, `gpui_compositor.rs`, and rio tests | P0 integrated (`c5e6bb5e`); P2 dispatched |
-| GPUI/backends | P0/P3/P5 | `/Users/neilskinner/code/r9-wt-gpui-full-scene` (`feat/gpui-full-scene`) | `sys/src/lib/r9-gpui/src/*` and tests | P0/P1 integrated (`d753487f`, `7d486134`) |
-| Display/vsync | P0/P1/P4 | `/Users/neilskinner/code/r9-wt-display-full-scene` (`feat/display-full-scene`) | `drivers/src/display/*`, `aarch64/src/platform/orangepi5pro/*`, `port/src/devgpu.rs`, `port/src/devdraw.rs`, related tests | P0/P1 integrated (`6bd04f86`, `cf506b27`) |
+| rio/CPU | P0/P1/P2/P5 | `/Users/neilskinner/code/r9-wt-rio-full-scene` (`feat/rio-full-scene`) | `sys/src/libstd_r9/examples/rio/src/desktop.rs`, `desktop/v3d_present.rs`, `gpui_compositor.rs`, and rio tests | P0/P1/P2 integrated (`c5e6bb5e`, `7f0d974b`) |
+| GPUI/backends | P0/P3/P5 | `/Users/neilskinner/code/r9-wt-gpui-full-scene` (`feat/gpui-full-scene`) | `sys/src/lib/r9-gpui/src/*` and tests | P0/P1/P2 integrated (`d753487f`, `7d486134`, `02864251`) |
+| Display/vsync | P0/P1/P4 | `/Users/neilskinner/code/r9-wt-display-full-scene` (`feat/display-full-scene`) | `drivers/src/display/*`, `aarch64/src/platform/orangepi5pro/*`, `port/src/devgpu.rs`, `port/src/devdraw.rs`, related tests | P0/P1/P2 integrated (`6bd04f86`, `cf506b27`, `ff5b6f2e`, `b2789561`) |
 
 Create workstreams only when dispatched. Reuse them for dependent phases and
 remove each immediately after integration. Do not create per-task or per-test worktrees.
@@ -108,5 +108,8 @@ or scheduling defects.
 - P1 integrated at `d06aa23b` (GPUI `7d486134`, display `cf506b27`):
   software clears/clips/orders complete frames and `SharedDisplay` uploads
   complete frames; VOP2 copies complete frames and coalesces pending flips;
-  aarch64 HDMI glue builds with the VOP2/HDMI features. P2 dispatched.
+  aarch64 HDMI glue builds with the VOP2/HDMI features.
+- P2 integrated at `2b065535`: rio `FullScenePresenter` (`7f0d974b`), GPUI
+  Mali damage path removal (`02864251`), display full-frame present queue and
+  simplefb (`ff5b6f2e`, `b2789561`). P3 dispatched next.
 - No model files or proprietary artifacts were changed or downloaded.

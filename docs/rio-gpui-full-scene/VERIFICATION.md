@@ -12,8 +12,8 @@ hardware configuration, memory/frame-time measurements, and limitations for ever
 | P0 RED oracles | Alternating disjoint VOP2 damage, software removed content/empty scenes, background, ordering, clipping, atlas, double presentation, revision, and pending flips fail as expected | PASS (RED host/packet) | 2026-12-24 `facfc9b3` — 2 VOP2 + 1 PresentQueue + 3 rio + 18 r9-gpui RED failures reproduced; logs `target/gates/rio-gpui-full-scene/p0-{display,rio,gpui}-red.log`; physical gates pending |
 | P1 software frames | Background, clipping, removed content, and complete upload match a from-scratch oracle | PASS (host/packet) | 2026-12-24 `7d486134` — 16/26 full_scene_contracts pass (all software/SharedDisplay/Mali/V3D baseline tests); 131 passed overall, 10 expected P2/P3 RED remain; physical gates pending |
 | P1 VOP2 | Alternating disjoint updates never revert; complete back-buffer copy and vblank/release ordering pass | PASS (host mock + build) | 2026-12-24 `cf506b27` — 830 passed, 1 expected P2 RED; VOP2 12/12; aarch64 orangepi5pro with vop2/rockchip-hdmi features builds; physical scanout pending |
-| P2 production presenter | `Native.present` uses `FullScenePresenter`; no legacy damage presenter or partial scanout remains | Pending | — |
-| P2 full-frame API | `FrameSubmission`/`FlipTarget` are full-frame operations; `present_damage` and per-rectangle `show` are absent from production | Pending | — |
+| P2 production presenter | `Native.present` uses `FullScenePresenter`; no legacy damage presenter or partial scanout remains | PASS (host/packet) | 2026-12-24 `7f0d974b` — rio 415 passed/1 ignored twice; `full_frame` 12/12 including one-full-upload/show and idle zero-ops; physical gates pending |
+| P2 full-frame API | `FrameSubmission`/`FlipTarget` are full-frame operations; `present_damage` and per-rectangle `show` are absent from production | PASS (host/build) | 2026-12-24 `2b065535` — `ff5b6f2e`/`b2789561` drivers 831/831 pass; `02864251` removes Mali present_damage; aarch64 OPi build passes; physical gates pending |
 | P3 ordering | Interleaved primitives remain back-to-front on every backend | Pending | — |
 | P3 atlas | Shared ownership, real upload commands, correct GPU pixels, and safe write lifetime pass | Pending | — |
 | P3 presentation identity | No double flip and no V3D GPU VA passed as a Venus resource ID | Pending | — |
@@ -116,11 +116,32 @@ Results (raw logs `target/gates/rio-gpui-full-scene/p1-{gpui,display,rio}.log`):
 - Physical VOP2/HDMI scanout/vblank/release and physical V3D/Mali/Venus pixels
   remain pending; host mocks and packet oracles do not satisfy them.
 
+## P2 evidence (2026-12-24)
+
+Commits integrated at `2b065535`:
+- `7f0d974b` rio: present complete frames with production FullScenePresenter
+- `02864251` r9-gpui: remove Mali damage presentation path
+- `ff5b6f2e` display: make present queue full-frame only
+- `b2789561` display: copy complete simplefb frames on scanout
+
+Results (raw logs `target/gates/rio-gpui-full-scene/p2-{rio,gpui,display}.log`):
+- rio twice: 415 passed, 0 failed, 1 ignored (31 binaries); `full_frame` 12/12.
+  Production `serve`/`Native::present`/session view use `FullScenePresenter`;
+  legacy `LegacyPresenter` remains reference-only for comparison tests.
+- drivers twice: 831 passed, 0 failed. `FrameSubmission`/`FlipTarget` no longer
+  carry damage; simplefb copies complete frames; aarch64 OPi5Pro+VOP2+HDMI
+  cross-build passes.
+- r9-gpui: 131 passed, 10 failed (only P3 RED contracts), 1 ignored.
+- Physical V3D/Mali/VOP2/Mali-display evidence remains pending; host mocks and
+  packet oracles do not satisfy physical gates.
+
 ## Current baseline
 
-- P0/P1 complete; P2 production full-scene presenter is in progress.
-- CPU software frames reconstruct complete backgrounds/clips/ordering and upload
-  entire frames; VOP2 copies the complete frame and coalesces pending flips.
-- rio production still selects the legacy damage presenter until P2 lands; GPUI
-  presentation identity/atlas/Venus ordering/revision remain P3.
+- P0/P1/P2 complete; P3 scene/atlas/backend correctness is next.
+- Production rio uses full-scene presentation; CPU software, VOP2, SimpleFB and
+  GPUI Malt/V3D/Venus/software presenters render complete frames with no partial
+  scanout path.
+- Remaining P3 RED contracts: Venus background/order/upload commands, shared
+  text/presenter atlas ownership, R9Window backend-tagged presentation identity,
+  and CompositionTracker revision fingerprints.
 - No model files or proprietary artifacts were changed or downloaded.
