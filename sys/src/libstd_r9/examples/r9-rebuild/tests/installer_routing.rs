@@ -381,9 +381,14 @@ fn fixture_scripts_and_image_assembly_wire_installer_routing_and_minimal_namespa
     assert!(session.contains("bind -b /cfg/r9/generations/gen-0000/sw/$cputype/bin /bin"));
     assert!(session.contains("/bin/factotum"));
     assert!(session.contains("exec /bin/inst"));
-    // The gen-0000 GUI installer runs rio in the minimal session, but the
-    // session still binds no network devices and starts no desktop login.
-    assert!(session.contains("/bin/rio -c /cfg/r9/generations/gen-0000/svc/desktop.cfg"));
+    // The gen-0000 GUI installer runs rio on a disposable preview copy of the
+    // gen-0000 desktop.cfg in /tmp, but the session still binds no network
+    // devices and starts no desktop login.  gen-0000 itself stays untouched.
+    assert!(session.contains(
+        "/bin/cat /cfg/r9/generations/gen-0000/svc/desktop.cfg > /tmp/r9-inst-preview.cfg"
+    ));
+    assert!(session.contains("/bin/rio -c /tmp/r9-inst-preview.cfg"));
+    assert!(!session.contains("/bin/rio -c /cfg/r9/generations/gen-0000/svc/desktop.cfg"));
     assert!(!session.lines().any(|line| {
         let line = line.trim();
         line.starts_with("bind #I") || line.starts_with("bind -a #l")

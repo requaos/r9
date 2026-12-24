@@ -21,7 +21,7 @@ use r9_draw::input::{BUTTON_1, MouseEvent};
 use r9_gpui::event::{EventLoop, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
 use r9_gpui::keymap::Modifiers;
 use r9_gpui::{KeyDownEvent, Keystroke, MouseButton};
-use r9_nixcfg::r9_desktop_config::{GeometryValue, StartupWindow};
+use r9_nixcfg::r9_desktop_config::{self, GeometryValue, StartupWindow};
 
 fn inventory() -> HardwareInventory {
     HardwareInventory {
@@ -503,6 +503,112 @@ fn gui_desktop_controls_update_core_review_exact_changes_and_reset() {
     assert!(!view.state().changed_desktop_leaves().iter().any(|change| {
         change.path == "effects.dropShadow.enable" || change.path == "effects.dropShadow.color"
     }));
+}
+
+#[test]
+fn gui_desktop_and_rio_edits_write_preview_and_reset_or_quit_restores_gen0() {
+    let dir = stage("preview-hook");
+    fs::create_dir_all(&dir).unwrap();
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(5)
+        .unwrap()
+        .join("sys/src/lib/r9-desktop-config/fixtures/gen-0000-installer.cfg");
+    let fixture = fs::read(fixture_path).unwrap();
+    let source = dir.join("gen-0000.cfg");
+    let preview = dir.join("r9-inst-preview.cfg");
+    fs::write(&source, &fixture).unwrap();
+
+    let mut core = new_core("preview-hook");
+    let mut view = InstGui::new(&mut core, 1180, 760);
+    view.configure_preview(&preview, &source);
+    assert_eq!(view.preview_path(), Some(preview.as_path()));
+    assert!(view.write_preview());
+    assert!(view.take_preview_reload());
+    let initial = r9_desktop_config::decode(&fs::read(&preview).unwrap()).unwrap();
+    assert_eq!(initial.launch.startup_windows.len(), 1);
+    assert_eq!(initial.launch.startup_windows[0].label.as_deref(), Some("installer"));
+
+    navigate(&mut view, Page::Desktop);
+    view.focus_control(&Control::List(ListId::Desktop));
+    let shadow_index = view
+        .state()
+        .desktop_controls()
+        .iter()
+        .position(|control| control.path == "effects.dropShadow.enable")
+        .unwrap();
+    view.set_cursor(shadow_index);
+    view.handle_key(&key("space"));
+    assert!(view.take_preview_reload(), "desktop toggle requests a rio reload");
+    let after_toggle = r9_desktop_config::decode(&fs::read(&preview).unwrap()).unwrap();
+    assert!(after_toggle.settings.effects.drop_shadow.enable);
+    assert_eq!(after_toggle.launch, initial.launch);
+
+    let color_index = view
+        .state()
+        .desktop_controls()
+        .iter()
+        .position(|control| control.path == "effects.dropShadow.color")
+        .unwrap();
+    view.set_cursor(color_index);
+    view.handle_key(&key("enter"));
+    for _ in 0.."#000000".len() {
+        view.handle_key(&key("backspace"));
+    }
+    for ch in "#112233".chars() {
+        view.handle_key(&text_key(&ch.to_string()));
+    }
+    assert!(view.take_preview_reload(), "live desktop edit requests a rio reload");
+    view.handle_key(&key("enter"));
+    let after_edit = r9_desktop_config::decode(&fs::read(&preview).unwrap()).unwrap();
+    assert_eq!(after_edit.settings.effects.drop_shadow.color.raw, "#112233");
+    assert_eq!(after_edit.launch, initial.launch);
+
+    // An invalid edit must not rewrite the preview or request a reload.
+    view.handle_key(&key("enter"));
+    for _ in 0.."#112233".len() {
+        view.handle_key(&key("backspace"));
+    }
+    for ch in "bad".chars() {
+        view.handle_key(&text_key(&ch.to_string()));
+    }
+    assert_eq!(
+        r9_desktop_config::decode(&fs::read(&preview).unwrap())
+            .unwrap()
+            .settings
+            .effects
+            .drop_shadow
+            .color
+            .raw,
+        "#112233"
+    );
+    assert!(!view.take_preview_reload());
+    view.handle_key(&key("escape"));
+
+    // A Rio behavior control also writes the preview and requests a reload.
+    view.focus_control(&Control::List(ListId::Rio));
+    view.set_cursor(0);
+    let vdbar_before = view.core().desktop.vdbar_enable;
+    view.handle_key(&key("space"));
+    assert_ne!(view.core().desktop.vdbar_enable, vdbar_before);
+    assert!(view.take_preview_reload(), "rio control change requests a rio reload");
+    let after_rio = r9_desktop_config::decode(&fs::read(&preview).unwrap()).unwrap();
+    assert_eq!(after_rio.launch, initial.launch);
+
+    // Reset desktop restores the original gen-0000 bytes and reloads.
+    navigate(&mut view, Page::Review);
+    click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::ResetDesktop)));
+    assert_eq!(fs::read(&preview).unwrap(), fixture);
+    assert!(view.take_preview_reload());
+
+    // Quit restore also returns to the original gen-0000 bytes.
+    assert!(view.write_preview());
+    assert!(view.take_preview_reload());
+    assert!(view.restore_preview());
+    assert_eq!(fs::read(&preview).unwrap(), fixture);
+    assert!(view.take_preview_reload());
+    assert_eq!(fs::read(&source).unwrap(), fixture);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

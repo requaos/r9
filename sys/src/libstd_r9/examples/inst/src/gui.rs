@@ -10,7 +10,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use r9_draw::{Color, Rectangle};
 use r9_gpui::event::{EventLoop, PlatformEvent, ScrollDelta};
@@ -21,6 +21,7 @@ use r9_gpui::{
 };
 
 use crate::model::NetworkIntegration;
+use crate::preview;
 use crate::widget::editor::{
     default_positions_factory, EditorCanvasView, EditorKey, PositionsEditor, PositionsEditorFactory,
 };
@@ -257,6 +258,9 @@ pub struct InstGui<'a> {
     scroll_drag_grab: i32,
     list_scroll: BTreeMap<ListId, usize>,
     list_scroll_drag: Option<(ListId, i32)>,
+    preview_path: Option<PathBuf>,
+    preview_source: PathBuf,
+    preview_reload: bool,
 }
 
 impl<'a> InstGui<'a> {
@@ -306,6 +310,9 @@ impl<'a> InstGui<'a> {
             scroll_drag_grab: 0,
             list_scroll: BTreeMap::new(),
             list_scroll_drag: None,
+            preview_path: None,
+            preview_source: PathBuf::from(preview::DEFAULT_SOURCE_PATH),
+            preview_reload: false,
         };
         view.refresh_view();
         view.ensure_focus_visible();
@@ -348,6 +355,62 @@ impl<'a> InstGui<'a> {
     pub fn sync_state(&mut self) {
         self.state.refresh_from_core(self.core);
         self.refresh_view();
+    }
+
+    /// Point the best-effort preview writer at `path`, preserving launch
+    /// metadata from `source` (production uses `/tmp/r9-inst-preview.cfg` and
+    /// the gen-0000 config; host tests use temporary files).
+    pub fn configure_preview(&mut self, path: impl Into<PathBuf>, source: impl Into<PathBuf>) {
+        self.preview_path = Some(path.into());
+        self.preview_source = source.into();
+    }
+
+    /// The configured preview path, if any.
+    pub fn preview_path(&self) -> Option<&Path> {
+        self.preview_path.as_deref()
+    }
+
+    /// Write the live preview config from `WizardCore`'s desktop settings,
+    /// preserving launch metadata.  Best-effort: false when not configured or
+    /// the write failed.
+    pub fn write_preview(&mut self) -> bool {
+        let Some(path) = self.preview_path.clone() else { return false };
+        let source = self.preview_source.clone();
+        match preview::write_preview_config(&path, &source, &self.core.desktop.settings) {
+            Ok(()) => {
+                self.preview_reload = true;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Restore the preview from the original gen-0000 config (Quit/Reset).
+    pub fn restore_preview(&mut self) -> bool {
+        let Some(path) = self.preview_path.clone() else { return false };
+        let source = self.preview_source.clone();
+        match preview::restore_preview_config(&path, &source) {
+            Ok(()) => {
+                self.preview_reload = true;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Take the pending `wctl reload` request produced by a preview write or
+    /// restore.  The GUI event loop calls `window.reload_config()`.
+    pub fn take_preview_reload(&mut self) -> bool {
+        std::mem::take(&mut self.preview_reload)
+    }
+
+    fn preview_after_settings_change(
+        &mut self,
+        before: r9_nixcfg::r9_desktop_config::DesktopSettings,
+    ) {
+        if self.core.desktop.settings != before {
+            let _ = self.write_preview();
+        }
     }
 
     /// Refit the wizard to a resized rio window (same minimums as `new`).
@@ -1478,6 +1541,9 @@ impl<'a> InstGui<'a> {
             ButtonId::ResetDesktop => {
                 self.state.reset_desktop(self.core);
                 self.refresh_view();
+                if !self.restore_preview() {
+                    let _ = self.write_preview();
+                }
                 self.status = Some("desktop settings reset to defaults".to_owned());
                 GuiAction::Changed
             }
@@ -1598,6 +1664,7 @@ impl<'a> InstGui<'a> {
                         .unwrap_or(0);
                     return GuiAction::Changed;
                 }
+                let before = self.core.desktop.settings.clone();
                 let result = self.state.activate_desktop_control(self.core, row);
                 match result {
                     Ok(()) => {
@@ -1607,6 +1674,7 @@ impl<'a> InstGui<'a> {
                         } else {
                             self.status = Some("desktop setting updated".to_owned());
                         }
+                        self.preview_after_settings_change(before);
                     }
                     Err(error) => self.status = Some(format!("services.desktop: {error}")),
                 }
@@ -1615,7 +1683,10 @@ impl<'a> InstGui<'a> {
             ListId::Rio => {
                 let result = self.state.activate_rio_control(self.core, row);
                 match result {
-                    Ok(()) => self.status = Some("rio desktop behavior updated".to_owned()),
+                    Ok(()) => {
+                        self.status = Some("rio desktop behavior updated".to_owned());
+                        let _ = self.write_preview();
+                    }
                     Err(error) => self.status = Some(format!("services.desktop: {error}")),
                 }
                 self.refresh_view();
@@ -1794,10 +1865,12 @@ impl<'a> InstGui<'a> {
             return GuiAction::Changed;
         }
         if key == "enter" {
+            let before = self.core.desktop.settings.clone();
             match self.state.commit_desktop_edit(self.core) {
                 Ok(()) => {
                     self.refresh_view();
                     self.status = Some("desktop setting updated".to_owned());
+                    self.preview_after_settings_change(before);
                 }
                 Err(error) => {
                     self.status = Some(format!("services.desktop: {error}"));
@@ -1814,9 +1887,11 @@ impl<'a> InstGui<'a> {
                 self.field_cursor = at - 1;
             }
             let text: String = chars.into_iter().collect();
+            let before = self.core.desktop.settings.clone();
             match self.state.update_desktop_edit_text(self.core, &text) {
                 Ok(()) => {
                     self.status = Some("desktop setting updated".to_owned());
+                    self.preview_after_settings_change(before);
                 }
                 Err(error) => self.status = Some(format!("services.desktop: {error}")),
             }
@@ -1831,9 +1906,11 @@ impl<'a> InstGui<'a> {
                 chars.remove(at);
             }
             let text: String = chars.into_iter().collect();
+            let before = self.core.desktop.settings.clone();
             match self.state.update_desktop_edit_text(self.core, &text) {
                 Ok(()) => {
                     self.status = Some("desktop setting updated".to_owned());
+                    self.preview_after_settings_change(before);
                 }
                 Err(error) => self.status = Some(format!("services.desktop: {error}")),
             }
@@ -1870,9 +1947,11 @@ impl<'a> InstGui<'a> {
             }
             self.field_cursor = (at + text.chars().count()).min(chars.len());
             let new_text: String = chars.into_iter().collect();
+            let before = self.core.desktop.settings.clone();
             match self.state.update_desktop_edit_text(self.core, &new_text) {
                 Ok(()) => {
                     self.status = Some("desktop setting updated".to_owned());
+                    self.preview_after_settings_change(before);
                 }
                 Err(error) => self.status = Some(format!("services.desktop: {error}")),
             }
@@ -2062,24 +2141,28 @@ impl<'a> InstGui<'a> {
             "space" | "enter" => self.activate_list_row(list, self.cursor),
             "left" if list == ListId::Desktop || list == ListId::Rio => {
                 if list == ListId::Desktop {
+                    let before = self.core.desktop.settings.clone();
                     if let Err(error) =
                         self.state.adjust_desktop_control(self.core, self.cursor, -1)
                     {
                         self.status = Some(format!("services.desktop: {error}"));
                     } else {
                         self.refresh_view();
+                        self.preview_after_settings_change(before);
                     }
                 }
                 GuiAction::Changed
             }
             "right" if list == ListId::Desktop || list == ListId::Rio => {
                 if list == ListId::Desktop {
+                    let before = self.core.desktop.settings.clone();
                     if let Err(error) =
                         self.state.adjust_desktop_control(self.core, self.cursor, 1)
                     {
                         self.status = Some(format!("services.desktop: {error}"));
                     } else {
                         self.refresh_view();
+                        self.preview_after_settings_change(before);
                     }
                 }
                 GuiAction::Changed
@@ -3440,6 +3523,13 @@ fn gui_action(_view: &mut InstGui<'_>, action: GuiAction) -> Result<Option<GuiOu
     }
 }
 
+/// Ask rio to reload after a best-effort preview write or restore.
+fn flush_preview_reload(view: &mut InstGui<'_>, window: &std::rc::Rc<r9_gpui::R9Window>) {
+    if view.take_preview_reload() {
+        let _ = window.reload_config();
+    }
+}
+
 /// Stage the confirmed configuration, paint an applying status, run the
 /// destructive apply callback while the window stays open, and paint any
 /// error back onto the confirmation page.  Returns `true` when the apply
@@ -3540,6 +3630,9 @@ where
     let mut input = EventLoop::new();
     let mut view = InstGui::new(core, width, height);
     view.set_network_integration(Box::new(crate::net_bridge::LiveNetworkIntegration::new()));
+    view.configure_preview(preview::DEFAULT_PREVIEW_PATH, preview::DEFAULT_SOURCE_PATH);
+    let _ = view.write_preview();
+    flush_preview_reload(&mut view, &window);
     let mut dirty = true;
     loop {
         if dirty {
@@ -3555,7 +3648,12 @@ where
                     if action != GuiAction::None {
                         dirty = true;
                     }
+                    flush_preview_reload(&mut view, &window);
                     if let Some(outcome) = gui_action(&mut view, action)? {
+                        if outcome == GuiOutcome::Quit {
+                            let _ = view.restore_preview();
+                            flush_preview_reload(&mut view, &window);
+                        }
                         return Ok(outcome);
                     }
                     if action == GuiAction::Commit {
@@ -3581,7 +3679,12 @@ where
                     if action != GuiAction::None {
                         dirty = true;
                     }
+                    flush_preview_reload(&mut view, &window);
                     if let Some(outcome) = gui_action(&mut view, action)? {
+                        if outcome == GuiOutcome::Quit {
+                            let _ = view.restore_preview();
+                            flush_preview_reload(&mut view, &window);
+                        }
                         return Ok(outcome);
                     }
                     if action == GuiAction::Commit {

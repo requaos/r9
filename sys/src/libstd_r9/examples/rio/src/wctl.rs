@@ -61,6 +61,8 @@ pub enum WctlVerb {
         /// Thickness in pixels.
         px: u32,
     },
+    /// Reload the active desktop configuration (the menu `Reload` action).
+    Reload,
 }
 
 /// What executing a `wctl` script did.
@@ -130,6 +132,10 @@ impl WindowManager {
                 WctlVerb::Sticky(sticky) => self.set_sticky(wid, sticky),
                 WctlVerb::Focusable(focusable) => self.set_focusable(wid, focusable),
                 WctlVerb::Strut { edge, px } => self.vdesk.set_strut(wid, edge, px),
+                // Reload is a desktop-level action handled by the native
+                // WinDev notice path; the window manager itself has nothing
+                // to change.
+                WctlVerb::Reload => {}
             }
         }
         Ok(outcome)
@@ -231,6 +237,7 @@ fn parse_verb(line: &str) -> Result<WctlVerb, String> {
             let px = parse_u32(tokens.next(), "strut px")?;
             Ok(WctlVerb::Strut { edge, px })
         }
+        "reload" => Ok(WctlVerb::Reload),
         other => Err(format!("unrecognized wctl verb: {other}")),
     }
 }

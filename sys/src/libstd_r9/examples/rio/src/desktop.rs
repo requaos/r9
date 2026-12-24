@@ -3965,6 +3965,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                 }
                 #[cfg(target_os = "r9")]
                 InputEvent::WinNotice(notice) => {
+                    let mut reload_requested = false;
                     let dirty = (|| -> bool {
                         use crate::wctl::{WctlVerb, parse_wctl};
                         match notice {
@@ -4043,6 +4044,9 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                                                 dirty = true;
                                             }
                                         }
+                                        WctlVerb::Reload => {
+                                            reload_requested = true;
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -4053,6 +4057,16 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                             }
                         }
                     })();
+                    if reload_requested {
+                        match native.watcher.reload() {
+                            ReloadStep::Load(request) => {
+                                spawn_prepare(request, &native.tx, native.display.screen_rect())
+                            }
+                            ReloadStep::Probe(probe) => {
+                                let _ = native.probe_tx.send(probe);
+                            }
+                        }
+                    }
                     if dirty {
                         presenter.invalidate_all();
                         native.v3d.invalidate_all();

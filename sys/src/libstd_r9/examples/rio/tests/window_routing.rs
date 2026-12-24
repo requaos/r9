@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use r9_9p::{Msg, NOFID, serve};
 use r9_draw::geom::{Point, Rectangle};
 use r9_draw::input::MouseEvent;
-use rio::WsysFs;
+use rio::{WctlOutcome, WsysFs};
 use rio::window::{MouseDelivery, ScrollStep, WindowManager};
 
 #[derive(Default)]
@@ -246,4 +246,16 @@ fn a_new_opener_never_sees_records_sent_while_closed() {
     requests.extend(open_mouse(1));
     requests.push(read(1, 49));
     assert_eq!(reads(&talk(&mut fs, &requests)), vec![Vec::<u8>::new()]);
+}
+
+#[test]
+fn wctl_reload_is_accepted_by_the_window_manager_without_mutating_the_window() {
+    let mut wm = WindowManager::new(Rectangle::from_coords(0, 0, 1280, 800));
+    let id = wm.alloc_window("rc", "-r 10 10 400 300");
+    let before = wm.window(id).unwrap().rect;
+    let outcome = wm.execute_wctl(id, "reload\n").expect("reload is accepted");
+    assert_eq!(outcome, WctlOutcome::default());
+    let window = wm.window(id).unwrap();
+    assert_eq!(window.rect, before);
+    assert_eq!(window.label, "rc");
 }

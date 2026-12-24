@@ -524,11 +524,13 @@ fn extended_dialect_reports_volatility_and_serves_vdesk_compound() {
 #[test]
 fn the_wctl_parser_accepts_the_plan9_and_r9_verbs() {
     let verbs = parse_wctl(
-        "resize -r 0 0 100 100\nmove -minx 5 -miny 6\nhide\nunhide\ncurrent\ntop\nbottom\ndelete\nscroll\nnoscroll\nlabel hello world\nbind-gpu 3 640 480\nvdesk 2\nsticky\nnofocus\nstrut top 28\nnew -r 1 2 3 4\n",
+        "resize -r 0 0 100 100\nmove -minx 5 -miny 6\nhide\nunhide\ncurrent\ntop\nbottom\ndelete\nscroll\nnoscroll\nlabel hello world\nbind-gpu 3 640 480\nvdesk 2\nsticky\nnofocus\nstrut top 28\nnew -r 1 2 3 4\nreload\n",
     )
     .unwrap();
-    assert_eq!(verbs.len(), 17);
+    assert_eq!(verbs.len(), 18);
     assert!(matches!(&verbs[10], rio::WctlVerb::Label(text) if text == "hello world"));
     assert!(matches!(&verbs[15], rio::WctlVerb::Strut { px: 28, .. }));
+    assert!(matches!(verbs[17], rio::WctlVerb::Reload));
+    assert_eq!(parse_wctl("reload").unwrap(), vec![rio::WctlVerb::Reload]);
     assert!(parse_wctl("bogus").is_err());
 }

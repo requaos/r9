@@ -13,6 +13,7 @@ pub mod layout_editor;
 pub mod model;
 pub mod net_bridge;
 pub mod network;
+pub mod preview;
 pub mod remote_pkg;
 pub mod secret;
 pub mod tui;

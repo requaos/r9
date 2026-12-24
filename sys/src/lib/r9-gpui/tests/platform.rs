@@ -109,6 +109,19 @@ fn window_creation_resize_and_bind_gpu_use_wsys_wctl() {
 }
 
 #[test]
+fn reload_config_writes_reload_to_the_windows_own_wctl() {
+    let mock = MockWsys::new();
+    let platform = software_platform(&mock, MockDraw::new(), 1.0);
+    let window = platform.open_window(WindowOptions::new("reload", 320, 200)).expect("window");
+    window.reload_config().expect("reload");
+    assert_eq!(mock.last_command().as_deref(), Some("reload\n"));
+    assert_eq!(
+        mock.commands_to(1),
+        vec![String::from("label reload\n"), String::from("reload\n")]
+    );
+}
+
+#[test]
 fn dpi_scale_maps_logical_bounds_to_device_wctl_rects() {
     let mock = MockWsys::new();
     let platform = software_platform(&mock, MockDraw::new(), 2.0);

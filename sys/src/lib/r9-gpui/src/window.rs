@@ -258,6 +258,12 @@ impl R9Window {
         self.backend.write_wctl(self.id, &format!("label {title}\n"))
     }
 
+    /// Ask rio to reload its desktop configuration through this window's
+    /// `wctl` (the installer's live appearance preview).
+    pub fn reload_config(&self) -> io::Result<()> {
+        self.backend.write_wctl(self.id, "reload\n")
+    }
+
     pub fn close(&self) {
         self.backend.close_window(self.id);
     }

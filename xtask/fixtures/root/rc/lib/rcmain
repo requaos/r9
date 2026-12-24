@@ -89,9 +89,10 @@ fn r9_boot_route {
 # Minimal gen-0000 installer session: no network binds (#I/#l), no normal
 # authenticated desktop login, no remote CPU/export listeners, no configured
 # generation units.  Only the installer binaries, factotum and the wizard run.
-# On a display, rio starts with the gen-0000 desktop.cfg, whose startup window
-# runs `inst` (the r9-gpui wizard) in its window shell; with no display (or rio
-# failing) `inst` runs on /dev/cons and auto-selects the TUI.  rio needs no
+# On a display, rio starts with a disposable preview copy of the gen-0000
+# desktop.cfg in /tmp, whose startup window runs `inst` (the r9-gpui wizard) in
+# its window shell; with no display (or rio failing) `inst` runs on /dev/cons
+# and auto-selects the TUI.  rio needs no
 # authentication here: the session is the unauthenticated default hostowner,
 # and its window shell is a plain rc.
 fn r9_installer_session {
@@ -109,11 +110,15 @@ fn r9_installer_session {
 	if(/bin/test -x /bin/rio){
 		if(/bin/test -e /dev/draw/new){
 			if(/bin/test -e /cfg/r9/generations/gen-0000/svc/desktop.cfg){
+				# Live preview uses a disposable copy; gen-0000 stays untouched.
+				# The installer image stages /bin/cat (not /bin/cp), so copy with
+				# rc redirection.
+				/bin/cat /cfg/r9/generations/gen-0000/svc/desktop.cfg > /tmp/r9-inst-preview.cfg
 				rio_window_prog=inst
 				rio_window_args=()
 				rio_window_label=installer
 				rio_window_shell=1
-				/bin/rio -c /cfg/r9/generations/gen-0000/svc/desktop.cfg
+				/bin/rio -c /tmp/r9-inst-preview.cfg
 				/bin/echo 'r9-installer: rio exited; falling back to the console installer'
 			}
 		}
