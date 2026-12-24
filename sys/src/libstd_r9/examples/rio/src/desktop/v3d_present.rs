@@ -6,7 +6,7 @@
 //! [`V3dPresenter`].  Falls back cleanly to `/dev/draw` if `#G/v3d` is absent
 //! or returns an error.
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
@@ -233,12 +233,12 @@ pub(super) enum V3dPresentOutcome {
 }
 
 pub(super) trait DesktopScenePresenter: ScenePresenter {
-    fn atlas_mut(&mut self) -> &mut GlyphAtlas;
+    fn atlas_mut(&self) -> RefMut<'_, GlyphAtlas>;
     fn presenter_size(&self) -> (u32, u32);
 }
 
 impl DesktopScenePresenter for V3dPresenter {
-    fn atlas_mut(&mut self) -> &mut GlyphAtlas {
+    fn atlas_mut(&self) -> RefMut<'_, GlyphAtlas> {
         V3dPresenter::atlas_mut(self)
     }
 
@@ -249,7 +249,7 @@ impl DesktopScenePresenter for V3dPresenter {
 }
 
 impl DesktopScenePresenter for MaliPresenter {
-    fn atlas_mut(&mut self) -> &mut GlyphAtlas {
+    fn atlas_mut(&self) -> RefMut<'_, GlyphAtlas> {
         MaliPresenter::atlas_mut(self)
     }
 
@@ -970,7 +970,8 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         } else {
             &mask.coverage
         };
-        match self.presenter.atlas_mut().insert(key, w, h, pixels) {
+        let inserted = self.presenter.atlas_mut().insert(key, w, h, pixels);
+        match inserted {
             Ok(tile) => Some(tile),
             Err(AtlasError::Exhausted) => {
                 self.presenter.atlas_mut().clear_plane(AtlasKind::Monochrome);
@@ -1091,7 +1092,8 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
                 }
             }
         }
-        match self.presenter.atlas_mut().insert(key, 5, 7, &cov) {
+        let inserted = self.presenter.atlas_mut().insert(key, 5, 7, &cov);
+        match inserted {
             Ok(tile) => Some(tile),
             Err(AtlasError::Exhausted) => {
                 self.presenter.atlas_mut().clear_plane(AtlasKind::Monochrome);
@@ -1130,7 +1132,8 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             .values()
             .flat_map(|cached| cached.tiles.iter().map(|(_, key, _)| *key))
             .collect();
-        match self.presenter.atlas_mut().insert_with_evict(key, w, h, &bytes, &protect) {
+        let inserted = self.presenter.atlas_mut().insert_with_evict(key, w, h, &bytes, &protect);
+        match inserted {
             Ok(tile) => {
                 self.cursor_tile = Some((w, h, key, tile, bytes));
                 Some(tile)
