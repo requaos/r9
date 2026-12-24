@@ -4,8 +4,6 @@ use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
 
-use r9_draw::Rectangle;
-
 use crate::atlas::{AtlasKind, AtlasUpload, GlyphAtlas};
 use crate::presenter::{
     GpuWindowFactory, PresentedFrame, PresenterCapabilities, PresenterError, ScenePresenter,
@@ -72,7 +70,6 @@ pub struct MaliPresenterStats {
     pub atlas_clears: u64,
     pub atlas_mono_clears: u64,
     pub atlas_poly_clears: u64,
-    pub damage_rects: u64,
     pub last_error: Option<String>,
 }
 
@@ -99,7 +96,6 @@ impl MaliPresenterStats {
         self.atlas_clears += other.atlas_clears;
         self.atlas_mono_clears += other.atlas_mono_clears;
         self.atlas_poly_clears += other.atlas_poly_clears;
-        self.damage_rects += other.damage_rects;
         if other.last_error.is_some() {
             self.last_error = other.last_error.clone();
         }
@@ -154,12 +150,6 @@ pub trait MaliDevice {
     fn submit(&mut self, submit: &MaliSubmit) -> Result<u64, PresenterError>;
     fn wait_fence(&mut self, fence: u64) -> Result<(), PresenterError>;
     fn flip(&mut self, slot: u32, fence: u64) -> Result<(), PresenterError>;
-
-    /// Report a dirty scanout rectangle to the display backend
-    /// (`#G/mali/display/damage` on the namespace transport).
-    fn present_damage(&mut self, _rect: Rectangle) -> Result<(), PresenterError> {
-        Ok(())
-    }
 
     /// Reset the render context after a GPU fault (P3 recovery seam). The
     /// default is unsupported so callers still fall back to software.
@@ -480,11 +470,7 @@ impl MaliPresenter {
         Ok(())
     }
 
-    fn render_inner(
-        &mut self,
-        scene: &Scene,
-        damage: Option<&[Rectangle]>,
-    ) -> Result<PresentedFrame, PresenterError> {
+    fn render_inner(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
         let mut uploads = std::mem::take(&mut self.pending_uploads);
         uploads.extend(self.atlas.take_uploads());
         let mut applied = 0usize;
@@ -546,16 +532,6 @@ impl MaliPresenter {
             write_bos.push(self.poly_bo);
         }
         let submit = MaliSubmit { job, write_bos, target: target.bo };
-        let screen = Rectangle::from_coords(0, 0, self.width as i32, self.height as i32);
-        let damage_rects: Vec<Rectangle> = damage
-            .map(|rects| {
-                rects
-                    .iter()
-                    .filter_map(|rect| rect.canonical().intersect(screen))
-                    .filter(|rect| !rect.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
         let fence = {
             let mut device = self.device.borrow_mut();
             let fence = device.submit(&submit)?;
@@ -570,10 +546,6 @@ impl MaliPresenter {
                 self.targets[target_index].pending_fence = None;
             }
             if self.present {
-                for rect in &damage_rects {
-                    device.present_damage(*rect)?;
-                    self.stats.damage_rects += 1;
-                }
                 device.flip(target.bo.id, fence)?;
                 self.stats.flips += 1;
             }
@@ -625,7 +597,7 @@ impl ScenePresenter for MaliPresenter {
     }
 
     fn render(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
-        self.render_tracked(scene, None)
+        self.render_tracked(scene)
     }
 
     fn uses_gpu(&self) -> bool {
@@ -638,13 +610,9 @@ impl ScenePresenter for MaliPresenter {
 }
 
 impl MaliPresenter {
-    fn render_tracked(
-        &mut self,
-        scene: &Scene,
-        damage: Option<&[Rectangle]>,
-    ) -> Result<PresentedFrame, PresenterError> {
+    fn render_tracked(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
         self.stats.render_calls += 1;
-        match self.render_inner(scene, damage) {
+        match self.render_inner(scene) {
             Ok(frame) => {
                 self.stats.frames_rendered += 1;
                 Ok(frame)
@@ -655,15 +623,6 @@ impl MaliPresenter {
                 Err(err)
             }
         }
-    }
-
-    /// Render a frame and report clipped dirty rectangles to the display backend.
-    pub fn render_damaged(
-        &mut self,
-        scene: &Scene,
-        damage: &[Rectangle],
-    ) -> Result<PresentedFrame, PresenterError> {
-        self.render_tracked(scene, Some(damage))
     }
 }
 
