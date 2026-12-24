@@ -1971,3 +1971,28 @@ fallback. No physical Orange Pi 5 Pro validation has been recorded.
 Physical evidence requirements and the remaining hardware-pending items are
 tracked in [`docs/orangepi5pro-gpu-npu/VERIFICATION.md`](docs/orangepi5pro-gpu-npu/VERIFICATION.md);
 host mocks do not establish hardware completion.
+
+## Orange Pi 5 Pro native SmolLM3/Rocket N0 contracts (2026-12-24)
+
+N0 makes the NPU model/tensor contract honest without claiming physical NPU
+evidence. The `#G/npu` namespace now tracks cumulative model load progress and
+refuses submissions containing unmapped tensors; `R9NPUOP1` remains the
+high-level operation descriptor and is rejected as a Rocket register image.
+Compiled Rocket images use a fixed header, explicit `(word_index, tensor_id)`
+fixups, and 64-bit command words; `RocketNpu::submit_inner` resolves logical
+tensor ids to mapped IOVAs and patches each command word's value field while
+preserving its target/register bits, and loads are cumulative in 64-bit-word
+chunks. `RknnBackend` maps its resident and scratch tensors and counts CPU-oracle
+fallbacks when high-level descriptors cannot be dispatched to Rocket. Host tests
+span `RknnBackend → devnpu → RocketNpu` with mocks labeled CPU oracles only.
+
+Model loading now fails closed on malformed GGUF metadata, tensor shapes,
+duplicate tensor names, and oversized layer tables. The board-only SmolLM3 Q8_0
+manifest and atomic installer live under `nix/models/`; the flake exposes
+`packages.<system>.r9-install-smollm3` and `apps.<system>.r9-install-smollm3`
+without fetching or storing the model on the host. The installer refuses
+non-Orange-Pi-5-Pro device trees, `/nix/store` destinations, and a second GGUF,
+verifies the pinned size/SHA-256, writes a metadata sidecar, and atomically
+renames the model to `/var/lib/r9-infer/models/SmolLM3-Q8_0.gguf`. Evidence is
+in `docs/orangepi5pro-native-llm/VERIFICATION.md`; physical Orange Pi validation
+remains pending.

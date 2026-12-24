@@ -8,10 +8,10 @@ commits in dependency order and removes its checkout immediately afterward.
 
 | Workstream | Phase | Worktree / branch | Owned files | Status |
 |---|---|---|---|---|
-| Main integration | all | `/Users/neilskinner/code/r9` (`main`) | `docs/orangepi5pro-native-llm/*`, `HowItWorks.md`, `UNSAFE-AUDIT.md`, merges, owner stops, final verification | active planning |
-| Contract and model/CPU semantics | N0/N1, later N3/N4 | `/Users/neilskinner/code/r9-wt-native-llm-model` (`feat/native-llm-model`) | `sys/src/libstd_r9/examples/r9-infer/src/{gguf,model,tokenizer,pipeline,backend,vfs,main}.rs`, `tests/{gguf,quantized,pipeline,vfs,venti_weights}.rs`, `tests/common/*` | not created |
-| Rocket and physical NPU | N0/N2, later N3/N4 | `/Users/neilskinner/code/r9-wt-native-llm-rocket` (`feat/native-llm-rocket`) | `drivers/src/npu/*`, `port/src/devnpu.rs`, `aarch64/src/platform/orangepi5pro/{npu,drivers,trap}.rs`, `aarch64/src/pagealloc.rs`, `sys/src/libstd_r9/examples/r9-infer/src/{npu,rknn}.rs`, `tests/npu.rs`, related driver/port tests | not created |
-| Artifact packaging | N0 and final packaging | `/Users/neilskinner/code/r9-wt-native-llm-artifact` (`feat/native-llm-artifact`) | `flake.nix`, `nix/models/*`, `THIRD_PARTY_LICENSES.md`, artifact tests | not created |
+| Main integration | all | `/Users/neilskinner/code/r9` (`main`) | `docs/orangepi5pro-native-llm/*`, `HowItWorks.md`, `UNSAFE-AUDIT.md`, merges, owner stops, final verification | N0 integrated; active |
+| Contract and model/CPU semantics | N0/N1, later N3/N4 | `/Users/neilskinner/code/r9-wt-native-llm-model` (`feat/native-llm-model`) | `sys/src/libstd_r9/examples/r9-infer/src/{gguf,model,tokenizer,pipeline,backend,vfs,main}.rs`, `tests/{gguf,quantized,pipeline,vfs,venti_weights}.rs`, `tests/common/*` | N0 integrated and removed; recreate for N1 |
+| Rocket and physical NPU | N0/N2, later N3/N4 | `/Users/neilskinner/code/r9-wt-native-llm-rocket` (`feat/native-llm-rocket`) | `drivers/src/npu/*`, `port/src/devnpu.rs`, `aarch64/src/platform/orangepi5pro/{npu,drivers,trap}.rs`, `aarch64/src/pagealloc.rs`, `sys/src/libstd_r9/examples/r9-infer/src/{npu,rknn}.rs`, `tests/npu.rs`, related driver/port tests | N0 integrated and removed; recreate for N2 |
+| Artifact packaging | N0 and final packaging | `/Users/neilskinner/code/r9-wt-native-llm-artifact` (`feat/native-llm-artifact`) | `flake.nix`, `nix/models/*`, `THIRD_PARTY_LICENSES.md`, artifact tests | N0 integrated and removed; recreate for final packaging |
 
 The model and Rocket worktrees may be reused for N3/N4 after their initial work
 integrates. Create them only when the corresponding work is dispatched. Do not
@@ -103,6 +103,7 @@ N1 and N2 are independent after N0. N3 requires both. N4 requires N3. N5 require
 | Date | Action | Result |
 |---|---|---|
 | 2026-12-24 | Audited 19 clean Orange Pi worktrees from the previous GPU/NPU program: detached final/verify checkouts and integrated P0–P5 workstreams. Confirmed no uncommitted files and that every commit remained reachable from a branch. Removed the checkouts with `git worktree remove` and ran `git worktree prune`. Other workstreams were untouched. | Approximately 52 GB reclaimed; branches and commits preserved |
+| 2026-12-24 | Confirmed the three N0 worktrees (`model`, `rocket`, `artifact`) clean and their commits reachable from `feat/native-llm-model`, `feat/native-llm-rocket`, and `feat/native-llm-artifact`; removed all three with `git worktree remove` and `git worktree prune`. No unrelated workstream touched. | Three N0 worktrees and their ignored build artifacts removed; branches preserved |
 
 ## Owner approval log
 
@@ -110,9 +111,12 @@ N1 and N2 are independent after N0. N3 requires both. N4 requires N3. N5 require
 |---|---|---|
 | 2026-12-24 | Native direction and open-only reference set | Approved by owner; no proprietary runtime or headers |
 | 2026-12-24 | Disk/worktree/model-artifact budget | Approved by owner; at most three active worktrees and one canonical GGUF |
+| 2026-12-24 | N0 `port/src/devnpu.rs` diff (cumulative model load progress + mapped-tensor submit enforcement) | Approved by owner for integration |
 
 ## Current integration status
 
-- Planning documents created; no implementation phase has started.
-- Physical Orange Pi NPU evidence remains pending.
-- No model weights or proprietary artifacts have been downloaded.
+- N0 honest contracts and baseline integrated on `main` (model fixtures, Rocket/devnpu contract fixes, host cross-layer test, board-only manifest/installer); see `VERIFICATION.md`.
+- Three N0 worktrees removed after integration; branches and commits retained.
+- N1 CPU SmolLM3 and N2 physical FP16 matmul are next; N2 physical gates and N1 board generation remain pending.
+- Physical Orange Pi 5 Pro NPU evidence remains pending.
+- No model weights or proprietary artifacts have been downloaded; host tests use synthetic tiny fixtures only.

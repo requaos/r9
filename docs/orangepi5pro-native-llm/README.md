@@ -1,6 +1,6 @@
 # Orange Pi 5 Pro Native SmolLM3 and Rocket Inference Plan
 
-**Status:** approved native implementation direction; execution not started
+**Status:** N0 honest contracts and artifact baseline complete on host; N1/N2 next; execution in progress
 **Date:** 2026-12-24
 **Target:** Orange Pi 5 Pro 16 GB, Rockchip RK3588S
 **Execution prompt:** [HANDOFF.md](HANDOFF.md)
