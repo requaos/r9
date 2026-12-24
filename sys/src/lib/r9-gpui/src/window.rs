@@ -130,11 +130,15 @@ impl R9Window {
         if let Err(err) = resize_result {
             if self.presenter.borrow().uses_gpu() {
                 self.render_path.set(WindowRenderPath::SoftwareFallback);
-                let software = SoftwareScenePresenter::new(
+                let atlas = self.presenter.borrow().shared_atlas();
+                let mut software = SoftwareScenePresenter::new(
                     Rc::clone(&self.surface),
                     device.width,
                     device.height,
                 );
+                if let Some(atlas) = atlas {
+                    software = software.with_shared_atlas(atlas);
+                }
                 *self.presenter.borrow_mut() = Box::new(software);
                 return Ok(());
             }
@@ -173,11 +177,15 @@ impl R9Window {
                 }
                 self.render_path.set(WindowRenderPath::SoftwareFallback);
                 let device = self.display.borrow().device_size();
-                let software = SoftwareScenePresenter::new(
+                let atlas = self.presenter.borrow().shared_atlas();
+                let mut software = SoftwareScenePresenter::new(
                     Rc::clone(&self.surface),
                     device.width,
                     device.height,
                 );
+                if let Some(atlas) = atlas {
+                    software = software.with_shared_atlas(atlas);
+                }
                 *self.presenter.borrow_mut() = Box::new(software);
                 let frame = self.presenter.borrow_mut().render(scene)?;
                 self.present_frame(&frame)?;

@@ -882,6 +882,10 @@ impl ScenePresenter for MaliPresenter {
     fn capabilities(&self) -> PresenterCapabilities {
         PresenterCapabilities::ALL
     }
+
+    fn shared_atlas(&self) -> Option<SharedGlyphAtlas> {
+        Some(Rc::clone(&self.atlas))
+    }
 }
 
 impl MaliPresenter {

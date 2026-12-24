@@ -6,6 +6,7 @@ use std::io;
 use r9_draw::display::DrawTransport;
 use r9_draw::{Color, Display, Image, Point, RGBA32, Rectangle};
 
+use crate::atlas::SharedGlyphAtlas;
 use crate::presenter::{
     Presentation, PresentedFrame, PresenterCapabilities, PresenterError, ScenePresenter,
 };
@@ -259,11 +260,19 @@ pub struct SoftwareScenePresenter {
     surface: std::rc::Rc<dyn SoftwareSurface>,
     width: u32,
     height: u32,
+    atlas: Option<SharedGlyphAtlas>,
 }
 
 impl SoftwareScenePresenter {
     pub fn new(surface: std::rc::Rc<dyn SoftwareSurface>, width: u32, height: u32) -> Self {
-        Self { surface, width: width.max(1), height: height.max(1) }
+        Self { surface, width: width.max(1), height: height.max(1), atlas: None }
+    }
+
+    /// Attach the shared text atlas so CPU rendering drains pending uploads
+    /// (glyph masks travel in the scene, the atlas queue is bookkeeping only).
+    pub fn with_shared_atlas(mut self, atlas: SharedGlyphAtlas) -> Self {
+        self.atlas = Some(atlas);
+        self
     }
 }
 
@@ -314,7 +323,10 @@ impl ScenePresenter for SoftwareScenePresenter {
                     if !sprite.bounds.is_empty()
                         && let Some(clip) = effective_clip(sprite.bounds, sprite.clip, screen)
                     {
-                        self.surface.fill_rect(clip, Color::WHITE)?;
+                        let alpha = (sprite.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        if alpha > 0 {
+                            self.surface.fill_rect(clip, Color::WHITE.with_alpha(alpha))?;
+                        }
                     }
                 }
                 ScenePrimitive::Underline(underline) => {
@@ -327,6 +339,10 @@ impl ScenePresenter for SoftwareScenePresenter {
             }
         }
         self.surface.flush()?;
+        let atlas_uploads = match &self.atlas {
+            Some(atlas) => atlas.borrow_mut().take_uploads().len(),
+            None => 0,
+        };
         Ok(PresentedFrame {
             presentation: Presentation::SoftwareFrame {
                 width: self.width,
@@ -338,7 +354,7 @@ impl ScenePresenter for SoftwareScenePresenter {
             software: true,
             primitives: scene.len(),
             draw_calls: scene.len(),
-            atlas_uploads: 0,
+            atlas_uploads,
         })
     }
 
@@ -349,6 +365,10 @@ impl ScenePresenter for SoftwareScenePresenter {
     // Opaque fills only: shadows become solid rects and colour sprites white.
     fn capabilities(&self) -> PresenterCapabilities {
         PresenterCapabilities::NONE
+    }
+
+    fn shared_atlas(&self) -> Option<SharedGlyphAtlas> {
+        self.atlas.as_ref().map(std::rc::Rc::clone)
     }
 }
 
