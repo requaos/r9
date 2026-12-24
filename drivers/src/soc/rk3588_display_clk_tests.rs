@@ -135,10 +135,12 @@ impl MockPmu {
     fn new_off() -> Self {
         let mock = Self { state: Rc::new(RefCell::new(PmuState::default())) };
         // Off: power bits set, memory status bits set (memory off), repair clear.
-        for (bit, repair) in [(1u32, 16u32), (2, 17), (3, 18)] {
-            mock.set_bits(PMU_PWR_OFFSET + 4, bit);
-            mock.set_bits(PMU_REPAIR_STATUS_OFFSET, 1 << repair);
-            mock.set_bits(PMU_MEM_STATUS_OFFSET, 1 << (repair + 9));
+        for (pwr_mask, repair_bit, mem_bit) in
+            [(1u32 << 1, 16u32, 25u32), (1 << 2, 17, 26), (1 << 3, 18, 27)]
+        {
+            mock.set_bits(PMU_PWR_OFFSET + 4, pwr_mask);
+            mock.set_bits(PMU_MEM_STATUS_OFFSET, 1 << mem_bit);
+            mock.set_bits(PMU_REPAIR_STATUS_OFFSET, 1 << repair_bit);
         }
         mock.clear_bits(PMU_REPAIR_STATUS_OFFSET, (1 << 16) | (1 << 17) | (1 << 18));
         mock
@@ -173,10 +175,6 @@ impl MockPmu {
 
     fn set_stuck_power(&self, stuck: bool) {
         self.state.borrow_mut().stuck_power = stuck;
-    }
-
-    fn reg(&self, off: usize) -> u32 {
-        self.state.borrow().regs.get(&off).copied().unwrap_or(0)
     }
 
     fn writes_at(&self, off: usize) -> Vec<u32> {
@@ -219,9 +217,11 @@ impl RegMmio for MockPmu {
             state.regs.insert(off, new);
             if !state.stuck_power {
                 let mut repair = state.regs.get(&PMU_REPAIR_STATUS_OFFSET).copied().unwrap_or(0);
-                for (bit, repair_bit) in [(1u32, 16u32), (2, 17), (3, 18)] {
-                    if mask & bit != 0 {
-                        if new & bit != 0 {
+                for (pwr_mask, repair_bit) in
+                    [(1u32 << 1, 16u32), (1 << 2, 17), (1 << 3, 18)]
+                {
+                    if mask & pwr_mask != 0 {
+                        if new & pwr_mask != 0 {
                             repair &= !(1 << repair_bit);
                         } else {
                             repair |= 1 << repair_bit;
@@ -273,9 +273,11 @@ impl RegMmio for MockPmu {
             let new = (old & !mask) | (data & mask);
             state.regs.insert(off, new);
             let mut mem = state.regs.get(&PMU_MEM_STATUS_OFFSET).copied().unwrap_or(0);
-            for (bit, mem_bit) in [(1u32, 25u32), (2, 26), (3, 27)] {
-                if mask & bit != 0 {
-                    if new & bit != 0 {
+            for (pwr_mask, mem_bit) in
+                [(1u32 << 1, 25u32), (1 << 2, 26), (1 << 3, 27)]
+            {
+                if mask & pwr_mask != 0 {
+                    if new & pwr_mask != 0 {
                         mem |= 1 << mem_bit;
                     } else {
                         mem &= !(1 << mem_bit);
@@ -763,7 +765,22 @@ fn display_clock_group_failure_rolls_back_and_leaves_no_display_side_effects() {
             );
         }
     }
-    assert!(cru.writes().iter().all(|(off, _)| *off <= failed.reg));
+    // Only clocks up to the first gate on the stuck register can have been
+    // written (and rolled back); later clock banks remain untouched.
+    let failure_index = DISPLAY_CLOCKS
+        .iter()
+        .position(|&id| display_clock_gate(id).unwrap().reg == failed.reg)
+        .unwrap();
+    let mut allowed_regs = BTreeSet::new();
+    allowed_regs.insert(failed.reg);
+    for &id in &DISPLAY_CLOCKS[..failure_index] {
+        allowed_regs.insert(display_clock_gate(id).unwrap().reg);
+    }
+    assert!(
+        cru.writes().iter().all(|(off, _)| allowed_regs.contains(off)),
+        "unexpected writes: {:?}",
+        cru.writes()
+    );
     assert!(cru.writes_at(0x8f4).is_empty());
     assert!(cru.writes_at(0x924).is_empty());
     assert!(cru.writes_at(0x30810).is_empty());
