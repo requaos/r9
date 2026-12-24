@@ -47,6 +47,8 @@ pub struct MockMaliState {
     pub fail_flip: bool,
     pub fail_write_all: bool,
     pub fail_stats: bool,
+    pub reset_calls: u32,
+    pub drain_calls: u32,
     pub record_writes: bool,
     pub writes: Vec<(u32, u32, Vec<u8>)>,
     pub stats: MaliStats,
@@ -195,6 +197,16 @@ impl MaliDevice for MockMaliDevice {
             return Err(PresenterError::Io(std::io::Error::other("mock stats failure")));
         }
         Ok(state.stats)
+    }
+
+    fn reset(&mut self) -> Result<(), PresenterError> {
+        self.state.borrow_mut().reset_calls += 1;
+        Ok(())
+    }
+
+    fn drain(&mut self) -> Result<(), PresenterError> {
+        self.state.borrow_mut().drain_calls += 1;
+        Ok(())
     }
 }
 

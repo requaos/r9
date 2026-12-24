@@ -34,6 +34,8 @@ pub struct V3dMockState {
     pub flips: Vec<bool>,
     pub waited: Vec<u64>,
     pub next_fence: u64,
+    pub fail_submit: bool,
+    pub reset_calls: u32,
     pub record_writes: bool,
     pub writes: Vec<(u32, u32, Vec<u8>)>,
     pub events: Vec<V3dMockEvent>,
@@ -130,6 +132,9 @@ impl V3dDevice for MockV3dDevice {
 
     fn submit(&mut self, submit: &V3dSubmit) -> Result<u64, PresenterError> {
         let mut state = self.state.borrow_mut();
+        if state.fail_submit {
+            return Err(io_error("mock v3d: submitted BO failure"));
+        }
         for bo in &submit.write_bos {
             if !state.mem.contains_key(&bo.id) {
                 return Err(io_error("mock v3d: unknown submitted BO"));
@@ -153,6 +158,11 @@ impl V3dDevice for MockV3dDevice {
         let mut state = self.state.borrow_mut();
         state.flips.push(back);
         state.events.push(V3dMockEvent::Flip(back));
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), PresenterError> {
+        self.state.borrow_mut().reset_calls += 1;
         Ok(())
     }
 }

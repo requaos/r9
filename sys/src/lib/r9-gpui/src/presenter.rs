@@ -5,6 +5,7 @@ use std::io;
 
 use r9_venus::{FenceId, GpuResId};
 
+use crate::atlas::SharedGlyphAtlas;
 use crate::scene::{Scene, SceneError};
 
 /// Backend-tagged presentation identity for one rendered frame.
@@ -78,6 +79,13 @@ pub trait ScenePresenter {
     /// Conservative by default: a backend opts in only once verified.
     fn capabilities(&self) -> PresenterCapabilities {
         PresenterCapabilities::NONE
+    }
+
+    /// Shared text/atlas handle owned by this presenter, when it has one.
+    /// Windows use this to hand the same atlas to a software fallback so
+    /// pending uploads stay bounded and drained across the switch.
+    fn shared_atlas(&self) -> Option<SharedGlyphAtlas> {
+        None
     }
 }
 

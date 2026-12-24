@@ -137,6 +137,10 @@ impl<T: GpuTransport + 'static> ScenePresenter for VenusScenePresenter<T> {
     fn uses_gpu(&self) -> bool {
         true
     }
+
+    fn shared_atlas(&self) -> Option<SharedGlyphAtlas> {
+        Some(std::rc::Rc::clone(&self.atlas))
+    }
 }
 
 /// A factory that opens one Venus presenter per window over a shared

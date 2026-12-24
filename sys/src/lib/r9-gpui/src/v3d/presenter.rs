@@ -1395,6 +1395,10 @@ impl ScenePresenter for V3dPresenter {
     fn capabilities(&self) -> PresenterCapabilities {
         PresenterCapabilities::ALL
     }
+
+    fn shared_atlas(&self) -> Option<SharedGlyphAtlas> {
+        Some(Rc::clone(&self.atlas))
+    }
 }
 
 

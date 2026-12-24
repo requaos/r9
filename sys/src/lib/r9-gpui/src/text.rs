@@ -366,10 +366,23 @@ impl TextPainter {
 
     fn glyph_tile(&self, ch: char, scale: i32) -> Option<(AtlasTile, Vec<u8>, i32, i32)> {
         let generation = self.font_id.get();
-        if let Some((tile, mask, gw, gh)) =
-            self.glyphs.borrow().get(&(generation, ch, scale)).cloned()
-        {
-            return Some((tile, mask, gw, gh));
+        let cache_key = (generation, ch, scale);
+        let cached = self.glyphs.borrow().get(&cache_key).cloned();
+        if let Some((tile, mask, gw, gh)) = cached {
+            let key = GlyphKey::new(generation, ch as u32, scale as u16, AtlasKind::Monochrome);
+            let current = self.atlas.borrow().tile(&key);
+            match current {
+                Some(current) if current == tile => return Some((tile, mask, gw, gh)),
+                Some(current) => {
+                    self.glyphs
+                        .borrow_mut()
+                        .insert(cache_key, (current, mask.clone(), gw, gh));
+                    return Some((current, mask, gw, gh));
+                }
+                None => {
+                    self.glyphs.borrow_mut().remove(&cache_key);
+                }
+            }
         }
         let font = self.font.borrow().clone();
         let key = GlyphKey::new(generation, ch as u32, scale as u16, AtlasKind::Monochrome);
@@ -432,6 +445,7 @@ impl TextPainter {
                 Ok(tile) => tile,
                 Err(AtlasError::Exhausted) => {
                     atlas.clear_plane(AtlasKind::Monochrome);
+                    self.glyphs.borrow_mut().clear();
                     atlas.insert(key, w, h, &coverage).ok()?
                 }
                 Err(_) => return None,
