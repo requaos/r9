@@ -405,7 +405,6 @@ struct RecordingState {
     waited: Vec<u64>,
     submits: Vec<MaliSubmit>,
     flips: Vec<(u32, u64)>,
-    damage: Vec<Rectangle>,
     resets: u32,
 }
 
@@ -474,11 +473,6 @@ impl r9_gpui::MaliDevice for RecordingMali {
         Ok(())
     }
 
-    fn present_damage(&mut self, rect: Rectangle) -> Result<(), PresenterError> {
-        self.state.borrow_mut().damage.push(rect);
-        Ok(())
-    }
-
     fn reset(&mut self) -> Result<(), PresenterError> {
         let mut st = self.state.borrow_mut();
         st.resets += 1;
@@ -520,34 +514,24 @@ fn mali_presenter_triple_buffer_waits_fence_before_reusing_target() {
     assert_eq!(st.flips.len(), 6);
     assert_eq!(presenter.target_resources(), targets[..3].to_vec());
 
-    // Damage reporting clips to the target geometry and skips empty rects.
+    // Every render paints and flips the complete target exactly once.
     drop(st);
-    let frame = presenter
-        .render_damaged(
-            &scene,
-            &[
-                Rectangle::from_coords(0, 0, 10, 10),
-                Rectangle::from_coords(-10, -10, 5, 5),
-                Rectangle::from_coords(300, 220, 400, 300),
-            ],
-        )
-        .expect("damaged frame");
+    let frame = presenter.render(&scene).expect("full frame");
     assert_eq!(frame.gpu_res_id, Some(targets[0]));
-    let damage = state.borrow().damage.clone();
-    assert_eq!(
-        damage,
-        vec![
-            Rectangle::from_coords(0, 0, 10, 10),
-            Rectangle::from_coords(0, 0, 5, 5),
-            Rectangle::from_coords(300, 220, 320, 240),
-        ]
-    );
+    assert_eq!((frame.width, frame.height), (320, 240));
+    let st = state.borrow();
+    assert_eq!(st.submits.len(), 7);
+    assert_eq!(st.flips.len(), 7);
+    assert_eq!(st.waited, vec![1, 2, 3, 4]);
+    drop(st);
     let stats = presenter.stats();
-    assert_eq!(stats.damage_rects, 3);
+    assert_eq!(stats.render_calls, 7);
+    assert_eq!(stats.frames_rendered, 7);
+    assert_eq!(stats.flips, 7);
 }
 
 #[test]
-fn sustained_mali_textured_composition_bounds_damage_and_draws() {
+fn sustained_mali_textured_composition_bounds_scheduled_damage_and_draws() {
     let state = Rc::new(RefCell::new(RecordingState::default()));
     let device = RecordingMali { state: Rc::clone(&state) };
     let mut presenter = MaliPresenter::new_with_config(
@@ -602,7 +586,7 @@ fn sustained_mali_textured_composition_bounds_damage_and_draws() {
     model.push_layer(layer(2, Rectangle::from_coords(140, 80, 220, 160), Color::BLUE));
     let mut tracker = CompositionTracker::with_default_policy(SCREEN);
     let mut frames = 0usize;
-    let mut max_damage_rects = 0usize;
+    let mut max_scheduled_damage_rects = 0usize;
     let mut max_draw_calls = 0usize;
     let mut atlas_updates = 0usize;
     for frame_idx in 0..120i32 {
@@ -687,15 +671,15 @@ fn sustained_mali_textured_composition_bounds_damage_and_draws() {
         if damage.is_empty() {
             continue;
         }
-        max_damage_rects = max_damage_rects.max(damage.len());
+        max_scheduled_damage_rects = max_scheduled_damage_rects.max(damage.len());
         assert!(
             damage.len() <= DamagePolicy::default().max_rects || damage == vec![SCREEN],
             "{damage:?}"
         );
         let composed = model.compose();
-        let frame =
-            presenter.render_damaged(&composed.scene, &damage).expect("mali textured frame");
+        let frame = presenter.render(&composed.scene).expect("mali textured frame");
         assert!(!frame.software);
+        assert_eq!((frame.width, frame.height), (320, 240));
         max_draw_calls = max_draw_calls.max(frame.draw_calls);
         assert!(frame.draw_calls <= 24, "draw calls bounded: {}", frame.draw_calls);
         frames += 1;
@@ -704,10 +688,9 @@ fn sustained_mali_textured_composition_bounds_damage_and_draws() {
     let stats = presenter.stats();
     assert_eq!(stats.frames_rendered, frames as u64);
     assert!(stats.atlas_uploads >= 2 + atlas_updates as u64);
-    assert_eq!(stats.damage_rects, tracker.stats().total_damage_rects);
     assert_eq!(state.borrow().submits.len(), frames);
     assert_eq!(state.borrow().flips.len(), frames);
-    assert!(max_damage_rects <= DamagePolicy::default().max_rects);
+    assert!(max_scheduled_damage_rects <= DamagePolicy::default().max_rects);
     assert!(max_draw_calls <= 24);
     assert_eq!(tracker.stats().updates, 120);
     assert_eq!(tracker.stats().damaged_frames, frames as u64);
