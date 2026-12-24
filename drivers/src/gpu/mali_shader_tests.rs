@@ -169,8 +169,8 @@ fn atlas_texture_plane_sampler_and_uv_encoding() {
 
     assert_eq!(atlas.uv_for(AtlasRegion { x: 0, y: 0, width: 512, height: 512 }).unwrap(), AtlasUv { u0: 0, v0: 0, u1: 65535, v1: 65535 });
     let uv = atlas.uv_for(AtlasRegion { x: 100, y: 50, width: 64, height: 32 }).unwrap();
-    assert!(uv.u0 > 0 && uv.u1 > uv.u0 && uv.u1 <= 65535);
-    assert!(uv.v0 > 0 && uv.v1 > uv.v0 && uv.v1 <= 65535);
+    assert!(uv.u0 > 0 && uv.u1 > uv.u0 && uv.u1 < 65535);
+    assert!(uv.v0 > 0 && uv.v1 > uv.v0 && uv.v1 < 65535);
     assert_eq!(atlas.uv_for(AtlasRegion { x: 500, y: 0, width: 20, height: 10 }), Err(ERR_SHADER_ATLAS));
     assert_eq!(atlas.uv_for(AtlasRegion { x: 0, y: 0, width: 0, height: 10 }), Err(ERR_SHADER_ATLAS));
     assert_eq!(atlas.uv_for(AtlasRegion { x: 0, y: 0, width: 600, height: 10 }), Err(ERR_SHADER_ATLAS));

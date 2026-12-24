@@ -93,6 +93,8 @@ pub use display::simplefb;
 pub use display::vc4_display;
 #[cfg(any(test, feature = "drv-bcm2711-v3d", feature = "drv-v3d"))]
 pub use gpu::{v3d, v3d_cl, v3d_mmu, v3d_qpu};
+#[cfg(any(test, feature = "drv-mali"))]
+pub use gpu::{mali, mali_csf, mali_mmu, mali_shader};
 #[cfg(any(test, feature = "drv-rknn"))]
 pub use npu::rocket;
 #[cfg(any(test, feature = "drv-bcm2711-hevc"))]
