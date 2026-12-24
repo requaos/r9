@@ -17,12 +17,15 @@
 //!   never modified here.
 //! - Every boot/probe failure drops the platform handle, which rolls back
 //!   resets, GPU clocks and PD_GPU.
+//! - Presentation fails closed: this platform publishes only the rendering
+//!   core. No production `MaliDisplayBackend` with display release/vblank
+//!   ownership is published, so `#G/mali/display` stays unbound and
+//!   `init`/`init_with_firmware` never claim or publish presentation.
 //!
 //! Not wired here: GIC interrupt dispatch requires a `trap.rs` hook owned by
 //! the integration lead; until that lands the core's polled
 //! `handle_job_irq`/`handle_mmu_irq` paths are used and the FDT IRQ list is
-//! validated and logged only (no GIC enable).  Presentation is P3-owned and
-//! deliberately absent.
+//! validated and logged only (no GIC enable).
 
 #![allow(dead_code)]
 
@@ -58,6 +61,29 @@ static PROVISIONED_FIRMWARE: IrqSpinLock<Option<&'static [u8]>> =
     IrqSpinLock::new("orangepi5pro-mali-fw", LockRank::DevMid, None);
 static PUBLISHED: AtomicBool = AtomicBool::new(false);
 
+/// Explicit fail-closed reason for Mali display presentation on this platform.
+pub const MALI_DISPLAY_FAIL_CLOSED_REASON: &str =
+    "orangepi5pro: mali presentation disabled (fail-closed): production MaliDisplayBackend with display release ownership is not published";
+
+/// Whether this platform publishes a production Mali display backend.
+///
+/// Always false: rendering-core publication never publishes a display backend,
+/// so Mali presentation cannot be selected or claimed from this glue.
+pub const fn mali_display_backend_published() -> bool {
+    false
+}
+
+/// Fail-closed display status helper: Mali presentation is never available
+/// until a production `MaliDisplayBackend` with display release ownership is
+/// implemented and published.
+pub fn mali_display_status() -> Result<()> {
+    Err(MALI_DISPLAY_FAIL_CLOSED_REASON)
+}
+
+fn log_display_fail_closed() {
+    port::println!("{MALI_DISPLAY_FAIL_CLOSED_REASON}");
+}
+
 fn opi_delay_us(us: u32) {
     crate::io::delay(us.saturating_mul(1500));
 }
@@ -87,9 +113,11 @@ fn mali_validate_firmware(firmware: &[u8]) -> Result<()> {
     mali::validate_csf_firmware(firmware).map(|_| ())
 }
 
-/// Initialize and publish the Mali CSF backend using an explicitly supplied
-/// firmware image.  Firmware validation happens before any FDT/MMIO/hardware
-/// access; failures leave SimpleFB untouched and roll back GPU power/clocks.
+/// Initialize and publish the Mali CSF rendering backend using an explicitly
+/// supplied firmware image.  Firmware validation happens before any
+/// FDT/MMIO/hardware access; failures leave SimpleFB untouched and roll back
+/// GPU power/clocks.  This never publishes a display backend or claims
+/// presentation; `#G/mali/display` remains fail-closed/unbound.
 pub fn init_with_firmware(dt: &DeviceTree<'_>, firmware: &[u8]) -> Result<()> {
     // Validate firmware (size, pinned hash, format) before any MMIO or
     // hardware side effect.
@@ -134,6 +162,7 @@ pub fn init_with_firmware(dt: &DeviceTree<'_>, firmware: &[u8]) -> Result<()> {
     let node_path = node.path.clone();
     publish_mali(Box::new(csf))?;
     PUBLISHED.store(true, Ordering::Release);
+    log_display_fail_closed();
     if let Some(rate) = resources.scmi_clock_rate_hz {
         port::println!(
             "orangepi5pro: mali: SCMI GPU clock rate {} Hz is firmware-managed (not programmed via CRU)",
@@ -141,7 +170,7 @@ pub fn init_with_firmware(dt: &DeviceTree<'_>, firmware: &[u8]) -> Result<()> {
         );
     }
     port::println!(
-        "orangepi5pro: mali initialized: path={node_path} groups={groups} streams={streams} iface={iface:#x} irqs={irqs:?}"
+        "orangepi5pro: mali render core initialized: path={node_path} groups={groups} streams={streams} iface={iface:#x} irqs={irqs:?}"
     );
     port::println!("orangepi5pro: mali: note GPU IRQs are polled until trap.rs dispatch is wired");
     Ok(())
@@ -149,7 +178,8 @@ pub fn init_with_firmware(dt: &DeviceTree<'_>, firmware: &[u8]) -> Result<()> {
 
 /// Attempt to bring up Mali using the provisioned firmware image.  With no
 /// firmware provisioned this returns before any inventory/MMIO/hardware
-/// access and preserves SimpleFB.
+/// access and preserves SimpleFB.  Presentation is always fail-closed here:
+/// no display backend is published and no presentation success is claimed.
 pub fn init(dt: &DeviceTree<'_>) {
     let firmware = {
         let node = LockNode::new();
@@ -161,10 +191,12 @@ pub fn init(dt: &DeviceTree<'_>) {
             "orangepi5pro: mali unavailable: {} (no firmware provisioned); preserving simplefb",
             mali::ERR_FW_MISSING
         );
+        log_display_fail_closed();
         return;
     };
     if let Err(err) = init_with_firmware(dt, firmware) {
         port::println!("orangepi5pro: mali unavailable: {err}; preserving simplefb");
+        log_display_fail_closed();
     }
 }
 

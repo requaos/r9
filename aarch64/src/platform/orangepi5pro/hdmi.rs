@@ -445,7 +445,10 @@ fn native_scanout(fb: &Framebuffer2D, _dirty: Option<Rect>) -> Result<()> {
     };
     let LiveHdmi { vop, mem, next_fence, .. } = live;
     let fence = *next_fence;
-    vop.queue_flip(target_phys, fb, None, mem, Some(fence), now)?;
+    // Full-frame scanout contract: the devdraw dirty hint is ignored. VOP2
+    // copies the complete frame into the back buffer and coalesces a pending
+    // back-buffer flip until the next vblank release.
+    vop.queue_flip(target_phys, fb, mem, Some(fence), now)?;
     *next_fence = fence.wrapping_add(1);
     Ok(())
 }

@@ -571,11 +571,18 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         self.cursor = None;
     }
 
+    /// Queue a complete-frame flip into the non-front buffer, or coalesce the
+    /// latest complete frame into an already pending non-front flip.
+    ///
+    /// The whole source framebuffer is copied (clipped to the active mode),
+    /// then the back-buffer address is programmed and `cfg_done` issued so the
+    /// atomic switch happens at the next vblank. The active front buffer is
+    /// rejected while still being scanned out; the pending flip's out fence
+    /// and timeout deadline are replaced by the latest complete frame.
     pub fn queue_flip(
         &mut self,
         target_phys: u64,
         fb: &Framebuffer2D,
-        _dirty: Option<Rect>,
         mem: &mut impl FrameMemory,
         out_fence: Option<u32>,
         now_ns: u64,

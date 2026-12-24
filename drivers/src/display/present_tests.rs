@@ -1,7 +1,7 @@
 //! Host tests for the portable present queue/swapchain core.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -335,6 +335,21 @@ fn set_tag(
 
 fn cpu_frame(handle: DmaBufHandle) -> FrameSubmission {
     FrameSubmission { buffer: handle, gpu_fence: None, out_fence: None }
+}
+
+fn cpu_frame_with_out(handle: DmaBufHandle, out_fence: Option<FenceId>) -> FrameSubmission {
+    FrameSubmission { buffer: handle, gpu_fence: None, out_fence }
+}
+
+fn slot_for_handle(present: &PresentQueue, handle: DmaBufHandle) -> SlotInfo {
+    for index in 0..present.queue_capacity() {
+        if let Some(info) = present.slot_info(index)
+            && info.handle == handle
+        {
+            return info;
+        }
+    }
+    panic!("no slot for handle {handle:?}");
 }
 
 fn full_rect(mode: DisplayMode) -> Rect {
@@ -1699,4 +1714,280 @@ fn p0_red_full_frame_present_target_damage_contract() {
         assert_eq!(*tag, expected_tag, "{kind} presents complete frame content");
     }
     assert_eq!(observed.len(), 2);
+}
+
+// P4 contract: mixed GPU/CPU submissions present in submission order, and the
+// pending/ready queues stay bounded by the swapchain slot count.
+#[test]
+fn mixed_gpu_then_cpu_submissions_preserve_submission_order_and_bounds() {
+    let owner = ctx(1);
+    let mode = small_mode();
+    for buffering in [Buffering::Double, Buffering::Triple] {
+        let capacity = buffering.buffers();
+        let mut present = PresentQueue::new(owner, mode, buffering).expect("present");
+        assert_eq!(present.queue_capacity(), capacity);
+        let mem = memory();
+        let mut target = MockFlipTarget::new(mode, mem.clone());
+        let mut source = MockGpuFence::new();
+
+        // GPU frame A stays behind its completion fence.
+        let a = present.acquire_buffer().expect("a");
+        set_tag(&mem, a, 1);
+        assert_eq!(
+            present
+                .submit_frame(
+                    FrameSubmission {
+                        buffer: a,
+                        gpu_fence: Some(FenceId(10)),
+                        out_fence: Some(FenceId(100)),
+                    },
+                    0,
+                )
+                .expect("submit a"),
+            SubmitOutcome::PendingGpu
+        );
+        // CPU frame B submitted later must await A instead of bypassing it.
+        let b = present.acquire_buffer().expect("b");
+        set_tag(&mem, b, 2);
+        assert_eq!(
+            present.submit_frame(cpu_frame_with_out(b, Some(FenceId(101))), 1).expect("submit b"),
+            SubmitOutcome::Ready
+        );
+        let report = present.pump(&mut source, &mut target, 2).expect("pump blocked");
+        assert_eq!(report.flips_queued, 0, "later CPU frame must await earlier GPU frame");
+        assert_eq!(target.queued_count(), 0);
+        assert_eq!(present.ready_len(), 1);
+        assert_eq!(present.pending_gpu_len(), 1);
+        assert_eq!(present.outstanding_len(), 2);
+        assert!(present.outstanding_len() <= capacity);
+
+        source.complete(FenceId(10));
+        let report = present.pump(&mut source, &mut target, 3).expect("pump a");
+        assert_eq!(report.gpu_completed, 1);
+        assert_eq!(report.flips_queued, 1);
+        assert_eq!(present.queued_handle(), Some(a));
+        assert_eq!(present.ready_len(), 1);
+
+        let ev = present.handle_vblank(&mut target, 16_000_000).expect("vb a").expect("ev");
+        assert_eq!(ev.displayed, Some(a));
+        assert_eq!(ev.released, None);
+        assert_eq!(ev.out_fence, Some(FenceId(100)));
+        assert_eq!(target.front_content().expect("content").tag, 1);
+
+        let ev = present.handle_vblank(&mut target, 33_000_000).expect("vb b").expect("ev");
+        assert_eq!(ev.displayed, Some(b));
+        assert_eq!(ev.released, Some(a));
+        assert_eq!(ev.out_fence, Some(FenceId(101)));
+        assert_eq!(target.front_content().expect("content").tag, 2);
+        assert!(present.stats().max_outstanding <= capacity);
+        assert!(present.stats().max_ready <= capacity);
+    }
+}
+
+// P4 contract: sustained input/render pressure cannot grow pending/ready
+// queues beyond double/triple slots; idle frames are never submitted; flips
+// serialize at vblank with in-order out fences and release-fence ownership
+// retained until the display target releases each buffer.
+#[test]
+fn sustained_input_pressure_bounds_queues_and_preserves_release_fence_ownership() {
+    for buffering in [Buffering::Double, Buffering::Triple] {
+        let owner = ctx(1);
+        let mode = small_mode();
+        let capacity = buffering.buffers();
+        let mut present = PresentQueue::new(owner, mode, buffering).expect("present");
+        assert_eq!(present.queue_capacity(), capacity);
+        let mem = memory();
+        let mut target = MockFlipTarget::new(mode, mem.clone());
+        let mut source = MockGpuFence::new();
+        let mut in_flight: Vec<(FenceId, DmaBufHandle, u32)> = Vec::new();
+        let mut expected: VecDeque<(u32, Option<FenceId>)> = VecDeque::new();
+        let mut next_tag = 1u32;
+        let mut next_fence = 100u64;
+        let mut next_out = 10_000u64;
+        let mut last_seq = 0u32;
+        let mut displayed_handle: Option<DmaBufHandle> = None;
+        let mut no_buffer_rejections = 0u64;
+        let tick_ns = 16_666_667u64;
+        let ticks = 240u64;
+
+        for tick in 0..ticks {
+            let now = tick * tick_ns + 1_000_000;
+            // Retire GPU fences before the tick's pump, sometimes holding the
+            // FIFO head back so pending_gpu stays under pressure.
+            if !in_flight.is_empty() {
+                let retire = if tick % 19 == 7 && in_flight.len() > 1 {
+                    in_flight.len() - 1
+                } else if tick % 3 == 0 {
+                    in_flight.len()
+                } else {
+                    0
+                };
+                for _ in 0..retire {
+                    let (fence, handle, tag) = in_flight.remove(0);
+                    set_tag(&mem, handle, tag);
+                    source.complete(fence);
+                }
+            }
+
+            let front_before = present.front_handle();
+            let target_front_before = target.front_handle();
+            let submitted_before = present.stats().submitted;
+            match present.acquire_buffer() {
+                Ok(handle) => {
+                    assert!(present.registry().is_reusable(owner, handle).expect("reusable"));
+                    let tag = next_tag;
+                    next_tag += 1;
+                    let out_fence = Some(FenceId(next_out));
+                    next_out += 1;
+                    set_tag(&mem, handle, tag);
+                    if tick % 4 == 3 {
+                        assert_eq!(
+                            present
+                                .submit_frame(cpu_frame_with_out(handle, out_fence), now)
+                                .expect("submit cpu"),
+                            SubmitOutcome::Ready
+                        );
+                    } else {
+                        let fence = FenceId(next_fence);
+                        next_fence += 1;
+                        assert_eq!(
+                            present
+                                .submit_frame(
+                                    FrameSubmission {
+                                        buffer: handle,
+                                        gpu_fence: Some(fence),
+                                        out_fence,
+                                    },
+                                    now,
+                                )
+                                .expect("submit gpu"),
+                            SubmitOutcome::PendingGpu
+                        );
+                        in_flight.push((fence, handle, tag));
+                    }
+                    expected.push_back((tag, out_fence));
+                    assert_eq!(present.stats().submitted, submitted_before + 1);
+                }
+                Err(e) => {
+                    assert_eq!(e, ERR_PRESENT_NO_BUFFER);
+                    no_buffer_rejections += 1;
+                    assert_eq!(present.stats().submitted, submitted_before);
+                }
+            }
+
+            present.pump(&mut source, &mut target, now).expect("pump");
+            assert!(present.outstanding_len() <= capacity);
+            assert!(present.pending_gpu_len() <= capacity);
+            assert!(present.ready_len() <= capacity);
+            assert!(present.stats().max_outstanding <= capacity);
+            assert!(present.stats().max_ready <= capacity);
+            assert!(present.stats().max_queued_gpu <= capacity);
+            assert_eq!(present.front_handle(), front_before, "no front switch before vblank");
+            assert_eq!(target.front_handle(), target_front_before, "no tearing before vblank");
+            assert_eq!(present.flip_pending(), target.has_pending_flip());
+            if let Some(queued) = present.queued_handle() {
+                let fence = present.registry().fence_state(owner, queued).expect("queued fence");
+                assert_eq!(
+                    fence.display_release.expect("queued display release fence").phase,
+                    FencePhase::Pending
+                );
+                assert!(!present.registry().is_reusable(owner, queued).expect("queued busy"));
+            }
+
+            let ev = present
+                .handle_vblank(&mut target, now + tick_ns / 2)
+                .expect("vblank")
+                .expect("event");
+            assert_eq!(ev.sequence, last_seq + 1);
+            last_seq = ev.sequence;
+            assert_eq!(present.vblank_sequence(), last_seq);
+            if let Some(released) = ev.released {
+                assert_eq!(
+                    Some(released),
+                    displayed_handle,
+                    "only the prior front may be released"
+                );
+                let info = slot_for_handle(&present, released);
+                assert_eq!(info.state, SlotState::Free);
+                assert_eq!(info.release_fence, None);
+                let fence =
+                    present.registry().fence_state(owner, released).expect("released fence");
+                assert_eq!(
+                    fence.display_release.expect("released fence status").phase,
+                    FencePhase::Signaled
+                );
+                assert!(present.registry().is_reusable(owner, released).expect("released reusable"));
+            }
+            if let Some(displayed) = ev.displayed {
+                assert!(ev.flipped);
+                let (expected_tag, expected_out) =
+                    expected.pop_front().expect("displayed frame was submitted");
+                let content = target.front_content().expect("front content");
+                assert_ne!(content.tag, PARTIAL_TAG);
+                assert_eq!(content.tag, expected_tag, "frames displayed in submission order");
+                assert_eq!(ev.out_fence, expected_out, "out fence follows displayed frame");
+                assert_eq!(present.front_handle(), Some(displayed));
+                assert_eq!(target.front_handle(), Some(displayed));
+                let info = slot_for_handle(&present, displayed);
+                assert_eq!(info.state, SlotState::Front);
+                assert!(info.release_fence.is_some());
+                let fence =
+                    present.registry().fence_state(owner, displayed).expect("front fence");
+                assert_eq!(
+                    fence.display_release.expect("front display release fence").phase,
+                    FencePhase::Pending
+                );
+                assert!(!present.registry().is_reusable(owner, displayed).expect("front busy"));
+                displayed_handle = Some(displayed);
+            } else {
+                assert!(!ev.flipped);
+                assert_eq!(ev.out_fence, None);
+            }
+        }
+
+        // Drain every accepted frame; ordering and boundedness must hold.
+        let mut ts = ticks * tick_ns + 1_000_000;
+        for _ in 0..64 {
+            if expected.is_empty()
+                && present.outstanding_len() == 0
+                && !present.flip_pending()
+                && !target.has_pending_flip()
+            {
+                break;
+            }
+            for (fence, handle, tag) in in_flight.drain(..) {
+                set_tag(&mem, handle, tag);
+                source.complete(fence);
+            }
+            present.pump(&mut source, &mut target, ts).expect("drain pump");
+            assert!(present.outstanding_len() <= capacity);
+            let ev = present
+                .handle_vblank(&mut target, ts)
+                .expect("drain vblank")
+                .expect("drain event");
+            if let Some(released) = ev.released {
+                assert_eq!(Some(released), displayed_handle);
+                let info = slot_for_handle(&present, released);
+                assert_eq!(info.state, SlotState::Free);
+            }
+            if let Some(displayed) = ev.displayed {
+                let (expected_tag, expected_out) =
+                    expected.pop_front().expect("drain displayed frame was submitted");
+                let content = target.front_content().expect("drain front content");
+                assert_eq!(content.tag, expected_tag, "drained frames in submission order");
+                assert_eq!(ev.out_fence, expected_out);
+                displayed_handle = Some(displayed);
+            }
+            ts += tick_ns;
+        }
+        assert!(expected.is_empty(), "all accepted frames presented after drain");
+        assert_eq!(present.outstanding_len(), 0);
+        assert!(!present.flip_pending());
+        assert!(!target.has_pending_flip());
+        assert!(no_buffer_rejections > 0, "pressure must exercise queue backpressure");
+        assert!(present.stats().reuse_rejected >= no_buffer_rejections);
+        assert!(present.stats().max_outstanding <= capacity);
+        assert!(present.stats().max_ready <= capacity);
+        assert!(present.stats().max_queued_gpu <= capacity);
+    }
 }

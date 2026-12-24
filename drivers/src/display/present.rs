@@ -43,6 +43,7 @@ pub const ERR_PRESENT_GPU_TIMEOUT: &str = "present: GPU completion fence timeout
 pub const ERR_PRESENT_RESIZE_BUSY: &str = "present: resize requires a quiescent present queue";
 pub const ERR_PRESENT_VBLANK_ORDER: &str = "present: non-monotonic vblank timestamp or sequence";
 pub const ERR_PRESENT_CURSOR: &str = "present: invalid software cursor image";
+pub const ERR_PRESENT_QUEUE_FULL: &str = "present: queue depth exceeds swapchain slots";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayMode {
@@ -163,8 +164,8 @@ pub struct TargetVblank {
 /// [`FlipSurface`] as a full frame; no partial damage rectangles are passed or
 /// consumed.
 ///
-/// VOP2 integration note: `Vop2Display::queue_flip(target_phys, fb, _dirty,
-/// mem, out_fence, now_ns)` maps to `queue_flip` with `surface.display_addr`
+/// VOP2 integration note: `Vop2Display::queue_flip(target_phys, fb, mem,
+/// out_fence, now_ns)` maps to `queue_flip` with `surface.display_addr`
 /// set from the VOP2 display device mapping (never a Mali GPU VA), and
 /// `Vop2Display::handle_vblank`'s `displayed_phys`/`released_phys`/`out_fence`
 /// map to [`TargetVblank`]. `release` corresponds to cancelling a pending flip
@@ -218,6 +219,8 @@ pub struct PresentStats {
     pub reuse_rejected: u64,
     pub out_fences_completed: u64,
     pub max_queued_gpu: usize,
+    pub max_ready: usize,
+    pub max_outstanding: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -239,6 +242,7 @@ struct InFlightFlip {
 struct PendingGpuFrame {
     slot: usize,
     handle: DmaBufHandle,
+    seq: u64,
     fence: FenceId,
     out_fence: Option<FenceId>,
     submitted_at_ns: u64,
@@ -248,6 +252,7 @@ struct PendingGpuFrame {
 struct ReadyFrame {
     slot: usize,
     handle: DmaBufHandle,
+    seq: u64,
     out_fence: Option<FenceId>,
 }
 
@@ -268,6 +273,7 @@ pub struct PresentQueue {
     gpu_timeout_ns: u64,
     vblank_seq: u32,
     last_vblank_ns: u64,
+    next_submit_seq: u64,
     next_release_fence: u64,
     last_out_fence: Option<FenceId>,
     stats: PresentStats,
@@ -395,6 +401,7 @@ impl PresentQueue {
             gpu_timeout_ns: DEFAULT_GPU_TIMEOUT_NS,
             vblank_seq: 0,
             last_vblank_ns: 0,
+            next_submit_seq: 1,
             next_release_fence: 1,
             last_out_fence: None,
             stats: PresentStats::default(),
@@ -479,6 +486,16 @@ impl PresentQueue {
         self.ready.len()
     }
 
+    /// Frames awaiting GPU completion or a display slot (bounded by slots).
+    pub fn outstanding_len(&self) -> usize {
+        self.pending_gpu.len() + self.ready.len()
+    }
+
+    /// Maximum outstanding frames the swapchain can hold (2 or 3 slots).
+    pub fn queue_capacity(&self) -> usize {
+        self.slots.len()
+    }
+
     pub fn flip_pending(&self) -> bool {
         self.flip_in_flight.is_some()
     }
@@ -493,6 +510,30 @@ impl PresentQueue {
 
     fn slot_index_for_handle(&self, handle: DmaBufHandle) -> Option<usize> {
         self.slots.iter().position(|s| s.handle == handle)
+    }
+
+    fn record_outstanding(&mut self) {
+        let outstanding = self.pending_gpu.len() + self.ready.len();
+        if outstanding > self.stats.max_outstanding {
+            self.stats.max_outstanding = outstanding;
+        }
+    }
+
+    fn push_ready(&mut self, frame: ReadyFrame) {
+        debug_assert!(
+            self.pending_gpu.len() + self.ready.len() < self.slots.len(),
+            "present: ready queue would exceed swapchain slot bound"
+        );
+        let pos = self
+            .ready
+            .iter()
+            .position(|r| r.seq > frame.seq)
+            .unwrap_or(self.ready.len());
+        self.ready.insert(pos, frame);
+        if self.ready.len() > self.stats.max_ready {
+            self.stats.max_ready = self.ready.len();
+        }
+        self.record_outstanding();
     }
 
     pub fn acquire_buffer(&mut self) -> Result<DmaBufHandle> {
@@ -532,6 +573,12 @@ impl PresentQueue {
                 return Err(ERR_PRESENT_BUFFER_BUSY);
             }
         }
+        if self.outstanding_len() >= self.slots.len() {
+            self.stats.reuse_rejected += 1;
+            return Err(ERR_PRESENT_QUEUE_FULL);
+        }
+        let seq = self.next_submit_seq;
+        self.next_submit_seq = self.next_submit_seq.saturating_add(1);
         if let Some(fence) = frame.gpu_fence {
             if self.path == PresentPath::CpuRecovery {
                 return Err(ERR_PRESENT_GPU_RECOVERY);
@@ -541,6 +588,7 @@ impl PresentQueue {
             self.pending_gpu.push_back(PendingGpuFrame {
                 slot: idx,
                 handle: frame.buffer,
+                seq,
                 fence,
                 out_fence: frame.out_fence,
                 submitted_at_ns: now_ns,
@@ -550,14 +598,16 @@ impl PresentQueue {
             if self.pending_gpu.len() > self.stats.max_queued_gpu {
                 self.stats.max_queued_gpu = self.pending_gpu.len();
             }
+            self.record_outstanding();
             Ok(SubmitOutcome::PendingGpu)
         } else {
             let size = self.registry.info(self.owner, frame.buffer)?.size;
             self.registry.sync_for_device(self.owner, frame.buffer, 0, size)?;
             self.slots[idx].state = SlotState::Ready;
-            self.ready.push_back(ReadyFrame {
+            self.push_ready(ReadyFrame {
                 slot: idx,
                 handle: frame.buffer,
+                seq,
                 out_fence: frame.out_fence,
             });
             self.stats.submitted += 1;
@@ -571,10 +621,11 @@ impl PresentQueue {
         target: &mut impl FlipTarget,
         report: &mut PumpReport,
     ) -> Result<()> {
-        while !self.ready.is_empty()
-            && self.flip_in_flight.is_none()
-            && !target.has_pending_flip()
-        {
+        while self.flip_in_flight.is_none() && !target.has_pending_flip() {
+            let Some(front) = self.ready.front() else { break };
+            if self.pending_gpu.front().is_some_and(|p| p.seq < front.seq) {
+                break;
+            }
             let frame = self.ready.pop_front().ok_or(ERR_PRESENT_NO_BUFFER)?;
             let idx = frame.slot;
             let valid = self
@@ -656,9 +707,10 @@ impl PresentQueue {
                     {
                         slot.state = SlotState::Ready;
                     }
-                    self.ready.push_back(ReadyFrame {
+                    self.push_ready(ReadyFrame {
                         slot: p.slot,
                         handle: p.handle,
+                        seq: p.seq,
                         out_fence: p.out_fence,
                     });
                     self.stats.gpu_completed += 1;
@@ -697,9 +749,10 @@ impl PresentQueue {
                     {
                         slot.state = SlotState::Ready;
                     }
-                    self.ready.push_back(ReadyFrame {
+                    self.push_ready(ReadyFrame {
                         slot: p.slot,
                         handle: p.handle,
+                        seq: p.seq,
                         out_fence: p.out_fence,
                     });
                     self.stats.gpu_completed += 1;
