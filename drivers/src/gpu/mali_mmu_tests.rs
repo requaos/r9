@@ -242,7 +242,11 @@ impl MockRegs {
 impl MaliMmio for MockRegs {
     fn read32(&self, off: usize) -> u32 {
         let mut st = self.state.borrow_mut();
-        if off == MMU_AS_CONTROL_BASE + AS_STATUS && st.as_active && !st.as_stuck {
+        if off >= MMU_AS_CONTROL_BASE
+            && (off - MMU_AS_CONTROL_BASE) % MMU_AS_STRIDE == AS_STATUS
+            && st.as_active
+            && !st.as_stuck
+        {
             let v = st.regs.get(&off).copied().unwrap_or(0) & !AS_STATUS_AS_ACTIVE;
             st.regs.insert(off, v);
             return v;
@@ -259,16 +263,23 @@ impl MaliMmio for MockRegs {
             } else if (val & 0xff) == 4 {
                 st.rawstat |= GPU_IRQ_CLEAN_CACHES_COMPLETED;
             }
-            st.regs.insert(GPU_INT_RAWSTAT, st.rawstat);
+            let raw = st.rawstat;
+            st.regs.insert(GPU_INT_RAWSTAT, raw);
         }
         if off == GPU_INT_CLEAR {
             st.rawstat &= !val;
-            st.regs.insert(GPU_INT_RAWSTAT, st.rawstat);
+            let raw = st.rawstat;
+            st.regs.insert(GPU_INT_RAWSTAT, raw);
         }
         st.regs.insert(off, val);
-        if off == MMU_AS_CONTROL_BASE + AS_COMMAND && val == AS_COMMAND_UPDATE && st.as_stuck {
+        if off >= MMU_AS_CONTROL_BASE
+            && (off - MMU_AS_CONTROL_BASE) % MMU_AS_STRIDE == AS_COMMAND
+            && val == AS_COMMAND_UPDATE
+            && st.as_stuck
+        {
+            let slot_base = off - AS_COMMAND;
             st.as_active = true;
-            st.regs.insert(MMU_AS_CONTROL_BASE + AS_STATUS, AS_STATUS_AS_ACTIVE);
+            st.regs.insert(slot_base + AS_STATUS, AS_STATUS_AS_ACTIVE);
         }
     }
 }
@@ -277,13 +288,13 @@ impl MaliMmio for MockRegs {
 fn pte_encoding_matches_panthor_valhall_lpae() {
     let ro = MmuPerms { write: false, exec: false, cache: true };
     let pte = encode_leaf_pte(0x1_0000, ro, false).unwrap();
-    assert_eq!(pte, 0x0060_0000_0000_0fc7);
+    assert_eq!(pte, 0x0060_0000_0001_0fc7);
     assert_eq!(pte & MALI_MMU_PTE_TYPE_MASK, MALI_MMU_PTE_TYPE_PAGE);
     assert!(pte & MALI_MMU_PTE_XN != 0);
     assert!(pte & MALI_MMU_PTE_AP_RDONLY != 0);
     assert!(pte & MALI_MMU_PTE_AP_UNPRIV != 0);
     assert!(pte & MALI_MMU_PTE_AF != 0);
-    assert!(pte & MALI_MMU_PTE_nG != 0);
+    assert!(pte & MALI_MMU_PTE_NG != 0);
     assert_eq!(pte & MALI_MMU_PTE_SH_MASK, MALI_MMU_PTE_SH_IS);
     assert_eq!((pte >> MALI_MMU_PTE_ATTRINDX_SHIFT) & 0x7, 1);
     assert_eq!(pte_address(pte), 0x1_0000);
@@ -310,7 +321,7 @@ fn pte_encoding_matches_panthor_valhall_lpae() {
     let table = encode_table_pte(0x5_0000, true).unwrap();
     assert_eq!(table, 0x5_0003);
     let table_nc = encode_table_pte(0x5_0000, false).unwrap();
-    assert_eq!(table_nc, 0x0080_0000_0000_5003);
+    assert_eq!(table_nc, 0x0080_0000_0005_0003);
     assert_eq!(table_nc & MALI_MMU_PTE_SW_SYNC, MALI_MMU_PTE_SW_SYNC);
     assert!(encode_table_pte(0x5001, true).is_err());
 }
@@ -332,7 +343,7 @@ fn mmu_config_memattr_and_transcfg_follow_panthor() {
         AS_TRANSCFG_PTW_MEMATTR_WB
             | AS_TRANSCFG_PTW_RA
             | AS_TRANSCFG_ADRMODE_AARCH64_4K
-            | AS_TRANSCFG_INA_BITS(55 - 48)
+            | as_transcfg_ina_bits(55 - 48)
     );
 
     let coherent = MmuConfig::new(39, 40, true).expect("config");
@@ -381,6 +392,8 @@ fn vm_maps_unmaps_reads_back_and_frees_tables() {
     let va = vm.map_auto(&mut mem, phys, 3 * 4096, perms).unwrap();
     assert_eq!(va, 0);
     assert_eq!(mem.live_tables(), 4);
+    assert!(mem.events().iter().any(|e| matches!(e, Event::TableSync(..))));
+    assert!(mem.events().iter().any(|e| matches!(e, Event::PteWrite(..))));
     assert_eq!(vm.mapped_bytes(), 3 * 4096);
     for i in 0..3u64 {
         let t = vm.translate(&mem, va + i * 4096).unwrap().expect("mapped");
@@ -459,7 +472,7 @@ fn vm_table_allocation_failure_rolls_back_and_fixed_va_reservations_work() {
     vm.map_pages(&mut mem, 0x4000_0000, phys, 4096, perms).unwrap();
     assert!(vm.translate(&mem, 0x4000_0000 + 0x55).unwrap().is_some());
     let auto = vm.alloc_va(MALI_MMU_PAGE_SIZE_U64, MALI_MMU_PAGE_SIZE_U64).unwrap();
-    assert_eq!(auto, 4096);
+    assert_eq!(auto, 0);
     vm.free_va(auto, MALI_MMU_PAGE_SIZE_U64).unwrap();
     assert_eq!(
         vm.map_pages(&mut mem, 0x4000_0000, phys, 4096, perms).unwrap_err(),
@@ -487,7 +500,7 @@ fn bo_manager_ownership_lifetime_and_readback() {
     assert_eq!(bos.alloc(&mut mem, 0, 4096, 4096).unwrap_err(), ERR_BO_CTX);
     assert_eq!(bos.alloc(&mut mem, 7, 0, 4096).unwrap_err(), ERR_BO_SIZE);
     assert_eq!(bos.alloc(&mut mem, 7, 4096, 0).unwrap_err(), ERR_BO_ALIGN);
-    assert_eq!(bos.alloc(&mut mem, 7, 4096, 8192).unwrap_err(), ERR_BO_ALIGN);
+    assert_eq!(bos.alloc(&mut mem, 7, 4096, 512).unwrap_err(), ERR_BO_ALIGN);
     assert_eq!(bos.alloc(&mut mem, 7, 100, 4096).unwrap_err(), ERR_BO_SIZE);
     assert_eq!(bos.alloc(&mut mem, 7, MAX_BO_BYTES + 4096, 4096).unwrap_err(), ERR_BO_SIZE);
     assert_eq!(bos.info(8, h).unwrap_err(), ERR_BO_OWNER);
@@ -497,7 +510,7 @@ fn bo_manager_ownership_lifetime_and_readback() {
     let mut out = [0u8; 4];
     bos.read(&mut mem, 7, h, 0, &mut out).unwrap();
     assert_eq!(out, data);
-    assert_eq!(bos.write(&mut mem, 7, h, 8188, &data).unwrap_err(), ERR_BO_SIZE);
+    assert_eq!(bos.write(&mut mem, 7, h, 8189, &data).unwrap_err(), ERR_BO_SIZE);
     assert_eq!(bos.write(&mut mem, 7, h, u64::MAX - 1, &data).unwrap_err(), ERR_BO_SIZE);
     assert_eq!(bos.write(&mut mem, 8, h, 0, &data).unwrap_err(), ERR_BO_OWNER);
 
@@ -506,8 +519,8 @@ fn bo_manager_ownership_lifetime_and_readback() {
     let t = vm.translate(&mem, va + 4).unwrap().unwrap();
     assert_eq!(t.phys & 0xfff, 4);
     assert_eq!(bos.map(&mut vm, &mut mem, 7, h, perms).unwrap_err(), ERR_BO_MAPPED);
-    assert_eq!(bos.unmap(&mut vm, &mut mem, 7, h).unwrap_err(), ERR_BO_UNMAPPED);
     bos.unmap(&mut vm, &mut mem, 7, h).unwrap();
+    assert_eq!(bos.unmap(&mut vm, &mut mem, 7, h).unwrap_err(), ERR_BO_UNMAPPED);
     assert!(vm.translate(&mem, va).unwrap().is_none());
     assert_eq!(bos.info(7, h).unwrap().gpu_va, None);
 
@@ -571,7 +584,7 @@ fn as_register_programming_and_fault_decode() {
     let mut mmu = MaliMmu::new(cfg, 0x0f).unwrap();
     let as_id = mmu.alloc_as().unwrap();
     assert_eq!(as_id, 1);
-    assert_eq!(mmu.free_as_count(), 3);
+    assert_eq!(mmu.free_as_count(), 2);
     let root = 0x5000_0000u64;
     mmu.enable_as(&regs, as_id, root).unwrap();
     let base = MMU_AS_CONTROL_BASE + as_id as usize * MMU_AS_STRIDE;
@@ -583,13 +596,13 @@ fn as_register_programming_and_fault_decode() {
     assert!(regs.write_log().iter().any(|&(o, v)| o == MMU_INT_MASK && v & (1 << as_id) != 0));
     mmu.disable_as(&regs, as_id).unwrap();
     assert_eq!(regs.read_reg(base + AS_TRANSTAB), 0);
-    assert_eq!(regs.read_reg(base + AS_TRANSCFG), AS_TRANSCFG_ADRMODE_UNMAPPED);
+    assert_eq!(regs.read_reg(base + AS_TRANSCFG) as u64, AS_TRANSCFG_ADRMODE_UNMAPPED);
     assert!(regs.write_log().iter().any(|&(o, v)| o == GPU_CMD && (v & 0xff) == 4));
     mmu.free_as(as_id);
     assert_eq!(mmu.alloc_as().unwrap(), 1);
 
     regs.set_as_stuck(true);
-    assert_eq!(mmu.enable_as(&regs, 1, root).unwrap_err(), "mali: GPU register timeout");
+    assert_eq!(mmu.enable_as(&regs, 1, root).unwrap_err(), crate::gpu::mali::ERR_GPU_TIMEOUT);
     regs.set_as_stuck(false);
     let raw = 0x0005_033c;
     assert_eq!(decode_as_fault_status(raw), Some(MmuFaultAccess::Write));
