@@ -5,7 +5,7 @@ libc — for programs that run on r9 as ELF64, which the kernel loads by
 their program headers (plan 09-18; until it, as Plan 9 `a.out`).
 
 **What this is.**  Upstream `std` plus a small overlay: custom targets
-(`targets/x86_64-unknown-r9.json` and `targets/aarch64-unknown-r9.json`,
+(`targets/x86_64-unknown-r9.json`, `targets/aarch64-unknown-r9.json` and `targets/riscv64-unknown-r9.json`,
 `"os": "r9"` — a name rustc accepts and has never heard of), a set of r9
 backend files placed path-for-path over `std`'s own tree (`overlay/files/`,
 29 `.rs` files), and thirty-three exact-string

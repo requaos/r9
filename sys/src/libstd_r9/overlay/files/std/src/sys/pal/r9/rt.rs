@@ -71,6 +71,23 @@ core::arch::global_asm!(
     ".size _start, . - _start",
 );
 
+// riscv64's entry: the kernel enters with SP on the seed page's
+// `[argc][argv…]` block and a0/a1 free for the C ABI.  `main` returns
+// its code in a0; `r9_main_returned` exits with it and never returns.
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".section .text._start, \"ax\", @progbits",
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    "ld a0, 0(sp)",             // argc
+    "addi a1, sp, 8",           // argv
+    "andi sp, sp, -16",         // 16-byte align for the call
+    "call main",
+    "call r9_main_returned",
+    ".size _start, . - _start",
+);
+
 /// Preserve `main`'s return code in the exit message. `exits(nil)` would
 /// report success even for a nonzero `ExitCode`.
 #[unsafe(no_mangle)]

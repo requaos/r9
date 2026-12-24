@@ -37,6 +37,8 @@ pub type Dtor = unsafe extern "C" fn(*mut u8);
 const USTACKTOP: usize = 0x0000_7fff_ffff_f000;
 #[cfg(target_arch = "aarch64")]
 const USTACKTOP: usize = 0x0000_8000_0000_0000;
+#[cfg(target_arch = "riscv64")]
+const USTACKTOP: usize = 0x0000_0020_4000_0000;
 
 /// The Tos page's last eight bytes, above the 88-byte `Tos` struct.  The
 /// kernel's seed writes nothing there — its test

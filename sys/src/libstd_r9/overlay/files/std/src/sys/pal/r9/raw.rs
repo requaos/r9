@@ -1,4 +1,4 @@
-//! Raw r9 syscall ABI for x86_64 and aarch64.
+//! Raw r9 syscall ABI for x86_64, aarch64 and riscv64.
 //!
 //! The contracts r9's kernel freezes (x86_64/src/syscall.rs and
 //! aarch64/src/syscall.rs; Harvey amd64/ABI.md and arm64/ABI.md, "Wire
@@ -191,6 +191,10 @@ pub const WAKE_NOTE: &[u8] = b"r9std: wake";
 //   stores its C-ABI argument registers at [sp+8] upward; x0 already
 //   carries the number.  The kernel restores x30 from the trap frame, so
 //   the stub's `ret` goes back where its caller left it.
+// - riscv64 (`riscv64/src/syscall.rs`): the number rides in a7, the
+//   arguments in a0..a4, the trap is `ecall`, and the result returns in
+//   a0.  Each wrapper moves its C-ABI register arguments into the wire
+//   registers and returns with `ret`; no stack argument block is used.
 
 /// The trap with no argument.
 ///
@@ -450,6 +454,124 @@ unsafe extern "C" fn sys5(
     )
 }
 
+/// The riscv64 trap with no argument.
+///
+/// # Safety
+///
+/// `nr` must be a syscall the kernel answers with no arguments.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+unsafe extern "C" fn sys0(nr: usize) -> isize {
+    core::arch::naked_asm!("mv a7, a0", "ecall", "ret")
+}
+
+/// The riscv64 trap with one argument.
+///
+/// # Safety
+///
+/// `nr` must be a syscall the kernel answers with one argument.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+unsafe extern "C" fn sys1(nr: usize, a0: usize) -> isize {
+    core::arch::naked_asm!("mv a7, a0", "mv a0, a1", "ecall", "ret")
+}
+
+/// The riscv64 trap with two arguments.
+///
+/// # Safety
+///
+/// `nr` must be a syscall the kernel answers with two arguments.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+unsafe extern "C" fn sys2(nr: usize, a0: usize, a1: usize) -> isize {
+    core::arch::naked_asm!(
+        "mv t0, a0",
+        "mv a0, a1",
+        "mv a1, a2",
+        "mv a7, t0",
+        "ecall",
+        "ret",
+    )
+}
+
+/// The riscv64 trap with three arguments.
+///
+/// # Safety
+///
+/// `nr` must be a syscall the kernel answers with three arguments.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+unsafe extern "C" fn sys3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
+    core::arch::naked_asm!(
+        "mv t0, a0",
+        "mv t1, a1",
+        "mv t2, a2",
+        "mv a0, t1",
+        "mv a1, t2",
+        "mv a2, a3",
+        "mv a7, t0",
+        "ecall",
+        "ret",
+    )
+}
+
+/// The riscv64 trap with four arguments.
+///
+/// # Safety
+///
+/// `nr` must be a syscall the kernel answers with four arguments.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+unsafe extern "C" fn sys4(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    core::arch::naked_asm!(
+        "mv t0, a0",
+        "mv t1, a1",
+        "mv t2, a2",
+        "mv t3, a3",
+        "mv a0, t1",
+        "mv a1, t2",
+        "mv a2, t3",
+        "mv a3, a4",
+        "mv a7, t0",
+        "ecall",
+        "ret",
+    )
+}
+
+/// The riscv64 trap with five arguments — `mount(2)`'s, the kernel's
+/// widest (`sargs` reads at most five).
+///
+/// # Safety
+///
+/// `nr` must be a syscall the kernel answers with five arguments.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+unsafe extern "C" fn sys5(
+    nr: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+) -> isize {
+    core::arch::naked_asm!(
+        "mv t0, a0",
+        "mv t1, a1",
+        "mv t2, a2",
+        "mv t3, a3",
+        "mv t4, a4",
+        "mv t5, a5",
+        "mv a0, t1",
+        "mv a1, t2",
+        "mv a2, t3",
+        "mv a3, t4",
+        "mv a4, t5",
+        "mv a7, t0",
+        "ecall",
+        "ret",
+    )
+}
+
 /// A name as the kernel takes it: NUL-terminated, with no NUL inside.
 fn name(path: &[u8]) -> &[u8] {
     debug_assert!(
@@ -629,6 +751,37 @@ pub unsafe extern "C" fn rfork_stack(
     )
 }
 
+/// `rfork(2)` for a thread, riscv64's wire: a0/a1 carry the flag and
+/// the child's stack pointer to the kernel, a2/a3 hold the entry and
+/// packet across the trap, and the child starts on the new stack with
+/// a0 = 0.
+///
+/// # Safety
+///
+/// As the x86_64 twin: `flag` must carry `RFPROC | RFMEM | RFSTACK`;
+/// `sp` must be the top of a stack the child may write and no other
+/// thread runs on, 16 bytes aligned, with room for one call under it;
+/// `entry` must never return, and takes one pointer argument.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+pub unsafe extern "C" fn rfork_stack(
+    flag: usize,
+    sp: usize,
+    entry: unsafe extern "C" fn(*mut core::ffi::c_void) -> !,
+    packet: *mut core::ffi::c_void,
+) -> isize {
+    core::arch::naked_asm!(
+        "li a7, {rfork}",
+        "ecall",
+        "bnez a0, 2f",
+        "mv a0, a3",
+        "jalr ra, a2, 0",
+        "2:",
+        "ret",
+        rfork = const nr::RFORK,
+    )
+}
+
 /// `await(2)`: the wait message of the next child that has gone, into
 /// `buf`, NUL-terminated by the kernel; the count is the message's
 /// length, or -1 with `errstr` set when there is none.
@@ -791,6 +944,19 @@ unsafe extern "C" fn note_handler() -> ! {
     );
 }
 
+/// riscv64's handler frame: the kernel enters with a0 naming the note
+/// text on the handler's stack; tail-call the C-ABI Rust half.
+///
+/// # Safety
+///
+/// Never called from Rust: the kernel enters it with a0 pointing at the
+/// NUL-terminated note text and a valid handler stack.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+unsafe extern "C" fn note_handler() -> ! {
+    core::arch::naked_asm!("tail {}", sym note_taken);
+}
+
 /// What the handler does with a note: the sync backend's wake note is
 /// answered `NCONT` before anything else is asked — the code the note
 /// found goes on, and nothing else happens — and any other note is the
@@ -825,6 +991,11 @@ const USTACKTOP: usize = 0x0000_7fff_ffff_f000;
 #[cfg(target_arch = "aarch64")]
 const USTACKTOP: usize = 0x0000_8000_0000_0000;
 
+/// riscv64's user stack top (`riscv64/src/vm.rs`), in the Sv39 lower
+/// half above the kernel's low identity map.
+#[cfg(target_arch = "riscv64")]
+const USTACKTOP: usize = 0x0000_0020_4000_0000;
+
 /// `tos->cyclefreq`: where the kernel writes the counter's rate at every
 /// exec.  Harvey's `Tos` is 88 bytes, placed 16-aligned at the top of the
 /// stack's top page, and `cyclefreq` follows its 40-byte `prof` struct —
@@ -857,6 +1028,18 @@ pub fn rdtsc() -> u64 {
             out(reg) count,
             options(nomem, nostack, preserves_flags),
         );
+    }
+    count
+}
+
+/// riscv64's counter: the `time` CSR at the rate the kernel publishes in
+/// the Tos.  OpenSBI enables U-mode time access (`mcounteren.TM`).
+#[cfg(target_arch = "riscv64")]
+pub fn rdtsc() -> u64 {
+    let count: u64;
+    // SAFETY: rdtime reads the architected time CSR with no memory operand.
+    unsafe {
+        core::arch::asm!("rdtime {count}", count = out(reg) count, options(nomem, nostack));
     }
     count
 }
