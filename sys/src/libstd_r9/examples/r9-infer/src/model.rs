@@ -216,7 +216,12 @@ pub struct ModelWeights {
 impl ModelWeights {
     /// Load every tensor from a GGUF file.
     pub fn from_gguf(file: &GgufFile) -> Result<ModelWeights, InferError> {
-        let architecture = file.get_str("general.architecture").unwrap_or("llama");
+        let architecture = match file.get("general.architecture") {
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| InferError::Config("general.architecture is not a string".into()))?,
+            None => "llama",
+        };
         let key = |suffix: &str| format!("{architecture}.{suffix}");
         let n_layers = metadata_usize(file, &key("block_count"), 0)?;
         let n_heads = metadata_usize(file, &key("attention.head_count"), 0)?;
@@ -224,10 +229,20 @@ impl ModelWeights {
         let hidden = metadata_usize(file, &key("embedding_length"), 0)?;
         let ffn = metadata_usize(file, &key("feed_forward_length"), 0)?;
         let max_seq = metadata_usize(file, &key("context_length"), 2048)?;
-        let norm_eps = file.get_f32(&key("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5);
-        let rope_theta = file.get_f32(&key("rope.freq_base")).unwrap_or(10_000.0);
+        let norm_eps = metadata_f32(file, &key("attention.layer_norm_rms_epsilon"), 1e-5)?;
+        let rope_theta = metadata_f32(file, &key("rope.freq_base"), 10_000.0)?;
         if n_layers == 0 || n_heads == 0 || hidden == 0 || ffn == 0 {
             return Err(InferError::Config("GGUF metadata lacks the Llama shape".into()));
+        }
+        let required_tensors = n_layers
+            .checked_mul(9)
+            .and_then(|count| count.checked_add(2))
+            .ok_or_else(|| InferError::Config("block_count is too large".into()))?;
+        if required_tensors > file.tensors().len() {
+            return Err(InferError::Config(format!(
+                "block_count {n_layers} needs at least {required_tensors} tensors, file has {}",
+                file.tensors().len()
+            )));
         }
 
         let token_info = file
@@ -254,8 +269,12 @@ impl ModelWeights {
         };
         config.validate()?;
         let kv_dim = config.kv_dim();
+        let hidden64 = hidden as u64;
+        let vocab64 = vocab as u64;
+        let kv64 = kv_dim as u64;
+        let ffn64 = ffn as u64;
 
-        let token_embd = load(file, "token_embd.weight", hidden * vocab)?;
+        let token_embd = load(file, "token_embd.weight", &[hidden64, vocab64])?;
         let quantized_token_embd = load_quantized(file, "token_embd.weight", vocab, hidden)?;
         let mut layers = Vec::with_capacity(n_layers);
         let mut quantized_layers = Vec::with_capacity(n_layers);
@@ -269,13 +288,13 @@ impl ModelWeights {
             let ffn_gate_name = format!("{prefix}ffn_gate.weight");
             let ffn_up_name = format!("{prefix}ffn_up.weight");
             let ffn_down_name = format!("{prefix}ffn_down.weight");
-            let attn_q = load(file, &attn_q_name, hidden * hidden)?;
-            let attn_k = load(file, &attn_k_name, kv_dim * hidden)?;
-            let attn_v = load(file, &attn_v_name, kv_dim * hidden)?;
-            let attn_out = load(file, &attn_out_name, hidden * hidden)?;
-            let ffn_gate = load(file, &ffn_gate_name, ffn * hidden)?;
-            let ffn_up = load(file, &ffn_up_name, ffn * hidden)?;
-            let ffn_down = load(file, &ffn_down_name, hidden * ffn)?;
+            let attn_q = load(file, &attn_q_name, &[hidden64, hidden64])?;
+            let attn_k = load(file, &attn_k_name, &[hidden64, kv64])?;
+            let attn_v = load(file, &attn_v_name, &[hidden64, kv64])?;
+            let attn_out = load(file, &attn_out_name, &[hidden64, hidden64])?;
+            let ffn_gate = load(file, &ffn_gate_name, &[hidden64, ffn64])?;
+            let ffn_up = load(file, &ffn_up_name, &[hidden64, ffn64])?;
+            let ffn_down = load(file, &ffn_down_name, &[ffn64, hidden64])?;
             let q = QuantizedLayerWeights {
                 attn_q: load_quantized(file, &attn_q_name, hidden, hidden)?,
                 attn_k: load_quantized(file, &attn_k_name, kv_dim, hidden)?,
@@ -293,21 +312,21 @@ impl ModelWeights {
                 || q.ffn_up.is_some()
                 || q.ffn_down.is_some();
             layers.push(LayerWeights {
-                attn_norm: load(file, &format!("{prefix}attn_norm.weight"), hidden)?,
+                attn_norm: load(file, &format!("{prefix}attn_norm.weight"), &[hidden64])?,
                 attn_q,
                 attn_k,
                 attn_v,
                 attn_out,
-                ffn_norm: load(file, &format!("{prefix}ffn_norm.weight"), hidden)?,
+                ffn_norm: load(file, &format!("{prefix}ffn_norm.weight"), &[hidden64])?,
                 ffn_gate,
                 ffn_up,
                 ffn_down,
             });
             quantized_layers.push(q);
         }
-        let output_norm = load(file, "output_norm.weight", hidden)?;
+        let output_norm = load(file, "output_norm.weight", &[hidden64])?;
         let output = match file.tensor("output.weight") {
-            Some(_) => load(file, "output.weight", vocab * hidden)?,
+            Some(_) => load(file, "output.weight", &[hidden64, vocab64])?,
             None => token_embd.clone(),
         };
         let quantized_output = match file.tensor("output.weight") {
@@ -388,16 +407,23 @@ fn metadata_usize(file: &GgufFile, key: &str, default: usize) -> Result<usize, I
     }
 }
 
-fn load(file: &GgufFile, name: &str, expected: usize) -> Result<Vec<f32>, InferError> {
+fn metadata_f32(file: &GgufFile, key: &str, default: f32) -> Result<f32, InferError> {
+    match file.get(key) {
+        Some(value) => value
+            .as_f64()
+            .map(|value| value as f32)
+            .ok_or_else(|| InferError::Config(format!("{key} is not a number"))),
+        None => Ok(default),
+    }
+}
+
+fn load(file: &GgufFile, name: &str, expected_dims: &[u64]) -> Result<Vec<f32>, InferError> {
     let tensor =
         file.tensor(name).ok_or_else(|| InferError::Config(format!("{name} is missing")))?;
-    let elements = tensor
-        .elements()
-        .and_then(|count| usize::try_from(count).ok())
-        .ok_or_else(|| InferError::Config(format!("{name} has too many elements")))?;
-    if elements != expected {
+    if tensor.dims != expected_dims {
         return Err(InferError::Config(format!(
-            "{name} has {elements} elements where {expected} are expected"
+            "{name} has shape {:?} where {expected_dims:?} is expected",
+            tensor.dims
         )));
     }
     Ok(file.tensor_f32(tensor)?)

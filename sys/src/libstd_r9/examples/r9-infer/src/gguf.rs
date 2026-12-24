@@ -8,6 +8,7 @@
 //! defines.  The block dot products are the scalar reference the SIMD
 //! backends must reproduce.
 
+use std::collections::HashSet;
 use std::fmt;
 
 /// `GGUF` in little-endian order.
@@ -429,6 +430,12 @@ impl GgufFile {
                 .byte_size(elements)
                 .ok_or(GgufError::BadTensor("element count is not a whole number of blocks"))?;
             tensors.push(TensorInfo { name, dims, kind, offset, byte_size });
+        }
+        let mut names = HashSet::new();
+        for tensor in &tensors {
+            if !names.insert(tensor.name.as_str()) {
+                return Err(GgufError::BadTensor("duplicate tensor name"));
+            }
         }
 
         let data_offset = align_up(reader.pos as u64, alignment)?;
