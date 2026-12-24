@@ -16,6 +16,8 @@ pub mod rk3588_accel;
 pub mod rk3588_thermal_fan;
 #[cfg(any(test, feature = "drv-vop2", feature = "drv-rockchip-hdmi"))]
 pub mod rk3588_display_clk;
+#[cfg(any(test, feature = "drv-mali"))]
+pub mod rk3588_gpu_clk;
 #[cfg(any(test, feature = "drv-k1-soc"))]
 pub mod k1_soc;
 #[cfg(any(test, feature = "drv-k1-aux"))]
@@ -37,6 +39,9 @@ mod rk3588_thermal_fan_tests;
 
 #[cfg(test)]
 mod rk3588_display_clk_tests;
+
+#[cfg(test)]
+mod rk3588_gpu_clk_tests;
 
 #[cfg(test)]
 mod k1_soc_tests;
