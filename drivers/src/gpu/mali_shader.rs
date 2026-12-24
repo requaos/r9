@@ -75,7 +75,7 @@ pub const ERR_SHADER_DESC: &str = "mali: pipeline descriptor invalid";
 pub const ERR_SHADER_DRAW_LIMIT: &str = "mali: presenter draw limit exceeded";
 
 pub const fn valhall_swizzle(r: u32, g: u32, b: u32, a: u32) -> u32 {
-    ((r & 0x7) << 0) | ((g & 0x7) << 3) | ((b & 0x7) << 6) | ((a & 0x7) << 9)
+    (r & 0x7) | ((g & 0x7) << 3) | ((b & 0x7) << 6) | ((a & 0x7) << 9)
 }
 
 pub const fn valhall_rgba_swizzle() -> u32 {
@@ -237,7 +237,7 @@ impl ValhallBlendState {
 }
 
 const fn blend_function(a: u32, neg_a: bool, b: u32, neg_b: bool, c: u32, invert_c: bool) -> u32 {
-    ((a & 0x3) << 0)
+    (a & 0x3)
         | ((neg_a as u32) << 3)
         | ((b & 0x3) << 4)
         | ((neg_b as u32) << 7)
@@ -546,8 +546,8 @@ pub fn encode_framebuffer(params: FramebufferParams) -> Result<[u32; VALHALL_FB_
     params.validate()?;
     let mut words = [0u32; VALHALL_FB_WORDS];
     words[8] = (params.width - 1) | ((params.height - 1) << 16);
-    let min_x = params.bounds.x as u32;
-    let min_y = params.bounds.y as u32;
+    let min_x = params.bounds.x;
+    let min_y = params.bounds.y;
     let max_x = params.bounds.x + params.bounds.width;
     let max_y = params.bounds.y + params.bounds.height;
     words[9] = (min_x & 0xffff) | ((min_y & 0xffff) << 16);

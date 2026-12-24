@@ -82,9 +82,9 @@ pub const AS_STATUS_AS_ACTIVE: u32 = 1 << 0;
 pub const AS_FAULTSTATUS_ACCESS_TYPE_MASK: u32 = 0x3 << 8;
 
 pub const AS_TRANSCFG_ADRMODE_UNMAPPED: u64 = 1 << 0;
-pub const AS_TRANSCFG_ADRMODE_IDENTITY: u64 = 2 << 0;
-pub const AS_TRANSCFG_ADRMODE_AARCH64_4K: u64 = 6 << 0;
-pub const AS_TRANSCFG_ADRMODE_AARCH64_64K: u64 = 8 << 0;
+pub const AS_TRANSCFG_ADRMODE_IDENTITY: u64 = 2;
+pub const AS_TRANSCFG_ADRMODE_AARCH64_4K: u64 = 6;
+pub const AS_TRANSCFG_ADRMODE_AARCH64_64K: u64 = 8;
 pub const AS_TRANSCFG_PTW_MEMATTR_NC: u64 = 1 << 24;
 pub const AS_TRANSCFG_PTW_MEMATTR_WB: u64 = 2 << 24;
 pub const AS_TRANSCFG_PTW_SH_NS: u64 = 0 << 28;
@@ -430,6 +430,8 @@ impl VaAllocator {
 // Page-table address space.
 // ---------------------------------------------------------------------------
 
+type TablePath = Vec<(u64, usize, u64)>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MmuTranslation {
     pub phys: u64,
@@ -555,7 +557,7 @@ impl MaliVm {
         pt: &P,
         va: u64,
         leaf_level: usize,
-    ) -> Result<(u64, usize, Vec<(u64, usize, u64)>)> {
+    ) -> Result<(u64, usize, TablePath)> {
         let mut path = Vec::new();
         let mut table = self.root;
         for level in 0..leaf_level {

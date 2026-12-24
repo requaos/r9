@@ -122,7 +122,6 @@ fn atlas_texture_plane_sampler_and_uv_encoding() {
     assert_eq!((td[0] >> 4) & 0x7, 2, "2D texture");
     assert_eq!((td[0] >> 9) & 1, 1, "normalized coordinates");
     assert_eq!((td[0] >> 10) & 0x3f_ffff, VALHALL_PIXEL_FORMAT_RGBA8);
-    assert_eq!(td[0] & !0xffff_ffff, 0);
     assert_eq!(td[1] & 0xffff, 511);
     assert_eq!((td[1] >> 16) & 0xffff, 511);
     assert_eq!(td[2] & 0xfff, 0x688);
@@ -345,10 +344,10 @@ fn presenter_encodes_solid_shadow_and_atlas_quads_with_clipping() {
     bad_region.width = 0;
     assert!(encode_presenter_frame(&bad_region, &ops).is_err());
 
-    let many = vec![PresentOp::SolidFill { rect: ValhallRect::new(0, 0, 1, 1), color: 0 }];
+    let many = PresentOp::SolidFill { rect: ValhallRect::new(0, 0, 1, 1), color: 0 };
     let mut too_many = Vec::new();
     for _ in 0..=MAX_PRESENTER_DRAWS {
-        too_many.push(many[0]);
+        too_many.push(many);
     }
     assert_eq!(encode_presenter_frame(&pipeline, &too_many), Err(ERR_SHADER_DRAW_LIMIT));
 }

@@ -247,7 +247,7 @@ pub const fn glb_state(state: u32) -> u32 {
 // ---------------------------------------------------------------------------
 
 pub const QUEUE_RING_SIZE: usize = 4096;
-pub const QUEUE_RING_PAGES: usize = QUEUE_RING_SIZE / MALI_MMU_PAGE_SIZE as usize;
+pub const QUEUE_RING_PAGES: usize = QUEUE_RING_SIZE / MALI_MMU_PAGE_SIZE;
 pub const QUEUE_IFACE_PAGES: usize = 2; // input at +0, output at +4096
 pub const QUEUE_SYNC_PAGES: usize = 1;
 pub const MAX_PENDING_JOBS: usize = 64;
@@ -1032,7 +1032,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
                 ctx.faulted = false;
             }
         }
-        let _ = self.mmio.write32(MCU_CONTROL, MCU_CONTROL_DISABLE);
+        self.mmio.write32(MCU_CONTROL, MCU_CONTROL_DISABLE);
         gpu_soft_reset(&self.mmio, DEFAULT_POLL_LIMIT)?;
         gpu_l2_power_on(&self.mmio, DEFAULT_POLL_LIMIT)?;
         self.teardown_mcu();
@@ -1093,9 +1093,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
     }
 
     fn create_context_runtime(&mut self, ctx_id: u32) -> Result<()> {
-        if !self.contexts.contains_key(&ctx_id) {
-            self.contexts.insert(ctx_id, Ctx::new(ctx_id));
-        }
+        self.contexts.entry(ctx_id).or_insert_with(|| Ctx::new(ctx_id));
         let info = self.info.ok_or(ERR_NOT_BOOTED)?;
         let config = MmuConfig::new(info.va_bits, info.pa_bits, self.coherent)?;
         let as_id = self.mmu.as_mut().ok_or(ERR_NOT_BOOTED)?.alloc_as()?;
@@ -1236,10 +1234,9 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
         let cs_info = self.cs_ifaces[csg_id as usize][0];
         let doorbell_id = csg_id + 1;
         let max_cores = info.shader_cores.min(0xff);
-        let tiler_cores = if info.tiler_present == 0 { 1 } else { 1 };
         let endpoint_req = csg_ep_req_compute(max_cores)
             | csg_ep_req_fragment(max_cores)
-            | csg_ep_req_tiler(tiler_cores)
+            | csg_ep_req_tiler(1)
             | csg_ep_req_priority(0);
         let program = (|| -> Result<()> {
             let Self { dma, .. } = self;
@@ -1442,7 +1439,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
                     CS_STATE_MASK,
                 );
             }
-            let _ = self.dma.sync_for_device(csg_info.input_phys, CSF_CSG_INPUT_SIZE as usize);
+            self.dma.sync_for_device(csg_info.input_phys, CSF_CSG_INPUT_SIZE as usize);
             self.mmio.write32(super::mali::csf_doorbell(0), 1);
         }
         let mut failed = 0u64;
@@ -1513,10 +1510,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
         };
         let sync = mem_read_u64(dma, rt.queue.sync_phys, 0)?;
         let mut max_fence = ctx.retired_fence;
-        loop {
-            let Some(job) = rt.queue.pending.front().copied() else {
-                break;
-            };
+        while let Some(job) = rt.queue.pending.front().copied() {
             if sync < job.sync_target {
                 break;
             }
@@ -1538,10 +1532,10 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
         let Some(rt) = ctx.runtime.as_mut() else {
             return;
         };
-        if let Ok(extract) = mem_read_u64(dma, rt.queue.iface_phys, 4096 + RINGBUF_OUTPUT_EXTRACT) {
-            if extract > rt.queue.extract {
-                rt.queue.extract = extract;
-            }
+        if let Ok(extract) = mem_read_u64(dma, rt.queue.iface_phys, 4096 + RINGBUF_OUTPUT_EXTRACT)
+            && extract > rt.queue.extract
+        {
+            rt.queue.extract = extract;
         }
     }
 
@@ -2001,7 +1995,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliBackend for 
         mem_write_u64(&mut self.dma, iface_phys, RINGBUF_INPUT_EXTRACT, out_extract)?;
         let new_insert = ring_start + JOB_RING_BYTES as u64;
         mem_write_u64(&mut self.dma, iface_phys, RINGBUF_INPUT_INSERT, new_insert)?;
-        self.dma.sync_for_device(iface_phys, (QUEUE_IFACE_PAGES * MALI_MMU_PAGE_SIZE) as usize);
+        self.dma.sync_for_device(iface_phys, QUEUE_IFACE_PAGES * MALI_MMU_PAGE_SIZE);
         MaliDma::fence(&mut self.dma, Ordering::Release);
         {
             let ctx = self.contexts.get_mut(&ctx_id).ok_or(ERR_NO_CTX)?;

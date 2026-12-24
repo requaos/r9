@@ -273,7 +273,7 @@ impl MockState {
         let group_stride = 0x2000u32;
         let stream_stride = 0x200u32;
         // Global control interface.
-        self.write_u32_mem(shared_pa + 0x00, CSF_IFACE_VERSION_4_1_0);
+        self.write_u32_mem(shared_pa, CSF_IFACE_VERSION_4_1_0);
         self.write_u32_mem(shared_pa + 0x04, 0x1);
         self.write_u32_mem(shared_pa + 0x08, base_va + 0x100);
         self.write_u32_mem(shared_pa + 0x0c, base_va + 0x200);
@@ -292,7 +292,7 @@ impl MockState {
             let csg_ctrl_pa = shared_pa + csg_off as u64;
             let csg_in_va = base_va + csg_off + 0x100;
             let csg_out_va = base_va + csg_off + 0x160;
-            self.write_u32_mem(csg_ctrl_pa + 0x00, 0);
+            self.write_u32_mem(csg_ctrl_pa, 0);
             self.write_u32_mem(csg_ctrl_pa + 0x04, csg_in_va);
             self.write_u32_mem(csg_ctrl_pa + 0x08, csg_out_va);
             self.write_u32_mem(csg_ctrl_pa + 0x0c, 0);
@@ -308,7 +308,7 @@ impl MockState {
                 let cs_ctrl_pa = shared_pa + slot_off as u64;
                 let cs_in_va = base_va + slot_off + 0x10;
                 let cs_out_va = base_va + slot_off + 0x70;
-                self.write_u32_mem(cs_ctrl_pa + 0x00, MOCK_CS_FEATURES);
+                self.write_u32_mem(cs_ctrl_pa, MOCK_CS_FEATURES);
                 self.write_u32_mem(cs_ctrl_pa + 0x04, cs_in_va);
                 self.write_u32_mem(cs_ctrl_pa + 0x08, cs_out_va);
                 ins.push(shared_pa + slot_off as u64 + 0x10);
@@ -502,7 +502,7 @@ impl MaliMmio for MockMmio {
                 }
             }
             _ if off >= CSF_DOORBELL_BASE
-                && (off - CSF_DOORBELL_BASE) % CSF_DOORBELL_STRIDE == 0 =>
+                && (off - CSF_DOORBELL_BASE).is_multiple_of(CSF_DOORBELL_STRIDE) =>
             {
                 let id = ((off - CSF_DOORBELL_BASE) / CSF_DOORBELL_STRIDE) as u32;
                 if val == 1 {
@@ -1089,6 +1089,30 @@ fn mali_backend_trait_object_publishes_core() {
     backend.drain_context(11).unwrap();
     backend.free_blob(11, 1).unwrap();
     assert_eq_publish(backend.info().unwrap(), backend.stats());
+    assert!(csf.active_contexts() == 0);
+    let st = h.dev.st.borrow();
+    let csg_in = st.csg_in_pa[0];
+    let cs_in = st.cs_in_pa[0][0];
+    assert_eq!(
+        st.read_u32_mem(csg_in + (CSF_CSG_INPUT_REQ as u64)) & CSG_STATE_MASK,
+        CSG_STATE_TERMINATE
+    );
+    assert_eq!(
+        st.read_u32_mem(cs_in + (CSF_CS_INPUT_REQ as u64)) & CS_STATE_MASK,
+        CS_STATE_STOP
+    );
+}
+
+#[test]
+fn csf_backend_path_has_no_display_or_simplefb_calls() {
+    let csf = include_str!("mali_csf.rs").to_ascii_lowercase();
+    let mali = include_str!("mali.rs").to_ascii_lowercase();
+    let mmu = include_str!("mali_mmu.rs").to_ascii_lowercase();
+    for forbidden in ["simplefb", "framebuffer2d", "malidisplaybackend", "devdraw"] {
+        assert!(!csf.contains(forbidden), "mali_csf.rs references {forbidden}");
+        assert!(!mali.contains(forbidden), "mali.rs references {forbidden}");
+        assert!(!mmu.contains(forbidden), "mali_mmu.rs references {forbidden}");
+    }
 }
 
 fn assert_eq_publish(info: MaliInfo, stats: MaliStats) {
