@@ -1168,7 +1168,13 @@ impl PlatformNative {
         }
     }
 
-    fn alloc_overflow_pool(&self) -> Result<Vec<Bo>> {
+    /// Allocate the binner-overflow pool once and reuse it for every job.
+    /// Allocating and mapping two 256 KiB BOs per frame was a large per-frame
+    /// cost (and flushed the V3D MMU TLB twice per frame).
+    fn ensure_overflow_pool(&mut self) -> Result<()> {
+        if !self.overflow.is_empty() {
+            return Ok(());
+        }
         let first = alloc_bo(self.dev, OVERFLOW_SIZE, 64)?;
         self.dev.dma.sync_for_device(first.phys, first.len);
         let mut pool = Vec::with_capacity(OVERFLOW_POOL_BUFFERS);
@@ -1184,7 +1190,8 @@ impl PlatformNative {
                 }
             }
         }
-        Ok(pool)
+        self.overflow = pool;
+        Ok(())
     }
 
     fn ensure_idle_for_new_job(&mut self) -> Result<()> {
@@ -1196,9 +1203,9 @@ impl PlatformNative {
         if FAULT_PENDING.load(Ordering::Acquire) {
             return Err("v3d: GPU fault pending");
         }
-        if !self.overflow.is_empty() {
-            self.release_overflow();
-        }
+        // Keep the overflow pool allocated across jobs; only the published
+        // window needs clearing while the GPU is idle.
+        clear_overflow_publish();
         Ok(())
     }
 
@@ -1424,20 +1431,15 @@ impl NativeV3dBackend for PlatformNative {
             return Err(e);
         }
         if bcl_data.is_some() {
-            match self.alloc_overflow_pool() {
-                Ok(pool) => {
-                    publish_overflow_pool(&pool);
-                    self.overflow = pool;
+            if let Err(e) = self.ensure_overflow_pool() {
+                record_diag(DIAG_OVERFLOW_ALLOC_FAIL, 0, OVERFLOW_SIZE as u32);
+                if !OVERFLOW_ALLOC_FAIL_LOGGED.swap(true, Ordering::AcqRel) {
+                    port::println!("raspi4b: v3d overflow pool allocation failed: {e}");
                 }
-                Err(e) => {
-                    record_diag(DIAG_OVERFLOW_ALLOC_FAIL, 0, OVERFLOW_SIZE as u32);
-                    if !OVERFLOW_ALLOC_FAIL_LOGGED.swap(true, Ordering::AcqRel) {
-                        port::println!("raspi4b: v3d per-job overflow allocation failed: {e}");
-                    }
-                    FAILED.fetch_add(1, Ordering::Relaxed);
-                    return Err(e);
-                }
+                FAILED.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
             }
+            publish_overflow_pool(&self.overflow);
         }
         let dev = self.dev;
         let v3d = V3d::new(&dev.regs, &dev.dma);
@@ -1461,7 +1463,7 @@ impl NativeV3dBackend for PlatformNative {
             };
             if let Err(e) = v3d.submit_bcl(&job) {
                 fail_active_job();
-                self.release_overflow();
+                clear_overflow_publish();
                 return Err(e);
             }
             if let Err(e) = wait_core(dev, V3D_INT_FLDONE, 2000, true) {
@@ -1483,7 +1485,7 @@ impl NativeV3dBackend for PlatformNative {
         });
         if let Err(e) = res {
             fail_active_job();
-            self.release_overflow();
+            clear_overflow_publish();
             return Err(e);
         }
         Ok(fence)
@@ -1547,7 +1549,7 @@ impl NativeV3dBackend for PlatformNative {
                 let cleaned = clean_caches(dev);
                 ACTIVE_FENCE.store(0, Ordering::Release);
                 FENCE_KIND.store(0, Ordering::Release);
-                self.release_overflow();
+                clear_overflow_publish();
                 cleaned?;
                 // No blanket BO invalidation: submit cleaned only the BOs the
                 // CPU wrote (write_bos), and the GPU writes the scanout/tile

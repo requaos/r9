@@ -2523,6 +2523,9 @@ fn init_wifi_at(base: u64, len: usize) {
 #[cfg(any(test, feature = "drv-usb-hid"))]
 struct LiveUsbHid {
     host: XhciHidHost<'static, RegBlockMmio<'static>, PiDma>,
+    /// Reused sample buffer; polling runs from the 1 ms timer tick and must
+    /// not allocate on the heap for every mouse report.
+    mouse_buf: Vec<MouseSample>,
 }
 
 // SAFETY: LiveUsbHid is exclusively accessed under LIVE_USB_HID IrqSpinLock.
@@ -2606,17 +2609,20 @@ pub fn poll_usb_hid() {
         LIVE_USB_HID.lock(&node).take()
     };
     let Some(mut live) = live.take() else { return };
-    let mut mouse_samples: Vec<MouseSample> = Vec::new();
+    let mut mouse_samples = core::mem::take(&mut live.mouse_buf);
+    mouse_samples.clear();
     let (w, h) = port::devdraw::live_screen_size();
     live.host.set_screen(w, h);
     live.host.poll(&mut mouse_samples);
     let hotplug = live.host.hotplug_pending();
+    for &s in &mouse_samples {
+        port::devdraw::push_mouse(s.x, s.y, s.buttons, s.mods);
+    }
+    mouse_samples.clear();
+    live.mouse_buf = mouse_samples;
     {
         let node = LockNode::new();
         *LIVE_USB_HID.lock(&node) = Some(live);
-    }
-    for s in mouse_samples {
-        port::devdraw::push_mouse(s.x, s.y, s.buttons, s.mods);
     }
     if hotplug {
         USB_HOTPLUG_PENDING.store(true, core::sync::atomic::Ordering::Release);
@@ -2735,7 +2741,10 @@ fn init_pcie_xhci_at(base: u64, len: usize) {
                             st.root_connected, st.hubs_found, st.devices_probed, st.last_cc, st.last_err
                         );
                         let node = LockNode::new();
-                        *LIVE_USB_HID.lock(&node) = Some(LiveUsbHid { host });
+                        *LIVE_USB_HID.lock(&node) = Some(LiveUsbHid {
+                            host,
+                            mouse_buf: Vec::with_capacity(32),
+                        });
                         port::devdraw::set_mouse_poll_hook(poll_usb_hid);
                     }
                     Err(e) => {
