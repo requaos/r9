@@ -62,9 +62,8 @@ impl<T: DrawTransport + 'static> SoftwareSurface for Display<T> {
 /// The presenter holds it as `Rc<dyn SoftwareSurface>`; the interior
 /// `RefCell` lets `reattach_winname` take the mutable `Display` it needs.
 /// Primitives render into a CPU RGBA buffer the size of the window content;
-/// each frame uploads and blits only the dirty 64px tile rows, so rio never
-/// presents a half-drawn frame (the white flash between redraws) and a
-/// small widget update does not read back or upload the whole window.
+/// each frame uploads and blits the complete buffer so rio never presents a
+/// half-drawn frame and removed content cannot leave stale pixels behind.
 pub struct SharedDisplay<T: DrawTransport + 'static> {
     display: RefCell<Display<T>>,
     buffer: RefCell<Option<SharedBuffer>>,
@@ -73,9 +72,7 @@ pub struct SharedDisplay<T: DrawTransport + 'static> {
 struct SharedBuffer {
     screen: Rectangle,
     pixels: Vec<u8>,
-    previous: Vec<u8>,
     image: Image,
-    force_full: bool,
 }
 
 impl SharedBuffer {
@@ -92,13 +89,7 @@ impl SharedBuffer {
             Color::TRANSPARENT,
         )?;
         let len = (w as usize) * (h as usize) * 4;
-        Ok(Self {
-            screen,
-            pixels: vec![0u8; len],
-            previous: vec![0u8; len],
-            image,
-            force_full: false,
-        })
+        Ok(Self { screen, pixels: vec![0u8; len], image })
     }
 
     fn matches_screen(&self, screen: Rectangle) -> bool {
@@ -108,7 +99,6 @@ impl SharedBuffer {
     fn reposition(&mut self, screen: Rectangle) {
         if self.screen != screen {
             self.screen = screen;
-            self.force_full = true;
         }
     }
 
@@ -144,65 +134,6 @@ impl SharedBuffer {
             }
         }
     }
-
-    /// Dirty tile rows between this frame and the last uploaded frame.
-    /// One rectangle per dirty 64px tile row keeps a small widget update to
-    /// a few `load`/`draw` packets instead of the whole window.
-    fn dirty_rects(&self) -> Vec<Rectangle> {
-        const TILE: usize = 64;
-        let w = self.screen.dx().max(1) as usize;
-        let h = self.screen.dy().max(1) as usize;
-        if self.force_full {
-            return vec![Rectangle::from_coords(0, 0, w as i32, h as i32)];
-        }
-        let mut out = Vec::new();
-        let mut ty = 0;
-        while ty < h {
-            let y1 = (ty + TILE).min(h);
-            let mut min_tx = None;
-            let mut max_tx = 0;
-            let mut tx = 0;
-            while tx < w {
-                let x1 = (tx + TILE).min(w);
-                let mut dirty = false;
-                'tile: for y in ty..y1 {
-                    let row = y * w * 4;
-                    for x in tx..x1 {
-                        let off = row + x * 4;
-                        if self.pixels[off..off + 4] != self.previous[off..off + 4] {
-                            dirty = true;
-                            break 'tile;
-                        }
-                    }
-                }
-                if dirty {
-                    if min_tx.is_none() {
-                        min_tx = Some(tx);
-                    }
-                    max_tx = tx;
-                }
-                tx = x1;
-            }
-            if let Some(min_tx) = min_tx {
-                let x1 = (max_tx + TILE).min(w);
-                out.push(Rectangle::from_coords(min_tx as i32, ty as i32, x1 as i32, y1 as i32));
-            }
-            ty = y1;
-        }
-        out
-    }
-
-    fn subrect(&self, r: Rectangle) -> Vec<u8> {
-        let w = self.screen.dx().max(1) as usize;
-        let rw = r.dx() as usize;
-        let rh = r.dy() as usize;
-        let mut out = vec![0u8; rw * rh * 4];
-        for y in 0..rh {
-            let src = ((r.min.y as usize + y) * w + r.min.x as usize) * 4;
-            out[y * rw * 4..(y + 1) * rw * 4].copy_from_slice(&self.pixels[src..src + rw * 4]);
-        }
-        out
-    }
 }
 
 impl<T: DrawTransport + 'static> SharedDisplay<T> {
@@ -234,21 +165,17 @@ impl<T: DrawTransport + 'static> SoftwareSurface for SharedDisplay<T> {
         let Some(buf) = slot.as_mut() else {
             return Display::flush(&*display);
         };
-        let origin = buf.screen.min;
-        let dirty = buf.dirty_rects();
-        for r in dirty {
-            let sub = buf.subrect(r);
-            buf.image.load_rgba(r, &sub)?;
-            let dst = Rectangle::from_coords(
-                r.min.x + origin.x,
-                r.min.y + origin.y,
-                r.max.x + origin.x,
-                r.max.y + origin.y,
-            );
-            display.draw_screen(dst, &buf.image, None, Point::new(r.min.x, r.min.y))?;
-        }
-        buf.previous.copy_from_slice(&buf.pixels);
-        buf.force_full = false;
+        let w = buf.screen.dx().max(1);
+        let h = buf.screen.dy().max(1);
+        let frame = Rectangle::from_coords(0, 0, w, h);
+        buf.image.load_rgba(frame, &buf.pixels)?;
+        let dst = Rectangle::from_coords(
+            buf.screen.min.x,
+            buf.screen.min.y,
+            buf.screen.min.x + w,
+            buf.screen.min.y + h,
+        );
+        display.draw_screen(dst, &buf.image, None, Point::new(0, 0))?;
         Display::flush(&*display)
     }
 
@@ -346,40 +273,53 @@ impl ScenePresenter for SoftwareScenePresenter {
     }
 
     fn render(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
+        let screen = Rectangle::from_coords(0, 0, self.width as i32, self.height as i32);
+        self.surface.fill_rect(screen, scene.background)?;
         for primitive in scene.primitives() {
             match primitive {
                 ScenePrimitive::Quad(quad) => {
                     if quad.bounds.is_empty() {
                         continue;
                     }
-                    self.surface.fill_rect(quad.bounds, quad.background)?;
+                    let Some(clip) = effective_clip(quad.bounds, quad.clip, screen) else {
+                        continue;
+                    };
+                    self.surface.fill_rect(clip, quad.background)?;
                     let widths = quad.border_widths;
                     if widths.iter().any(|width| *width > 0.0) {
-                        fill_border(self.surface.as_ref(), quad.bounds, widths, quad.border)?;
+                        fill_border(self.surface.as_ref(), quad.bounds, widths, quad.border, clip)?;
                     }
                 }
                 ScenePrimitive::Shadow(shadow) => {
-                    if !shadow.bounds.is_empty() {
-                        self.surface.fill_rect(shadow.bounds, shadow.color)?;
+                    if !shadow.bounds.is_empty()
+                        && let Some(clip) = effective_clip(shadow.bounds, shadow.clip, screen)
+                    {
+                        self.surface.fill_rect(clip, shadow.color)?;
                     }
                 }
                 ScenePrimitive::MonochromeSprite(sprite) => {
-                    if !sprite.bounds.is_empty() {
+                    if !sprite.bounds.is_empty()
+                        && let Some(clip) = effective_clip(sprite.bounds, sprite.clip, screen)
+                    {
                         if sprite.mask.is_empty() {
-                            self.surface.fill_rect(sprite.bounds, sprite.color)?;
+                            self.surface.fill_rect(clip, sprite.color)?;
                         } else {
-                            draw_mono_mask(self.surface.as_ref(), sprite)?;
+                            draw_mono_mask(self.surface.as_ref(), sprite, clip)?;
                         }
                     }
                 }
                 ScenePrimitive::PolychromeSprite(sprite) => {
-                    if !sprite.bounds.is_empty() {
-                        self.surface.fill_rect(sprite.bounds, Color::WHITE)?;
+                    if !sprite.bounds.is_empty()
+                        && let Some(clip) = effective_clip(sprite.bounds, sprite.clip, screen)
+                    {
+                        self.surface.fill_rect(clip, Color::WHITE)?;
                     }
                 }
                 ScenePrimitive::Underline(underline) => {
-                    if !underline.bounds.is_empty() {
-                        self.surface.fill_rect(underline.bounds, underline.color)?;
+                    if !underline.bounds.is_empty()
+                        && let Some(clip) = effective_clip(underline.bounds, underline.clip, screen)
+                    {
+                        self.surface.fill_rect(clip, underline.color)?;
                     }
                 }
             }
@@ -407,20 +347,30 @@ impl ScenePresenter for SoftwareScenePresenter {
     }
 }
 
+/// Clip `bounds` to the primitive `clip` and the presenter's screen.
+fn effective_clip(bounds: Rectangle, clip: Rectangle, screen: Rectangle) -> Option<Rectangle> {
+    let rect = bounds.canonical().intersect(clip.canonical())?.intersect(screen)?;
+    (!rect.is_empty()).then_some(rect)
+}
+
 /// Draw a glyph mask as one fill per horizontal run of lit pixels, clipped to
-/// the sprite's bounds and clip rect.
-fn draw_mono_mask(surface: &dyn SoftwareSurface, sprite: &MonochromeSprite) -> io::Result<()> {
+/// the effective bounds/clip/screen rectangle.
+fn draw_mono_mask(
+    surface: &dyn SoftwareSurface,
+    sprite: &MonochromeSprite,
+    clip: Rectangle,
+) -> io::Result<()> {
     let mask_w = sprite.tile.rect.width as usize;
     let mask_h = sprite.tile.rect.height as usize;
     if mask_w == 0 || mask_h == 0 || sprite.mask.len() < mask_w * mask_h {
-        return surface.fill_rect(sprite.bounds, sprite.color);
+        return surface.fill_rect(clip, sprite.color);
     }
     if let Some(result) =
-        surface.blend_mask(sprite.bounds, sprite.clip, sprite.color, &sprite.mask, mask_w, mask_h)
+        surface.blend_mask(sprite.bounds, clip, sprite.color, &sprite.mask, mask_w, mask_h)
     {
         return result;
     }
-    let Some(clip) = sprite.bounds.intersect(sprite.clip) else {
+    let Some(clip) = clip.canonical().intersect(sprite.bounds.canonical()) else {
         return Ok(());
     };
     let x_off = (clip.min.x - sprite.bounds.min.x).max(0) as usize;
@@ -458,31 +408,41 @@ fn fill_border(
     rect: Rectangle,
     widths: [f32; 4],
     color: Color,
+    clip: Rectangle,
 ) -> io::Result<()> {
     let [top, right, bottom, left] = widths.map(|width| width.max(0.0) as i32);
+    let mut strips = Vec::new();
     if top > 0 {
-        surface.fill_rect(
-            Rectangle::from_coords(rect.min.x, rect.min.y, rect.max.x, rect.min.y + top),
-            color,
-        )?;
+        strips.push(Rectangle::from_coords(rect.min.x, rect.min.y, rect.max.x, rect.min.y + top));
     }
     if bottom > 0 {
-        surface.fill_rect(
-            Rectangle::from_coords(rect.min.x, rect.max.y - bottom, rect.max.x, rect.max.y),
-            color,
-        )?;
+        strips.push(Rectangle::from_coords(
+            rect.min.x,
+            rect.max.y - bottom,
+            rect.max.x,
+            rect.max.y,
+        ));
     }
     if left > 0 {
-        surface.fill_rect(
-            Rectangle::from_coords(rect.min.x, rect.min.y + top, rect.min.x + left, rect.max.y),
-            color,
-        )?;
+        strips.push(Rectangle::from_coords(
+            rect.min.x,
+            rect.min.y + top,
+            rect.min.x + left,
+            rect.max.y,
+        ));
     }
     if right > 0 {
-        surface.fill_rect(
-            Rectangle::from_coords(rect.max.x - right, rect.min.y + top, rect.max.x, rect.max.y),
-            color,
-        )?;
+        strips.push(Rectangle::from_coords(
+            rect.max.x - right,
+            rect.min.y + top,
+            rect.max.x,
+            rect.max.y,
+        ));
+    }
+    for strip in strips {
+        if let Some(strip) = strip.intersect(clip) {
+            surface.fill_rect(strip, color)?;
+        }
     }
     Ok(())
 }
