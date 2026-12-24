@@ -229,7 +229,7 @@ cmp -s "$fixture" "$dest" || fail "installed GGUF content differs from fixture"
   || fail "model directory does not hold exactly one GGUF"
 [ "$(find "$models_dir" -maxdepth 1 -type f | wc -l | tr -d '[:space:]')" = "2" ] \
   || fail "unexpected extra files in model directory"
-[ ! -e "$curl_log" ] && fail "curl stub was not invoked" || true
+if [ ! -f "$curl_log" ]; then fail "curl stub was not invoked"; fi
 [ "$(cat "$curl_log")" = "$expected_url" ] || fail "installer fetched the wrong URL"
 grep -Fq "\"source_url\": \"$expected_url\"" "$meta" || fail "metadata missing source_url"
 grep -Fq "\"repository\": \"$expected_repo\"" "$meta" || fail "metadata missing repository"
@@ -249,7 +249,7 @@ expect_fail() {
     cat "$out" "$err" >&2
     fail "$name: installer unexpectedly succeeded"
   fi
-  printf '%s\n' "$err"
+  cat "$err"
 }
 
 wrong_board_root="$work/wrong-board-root"
