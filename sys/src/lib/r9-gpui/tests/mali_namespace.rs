@@ -13,7 +13,7 @@ use r9_gpui::mali::pipeline::{
 use r9_gpui::scene::{MonochromeSprite, PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow};
 use r9_gpui::{
     MaliBo, MaliDevice, MaliNamespaceIo, MaliPresenter, MaliStats, MaliSubmit, NamespaceMaliDevice,
-    Presentation, PresenterError, ScenePresenter,
+    Presentation, PresenterError, ScenePresenter, SwapchainSlotState,
 };
 
 use mali_support::{JobCmd, decode_job};
@@ -471,6 +471,11 @@ fn namespace_mali_device_submits_waits_presents_and_reads_stats() {
     dev.wait_fence(fence).expect("wait 1");
     dev.wait_fence(0).expect("wait zero is a no-op");
     dev.wait_fence(fence2).expect("wait 2");
+    let release_err = dev.wait_display_release(fence2).expect_err("no release protocol");
+    assert!(
+        release_err.to_string().contains("mali: display release fences unavailable"),
+        "{release_err}"
+    );
     dev.flip(target.id, fence2).expect("present");
     {
         let st = state.borrow();
@@ -715,51 +720,45 @@ fn namespace_mali_device_drives_presenter_end_to_end() {
     }
 
     let blob_cmds_after_first = state.borrow().blob_cmds.len();
-    let frame1 = presenter.render(&scene).expect("frame 1");
-    assert_eq!(frame1.atlas_uploads, 0);
-    assert_eq!(frame1.fence, Some(2));
+    // The namespace exposes no display-release fence, so reusing a presented
+    // target fails closed before any submit, present or BO overwrite.
+    let err = presenter.render(&scene).expect_err("display release unavailable");
+    assert!(err.to_string().contains("mali: display release fences unavailable"), "{err}");
     {
         let st = state.borrow();
         assert_eq!(st.blob_cmds.len(), blob_cmds_after_first, "no steady-state blob traffic");
-        assert_eq!(st.submits.len(), 2);
-        assert_eq!(st.presents, vec![(2, 1), (2, 2)]);
+        assert_eq!(st.submits.len(), 1, "second frame must not submit over displayed target");
+        assert_eq!(st.presents, vec![(2, 1)]);
+        assert_eq!(st.fence_cmds, vec!["emit", "wait 1"], "no extra GPU wait or submit");
+    }
+    let ownership = presenter.target_ownership();
+    assert_eq!(ownership.len(), 1);
+    assert_eq!(ownership[0].state, SwapchainSlotState::Presented { fence: 1 });
+    assert_eq!(ownership[0].display_fence, Some(1));
+    assert_eq!(ownership[0].pending_fence, None);
+    {
+        let stats = presenter.stats();
+        assert_eq!(stats.frames_rendered, 1);
+        assert_eq!(stats.render_failures, 1);
+        assert_eq!(stats.display_release_failures, 1);
+        assert_eq!(stats.display_releases_waited, 0);
     }
 
-    presenter.resize(640, 480).expect("resize");
-    assert_eq_target(&presenter, 5);
+    // Resize must fail closed rather than free the displayed BO.
+    let err = presenter.resize(640, 480).expect_err("resize requires display release");
+    assert!(err.to_string().contains("mali: display release fences unavailable"), "{err}");
     {
         let st = state.borrow();
-        assert!(st.blob_cmds.contains(&"alloc 5 1228800".to_owned()));
-        assert!(st.blob_cmds.contains(&"free 2".to_owned()));
-        assert!(!st.blobs.contains_key(&2));
-        assert!(st.blobs.contains_key(&5));
+        assert_eq!(st.blob_cmds.len(), blob_cmds_after_first, "no alloc/free before release");
+        assert!(st.blobs.contains_key(&2), "displayed target BO must remain allocated");
     }
-    let frame2 = presenter.render(&scene).expect("frame 2");
-    assert_eq!((frame2.width, frame2.height), (640, 480));
-    assert_eq!(frame2.fence, Some(3));
-    assert_eq!(frame2.presentation, Presentation::MaliSlot { slot: 5, fence: 3 });
-    {
-        let st = state.borrow();
-        let words: Vec<u32> = st.submits[2]
-            .chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
-            .collect();
-        let job = MaliJob { words, draw_calls: 0, primitives: 0 };
-        let (header, cmds) = decode_job(&job);
-        assert_eq!((header.width, header.height, header.target), (640, 480, 5));
-        assert!(cmds.contains(&JobCmd::SetScissor(600, 400, 40, 80)));
-        assert_eq!(st.presents.last().copied(), Some((5, 3)));
-    }
+    assert_eq!(presenter.device_info().width, 1280);
+    assert_eq!(presenter.target_resource(), 2);
 
     drop(presenter);
     drop(shared);
     let st = state.borrow();
-    assert!(st.blobs.is_empty(), "presenter and device release all blobs");
-    assert!(st.blob_cmds.iter().any(|command| command == "free 5"));
-}
-
-fn assert_eq_target(presenter: &MaliPresenter, expected: u32) {
-    assert_eq!(presenter.target_resource(), expected);
+    assert!(st.blobs.is_empty(), "device context release frees remaining blobs");
 }
 
 #[test]

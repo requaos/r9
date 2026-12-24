@@ -7,10 +7,14 @@
 //! command-stream lowering remain the kernel-side contract.
 //!
 //! Production status: the kernel-side `MaliDisplayBackend` is not published
-//! yet, so the namespace display seam fails closed (`display/mode` reads
-//! return an error and [`presenter::MaliWindowFactory`] availability returns
-//! `NoGpu`). The presenter and its test mocks are host/packet contracts only,
-//! not evidence of physical Mali scanout.
+//! yet and the `#G/mali` namespace exposes no display-release fence, so the
+//! namespace display seam fails closed (`display/mode` reads return an error,
+//! [`presenter::MaliWindowFactory`] availability returns `NoGpu`, and
+//! `wait_display_release` returns an explicit unavailable error). Target reuse
+//! requires that display release, never just a GPU completion fence. Mali
+//! presentation remains disabled until a production `MaliDisplayBackend` with
+//! release fences is published; the presenter and its test mocks are
+//! host/packet contracts only, not evidence of physical Mali scanout.
 
 pub mod namespace;
 pub mod pipeline;

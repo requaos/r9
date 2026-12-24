@@ -1437,3 +1437,52 @@ fn bench_v3d_atlas_upload_batching() {
     );
     assert!(batched_calls * 8 <= baseline_calls);
 }
+
+#[test]
+fn v3d_presenter_single_buffer_scanout_fails_closed() {
+    let state = Rc::new(RefCell::new(MockState::default()));
+    let info = V3dDeviceInfo {
+        width: 1280,
+        height: 720,
+        pitch: 5120,
+        front_gpu_va: 0x2000_0000,
+        back_gpu_va: None,
+    };
+    let device = MockDevice { state: Rc::clone(&state), info };
+    let err = V3dPresenter::new(Box::new(device), 1280, 720)
+        .err()
+        .expect("single-buffer scanout must fail closed");
+    assert!(err.to_string().contains("single-buffer scanout"), "{err}");
+    assert!(err.to_string().contains("active front buffer"), "{err}");
+    {
+        let observed = state.borrow();
+        assert!(observed.allocs.is_empty(), "fail closed before allocating target resources");
+        assert!(observed.submits.is_empty());
+        assert!(observed.flips.is_empty());
+    }
+
+    // R9Window falls back to software instead of scanning out overwritten fronts.
+    let shared = Rc::new(RefCell::new(
+        Box::new(MockDevice { state: Rc::new(RefCell::new(MockState::default())), info })
+            as Box<dyn V3dDevice>,
+    ));
+    let factory: Rc<dyn GpuWindowFactory> = Rc::new(V3dWindowFactory::new(shared));
+    let mock = support::MockWsys::new();
+    let surface: Rc<dyn r9_gpui::SoftwareSurface> =
+        Rc::new(support::display_with_draw(support::MockDraw::new(), 1280, 720));
+    let platform = R9Platform::with_parts(
+        "v3d-single-buffer",
+        Rc::new(mock),
+        surface,
+        Some(factory),
+        support::test_display(1280, 720, 1.0),
+    );
+    let window =
+        platform.open_window(WindowOptions::new("v3d-single-buffer", 1280, 720)).expect("window");
+    assert_eq!(window.render_path(), WindowRenderPath::Software);
+    assert!(!window.uses_gpu());
+    let frame = window
+        .draw(&Scene::new(Rectangle::from_coords(0, 0, 1280, 720)))
+        .expect("software fallback frame");
+    assert!(frame.software);
+}

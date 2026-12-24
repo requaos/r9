@@ -15,6 +15,16 @@ use r9_gpui::scene::{
 };
 use r9_gpui::{MaliBo, MaliDevice, MaliDeviceInfo, MaliStats, MaliSubmit, PresenterError};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MockMaliEvent {
+    WriteBo(u32),
+    Submit(u64),
+    WaitFence(u64),
+    DisplayReleaseWait(u64),
+    Flip(u32, u64),
+    FreeBo(u32),
+}
+
 #[derive(Default)]
 pub struct MockMaliState {
     pub next_id: u32,
@@ -25,12 +35,15 @@ pub struct MockMaliState {
     pub submits: Vec<MaliSubmit>,
     pub flips: Vec<(u32, u64)>,
     pub waited: Vec<u64>,
+    pub display_release_waits: Vec<u64>,
+    pub events: Vec<MockMaliEvent>,
     pub next_fence: u64,
     pub fail_info: bool,
     pub fail_alloc_all: bool,
     pub fail_alloc_at_least: Option<u32>,
     pub fail_submit: bool,
     pub fail_wait: bool,
+    pub fail_display_release: bool,
     pub fail_flip: bool,
     pub fail_write_all: bool,
     pub fail_stats: bool,
@@ -80,6 +93,7 @@ impl MaliDevice for MockMaliDevice {
         }
         state.sizes.remove(&bo.id);
         state.frees.push(bo.id);
+        state.events.push(MockMaliEvent::FreeBo(bo.id));
         Ok(())
     }
 
@@ -101,6 +115,7 @@ impl MaliDevice for MockMaliDevice {
             return Err(PresenterError::Io(std::io::Error::other("BO write out of range")));
         }
         mem[start..end].copy_from_slice(data);
+        state.events.push(MockMaliEvent::WriteBo(bo.id));
         Ok(())
     }
 
@@ -136,8 +151,10 @@ impl MaliDevice for MockMaliDevice {
             }
         }
         state.next_fence += 1;
+        let fence = state.next_fence;
         state.submits.push(submit.clone());
-        Ok(state.next_fence)
+        state.events.push(MockMaliEvent::Submit(fence));
+        Ok(fence)
     }
 
     fn wait_fence(&mut self, fence: u64) -> Result<(), PresenterError> {
@@ -146,6 +163,19 @@ impl MaliDevice for MockMaliDevice {
             return Err(PresenterError::Io(std::io::Error::other("mock wait failure")));
         }
         state.waited.push(fence);
+        state.events.push(MockMaliEvent::WaitFence(fence));
+        Ok(())
+    }
+
+    fn wait_display_release(&mut self, fence: u64) -> Result<(), PresenterError> {
+        let mut state = self.state.borrow_mut();
+        state.display_release_waits.push(fence);
+        state.events.push(MockMaliEvent::DisplayReleaseWait(fence));
+        if state.fail_display_release {
+            return Err(PresenterError::Io(std::io::Error::other(
+                "mali: display release fences unavailable",
+            )));
+        }
         Ok(())
     }
 
@@ -155,6 +185,7 @@ impl MaliDevice for MockMaliDevice {
             return Err(PresenterError::Io(std::io::Error::other("mock flip failure")));
         }
         state.flips.push((slot, fence));
+        state.events.push(MockMaliEvent::Flip(slot, fence));
         Ok(())
     }
 

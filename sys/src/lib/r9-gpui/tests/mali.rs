@@ -14,10 +14,10 @@ use r9_gpui::scene::{
 use r9_gpui::{
     GpuWindowFactory, MaliBo, MaliDevice, MaliDeviceInfo, MaliPresenter, MaliPresenterStats,
     MaliStats, MaliTextureFormat, MaliWindowFactory, Presentation, PresenterError, R9Platform,
-    ScenePresenter, WindowOptions, WindowRenderPath, mali_available,
+    ScenePresenter, SwapchainSlotState, WindowOptions, WindowRenderPath, mali_available,
 };
 
-use mali_support::{JobCmd, MockMaliDevice, MockMaliState, decode_job, test_scene};
+use mali_support::{JobCmd, MockMaliDevice, MockMaliEvent, MockMaliState, decode_job, test_scene};
 use r9_gpui::mali::pipeline::{
     MALI_JOB_HEADER_WORDS, MALI_PIPELINES, MALI_TEXTURE_MONO, MALI_TEXTURE_POLY, MaliBlendFactor,
     MaliBlendState, MaliPipelineDescriptor, MaliPipelineKind, pack_color, pipeline_table_bytes,
@@ -673,10 +673,15 @@ fn mali_presenter_tracks_device_and_render_failures() {
         assert_eq!(stats.fences_waited, 0);
         assert_eq!(stats.last_error.as_deref(), Some("mock submit failure"));
     }
+    assert_eq!(presenter.target_ownership()[0].state, SwapchainSlotState::Free);
     state.borrow_mut().fail_submit = false;
     let frame = presenter.render(&scene).expect("recovered frame");
     assert_eq!(frame.fence, Some(1));
     assert_eq!(presenter.stats().frames_rendered, 1);
+    assert_eq!(
+        presenter.target_ownership()[0].state,
+        SwapchainSlotState::Presented { fence: 1 }
+    );
 
     state.borrow_mut().fail_wait = true;
     assert!(presenter.render(&scene).is_err());
@@ -684,6 +689,10 @@ fn mali_presenter_tracks_device_and_render_failures() {
     assert_eq!(stats.render_failures, 2);
     assert_eq!(stats.gpu_submits, 2);
     assert_eq!(stats.fences_waited, 1);
+    let ownership = presenter.target_ownership()[0];
+    assert_eq!(ownership.state, SwapchainSlotState::InFlight { fence: 2 });
+    assert_eq!(ownership.pending_fence, Some(2));
+    assert_eq!(ownership.display_fence, None);
     state.borrow_mut().fail_wait = false;
     assert!(presenter.render(&scene).is_ok());
 
@@ -693,7 +702,8 @@ fn mali_presenter_tracks_device_and_render_failures() {
     let stats = presenter.stats();
     assert_eq!(stats.render_failures, 3);
     assert_eq!(stats.gpu_submits, 4);
-    assert_eq!(stats.fences_waited, 3);
+    assert_eq!(stats.fences_waited, 4, "failed wait fence re-waited before reuse");
+    assert_eq!(stats.display_releases_waited, 2);
     state.borrow_mut().fail_flip = false;
     assert!(presenter.render(&scene).is_ok());
     assert_eq!(presenter.stats().frames_rendered, 3);
@@ -871,4 +881,142 @@ fn mali_pipeline_descriptors_are_neutral_and_consistent() {
     assert_ne!(MaliBlendState::ALPHA.encode_word(), MaliBlendState::OPAQUE.encode_word());
     assert_eq!(MALI_JOB_HEADER_WORDS, 10);
     let _ = (MaliBlendFactor::Zero, MaliBlendFactor::One);
+}
+
+#[test]
+fn mali_single_buffer_waits_display_release_before_overwriting_active_front() {
+    let (device, state) = MockMaliDevice::new();
+    let mut presenter = MaliPresenter::new(Box::new(device), 1280, 720).expect("presenter");
+    let scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
+    let frame0 = presenter.render(&scene).expect("frame 0");
+    assert_eq!(frame0.presentation, Presentation::MaliSlot { slot: 2, fence: 1 });
+    {
+        let st = state.borrow();
+        assert_eq!(st.submits.len(), 1);
+        assert_eq!(st.flips, vec![(2, 1)]);
+        assert_eq!(st.waited, vec![1]);
+        assert!(st.display_release_waits.is_empty(), "first frame does not await release");
+    }
+    let ownership = presenter.target_ownership();
+    assert_eq!(ownership.len(), 1);
+    assert_eq!(ownership[0].state, SwapchainSlotState::Presented { fence: 1 });
+    assert_eq!(ownership[0].pending_fence, None);
+    assert_eq!(ownership[0].display_fence, Some(1));
+    assert_eq!(ownership[0].uses, 1);
+
+    let tile = presenter
+        .atlas_mut()
+        .insert(GlyphKey::new(1, 65, 16, AtlasKind::Monochrome), 2, 2, &MONO_PIXELS)
+        .expect("mono glyph");
+    let mut scene1 = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
+    scene1.push(ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
+        Rectangle::from_coords(4, 4, 8, 8),
+        tile,
+        Color::WHITE,
+    )));
+    let event_start = state.borrow().events.len();
+    let frame1 = presenter.render(&scene1).expect("frame 1");
+    assert_eq!(frame1.presentation, Presentation::MaliSlot { slot: 2, fence: 2 });
+    assert_eq!(frame1.atlas_uploads, 1);
+    {
+        let st = state.borrow();
+        assert_eq!(st.display_release_waits, vec![1], "second frame waits release of first frame");
+        assert_eq!(st.submits.len(), 2);
+        assert_eq!(st.flips, vec![(2, 1), (2, 2)]);
+        assert_eq!(st.waited, vec![1, 2]);
+        let release_pos = st
+            .events
+            .iter()
+            .position(|event| *event == MockMaliEvent::DisplayReleaseWait(1))
+            .expect("display release wait");
+        let write_pos = st.events[event_start..]
+            .iter()
+            .position(|event| *event == MockMaliEvent::WriteBo(3))
+            .map(|pos| pos + event_start)
+            .expect("atlas BO write on second frame");
+        let submit_pos = st
+            .events
+            .iter()
+            .position(|event| *event == MockMaliEvent::Submit(2))
+            .expect("second submit");
+        let flip_pos = st
+            .events
+            .iter()
+            .position(|event| *event == MockMaliEvent::Flip(2, 2))
+            .expect("second flip");
+        assert!(
+            release_pos < write_pos && release_pos < submit_pos && release_pos < flip_pos,
+            "display release must precede any BO write/submit/flip on reuse: {:?}",
+            st.events
+        );
+    }
+    let ownership = presenter.target_ownership();
+    assert_eq!(ownership[0].state, SwapchainSlotState::Presented { fence: 2 });
+    assert_eq!(ownership[0].pending_fence, None);
+    assert_eq!(ownership[0].display_fence, Some(2));
+    assert_eq!(ownership[0].uses, 2);
+    let swap = presenter.swapchain();
+    assert_eq!(swap.presentations(), 2);
+    assert_eq!(swap.releases(), 1);
+    assert_eq!(swap.stalls(), 1, "single-buffer awaits release instead of queuing");
+    let stats = presenter.stats();
+    assert_eq!(stats.display_releases_waited, 1);
+    assert_eq!(stats.display_release_failures, 0);
+    assert_eq!(stats.fences_waited, 2);
+}
+
+#[test]
+fn mali_single_buffer_unavailable_display_release_fails_closed() {
+    let (device, state) = MockMaliDevice::new();
+    state.borrow_mut().fail_display_release = true;
+    let mut presenter = MaliPresenter::new(Box::new(device), 1280, 720).expect("presenter");
+    let scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
+    let frame0 = presenter.render(&scene).expect("frame 0");
+    assert_eq!(frame0.presentation, Presentation::MaliSlot { slot: 2, fence: 1 });
+    state.borrow_mut().mem.get_mut(&2).expect("target BO")[..8].copy_from_slice(&[0xA5; 8]);
+
+    let err = presenter.render(&scene).expect_err("second frame must fail closed");
+    assert!(err.to_string().contains("mali: display release fences unavailable"), "{err}");
+    {
+        let st = state.borrow();
+        assert_eq!(st.display_release_waits, vec![1]);
+        assert_eq!(st.submits.len(), 1, "no new submit over displayed target");
+        assert_eq!(st.flips, vec![(2, 1)], "no new flip");
+        assert_eq!(st.waited, vec![1], "no GPU wait after first frame");
+        assert_eq!(&st.mem[&2][..8], &[0xA5; 8], "active front BO untouched");
+        assert_eq!(st.frees, Vec::<u32>::new(), "displayed BO not freed");
+    }
+    let ownership = presenter.target_ownership();
+    assert_eq!(ownership[0].state, SwapchainSlotState::Presented { fence: 1 });
+    assert_eq!(ownership[0].pending_fence, None);
+    assert_eq!(ownership[0].display_fence, Some(1));
+    let stats = presenter.stats();
+    assert_eq!(stats.frames_rendered, 1);
+    assert_eq!(stats.render_failures, 1);
+    assert_eq!(stats.display_releases_waited, 0);
+    assert_eq!(stats.display_release_failures, 1);
+
+    let allocs_before = state.borrow().allocs.len();
+    let resize_err = presenter.resize(640, 480).expect_err("resize must fail closed");
+    assert!(
+        resize_err.to_string().contains("mali: display release fences unavailable"),
+        "{resize_err}"
+    );
+    {
+        let st = state.borrow();
+        assert_eq!(st.allocs.len(), allocs_before, "no replacement allocation before release");
+        assert!(st.mem.contains_key(&2), "displayed BO remains allocated");
+        assert_eq!(st.frees, Vec::<u32>::new());
+    }
+    assert_eq!(presenter.target_resource(), 2);
+    assert_eq!(presenter.device_info().width, 1280);
+    assert_eq!(presenter.stats().display_release_failures, 2);
+
+    drop(presenter);
+    let st = state.borrow();
+    assert!(st.mem.contains_key(&2), "drop must not free a displayed BO without release");
+    for freed in [1u32, 3, 4] {
+        assert!(!st.mem.contains_key(&freed), "non-target BO {freed} freed");
+    }
+    assert_eq!(st.frees, vec![1, 3, 4]);
 }

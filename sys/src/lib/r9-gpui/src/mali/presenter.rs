@@ -5,6 +5,7 @@ use std::io;
 use std::rc::Rc;
 
 use crate::atlas::{AtlasKind, AtlasUpload, GlyphAtlas, SharedGlyphAtlas};
+use crate::composition::{FrameSwapchain, SwapchainError, SwapchainSlotState};
 use crate::presenter::{
     GpuWindowFactory, Presentation, PresentedFrame, PresenterCapabilities, PresenterError,
     ScenePresenter,
@@ -56,6 +57,8 @@ pub struct MaliPresenterStats {
     pub render_failures: u64,
     pub gpu_submits: u64,
     pub fences_waited: u64,
+    pub display_releases_waited: u64,
+    pub display_release_failures: u64,
     pub flips: u64,
     pub atlas_uploads: u64,
     pub atlas_bytes: u64,
@@ -82,6 +85,8 @@ impl MaliPresenterStats {
         self.render_failures += other.render_failures;
         self.gpu_submits += other.gpu_submits;
         self.fences_waited += other.fences_waited;
+        self.display_releases_waited += other.display_releases_waited;
+        self.display_release_failures += other.display_release_failures;
         self.flips += other.flips;
         self.atlas_uploads += other.atlas_uploads;
         self.atlas_bytes += other.atlas_bytes;
@@ -107,17 +112,21 @@ impl MaliPresenterStats {
 /// default single-buffer contract) or defers the wait until the target
 /// buffer is reused so multiple targets can pipeline.
 ///
-/// The P3 driver release-fence contract (display signalling a slot free after
-/// scanout) is not exposed by [`MaliDevice`] yet; deferred mode enforces the
-/// conservative GPU-fence-before-reuse rule and the rio composition seam
-/// models full display release ownership in [`crate::composition::FrameSwapchain`].
+/// Target reuse always requires display-release ownership: a GPU completion
+/// fence only proves rendering finished, not that scanout stopped reading the
+/// target. Before overwriting, resubmitting or freeing a presented target the
+/// presenter waits its GPU fence (when still pending) and
+/// [`MaliDevice::wait_display_release`]. Any target reuse or resize that
+/// cannot obtain display release fails closed. Presentation timing is governed
+/// by backend GPU fences and display release, not by a fixed polling interval
+/// such as rio's `FRAME_MS = 16`.
 ///
 /// Shared-atlas writes are also deferred: whenever a pending atlas upload
 /// exists, all pending target fences are waited before any atlas BO write so
 /// an earlier in-flight frame cannot still sample pixels being overwritten.
-/// The production `MaliDisplayBackend` is not published yet; the namespace
-/// path below remains fail-closed (factory availability requires a bound
-/// `#G/mali/display/mode`), and host mocks are contract evidence only.
+/// The production `MaliDisplayBackend` with release fences is not published
+/// yet; the namespace path below remains fail-closed and host mocks are
+/// contract evidence only.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum MaliWaitMode {
     WaitBeforeFlip,
@@ -159,6 +168,17 @@ pub trait MaliDevice {
     fn wait_fence(&mut self, fence: u64) -> Result<(), PresenterError>;
     fn flip(&mut self, slot: u32, fence: u64) -> Result<(), PresenterError>;
 
+    /// Wait until the display no longer scans out the target presented at
+    /// `fence`.
+    ///
+    /// Fail-closed by default: a GPU completion fence alone does not prove
+    /// scanout release, so devices without a real display-release protocol
+    /// reject reuse of presented targets with an explicit error.
+    fn wait_display_release(&mut self, fence: u64) -> Result<(), PresenterError> {
+        let _ = fence;
+        Err(io_error("mali: display release fences unavailable"))
+    }
+
     /// Reset the render context after a GPU fault (P3 recovery seam). The
     /// default is unsupported so callers still fall back to software.
     fn reset(&mut self) -> Result<(), PresenterError> {
@@ -182,6 +202,10 @@ fn io_error(msg: impl Into<String>) -> PresenterError {
 
 fn frame_error(msg: &'static str) -> PresenterError {
     io_error(msg)
+}
+
+fn swap_error(err: SwapchainError) -> PresenterError {
+    io_error(format!("mali: swapchain error: {err}"))
 }
 
 fn target_size(width: u32, height: u32) -> u32 {
@@ -212,11 +236,25 @@ fn alloc_cleanup(
     }
 }
 
-/// One render target BO and its pending completion fence.
+/// One render target BO with its GPU submission and display ownership fences.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct MaliTarget {
     bo: MaliBo,
+    /// GPU submission fence not yet waited (deferred or failed wait paths).
     pending_fence: Option<u64>,
+    /// Last presented fence still owned by the display until release.
+    display_fence: Option<u64>,
+}
+
+/// Diagnostic ownership snapshot for one Mali target slot.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MaliTargetOwnership {
+    pub slot: u32,
+    pub bo_id: u32,
+    pub state: SwapchainSlotState,
+    pub pending_fence: Option<u64>,
+    pub display_fence: Option<u64>,
+    pub uses: u64,
 }
 
 /// A native Mali renderer implementing [`ScenePresenter`].
@@ -229,6 +267,7 @@ pub struct MaliPresenter {
     pipeline_bo: MaliBo,
     targets: Vec<MaliTarget>,
     current_target: usize,
+    swapchain: FrameSwapchain,
     wait_mode: MaliWaitMode,
     mono_bo: MaliBo,
     poly_bo: MaliBo,
@@ -377,7 +416,7 @@ impl MaliPresenter {
         let mut targets = Vec::with_capacity(target_count);
         for _ in 0..target_count {
             let bo = alloc_cleanup(&device, &mut allocated, target_size(width, height), BO_ALIGN)?;
-            targets.push(MaliTarget { bo, pending_fence: None });
+            targets.push(MaliTarget { bo, pending_fence: None, display_fence: None });
         }
         let mono_bo = alloc_cleanup(&device, &mut allocated, ATLAS_MONO_BYTES, BO_ALIGN)?;
         let poly_bo = alloc_cleanup(&device, &mut allocated, ATLAS_POLY_BYTES, BO_ALIGN)?;
@@ -395,6 +434,7 @@ impl MaliPresenter {
             pipeline_bo,
             targets,
             current_target: 0,
+            swapchain: FrameSwapchain::new(target_count),
             wait_mode: config.wait_mode,
             mono_bo,
             poly_bo,
@@ -431,6 +471,32 @@ impl MaliPresenter {
 
     pub fn target_resources(&self) -> Vec<u32> {
         self.targets.iter().map(|target| target.bo.id).collect()
+    }
+
+    /// Diagnostic ownership snapshot for every target slot: swapchain state,
+    /// GPU pending fence, display-owned fence and bounded slot use count.
+    pub fn target_ownership(&self) -> Vec<MaliTargetOwnership> {
+        let slots = self.swapchain.slots();
+        self.targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| {
+                let slot = slots.get(index);
+                MaliTargetOwnership {
+                    slot: index as u32,
+                    bo_id: target.bo.id,
+                    state: slot.map_or(SwapchainSlotState::Free, |slot| slot.state),
+                    pending_fence: target.pending_fence,
+                    display_fence: target.display_fence,
+                    uses: slot.map_or(0, |slot| slot.uses),
+                }
+            })
+            .collect()
+    }
+
+    /// Bounded swapchain counters integrated with this presenter's slots.
+    pub fn swapchain(&self) -> &FrameSwapchain {
+        &self.swapchain
     }
 
     pub fn set_present(&mut self, present: bool) {
@@ -507,6 +573,72 @@ impl MaliPresenter {
         Ok(true)
     }
 
+    /// Reclaim an owned slot so it can be acquired again: wait any GPU fence,
+    /// then wait display release for a presented target before returning it to
+    /// the swapchain. Display release errors leave the slot display-owned.
+    fn reclaim_slot(&mut self, index: usize) -> Result<(), PresenterError> {
+        let state = self
+            .swapchain
+            .state(index as u32)
+            .ok_or_else(|| frame_error("mali: invalid target slot"))?;
+        match state {
+            SwapchainSlotState::Free => Ok(()),
+            SwapchainSlotState::Acquired => {
+                if let Some(pending) = self.targets[index].pending_fence {
+                    self.device.borrow_mut().wait_fence(pending)?;
+                    self.stats.fences_waited += 1;
+                    self.targets[index].pending_fence = None;
+                }
+                self.swapchain.abort_acquired(index as u32).map_err(swap_error)?;
+                self.targets[index].display_fence = None;
+                Ok(())
+            }
+            SwapchainSlotState::InFlight { fence } => {
+                if let Some(pending) = self.targets[index].pending_fence {
+                    if pending != fence {
+                        return Err(frame_error("mali: target fence mismatch"));
+                    }
+                    self.device.borrow_mut().wait_fence(pending)?;
+                    self.stats.fences_waited += 1;
+                    self.targets[index].pending_fence = None;
+                }
+                self.swapchain.complete_unpresented(index as u32, fence).map_err(swap_error)?;
+                self.targets[index].display_fence = None;
+                Ok(())
+            }
+            SwapchainSlotState::Presented { fence } => {
+                if let Some(pending) = self.targets[index].pending_fence {
+                    if pending != fence {
+                        return Err(frame_error("mali: target fence mismatch"));
+                    }
+                    self.device.borrow_mut().wait_fence(pending)?;
+                    self.stats.fences_waited += 1;
+                    self.targets[index].pending_fence = None;
+                }
+                if let Err(err) = self.device.borrow_mut().wait_display_release(fence) {
+                    self.stats.display_release_failures += 1;
+                    return Err(err);
+                }
+                self.stats.display_releases_waited += 1;
+                self.swapchain.release(index as u32, fence).map_err(swap_error)?;
+                self.targets[index].display_fence = None;
+                Ok(())
+            }
+        }
+    }
+
+    fn acquire_target(&mut self) -> Result<usize, PresenterError> {
+        if let Some(slot) = self.swapchain.acquire() {
+            return Ok(slot as usize);
+        }
+        let candidate = self.swapchain.next_slot() as usize;
+        self.reclaim_slot(candidate)?;
+        match self.swapchain.acquire() {
+            Some(slot) => Ok(slot as usize),
+            None => Err(frame_error("mali: no target slot available")),
+        }
+    }
+
     fn resize_inner(&mut self, width: u32, height: u32) -> Result<(), PresenterError> {
         let info = self.device.borrow_mut().info()?;
         if info.width == 0 || info.height == 0 || info.pitch < info.width.saturating_mul(4) {
@@ -517,6 +649,11 @@ impl MaliPresenter {
         if new_width == self.width && new_height == self.height {
             self.info = info;
             return Ok(());
+        }
+        // Wait GPU completion and display release for every old target before
+        // allocating replacements or freeing any displayed BO.
+        for index in 0..self.targets.len() {
+            self.reclaim_slot(index)?;
         }
         let count = self.targets.len();
         let mut allocated = Vec::with_capacity(count);
@@ -538,7 +675,7 @@ impl MaliPresenter {
                     return Err(err);
                 }
             };
-            new_targets.push(MaliTarget { bo, pending_fence: None });
+            new_targets.push(MaliTarget { bo, pending_fence: None, display_fence: None });
         }
         self.stats.bo_allocations += allocated.len() as u64;
         let old_targets = std::mem::replace(&mut self.targets, new_targets);
@@ -547,15 +684,6 @@ impl MaliPresenter {
         self.height = new_height;
         self.info = info;
         self.stats.target_reallocations += 1;
-        let mut waits = 0u64;
-        for target in &old_targets {
-            if let Some(fence) = target.pending_fence
-                && self.device.borrow_mut().wait_fence(fence).is_ok()
-            {
-                waits += 1;
-            }
-        }
-        self.stats.fences_waited += waits;
         let mut freed = 0u64;
         {
             let mut device = self.device.borrow_mut();
@@ -578,6 +706,14 @@ impl MaliPresenter {
             self.device.borrow_mut().wait_fence(fence)?;
             self.targets[index].pending_fence = None;
             self.stats.fences_waited += 1;
+            if let Some(SwapchainSlotState::InFlight { fence: state_fence }) =
+                self.swapchain.state(index as u32)
+                && state_fence == fence
+            {
+                self.swapchain
+                    .complete_unpresented(index as u32, fence)
+                    .map_err(swap_error)?;
+            }
         }
         Ok(())
     }
@@ -585,9 +721,17 @@ impl MaliPresenter {
     fn render_inner(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
         let mut uploads = std::mem::take(&mut self.pending_uploads);
         uploads.extend(self.atlas.borrow_mut().take_uploads());
+        let target_index = match self.acquire_target() {
+            Ok(index) => index,
+            Err(err) => {
+                self.pending_uploads = uploads;
+                return Err(err);
+            }
+        };
         if !uploads.is_empty()
             && let Err(err) = self.wait_pending_target_fences()
         {
+            let _ = self.swapchain.abort_acquired(target_index as u32);
             self.pending_uploads = uploads;
             return Err(err);
         }
@@ -608,25 +752,14 @@ impl MaliPresenter {
                     index += 1;
                 }
                 Err(err) => {
+                    let _ = self.swapchain.abort_acquired(target_index as u32);
                     self.pending_uploads = uploads[index..].to_vec();
                     return Err(err);
                 }
             }
         }
 
-        let target_index = self.current_target;
         let target = self.targets[target_index];
-        if let Some(fence) = target.pending_fence {
-            if let Err(err) = self.device.borrow_mut().wait_fence(fence) {
-                if self.wait_mode == MaliWaitMode::WaitBeforeFlip {
-                    self.targets[target_index].pending_fence = None;
-                }
-                return Err(err);
-            }
-            self.stats.fences_waited += 1;
-            self.targets[target_index].pending_fence = None;
-        }
-
         let job = compile_scene(
             scene,
             self.width,
@@ -650,26 +783,44 @@ impl MaliPresenter {
             write_bos.push(self.poly_bo);
         }
         let submit = MaliSubmit { job, write_bos, target: target.bo };
-        let fence = {
-            let mut device = self.device.borrow_mut();
-            let fence = device.submit(&submit)?;
-            self.stats.gpu_submits += 1;
-            self.targets[target_index].pending_fence = Some(fence);
-            if self.wait_mode == MaliWaitMode::WaitBeforeFlip {
-                if let Err(err) = device.wait_fence(fence) {
-                    self.targets[target_index].pending_fence = None;
+        let fence = match self.device.borrow_mut().submit(&submit) {
+            Ok(fence) => fence,
+            Err(err) => {
+                let _ = self.swapchain.abort_acquired(target_index as u32);
+                return Err(err);
+            }
+        };
+        self.stats.gpu_submits += 1;
+        self.targets[target_index].pending_fence = Some(fence);
+        self.swapchain.submit(target_index as u32, fence).map_err(swap_error)?;
+
+        if self.wait_mode == MaliWaitMode::WaitBeforeFlip {
+            if let Err(err) = self.device.borrow_mut().wait_fence(fence) {
+                return Err(err);
+            }
+            self.stats.fences_waited += 1;
+            self.targets[target_index].pending_fence = None;
+            if self.present {
+                if let Err(err) = self.device.borrow_mut().flip(target.bo.id, fence) {
                     return Err(err);
                 }
-                self.stats.fences_waited += 1;
-                self.targets[target_index].pending_fence = None;
-            }
-            if self.present {
-                device.flip(target.bo.id, fence)?;
                 self.stats.flips += 1;
+                self.swapchain.present(target_index as u32, fence).map_err(swap_error)?;
+                self.targets[target_index].display_fence = Some(fence);
+            } else {
+                self.swapchain
+                    .complete_unpresented(target_index as u32, fence)
+                    .map_err(swap_error)?;
             }
-            fence
-        };
-        self.current_target = (target_index + 1) % self.targets.len();
+        } else if self.present {
+            if let Err(err) = self.device.borrow_mut().flip(target.bo.id, fence) {
+                return Err(err);
+            }
+            self.stats.flips += 1;
+            self.swapchain.present(target_index as u32, fence).map_err(swap_error)?;
+            self.targets[target_index].display_fence = Some(fence);
+        }
+        self.current_target = target_index;
         self.pipeline_dirty = false;
         self.mono_dirty = false;
         self.poly_dirty = false;
@@ -689,13 +840,19 @@ impl MaliPresenter {
 impl Drop for MaliPresenter {
     fn drop(&mut self) {
         let Ok(mut device) = self.device.try_borrow_mut() else { return };
-        for target in &self.targets {
-            if let Some(fence) = target.pending_fence {
+        for target in &mut self.targets {
+            if let Some(fence) = target.pending_fence.take() {
                 let _ = device.wait_fence(fence);
             }
         }
         for target in &self.targets {
-            let _ = device.free_bo(&target.bo);
+            let released = match target.display_fence {
+                Some(fence) => device.wait_display_release(fence).is_ok(),
+                None => true,
+            };
+            if released {
+                let _ = device.free_bo(&target.bo);
+            }
         }
         for bo in [self.pipeline_bo, self.mono_bo, self.poly_bo] {
             let _ = device.free_bo(&bo);
@@ -775,12 +932,13 @@ impl MaliWindowFactory {
     /// Open `<prefix>/mali` on a live r9 namespace.
     ///
     /// Availability is fail-closed: the namespace device requires a readable
-    /// `#G/mali/display/mode` (and present node) plus a bound render context.
-    /// The production `MaliDisplayBackend` is not published by the platform,
-    /// so the kernel's display seam rejects mode reads until that backend
-    /// exists; in that state this factory returns `NoGpu` and callers stay on
-    /// the software path. Host mocks do not claim physical Mali display
-    /// success.
+    /// `#G/mali/display/mode` (and present node) plus a bound render context,
+    /// and its `wait_display_release` remains unavailable until a production
+    /// `MaliDisplayBackend` publishes display-release fences. The production
+    /// `MaliDisplayBackend` is not published by the platform, so the kernel's
+    /// display seam rejects mode reads until that backend exists; in that
+    /// state this factory returns `NoGpu` and callers stay on the software
+    /// path. Host mocks do not claim physical Mali display success.
     #[cfg(target_os = "r9")]
     pub fn open(prefix: &std::path::Path) -> Result<Self, PresenterError> {
         let device = super::namespace::NamespaceMaliDevice::open(prefix)?;
