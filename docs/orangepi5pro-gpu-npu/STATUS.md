@@ -1,94 +1,79 @@
-# Orange Pi 5 Pro GPU/display/NPU P0 status
+# Orange Pi 5 Pro GPU/display/NPU status
 
 **Date:** 2026-12-23
 **Program:** [README.md](README.md) · **Execution matrix:** [EXECUTION.md](EXECUTION.md)
 **Verification log:** [VERIFICATION.md](VERIFICATION.md)
 
-**Current phase:** P0 (scaffolding and firmware) — workstreams dispatched,
-integration and acceptance pending. P1–P5 are not complete.
+## Summary
 
-## Non-negotiable P0 defaults
+P0 is integrated and verified on host/compile/ELF evidence. P1–P5 portable
+driver cores, host tests, GPUI/rio composition, and the P5 compute-only NPU
+backend are integrated on linear `main`. All six accelerator features remain
+**default-off**; SimpleFB remains the default fallback. Physical Orange Pi 5
+Pro evidence is **pending** for every phase: host mocks and compile checks do
+not establish hardware completion, and no phase hardware gate is claimed
+complete.
 
-- All six accelerator drivers/features are independent and disabled by default
-  until their gates pass:
-  - `drv-mali` / `hardware.drivers.gpu.mali.enable`
-  - `drv-vop2` / `hardware.drivers.display.vop2.enable`
-  - `drv-rockchip-hdmi` / `hardware.drivers.display.rockchipHdmi.enable`
-  - `drv-rockchip-dp` / `hardware.drivers.display.rockchipDp.enable`
-  - `drv-lt8711uxd` / `hardware.drivers.display.lt8711uxd.enable`
-  - `drv-rknn` / `hardware.drivers.npu.rknn.enable`
-- SimpleFB remains the default fallback. P0 does not enable or initialize any
-  accelerator.
-- No hardware success or P1–P5 completion is claimed. Physical Orange Pi 5 Pro
-  evidence is pending.
+## Feature flags (all default-off)
 
-## P0 workstream status
+- `drv-mali` / `hardware.drivers.gpu.mali.enable`
+- `drv-vop2` / `hardware.drivers.display.vop2.enable`
+- `drv-rockchip-hdmi` / `hardware.drivers.display.rockchipHdmi.enable`
+- `drv-rockchip-dp` / `hardware.drivers.display.rockchipDp.enable`
+- `drv-lt8711uxd` / `hardware.drivers.display.lt8711uxd.enable`
+- `drv-rknn` / `hardware.drivers.npu.rknn.enable`
 
-| Workstream | Owner worktree / branch | P0 contract | Status |
-|---|---|---|---|
-| Registry and feature flags | `/Users/neilskinner/code/r9-wt-opi-p0-registry` (`feat/opi-p0-registry`) | Capability-tagged accelerator registry (`AcceleratorKind`, capability bits, descriptors) and six independent default-off flags; Nix and `r9-nixcfg` schema parity; all-off build keeps SimpleFB | Dispatched; integration pending |
-| Firmware packaging | `/Users/neilskinner/code/r9-wt-opi-p0-firmware` (`feat/opi-p0-firmware`) | Package `arm/mali/arch10.8/mali_csffw.bin` with pinned SHA-256 and Arm EULA; no `libmali` or `librknnrt` | Dispatched; integration pending |
-| FDT accelerator inventory | `/Users/neilskinner/code/r9-wt-opi-p0-fdt` (`feat/opi-p0-fdt`) | Read-only parse of Mali, VOP2, HDMI QP, DP, LT8711UXD (if described), and three RKNN core nodes; resolve clocks, resets, power domains, IOMMUs, and IRQs from phandles; no MMIO or hardware enablement | Dispatched; integration pending |
-| Namespace and NPU isolation | `/Users/neilskinner/code/r9-wt-opi-p0-namespace` (`feat/opi-p0-namespace`) | `#G/mali` and `#G/npu` scaffolding with owner-checked per-context state; compute-only NPU rejection tests; no presenter/devdraw hook | Dispatched; owner stop pending (`port/src` diff approval) |
-| Documentation and audit | `/Users/neilskinner/code/r9-wt-opi-p0-docs` (`feat/opi-p0-docs`) | P0 status/verification records, README notes, `HowItWorks.md` behavior, unsafe audit if sites land | Documentation committed on workstream branch; integration pending |
+No new flag joins a board or `all-drivers` bundle until its phase gate passes.
+An all-off Orange Pi build keeps SimpleFB and omits the accelerator drivers.
 
-Integration order and shared-file ownership are recorded in
-[EXECUTION.md](EXECUTION.md). No commit IDs from unintegrated workstreams are
-assumed here; the integration lead records them when landing.
+## Phase status
 
-## Decisions locked by the plan
+| Phase | Host-side status | Hardware-pending work |
+|---|---|---|
+| **P0** Scaffolding/firmware | Complete on main: capability-tagged accelerator registry; pinned `mali_csffw.bin` + Arm EULA (no `libmali`/`librknnrt`); read-only FDT inventory; `#G/mali` and compute-only `#G/npu` scaffolding with negative isolation tests; Nix/`r9-nixcfg` schema parity | Physical all-off SimpleFB boot evidence |
+| **P1** Native HDMI CPU scanout | EDID/CTA-861 parser and mode selection (1080p60 initial; 1440p/4K entries, TMDS only); RK3588 VOP2 VP0 timings/linear XRGB8888/double-buffered atomic flips/vblank sequence/software cursor; Rockchip HDMI QP/DDC/HPD debounce/HDPTX TMDS PHY core; RK3588 CRU/PMU/reset/clock helper; multi-page below-DMA-limit scanout allocator with cache sync; fail-closed Orange Pi probe | Physical monitor EDID/mode, DDC/HPD/PHY lock, vblank/flip/no-tearing evidence; verify CRU/PLL/mux defaults and allocator behavior on silicon |
+| **P2** Mali CSF/native rendering | Firmware validation against pinned SHA-256/format; Valhall GPU MMU/address spaces/lifetime BOs; CSF CSG/CSI queues/ring submission/doorbells/timeline sync/reset/context recreation; `MaliBackend` impl; Valhall descriptor/CSF stream encoder; GPUI `MaliPresenter` + `MaliWindowFactory` + namespace transport; Orange Pi GPU PD/clock/reset helper + platform glue with fail-closed firmware provisioning hook | Provision real CSF firmware at boot, physical Panthor/CSF boot, GPU IRQ trap wiring, real shader ISA/pixel output, `MaliDisplayBackend`/presentation wiring, physical render evidence |
+| **P3** Render/present and rio composition | dma-buf-style ownership with linear-XRGB8888-only enforcement, per-device mappings, out/release fences, cache sync hooks; double/triple-buffer present queue with GPU-completion gating, damage coalescing, software cursor, CPU recovery; rio layered composition (occlusion, sweep, resize, damage coalescing, cursor, fallback) and Mali multi-target/recovery path | Bind dma-buf mappings to real Panthor BO/MMU and VOP2 addresses; physical sustained rio composition/no-tearing/no-stale-buffer/CPU-readback under memory pressure; AFBC deferred until modifier parity is proven |
+| **P4** Secondary HDMI/recovery | Two-lane RK3588 DP TX core: native AUX/I2C-over-AUX DDC, DPCD caps, TPS training with link-rate fallback, scrambling/enhanced framing, video timing/DPMS/suspend/resume, HPD debounce/re-probe, safe-mode recovery, dual-output coordinator; LT8711UXD autonomous bridge core (power hold, HPD/EDID/re-probe, DPMS/suspend/resume, no FRL/8K); Orange Pi boot power hold on GPIO3_PC2 from boot | Platform DP0/USBDP PHY lanes 0/1/VOP2 VP1/HPD IRQ glue, physical DP training/EDID/HPD/dual-output/unplug-replug/DPMS/suspend-resume evidence |
+| **P5** Compute-only NPU | Portable Rocket RK3588 NPU core (three rknn-core nodes + vendor fallback, power/clock/reset traits, bounded queues, model/tensor/IOMMU ownership, completion/timeout/reset/drain, `NpuBackend` impl); Orange Pi `drv-rknn` glue publishing `#G/npu`; `RknnBackend` behind `ComputeBackend` with persistent tensor/model residency, stage-level submission and NEON/scalar fallback; negative tests prove no display/presenter API | Boot/run on physical RK3588 NPU, real CRU/PMU/SCMCI/IOMMU register programming, physical model/inference evidence, Rocket operator/model coverage validation (no proprietary RKNN selected) |
+
+## Locked invariants preserved
 
 - Paths stay separate: Mali rendering -> VOP2 presentation -> HDMI/DP output;
   RKNN compute -> model/tensor execution only.
-- P0 keeps all six flags default-off and preserves SimpleFB as the default
-  fallback until every accelerated gate passes.
-- The accelerator registry is capability-tagged (`AcceleratorKind`, capability
-  bits, descriptors); don't add another hard-coded native backend beside V3D.
-- Firmware packaging pins `arm/mali/arch10.8/mali_csffw.bin` SHA-256 and
-  includes the Arm EULA (`LICENCE.mali_csffw`). No proprietary `libmali` or
-  `librknnrt` without an explicit owner/license decision.
-- FDT inventory is read-only: parse nodes and resolve clocks, resets, power
-  domains, IOMMUs, and IRQs from phandles without MMIO access or hardware
-  enablement; boot logging is compiled under the accelerator features only.
-- NPU is compute-only: no drawing, rendering, presentation, scanout, blit,
-  `bind-gpu`, `mode`, `edid`, or `damage` API; no presenter or `devdraw` hook
-  (`ScenePresenter`/rio/`HostBlit`); no Venus capsets or VirtIO packet
-  emulation; no display endpoints in its FDT description; no Venus migration
-  format. Each cloned context owns its models, tensors, mappings, jobs, replies,
-  fences, owner metadata, and open references; cross-context access is denied
-  and last close cancels or drains work before release.
-- Do not reuse V3D BCL/RCL/QPU or VirtIO/Venus packets as a Mali command stream.
-- Do not require HDMI 2.1 FRL or 8K60; current native HDMI is TMDS. Start with
-  linear XRGB8888 and a software cursor; AFBC waits until linear
-  render/present is stable and producer/plane modifiers match.
-- Prefer Rocket for the initial NPU implementation unless the owner decides
-  otherwise after license review.
-- Host mocks never establish hardware completion; physical Orange Pi 5 Pro
-  evidence is required for final completion.
-- Atomic commits carry no AI attribution; pushes require explicit owner
-  approval.
+- NPU is compute-only: no drawing/render/present/scanout/blit/`bind-gpu`/
+  `mode`/`edid`/`damage` API, no presenter/`devdraw`/`HostBlit` hook, no Venus
+  capsets/VirtIO emulation, no migration format, no display FDT endpoints.
+- No Venus capset/VirtIO packet emulation for Mali; no V3D BCL/RCL/QPU reuse
+  as a Mali command stream.
+- No proprietary `libmali` or `librknnrt` added. Panthor CSF firmware is pinned
+  by SHA-256 with its Arm EULA.
+- Start linear XRGB8888; AFBC deferred. Software cursor initially (VOP2 has
+  no legacy DRM cursor plane).
+- No HDMI 2.1 FRL/8K requirement or claim.
+- SimpleFB remains the default fallback; every failure path leaves it intact.
+- Atomic commits carry no AI attribution; no push performed.
 
-## Owner stops
+## Owner approvals
 
-| Stop | Trigger | Required action | Status |
-|---|---|---|---|
-| P0 namespace landing | `port/src` scaffolding diff (`devgpu.rs`, `dat.rs`, `namec.rs`, `pgrp.rs`, `devnpu.rs` and tests) | Review and approve the `port/src` diff before integration | Pending |
-| P0 integration acceptance | All P0 workstreams ready to land | Approve integration order, owner-stop evidence, and push if requested | Pending |
-| Proprietary runtime choice | Any use or redistribution of `libmali` or `librknnrt` | Explicit owner/license decision; otherwise omit | Not requested |
-| NPU stack change | Rocket operator/model coverage insufficient for P5 | Stop and request owner decision before choosing proprietary RKNN runtime | Not triggered |
-| Later `port/src` changes | P2/P5 changes to `devgpu.rs` or NPU dispatcher | Re-review and owner approval before integration | Future |
+| Date | Stop | Decision |
+|---|---|---|
+| 2026-12-23 | P0 `port/src` namespace and NPU isolation diff | Approved by owner for integration |
+| Push | any remote push | Not requested / not performed |
 
-No owner approvals for P0 have been recorded yet.
+No proprietary runtime choice was requested; Rocket was used unless owner
+chooses otherwise after a license review.
 
-## Evidence placeholders
+## Evidence and remaining work
 
-- Host verification status and commands: [VERIFICATION.md](VERIFICATION.md).
+- Host verification commands/results: [VERIFICATION.md](VERIFICATION.md).
 - Physical Orange Pi 5 Pro evidence (monitor model/EDID, mode, kernel config,
-  firmware hash, test outcome): **pending / physical** — no hardware run has
-  been recorded.
-- Unsafe audit: P0 is expected to add no unsafe sites in `drivers/` or `port/`.
-  `UNSAFE-AUDIT.md` is left unchanged in this documentation workstream and must
-  only be updated from a measured tree once P0 code lands.
-- Remaining venue-only or hardware-pending work: P0 host tests and builds are
-  still to be run by their owning workstreams/integration lead; all P1–P5
-  hardware gates remain pending.
+  firmware hash, test outcome): **pending / physical** for all phases.
+- Unsafe audit: no new `unsafe` sites were added by the Orange Pi program
+  work; `UNSAFE-AUDIT.md` is left unchanged until a measured tree-wide
+  remeasurement.
+- Hardware/platform follow-ups still open: P1 silicon validation (CRU/PLL
+  parent/mux and allocator fragmentation/cache sync); P2 boot firmware
+  provisioning + GPU IRQ trap hook + Mali display backend/present wiring; P3
+  platform swapchain/dmabuf adapter wiring; P4 platform DP0/USBDP/VP1 glue;
+  P5 physical NPU bring-up and Rocket model coverage.

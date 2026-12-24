@@ -9,20 +9,23 @@ commits in dependency order.
 | Workstream | Phase | Worktree / branch | Owned files | Status |
 |---|---|---|---|---|
 | Main integration | all | `/Users/neilskinner/code/r9` (`main`) | integration merges, verification, owner stops | active |
-| Registry and feature flags | P0 | `/Users/neilskinner/code/r9-wt-opi-p0-registry` (`feat/opi-p0-registry`) | `drivers/Cargo.toml`, `drivers/src/lib.rs`, `drivers/src/registry.rs`, `drivers/src/registry_tests.rs`, `aarch64/Cargo.toml`, `nix/lib/hardware.nix`, `nix/modules/r9/hardware.nix`, `nix/modules/r9-node-options.nix`, `nix/hardware/boards/orangepi5pro.nix`, `sys/src/lib/r9-nixcfg/src/schema/hardware.rs`, `sys/src/lib/r9-nixcfg/src/emit.rs`, `sys/src/lib/r9-nixcfg/tests/hardware.rs` | integrated (`bbc4f9cf`) |
-| Firmware packaging | P0 | `/Users/neilskinner/code/r9-wt-opi-p0-firmware` (`feat/opi-p0-firmware`) | `firmware/mali/*`, `nix/firmware/*`, `flake.nix`, `THIRD_PARTY_LICENSES.md` | integrated (`cfd43c96`) |
-| FDT accelerator inventory | P0 | `/Users/neilskinner/code/r9-wt-opi-p0-fdt` (`feat/opi-p0-fdt`) | `drivers/src/soc/rk3588_accel.rs`, `drivers/src/soc/rk3588_accel_tests.rs`, `drivers/src/soc/mod.rs`, `aarch64/src/platform/orangepi5pro/board.rs` | integrated (`b8460b28`) |
-| Namespace and NPU isolation | P0 | `/Users/neilskinner/code/r9-wt-opi-p0-namespace` (`feat/opi-p0-namespace`) | `port/src/devgpu.rs`, `port/src/dat.rs`, `port/src/namec.rs`, `port/src/pgrp.rs`, new `port/src/devnpu.rs`, related port tests | integrated (`9946e630`) after owner approval 2026-12-23 |
-| Documentation and audit | P0 | `/Users/neilskinner/code/r9-wt-opi-p0-docs` (`feat/opi-p0-docs`) | `docs/orangepi5pro-gpu-npu/*` (except this matrix's integration row), `HowItWorks.md`, `UNSAFE-AUDIT.md` | integrated (`74ec8e59`) |
-| P1 native HDMI/VOP2 scanout | P1 | `/Users/neilskinner/code/r9-wt-opi-p1-hdmi` (`feat/opi-p1-hdmi`) | new `drivers/src/display/{edid,vop2,rockchip_hdmi}.rs` + tests, `drivers/src/display/mod.rs`, `drivers/src/lib.rs`, Orange Pi platform glue (`board.rs`, `drivers.rs`, `trap.rs`, new `hdmi.rs`) | dispatched |
-| P5 Rocket NPU driver | P5 | `/Users/neilskinner/code/r9-wt-opi-p5-npu` (`feat/opi-p5-npu`) | new `drivers/src/npu/*`, `drivers/src/lib.rs`, Orange Pi platform glue (`board.rs`, `drivers.rs`, `trap.rs`, new `npu.rs`) | dispatched |
-| P5 RknnBackend / r9-infer | P5 | `/Users/neilskinner/code/r9-wt-opi-p5-infer` (`feat/opi-p5-infer`) | `sys/src/libstd_r9/examples/r9-infer/src/*`, new NPU transport/tests | dispatched |
+| Registry and feature flags | P0 | `/Users/neilskinner/code/r9-wt-opi-p0-registry` (`feat/opi-p0-registry`) | `drivers/Cargo.toml`, `drivers/src/lib.rs`, `drivers/src/registry.rs`, `drivers/src/registry_tests.rs`, `aarch64/Cargo.toml`, `nix/lib/hardware.nix`, `nix/modules/r9/hardware.nix`, `nix/modules/r9-node-options.nix`, `nix/hardware/boards/orangepi5pro.nix`, `sys/src/lib/r9-nixcfg/src/schema/hardware.rs`, `sys/src/lib/r9-nixcfg/src/emit.rs`, `sys/src/lib/r9-nixcfg/tests/hardware.rs` | integrated (linear main `64450ff5`..`6d3d451d`) |
+| Firmware packaging | P0 | `/Users/neilskinner/code/r9-wt-opi-p0-firmware` (`feat/opi-p0-firmware`) | `firmware/mali/*`, `nix/firmware/*`, `flake.nix`, `THIRD_PARTY_LICENSES.md` | integrated (`dc788f48`, `9959b534`) |
+| FDT accelerator inventory | P0 | `/Users/neilskinner/code/r9-wt-opi-p0-fdt` (`feat/opi-p0-fdt`) | `drivers/src/soc/rk3588_accel.rs`, `drivers/src/soc/rk3588_accel_tests.rs`, `drivers/src/soc/mod.rs`, `aarch64/src/platform/orangepi5pro/board.rs` | integrated (`77d86d57`..`edf201d9`) |
+| Namespace and NPU isolation | P0 | `/Users/neilskinner/code/r9-wt-opi-p0-namespace` (`feat/opi-p0-namespace`) | `port/src/devgpu.rs`, `port/src/dat.rs`, `port/src/namec.rs`, `port/src/pgrp.rs`, new `port/src/devnpu.rs`, related port tests | integrated (`6cfc6d5a`, `d90fbacb`) after owner approval 2026-12-23 |
+| Documentation and audit | P0 | `/Users/neilskinner/code/r9-wt-opi-p0-docs` (`feat/opi-p0-docs`) | `docs/orangepi5pro-gpu-npu/*`, `HowItWorks.md`, `UNSAFE-AUDIT.md` | integrated (`d87ba1a5`, `30912ebe`) |
+| P1 native HDMI/VOP2 scanout | P1 | `/Users/neilskinner/code/r9-wt-opi-p1-hdmi` + `feat/opi-p1-bringup` | new `drivers/src/display/{edid,vop2,rockchip_hdmi}.rs` + tests, `drivers/src/soc/rk3588_display_clk.rs`, Orange Pi `hdmi.rs`/platform glue, scanout DMA/cache sync | integrated host cores + bring-up (`45d3a318`..`4e6c968d`, `05b347db`..`55151a66`); physical gate pending |
+| P2 Mali CSF/rendering | P2 | `feat/opi-p2-mali`, `feat/opi-p2-gpui`, `feat/opi-p2-platform` | `drivers/src/gpu/mali*`, `drivers/src/soc/rk3588_gpu_clk.rs`, `aarch64/.../mali.rs`, `sys/src/lib/r9-gpui/src/mali/*` | integrated (`b4945e41`..`e55eb09c`, `bca4d822`, `c8937dde`, `043475f9`..`acea3d27`); physical gate pending |
+| P3 dma-buf/swapchain/rio composition | P3 | `feat/opi-p3-drivers`, `feat/opi-p3-rio` | `drivers/src/display/{dmabuf,present}.rs` + tests, `r9-gpui/src/composition.rs`, Mali multi-target/damage/recovery, rio desktop integration | integrated (`efac216e`..`9b7b5b2c`, `76108b9f`..`ffebab8e`); physical gate pending |
+| P4 secondary DP/LT8711UXD | P4 | `feat/opi-p4-core` + integration power hold | `drivers/src/display/{dp,lt8711uxd}.rs` + tests, Orange Pi boot power hold `lt8711uxd.rs` | integrated (`91bd12e0`..`f7e54625`, `1e68d5bb`); physical/platform gate pending |
+| P5 Rocket NPU driver | P5 | `/Users/neilskinner/code/r9-wt-opi-p5-npu` (`feat/opi-p5-npu`) | new `drivers/src/npu/*`, `drivers/src/lib.rs`, Orange Pi platform glue (`board.rs`, `drivers.rs`, `trap.rs`, new `npu.rs`) | integrated (`416b366b`..`ff16a301`) |
+| P5 RknnBackend / r9-infer | P5 | `/Users/neilskinner/code/r9-wt-opi-p5-infer` (`feat/opi-p5-infer`) | `sys/src/libstd_r9/examples/r9-infer/src/*`, new NPU transport/tests | integrated (`862157c3`, `d1fcb28a`) |
 
 ## Owner approval log
 
 | Date | Stop | Decision |
 |---|---|---|
-| 2026-12-23 | P0 `port/src` namespace and NPU isolation diff (`feat/opi-p0-namespace`, commits `5012bac1`/`92797297`) | Approved by owner for integration; merged at `9946e630` |
+| 2026-12-23 | P0 `port/src` namespace and NPU isolation diff (`feat/opi-p0-namespace`, commits `5012bac1`/`92797297`) | Approved by owner for integration (linear main `d90fbacb`) |
 
 ## Locked feature flag names (P0)
 

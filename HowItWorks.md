@@ -1917,9 +1917,9 @@ Pi boot logging is compiled under the accelerator features only; P0 does not
 map accelerator MMIO, enable clocks/resets/power/IOMMUs, install IRQ handlers,
 or publish a native `#G` device.
 
-When the namespace scaffolding lands, `#G` gains `mali` and `npu` scaffolding
-with owner-checked per-context state seams; landing the `port/src` changes
-requires owner approval of the diff. `#G/npu` is compute-only: the context
+The `#G` namespace now carries `mali` and `npu` scaffolding with owner-checked
+per-context state seams (integrated after owner approval of the `port/src`
+diff). `#G/npu` is compute-only: the context
 nodes are `ctl`, `info`, `model`, `tensor`, `submit`, `fence`, and `stats`, and
 there is no drawing, rendering, presentation, scanout, blit, `bind-gpu`, `mode`,
 `edid`, or `damage` API. The NPU has no presenter or `devdraw` hook, no Venus
@@ -1929,4 +1929,45 @@ rejected by negative tests, cross-context tensor access is denied, and last
 close drains device-owned work before release. Physical Orange Pi 5 Pro
 evidence remains pending and is tracked in
 [`docs/orangepi5pro-gpu-npu/VERIFICATION.md`](docs/orangepi5pro-gpu-npu/VERIFICATION.md);
+host mocks do not establish hardware completion.
+
+## Orange Pi 5 Pro accelerator driver cores and composition (P1–P5 host-side, 2026-12-23)
+
+The P1–P5 work adds portable driver cores, host tests, and fail-closed platform
+glue; all accelerator features remain default-off and SimpleFB remains the
+fallback. No physical Orange Pi 5 Pro validation has been recorded.
+
+- **P1:** EDID/CTA-861 parsing selects 1080p60 with 1440p/4K TMDS entries;
+  VOP2 VP0 linear XRGB8888 timing/double-buffered atomic flips/vblank/software
+  cursor; Rockchip HDMI QP DDC/HPD debounce/HDPTX TMDS PHY; RK3588 display
+  CRU/PMU/reset helper and multi-page below-DMA-limit scanout buffers with
+  cache sync. The Orange Pi probe is fail-closed and swaps the `#i` hook only
+  after a complete successful bring-up.
+- **P2:** Mali CSF firmware validation (pinned size/SHA-256 and header), GPU
+  MMU/BO lifetime, CSF queues/ring/doorbell/timeline/fault-reset-recreation,
+  Valhall descriptor/CSF stream encoding, and an `r9-gpui` `MaliPresenter` with
+  namespace transport. Orange Pi GPU PD/clock/reset helpers and platform glue
+  publish a `MaliBackend` only after firmware validation; no boot firmware
+  source is provisioned yet, so `init` fails closed preserving SimpleFB.
+- **P3:** dma-buf-style ownership (`drivers::display::dmabuf`) with linear
+  XRGB8888 only, per-device opaque mappings, out/release fences and cache sync;
+  present queue (`display::present`) with double/triple buffering, GPU-fence
+  gated flips, damage coalescing, software cursor and CPU recovery; rio layered
+  composition (occlusion, sweep, resize, damage coalescing, cursor) and Mali
+  multi-target/recovery path.
+- **P4:** RK3588 two-lane DP TX core (AUX/I2C-over-AUX DDC, DPCD, link
+  training with fallback, scrambling, video timing, HPD re-probe, DPMS,
+  safe-mode recovery, dual-output coordination) and autonomous LT8711UXD
+  bridge core (power hold, HPD/EDID/re-probe, no FRL/8K). Orange Pi boot holds
+  the bridge power rail high on GPIO3_PC2 when `drv-lt8711uxd` is enabled.
+  Platform DP0/USBDP/VP1 wiring remains hardware-pending.
+- **P5:** Compute-only Rocket RK3588 NPU core (three rknn-core nodes + vendor
+  fallback, bounded model/tensor/IOMMU ownership, submission/completion IRQ,
+  timeout/reset/drain, `NpuBackend`) wired behind `drv-rknn`, plus `RknnBackend`
+  in `r9-infer` with persistent tensor/model residency, stage-level submission
+  and NEON/scalar fallback. `#G/npu` remains compute-only with no presenter or
+  display path.
+
+Physical evidence requirements and the remaining hardware-pending items are
+tracked in [`docs/orangepi5pro-gpu-npu/VERIFICATION.md`](docs/orangepi5pro-gpu-npu/VERIFICATION.md);
 host mocks do not establish hardware completion.
