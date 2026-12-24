@@ -26,6 +26,27 @@ mode = "0644"
 path = "/bin"
 
 [[dir]]
+path = "/boot"
+
+[[file]]
+path = "/boot/boot"
+source = "rust"
+from = "target/std/riscv64/boot.elf"
+mode = "0755"
+
+[[file]]
+path = "/boot/paqfs"
+source = "rust"
+from = "target/std/riscv64/paqfs.elf"
+mode = "0755"
+
+[[file]]
+path = "/boot/fossilsrv"
+source = "rust"
+from = "target/std/riscv64/fossilsrv.elf"
+mode = "0755"
+
+[[dir]]
 path = "/cfg"
 
 [[dir]]
@@ -66,6 +87,12 @@ path = "/lib/namespace"
 source = "workspace"
 from = "xtask/fixtures/root/build/riscv64/root-tree/lib/namespace"
 mode = "0644"
+
+[[file]]
+path = "/lib/writeprobe.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/riscv64/root-tree/lib/writeprobe.rc"
+mode = "0755"
 
 [[dir]]
 path = "/lib/install-base"
@@ -207,6 +234,48 @@ mode = "0755"
 
 [[file]]
 path = "/riscv64/bin/coreutils"
+source = "rust"
+from = "target/std/riscv64/coreutils.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/echo"
+source = "rust"
+from = "target/std/riscv64/echo.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/cp"
+source = "rust"
+from = "target/std/riscv64/coreutils.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/dd"
+source = "rust"
+from = "target/std/riscv64/coreutils.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/grep"
+source = "rust"
+from = "target/std/riscv64/coreutils.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/mkdir"
+source = "rust"
+from = "target/std/riscv64/coreutils.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/mv"
+source = "rust"
+from = "target/std/riscv64/coreutils.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/rm"
 source = "rust"
 from = "target/std/riscv64/coreutils.elf"
 mode = "0755"

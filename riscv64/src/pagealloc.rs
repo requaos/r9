@@ -104,6 +104,25 @@ impl FramePool {
         }
         self.free.push(pa);
     }
+
+    fn total_pages(&self) -> u64 {
+        self.intervals
+            .iter()
+            .map(|&(lo, hi)| (hi - lo) / PAGE_SIZE)
+            .sum()
+    }
+
+    fn free_pages(&self) -> u64 {
+        let mut free = self.free.len() as u64;
+        for (index, &(lo, hi)) in self.intervals.iter().enumerate() {
+            if Some(index) < self.current {
+                free += (hi - lo) / PAGE_SIZE;
+            } else if Some(index) == self.current {
+                free += self.cursor.saturating_sub(lo) / PAGE_SIZE;
+            }
+        }
+        free
+    }
 }
 
 static POOL: Lock<FramePool> = Lock::new("frame_pool", FramePool {
@@ -145,6 +164,13 @@ pub fn free_frame(pa: u64) {
     POOL.lock(&node).free(pa);
 }
 
+/// `(total, free)` managed frames, for `#c/swap` and staging capacity.
+pub fn frame_counts() -> (u64, u64) {
+    let node = port::mcslock::LockNode::new();
+    let pool = POOL.lock(&node);
+    (pool.total_pages(), pool.free_pages())
+}
+
 fn zero_frame(pa: u64) {
     // SAFETY: pa names a live frame owned by the caller (newly allocated
     // from the DTB RAM map and identity-mapped); clearing one full page
@@ -155,6 +181,21 @@ fn zero_frame(pa: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_counts_track_allocation_and_free() {
+        let mut pool = FramePool::from_ranges(&[(0u64, 0x40_000u64)], &[]);
+        assert_eq!(pool.total_pages(), 64);
+        assert_eq!(pool.free_pages(), 64);
+        let a = pool.alloc().unwrap();
+        let b = pool.alloc().unwrap();
+        assert_eq!(pool.free_pages(), 62);
+        pool.free(a);
+        pool.free(b);
+        assert_eq!(pool.free_pages(), 64);
+        pool.retain(a);
+        assert_eq!(pool.free_pages(), 64);
+    }
 
     #[test]
     fn subtracts_exclusions_and_allocates_top_down() {

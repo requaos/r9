@@ -31,9 +31,12 @@ fn scratch(label: &str) -> PathBuf {
     dir
 }
 
-fn stage_local_packages(source: &Path, core: &inst::wizard::WizardCore) -> String {
+fn stage_local_packages(
+    source: &Path,
+    core: &inst::wizard::WizardCore,
+    arch: PkgArch,
+) -> String {
     let closure = core.package_closure();
-    let arch = PkgArch::Amd64;
     let mut entries = Vec::new();
     let mut blobs = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -114,7 +117,7 @@ fn factory_reset_apply_stages_packages_mesh_and_invokes_factory_reset() {
         ..InstOptions::default()
     };
     let core = build_core(&options, inventory()).unwrap();
-    let pubkey = stage_local_packages(&source, &core);
+    let pubkey = stage_local_packages(&source, &core, PkgArch::Amd64);
     let mut options = options;
     options.package_pubkey = Some(pubkey.clone());
     let lines = run_with(&options, inventory()).unwrap();
@@ -169,7 +172,7 @@ fn factory_reset_bad_package_signature_never_invokes_destructive_command() {
         ..InstOptions::default()
     };
     let core = build_core(&options, inventory()).unwrap();
-    stage_local_packages(&source, &core);
+    stage_local_packages(&source, &core, PkgArch::Amd64);
     let error = run_with(&options, inventory()).unwrap_err();
     assert!(
         error.contains("signature") || error.contains("public key") || error.contains("package"),
@@ -225,7 +228,7 @@ fn inst_factory_stage_is_accepted_and_seeded_by_r9_rebuild_factory_reset() {
         ..InstOptions::default()
     };
     let core = build_core(&options, inventory()).unwrap();
-    let pubkey = stage_local_packages(&source, &core);
+    let pubkey = stage_local_packages(&source, &core, PkgArch::Amd64);
     options.package_pubkey = Some(pubkey.clone());
     run_with(&options, inventory()).unwrap();
 
@@ -302,7 +305,7 @@ fn staged_mesh_identity_drives_live_genesis_without_different_ca_or_psk() {
         ..InstOptions::default()
     };
     let core = build_core(&options, inventory()).unwrap();
-    let pubkey = stage_local_packages(&source, &core);
+    let pubkey = stage_local_packages(&source, &core, PkgArch::Amd64);
     options.package_pubkey = Some(pubkey);
     run_with(&options, inventory()).unwrap();
     let staged_ca = fs::read_to_string(stage.join("adm/mesh/glenda.r9/ca.pub")).unwrap();
@@ -371,5 +374,122 @@ fn staged_mesh_identity_drives_live_genesis_without_different_ca_or_psk() {
     assert!(text.contains(&format!("pub={}", staged_ca.trim())), "{text}");
     assert!(text.contains(&format!("!psk={}", staged_psk.trim())), "{text}");
     assert!(text.contains("proto=mesh_id role=server"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn rv2_live_staging_failures_leave_media_unchanged_and_secrets_absent() {
+    let dir = scratch("rv2-stage");
+    let stage = dir.join("inst-stage");
+    let source = dir.join("src");
+    let password = "rv2-staging-secret-pass";
+    let password_file = dir.join("pw");
+    fs::write(&password_file, format!("{password}\n")).unwrap();
+    let media = dir.join("sdcard.img");
+    let original_media = b"RV2-SACRIFICIAL-SD-CONTENT-MUST-NOT-CHANGE".repeat(64);
+    fs::write(&media, &original_media).unwrap();
+    let (script, capture) = capture_script(&dir);
+    let options = InstOptions {
+        stage_dir: stage.to_string_lossy().into_owned(),
+        root: dir.join("root").to_string_lossy().into_owned(),
+        disk_device: Some(media.to_string_lossy().into_owned()),
+        rebuild_bin: script.to_string_lossy().into_owned(),
+        factory_reset: true,
+        confirm_reset: Some("ERASE".to_owned()),
+        password_file: Some(password_file.to_string_lossy().into_owned()),
+        package_source_dir: Some(source.to_string_lossy().into_owned()),
+        mesh_endpoint: Some("192.0.2.10".to_owned()),
+        arch: Some("riscv64".to_owned()),
+        ..InstOptions::default()
+    };
+    let core = build_core(&options, inventory()).unwrap();
+    let pubkey = stage_local_packages(&source, &core, PkgArch::Riscv64);
+    assert_eq!(pubkey.len(), 64);
+    let closure = core.package_closure();
+    let remote_closure = inst::remote_pkg::PackageClosure::new(
+        PkgArch::Riscv64,
+        closure.initrd.clone(),
+        closure.system.clone(),
+        closure.source_trees.clone(),
+    );
+
+    // Dry-run RV2 staging writes both Nix files into the live stage directory
+    // and never writes secret material or touches the target media.
+    let dry_stage = dir.join("dry-stage");
+    let mut dry_options = options.clone();
+    dry_options.dry_run = true;
+    dry_options.non_interactive = true;
+    dry_options.diskless = true;
+    dry_options.stage_dir = dry_stage.to_string_lossy().into_owned();
+    let lines = run_with(&dry_options, inventory()).unwrap();
+    assert!(
+        lines.iter().any(|line| line.starts_with("OK sysname=desk arch=riscv64 digest=")),
+        "{lines:?}"
+    );
+    let config = fs::read_to_string(dry_stage.join("configuration.nix")).unwrap();
+    let hardware = fs::read_to_string(dry_stage.join("hardware.nix")).unwrap();
+    assert!(!config.contains(password) && !hardware.contains(password));
+    for marker in ["!priv=", "!psk=", "!password=", "dom.psk", "signpriv=", "wifi_psk"] {
+        assert!(!config.contains(marker), "configuration.nix leaked {marker}");
+        assert!(!hardware.contains(marker), "hardware.nix leaked {marker}");
+    }
+    assert!(!dry_stage.join("adm/mesh").exists());
+    assert!(!capture.exists(), "dry-run invoked r9-rebuild");
+    assert_eq!(fs::read(&media).unwrap(), original_media, "target media changed");
+
+    // Signed package staging succeeds for the riscv64 closure, verifies, and
+    // leaves no inline secrets in the staged generation files.
+    let report = inst::remote_pkg::stage_packages(
+        inst::remote_pkg::PackageSource::local(&source),
+        &pubkey,
+        &remote_closure,
+        &stage,
+    )
+    .expect("riscv64 package staging succeeds");
+    assert_eq!(report.arch, PkgArch::Riscv64);
+    assert!(!report.packages.is_empty());
+    inst::remote_pkg::verify_staged_packages(&stage, &remote_closure, Some(&pubkey))
+        .expect("staged riscv64 closure verifies");
+    assert!(!stage.join("adm/mesh").exists());
+    assert!(!capture.exists(), "package staging invoked r9-rebuild");
+    assert_eq!(fs::read(&media).unwrap(), original_media, "target media changed");
+
+    // Wrong trust key: signature verification fails before the destructive
+    // command is spawned and the target media stays byte-identical.
+    let bad_stage = dir.join("bad-stage");
+    let error = inst::remote_pkg::stage_packages(
+        inst::remote_pkg::PackageSource::local(&source),
+        &"aa".repeat(32),
+        &remote_closure,
+        &bad_stage,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("signature") || error.contains("public key") || error.contains("package"),
+        "{error}"
+    );
+    assert!(!bad_stage.join("pkgs.verified").exists());
+    assert!(!bad_stage.join("pkgs.idx").exists());
+    assert!(!capture.exists(), "bad signature invoked r9-rebuild");
+    assert_eq!(fs::read(&media).unwrap(), original_media, "target media changed");
+
+    // Insufficient capacity is refused during preflight, before any blob copy
+    // or destructive command; the media stays byte-identical.
+    let capacity_stage = dir.join("capacity-stage");
+    let error = inst::remote_pkg::stage_packages_with_options(
+        inst::remote_pkg::PackageSource::local(&source),
+        &pubkey,
+        &remote_closure,
+        &capacity_stage,
+        &inst::remote_pkg::StageOptions::default().with_free_bytes(0),
+    )
+    .unwrap_err();
+    assert!(error.contains("insufficient free space"), "{error}");
+    assert!(!capacity_stage.join("pkgs.verified").exists());
+    assert!(!capacity_stage.join("pkgs.idx").exists());
+    assert!(!capture.exists(), "capacity failure invoked r9-rebuild");
+    assert_eq!(fs::read(&media).unwrap(), original_media, "target media changed");
+
     let _ = fs::remove_dir_all(&dir);
 }

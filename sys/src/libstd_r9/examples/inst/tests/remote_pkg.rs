@@ -11,8 +11,8 @@ use std::time::Duration;
 use inst::remote_pkg::{
     MANIFEST_FILE, MANIFEST_HEADER, PART_SUFFIX, PackageClosure, PackageSelection, PackageSource,
     STAGE_LOCK_FILE, StageOptions, StagedPackage, TlsOptions, TrustPubkey, VerifyReport,
-    probe_source, stage_packages, stage_packages_with_options, verify_staged_packages,
-    verify_staged_packages_unpinned,
+    parse_swap_free_bytes, probe_source, stage_packages, stage_packages_with_options,
+    verify_staged_packages, verify_staged_packages_unpinned,
 };
 use r9_nixcfg::schema::NodeSpec;
 use r9_nixcfg::{MemoryLoader, evaluate_node_config};
@@ -1114,4 +1114,13 @@ fn trust_pubkey_parser_rejects_bad_lengths_and_preserves_error_detail() {
         tree_root: None,
     };
     assert!(staged.manifest_line().ends_with("\t-"));
+}
+
+#[test]
+fn swap_status_parser_reports_free_user_frames() {
+    let text = "1073741824 memory\n4096 pagesize\n1024 kernel\n100/200 user\n0/0 swap\n0/0 kernel malloc\n0/0 kernel draw\nzram: bytes=0 arenas=0\n";
+    assert_eq!(parse_swap_free_bytes(text), Some(100 * 4096));
+    assert_eq!(parse_swap_free_bytes("0 memory\n4096 pagesize\n0/0 user\n"), Some(0));
+    assert_eq!(parse_swap_free_bytes("512 memory\nuser\n"), None);
+    assert_eq!(parse_swap_free_bytes("512 memory\n0 pagesize\n0/10 user\n"), None);
 }

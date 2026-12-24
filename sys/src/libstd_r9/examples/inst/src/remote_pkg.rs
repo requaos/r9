@@ -1241,10 +1241,43 @@ impl SpaceBudget {
     }
 }
 
+/// Parse the `#c/swap` status text for free managed memory: the `user`
+/// line is `<used>/<total>` 4 KiB frames and the preceding `pagesize`
+/// line gives the frame size.
+pub fn parse_swap_free_bytes(text: &str) -> Option<u64> {
+    let mut pagesize = None;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 2 {
+            continue;
+        }
+        match fields[1] {
+            "pagesize" => pagesize = fields[0].parse::<u64>().ok().filter(|v| *v > 0),
+            "user" => {
+                let (used, total) = fields[0].split_once('/')?;
+                let used = used.parse::<u64>().ok()?;
+                let total = total.parse::<u64>().ok()?;
+                let pagesize = pagesize?;
+                return Some(total.saturating_sub(used).saturating_mul(pagesize));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Best-effort free-space probe used when no injected value is supplied.
-/// Returns `None` when the platform has no usable `df -k -P` (the live Plan 9
-/// image should pass a stage capacity if strict preflight is required).
+/// On r9, `ramfs` has no statfs: the kernel's `#c/swap` user-frame
+/// counters measure free managed memory.  On the host, fall back to
+/// `df -k -P`.
 pub fn probe_free_space(path: &Path) -> Option<u64> {
+    for swap in ["/dev/swap", "#c/swap"] {
+        if let Ok(text) = fs::read_to_string(swap)
+            && let Some(bytes) = parse_swap_free_bytes(&text)
+        {
+            return Some(bytes);
+        }
+    }
     let output = std::process::Command::new("df").arg("-k").arg("-P").arg(path).output().ok()?;
     if !output.status.success() {
         return None;

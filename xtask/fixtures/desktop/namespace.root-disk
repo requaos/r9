@@ -16,6 +16,9 @@ bind -c #s /srv
 bind /$cputype/bin /bin
 bind -a /rc/bin /bin
 
+# writable scratch: boot's ramfs -S tmp post, re-mounted after RFCNAMEG
+mount -c #s/tmp /tmp
+
 # Native draw is required. Optional GPU/audio/network devices are attached
 # by termrc after authentication so their absence remains a soft fallback.
 bind #i /dev/draw

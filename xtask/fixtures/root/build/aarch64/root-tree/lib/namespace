@@ -26,3 +26,6 @@ bind -c #s /srv
 # standard bin
 bind /root/$cputype/bin /bin
 bind -a /root/rc/bin /bin
+
+# writable scratch: boot's ramfs -S tmp post, re-mounted after RFCNAMEG
+mount -c #s/tmp /tmp

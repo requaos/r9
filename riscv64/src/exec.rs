@@ -283,9 +283,14 @@ pub fn exec_replace(proc: &mut Proc, bytes: &[u8], argv: &[&[u8]]) -> Result<()>
     for c in ce {
         port::namec::close_chan(&c);
     }
-    // Free old mappings, then install the new address space.
+    // Free old mappings, then install and activate the new address space.
+    // The current proc keeps running after the syscall without a scheduler
+    // switch, so satp must be reloaded here or the next instruction fetch
+    // runs against the freed pre-exec page table.
     proc.free_user_mappings();
+    let new_root = new_space.root();
     proc.space = new_space;
+    crate::vm::activate(new_root);
     proc.segments = Some(new_segments);
     proc.record_argv(argv);
     proc.note_queue.clear();

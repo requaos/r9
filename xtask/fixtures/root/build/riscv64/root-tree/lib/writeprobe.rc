@@ -1,0 +1,84 @@
+#!/bin/rc
+# writeprobe.rc — Orange Pi RV2 writable /tmp probe.  Emits one
+# `WP-OK <step>' or `WP-FAIL <step> ...' line per step, then `WP-DONE':
+# mount create write readback truncate mkdir rename second-process
+# union-create remove fresh-ramfs inst-stage free-space.
+
+fn wpreport {
+	s=$1
+	shift
+	if(~ $"* *WPRC) echo WP-OK $s
+	if not echo WP-FAIL $s `{echo $* | sed 's/ *WPRC */ [status: /; s/$/]/'}
+}
+
+# mount: a fresh ramfs mounts explicitly at /tmp/wp
+out=`{mkdir -p /tmp/wp >[2=1]; ramfs -S wptmp -m /tmp/wp >/dev/null >[2=1]; echo WPRC $status}
+wpreport mount $out
+
+# create: create-only redirect into the ramfs
+out=`{@{/bin/test -d /tmp/wp >/tmp/wp/f} >[2=1]; echo WPRC $status}
+if(~ $"out *WPRC && ! /bin/test -e /tmp/wp/f) out=($out not-present-after-create)
+wpreport create $out
+
+# write: bytes through devmnt into ramfs
+out=`{@{echo wp-probe-line >/tmp/wp/f} >[2=1]; echo WPRC $status}
+wpreport write $out
+
+# readback: same bytes in a new process
+got=`{cat /tmp/wp/f >[2=1]}
+if(~ $"got wp-probe-line) echo WP-OK readback
+if not echo WP-FAIL readback got: $got
+
+# truncate: a shorter create/truncate replaces the longer content
+out=`{@{echo longer-content >/tmp/wp/f} >[2=1]; echo WPRC $status}
+if(~ $"out *WPRC) out=`{@{echo short >/tmp/wp/f} >[2=1]; echo WPRC $status}
+got=`{cat /tmp/wp/f >[2=1]}
+if(~ $"out *WPRC && ~ $"got short) echo WP-OK truncate
+if not echo WP-FAIL truncate got: $got `{echo $out}
+
+# mkdir: a DMDIR create through the mount
+out=`{mkdir /tmp/wp/d >[2=1]; echo WPRC $status}
+if(~ $"out *WPRC && ! /bin/test -d /tmp/wp/d) out=($out not-a-dir-after-mkdir)
+wpreport mkdir $out
+
+# rename: wstat rename within ramfs
+out=`{echo rename-me >/tmp/wp/f}
+out=`{mv /tmp/wp/f /tmp/wp/g >[2=1]; echo WPRC $status}
+if(~ $"out *WPRC && /bin/test -e /tmp/wp/f) out=($out source-still-present)
+if(~ $"out *WPRC && ! /bin/test -e /tmp/wp/g) out=($out target-missing)
+wpreport rename $out
+
+# second-process: a fresh cat process sees the renamed data
+got=`{cat /tmp/wp/g >[2=1]}
+if(~ $"got rename-me) echo WP-OK second-process
+if not echo WP-FAIL second-process got: $got
+
+# union-create: a create through a union with a read-only devroot directory
+# lands in the writable ramfs branch
+out=`{bind -ac /tmp/wp /lib >[2=1]; echo WPRC $status}
+if(~ $"out *WPRC) out=`{@{echo union >/lib/wpu} >[2=1]; echo WPRC $status}
+if(~ $"out *WPRC && ! /bin/test -e /tmp/wp/wpu) out=($out not-in-writable-branch)
+wpreport union-create $out
+
+# remove: remove through the mount
+out=`{echo remove-me >/tmp/wp/rmfile}
+out=`{rm /tmp/wp/rmfile >[2=1]; echo WPRC $status}
+if(~ $"out *WPRC && /bin/test -e /tmp/wp/rmfile) out=($out still-present-after-rm)
+wpreport remove $out
+
+# fresh-ramfs: a new mount starts empty
+out=`{mkdir /tmp/fresh >[2=1]; ramfs -m /tmp/fresh >/dev/null >[2=1]; echo WPRC $status}
+if(~ $"out *WPRC && /bin/test -e /tmp/fresh/g) out=($out leaked-old-data)
+wpreport fresh-ramfs $out
+
+# inst-stage: the installer's default scratch directory can be created
+out=`{mkdir -p /tmp/inst-stage >[2=1]; echo WPRC $status}
+if(~ $"out *WPRC && ! /bin/test -d /tmp/inst-stage) out=($out not-a-dir)
+wpreport inst-stage $out
+
+# free-space: #c/swap reports the managed user frame counters
+swap=`{cat /dev/swap >[2=1]}
+if(! ~ $#swap 0 && ! ~ $swap(1) '0') echo WP-OK free-space
+if not echo WP-FAIL free-space value $swap
+
+echo WP-DONE

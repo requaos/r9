@@ -160,6 +160,10 @@ pub trait BootOps {
     fn set_time(&mut self, seconds: i64) -> Result<(), String>;
     /// `#c/swap`: `start`.
     fn start_swap(&mut self) -> Result<(), String>;
+    /// Start the memory filesystem and mount it at `mountpoint`.  The server
+    /// posts `/srv/tmp` under its held posting so a new namespace can
+    /// re-mount it (`mount -c #s/tmp /tmp`).
+    fn start_ramfs(&mut self, objtype: &str, mountpoint: &str) -> Result<(), String>;
     /// The donor's `print`, on the console.
     fn print(&mut self, message: &str);
     fn warn(&mut self, message: &str);
@@ -251,6 +255,11 @@ pub fn boot<O: BootOps>(ops: &mut O, options: &Options) -> Result<Plan, String> 
     if let Err(error) = ops.start_swap() {
         ops.warn(&format!("boot: {error}"));
     }
+
+    // The root image is read-only (devroot/paqfs or a Fossil snapshot):
+    // /tmp is an explicit ramfs overlay, mounted after the root bindings.
+    // It posts /srv/tmp so init's RFCNAMEG new namespace can re-mount it.
+    ops.start_ramfs(&objtype, "/tmp")?;
 
     let service = service(ops, options);
     let (program, args) = init_command(ops, &objtype, service, options.manual);
@@ -481,6 +490,36 @@ impl BootOps for SystemBoot {
             .map_err(|error| format!("starting swap: {error}"))
     }
 
+    fn start_ramfs(&mut self, objtype: &str, mountpoint: &str) -> Result<(), String> {
+        #[cfg(target_os = "r9")]
+        {
+            use std::path::Path;
+            use std::process::Command;
+            let candidates = [
+                format!("/{objtype}/bin/ramfs"),
+                "/bin/ramfs".to_string(),
+                "/boot/ramfs".to_string(),
+            ];
+            let program = candidates
+                .iter()
+                .find(|path| Path::new(path).is_file())
+                .ok_or_else(|| format!("no ramfs binary for {mountpoint}"))?;
+            let status = Command::new(program)
+                .args(["-S", "tmp", "-m", mountpoint])
+                .status()
+                .map_err(|error| format!("start {program}: {error}"))?;
+            if !status.success() {
+                return Err(format!("{program} -S tmp -m {mountpoint} exited with {status}"));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "r9"))]
+        {
+            let _ = (objtype, mountpoint);
+            Err("starting ramfs is an r9 target's".into())
+        }
+    }
+
     fn print(&mut self, message: &str) {
         use std::io::Write;
         let _ = std::io::stdout().write_all(message.as_bytes());
@@ -586,6 +625,11 @@ mod tests {
             if self.swap_error { Err("starting swap: no #c/swap".into()) } else { Ok(()) }
         }
 
+        fn start_ramfs(&mut self, objtype: &str, mountpoint: &str) -> Result<(), String> {
+            self.log.push(format!("ramfs {objtype} {mountpoint}"));
+            Ok(())
+        }
+
         fn print(&mut self, message: &str) {
             self.printed.push(message.into());
             self.log.push(format!("print {message}"));
@@ -621,6 +665,7 @@ mod tests {
                 "mtime /tmp".to_string(),
                 "settime 1700000000".to_string(),
                 "swap".to_string(),
+                "ramfs amd64 /tmp".to_string(),
                 "exec /amd64/init [\"-t\"]".to_string(),
             ]
         );

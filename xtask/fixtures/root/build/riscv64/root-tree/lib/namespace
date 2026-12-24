@@ -1,5 +1,8 @@
-# /lib/namespace for the riscv64 paqfs installer medium: the initrd tree is
-# the root server, so the bin binds name the staged riscv64 bin directory.
+# /lib/namespace for the riscv64 paqfs installer medium.  boot mounts the
+# initrd root through /boot/paqfs and posts both #s/boot and the writable
+# /tmp ramfs post; init's RFCNAMEG new namespace re-attaches both.
+mount #s/boot /root
+bind -a /root /
 bind #c /dev
 bind #d /fd
 bind -c #e /env
@@ -7,3 +10,4 @@ bind #p /proc
 bind -c #s /srv
 bind /riscv64/bin /bin
 bind -a /rc/bin /bin
+mount -c #s/tmp /tmp

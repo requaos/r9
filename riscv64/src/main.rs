@@ -83,6 +83,7 @@ pub extern "C" fn main9(hartid: usize, dtb_ptr: usize) -> ! {
     }
     #[cfg(platform = "orangepi_rv2")]
     platform::devices_init(&dt);
+    install_swap_stats();
 
     println!();
     println!("r9 from the Internet");
@@ -400,7 +401,11 @@ fn boot_userland(dt: &port::fdt::DeviceTree, start: u64, end: u64) -> ! {
         (b"meshscale", b"1"),
     ]);
     println!("riscv64: devroot mounted initrd={} bytes", size);
+    // Images carrying the boot program (the installer medium) let it mount
+    // the root server and the writable /tmp ramfs before init.  Minimal
+    // bootfs images keep their direct /init entry.
     let candidates: &[&[u8]] = &[
+        b"/boot/boot",
         b"/init",
         b"/riscv64/bin/init",
         b"/riscv64/init",
@@ -580,6 +585,35 @@ pub extern "C" fn secondary_main(hartid: usize, _opaque: usize) -> ! {
 
 fn ok(flag: bool) -> &'static str {
     if flag { "ok" } else { "FAIL" }
+}
+
+fn swap_snapshot() -> port::devcons::SwapSnapshot {
+    let (total_pages, free_pages) = pagealloc::frame_counts();
+    port::devcons::SwapSnapshot {
+        total_mem_bytes: total_pages.saturating_mul(pagealloc::PAGE_SIZE),
+        user_total_pages: total_pages,
+        user_used_pages: total_pages.saturating_sub(free_pages),
+        ..port::devcons::SwapSnapshot::default()
+    }
+}
+
+fn swap_kick() {}
+
+fn swap_attach_fd(_fd: u32) -> port::Result<()> {
+    Err(port::swap::NO_BLOCK_DEVICE_MSG)
+}
+
+fn swap_detach() -> port::Result<()> {
+    Ok(())
+}
+
+fn install_swap_stats() {
+    port::devcons::set_swap_hooks(port::devcons::SwapHooks {
+        snapshot: swap_snapshot,
+        kick_pager: swap_kick,
+        attach_fd: swap_attach_fd,
+        detach: swap_detach,
+    });
 }
 
 fn vmm_self_check(svpbmt_hw: bool) -> bool {
