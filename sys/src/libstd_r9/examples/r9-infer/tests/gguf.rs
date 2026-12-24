@@ -2,9 +2,9 @@ mod common;
 
 use common::*;
 use r9_infer::gguf::{
-    GgufError, GgufFile, MetaArray, MetaValue, TensorKind, dequantize, f16_to_f32,
+    GgufError, GgufFile, MetaArray, MetaValue, QuantizedMatrix, TensorKind, dequantize, f16_to_f32,
 };
-use r9_infer::model::ModelWeights;
+use r9_infer::model::{InferError, ModelWeights};
 use r9_infer::tokenizer::Tokenizer;
 
 #[test]
@@ -277,6 +277,229 @@ fn byte_level_demo_round_trips_utf8() {
         assert!(!ids.is_empty());
         assert_eq!(tokenizer.decode(&ids), text);
         assert_eq!(tokenizer.decode_bytes(&ids), text.as_bytes());
+    }
+}
+
+fn set_meta(builder: &mut GgufBuilder, key: &str, value: MetaValue) {
+    match builder.metadata.iter_mut().find(|(name, _)| name == key) {
+        Some((_, slot)) => *slot = value,
+        None => builder.metadata.push((key.to_owned(), value)),
+    }
+}
+
+fn remove_meta(builder: &mut GgufBuilder, key: &str) {
+    builder.metadata.retain(|(name, _)| name != key);
+}
+
+fn reshape(builder: &mut GgufBuilder, name: &str, dims: &[u64]) {
+    let tensor = builder.tensors.iter_mut().find(|tensor| tensor.name == name).expect("tensor");
+    tensor.dims = dims.to_vec();
+}
+
+fn remove_tensor(builder: &mut GgufBuilder, name: &str) {
+    builder.tensors.retain(|tensor| tensor.name != name);
+}
+
+fn load_err(builder: &GgufBuilder, what: &str) -> InferError {
+    let bytes = builder.build();
+    let file = GgufFile::parse(&bytes).unwrap_or_else(|error| panic!("{what}: {error}"));
+    match ModelWeights::from_gguf(&file) {
+        Ok(_) => panic!("{what}: model unexpectedly loaded"),
+        Err(error) => error,
+    }
+}
+
+#[test]
+fn dense_weight_tensors_must_match_their_declared_shape() {
+    let config = TinyLlama::default();
+    let hidden = config.hidden as u64;
+    let kv = (config.kv_heads * (config.hidden / config.heads)) as u64;
+    let ffn = config.ffn as u64;
+    let vocab = config.vocab as u64;
+
+    let file = GgufFile::parse(&simple_llama().build()).unwrap();
+    ModelWeights::from_gguf(&file).expect("valid fixture loads");
+
+    let cases: Vec<(&str, Vec<u64>)> = vec![
+        ("output.weight", vec![vocab, hidden]),
+        ("blk.0.attn_q.weight", vec![hidden * 2, hidden / 2]),
+        ("blk.0.attn_k.weight", vec![kv, hidden]),
+        ("blk.0.attn_v.weight", vec![kv, hidden]),
+        ("blk.0.attn_output.weight", vec![hidden * 2, hidden / 2]),
+        ("blk.0.ffn_gate.weight", vec![ffn, hidden]),
+        ("blk.0.ffn_up.weight", vec![ffn, hidden]),
+        ("blk.0.ffn_down.weight", vec![hidden, ffn]),
+        ("blk.0.attn_norm.weight", vec![2, hidden / 2]),
+        ("blk.0.ffn_norm.weight", vec![hidden / 2, 2]),
+        ("blk.1.attn_norm.weight", vec![hidden / 2, 2]),
+        ("output_norm.weight", vec![hidden / 2, 2]),
+    ];
+    for (name, dims) in cases {
+        let mut builder = simple_llama();
+        reshape(&mut builder, name, &dims);
+        let error = load_err(&builder, &format!("{name} with dims {dims:?}"));
+        assert!(
+            matches!(error, InferError::Config(_)),
+            "{name} with dims {dims:?}: {error}"
+        );
+    }
+
+    let mut tied = simple_llama();
+    remove_tensor(&mut tied, "output.weight");
+    let file = GgufFile::parse(&tied.build()).unwrap();
+    let weights = ModelWeights::from_gguf(&file).expect("tied output falls back to the embedding");
+    assert_eq!(weights.output, weights.token_embd);
+}
+
+#[test]
+fn missing_required_tensors_are_refused() {
+    for name in [
+        "token_embd.weight",
+        "output_norm.weight",
+        "blk.0.attn_norm.weight",
+        "blk.0.attn_q.weight",
+        "blk.0.attn_k.weight",
+        "blk.0.attn_v.weight",
+        "blk.0.attn_output.weight",
+        "blk.0.ffn_norm.weight",
+        "blk.0.ffn_gate.weight",
+        "blk.0.ffn_up.weight",
+        "blk.0.ffn_down.weight",
+        "blk.1.attn_q.weight",
+        "blk.1.ffn_down.weight",
+    ] {
+        let mut builder = simple_llama();
+        remove_tensor(&mut builder, name);
+        let error = load_err(&builder, name);
+        assert!(matches!(error, InferError::Config(_)), "missing {name}: {error}");
+    }
+}
+
+#[test]
+fn malformed_model_metadata_types_are_refused() {
+    let cases: Vec<(&str, MetaValue)> = vec![
+        ("general.architecture", MetaValue::U32(7)),
+        ("llama.attention.layer_norm_rms_epsilon", MetaValue::String("1e-5".into())),
+        ("llama.rope.freq_base", MetaValue::String("10000".into())),
+    ];
+    for (key, value) in cases {
+        let mut builder = simple_llama();
+        set_meta(&mut builder, key, value);
+        let error = load_err(&builder, key);
+        assert!(matches!(error, InferError::Config(_)), "{key}: {error}");
+    }
+
+    let mut missing_arch = simple_llama();
+    remove_meta(&mut missing_arch, "general.architecture");
+    let file = GgufFile::parse(&missing_arch.build()).unwrap();
+    ModelWeights::from_gguf(&file).expect("missing architecture defaults to llama");
+
+    for (key, value) in [
+        ("llama.attention.layer_norm_rms_epsilon", MetaValue::F32(0.0)),
+        ("llama.attention.layer_norm_rms_epsilon", MetaValue::F32(f32::NAN)),
+        ("llama.rope.freq_base", MetaValue::F32(1.0)),
+        ("llama.rope.freq_base", MetaValue::F32(f32::NAN)),
+        ("llama.attention.head_count_kv", MetaValue::U32(3)),
+    ] {
+        let mut builder = simple_llama();
+        set_meta(&mut builder, key, value);
+        let error = load_err(&builder, key);
+        assert!(matches!(error, InferError::Config(_)), "{key}: {error}");
+    }
+}
+
+#[test]
+fn oversized_model_metadata_is_refused_without_overallocating() {
+    let mut huge_layers = simple_llama();
+    set_meta(&mut huge_layers, "llama.block_count", MetaValue::U64(u64::MAX));
+    let error = load_err(&huge_layers, "huge block_count");
+    assert!(matches!(error, InferError::Config(_)), "{error}");
+
+    let mut huge_ffn = simple_llama();
+    set_meta(&mut huge_ffn, "llama.feed_forward_length", MetaValue::U64(u64::MAX));
+    let error = load_err(&huge_ffn, "huge feed_forward_length");
+    assert!(matches!(error, InferError::Config(_)), "{error}");
+}
+
+#[test]
+fn quantized_model_contracts_fail_closed() {
+    let config =
+        TinyLlama { layers: 1, heads: 2, kv_heads: 1, hidden: 32, ffn: 64, vocab: 8, max_seq: 8 };
+    let valid = quantized_llama(config, 0x88, TensorKind::Q8_0).build();
+    let file = GgufFile::parse(&valid).unwrap();
+    ModelWeights::from_gguf(&file).expect("valid quantized fixture");
+
+    let mut transposed = quantized_llama(config, 0x88, TensorKind::Q8_0);
+    reshape(&mut transposed, "blk.0.attn_k.weight", &[16, 32]);
+    let error = load_err(&transposed, "transposed quantized attn_k");
+    assert!(matches!(error, InferError::Config(_)), "{error}");
+
+    let bad_row_width =
+        TinyLlama { layers: 1, heads: 2, kv_heads: 1, hidden: 48, ffn: 64, vocab: 8, max_seq: 8 };
+    let bytes = quantized_llama(bad_row_width, 0x99, TensorKind::Q8_0).build();
+    let file = GgufFile::parse(&bytes).unwrap();
+    let error = match ModelWeights::from_gguf(&file) {
+        Ok(_) => panic!("bad row width unexpectedly loaded"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, InferError::Gguf(GgufError::BadDequant(_))), "{error}");
+
+    let matrix = GgufBuilder::default()
+        .tensor(TensorSpec::raw("q", &[48, 2], TensorKind::Q8_0, vec![0u8; 102]))
+        .build();
+    let file = GgufFile::parse(&matrix).unwrap();
+    let tensor = file.tensor("q").unwrap();
+    let error = QuantizedMatrix::from_tensor(&file, tensor).unwrap_err();
+    assert!(matches!(error, GgufError::BadDequant(_)), "{error}");
+
+    let truncated = GgufBuilder::default()
+        .tensor(TensorSpec::raw("q", &[32, 1], TensorKind::Q8_0, vec![0u8; 33]))
+        .build();
+    assert!(matches!(
+        GgufFile::parse(&truncated).unwrap_err(),
+        GgufError::BadTensor("data reaches past the section")
+    ));
+}
+
+#[test]
+fn duplicate_tensor_names_are_refused() {
+    let mut builder = simple_llama();
+    let duplicate = TensorSpec::f32(
+        "token_embd.weight",
+        &[TinyLlama::default().hidden as u64, TinyLlama::default().vocab as u64],
+        &vec![0.0; TinyLlama::default().hidden * TinyLlama::default().vocab],
+    );
+    builder = builder.tensor(duplicate);
+    let bytes = builder.build();
+    let error = match GgufFile::parse(&bytes) {
+        Ok(_) => panic!("duplicate tensor names unexpectedly parsed"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, GgufError::BadTensor("duplicate tensor name")),
+        "{error}"
+    );
+}
+
+#[test]
+fn unsupported_gguf_tensor_types_are_refused() {
+    for type_id in [3u32, 6, 7, 9, 10, 30, u32::MAX] {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        put_string(&mut bytes, "bad");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&32u64.to_le_bytes());
+        bytes.extend_from_slice(&type_id.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.resize(align_up(bytes.len() as u64, 32) as usize, 0);
+        bytes.extend_from_slice(&[0u8; 34]);
+        assert_eq!(
+            GgufFile::parse(&bytes).unwrap_err(),
+            GgufError::UnsupportedTensorType(type_id)
+        );
     }
 }
 
