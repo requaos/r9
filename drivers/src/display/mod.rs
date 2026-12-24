@@ -2,6 +2,8 @@
 pub mod edid;
 #[cfg(any(test, feature = "drv-vop2"))]
 pub mod vop2;
+#[cfg(any(test, feature = "drv-rockchip-hdmi"))]
+pub mod rockchip_hdmi;
 #[cfg(any(test, feature = "drv-simplefb"))]
 pub mod simplefb;
 #[cfg(any(test, feature = "drv-vc4-display"))]
@@ -16,6 +18,9 @@ mod edid_tests;
 
 #[cfg(test)]
 mod vop2_tests;
+
+#[cfg(test)]
+mod rockchip_hdmi_tests;
 
 #[cfg(test)]
 mod simplefb_tests;
