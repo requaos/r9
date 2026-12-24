@@ -9,9 +9,9 @@ commits in dependency order and removes its checkout immediately afterward.
 | Workstream | Phase | Worktree / branch | Owned files | Status |
 |---|---|---|---|---|
 | Main integration | all | `/Users/neilskinner/code/r9` (`main`) | `docs/rio-gpui-full-scene/*`, `HowItWorks.md`, `UNSAFE-AUDIT.md`, merges, owner stops, final verification | active planning |
-| rio/CPU | P0/P1/P2/P5 | `/Users/neilskinner/code/r9-wt-rio-full-scene` (`feat/rio-full-scene`) | `sys/src/libstd_r9/examples/rio/src/desktop.rs`, `desktop/v3d_present.rs`, `gpui_compositor.rs`, and rio tests | P0/P1/P2/P3 integrated (`c5e6bb5e`, `7f0d974b`, `1859c2ba`) |
-| GPUI/backends | P0/P3/P5 | `/Users/neilskinner/code/r9-wt-gpui-full-scene` (`feat/gpui-full-scene`) | `sys/src/lib/r9-gpui/src/*` and tests | P0/P1/P2/P3 integrated (`d753487f`, `7d486134`, `02864251`, `bae1bbba`) |
-| Display/vsync | P0/P1/P4 | `/Users/neilskinner/code/r9-wt-display-full-scene` (`feat/display-full-scene`) | `drivers/src/display/*`, `aarch64/src/platform/orangepi5pro/*`, `port/src/devgpu.rs`, `port/src/devdraw.rs`, related tests | P0/P1/P2 integrated (`6bd04f86`, `cf506b27`, `ff5b6f2e`, `b2789561`); P4/P3-Mali next |
+| rio/CPU | P0/P1/P2/P5 | `/Users/neilskinner/code/r9-wt-rio-full-scene` (`feat/rio-full-scene`) | `sys/src/libstd_r9/examples/rio/src/desktop.rs`, `desktop/v3d_present.rs`, `gpui_compositor.rs`, and rio tests | P0-P4 integrated (`c5e6bb5e`, `7f0d974b`, `1859c2ba`, `d7012d6c`) |
+| GPUI/backends | P0/P3/P5 | `/Users/neilskinner/code/r9-wt-gpui-full-scene` (`feat/gpui-full-scene`) | `sys/src/lib/r9-gpui/src/*` and tests | P0-P5 integrated (`d753487f`, `7d486134`, `02864251`, `bae1bbba`, `be812dac`, `e3ac38ca`) |
+| Display/vsync | P0/P1/P4 | `/Users/neilskinner/code/r9-wt-display-full-scene` (`feat/display-full-scene`) | `drivers/src/display/*`, `aarch64/src/platform/orangepi5pro/*`, `port/src/devgpu.rs`, `port/src/devdraw.rs`, related tests | P0-P4 integrated (`6bd04f86`, `cf506b27`, `ff5b6f2e`, `b2789561`, `abdec64f`, `03b077c3`) |
 
 Create workstreams only when dispatched. Reuse them for dependent phases and
 remove each immediately after integration. Do not create per-task or per-test worktrees.
@@ -116,5 +116,10 @@ or scheduling defects.
   ordered Venus batches/background/upload commands, shared atlas handle and
   deferred writes, backend-tagged `Presentation`, revision fingerprints.
   Mali display remains explicitly disabled/fail-closed pending a production
-  display backend and physical evidence. P4 next.
+  display backend and physical evidence.
+- P4 integrated at `f544d051` (GPUI `be812dac`, display `abdec64f`/`03b077c3`,
+  rio `d7012d6c`): Mali display-release ownership and `FrameSwapchain`
+  integration, V3D single-buffer fail-closed, bounded `FrameScheduler` and
+  `PresentQueue`, VOP2 full-frame API, state-change scheduling in rio.
+- P5 GPUI pipeline integrated (`e3ac38ca`); rio P5 integration next.
 - No model files or proprietary artifacts were changed or downloaded.

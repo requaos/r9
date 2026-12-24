@@ -19,8 +19,8 @@ hardware configuration, memory/frame-time measurements, and limitations for ever
 | P3 presentation identity | No double flip and no V3D GPU VA passed as a Venus resource ID | PASS (host mock) | 2026-12-24 `bae1bbba` — `Presentation` enum; R9Window bind-gpu only for VenusResource; Mali/V3D native single flip; V3D VA never published; physical gates pending |
 | P3 revision | Primitive changes invalidate reliably without manual revision omissions | PASS (host mock) | 2026-12-24 `bae1bbba` — primitive content fingerprints in CompositionTracker; P0 revision tests pass |
 | P3 Mali | Production display backend works or remains explicitly disabled; no mock-only success claim | PASS (explicit fail-closed) | 2026-12-24 `bae1bbba` — production MaliDisplayBackend unpublished; namespace requires display mode/present + bound context, factory fails closed to NoGpu; physical hardware pending |
-| P4 vsync | No tearing, active-front overwrite, or avoidable pending-flip error; display-release ownership and bounded queues pass | Pending | — |
-| P5 frame pipeline | Every scheduled frame follows Layout → Prepaint → Paint with retained application state and a complete Scene | Pending | — |
+| P4 vsync | No tearing, active-front overwrite, or avoidable pending-flip error; display-release ownership and bounded queues pass | PASS (host mock/build) | 2026-12-24 `f544d051` — r9-gpui 153 passed; drivers 834 passed; rio 419 passed; Mali display-release waits + swapchain slots, V3D single-buffer guard, bounded scheduler/present queue, state-change scheduling; physical vblank/release pending |
+| P5 frame pipeline | Every scheduled frame follows Layout → Prepaint → Paint with retained application state and a complete Scene | PARTIAL (GPUI done; rio integration pending) | 2026-12-24 `e3ac38ca` — explicit `FrameLayout`/`Prepaint`/`Paint` pipeline, 8 host tests (161 passed); rio P5 next |
 | P6 sustained load | Occlusion, sweep, resize, cursor, text, GUI, atlas eviction, reset/fallback/recovery, and memory pressure pass | Pending | — |
 | P6 performance | p50/p95/p99 frame times and memory are recorded; no unverified 120 FPS claim | Pending | — |
 | Evidence hygiene | Affected tests pass twice; completed worktrees are removed; no duplicate assets remain | Pending | — |
@@ -154,11 +154,33 @@ Results (raw logs `target/gates/rio-gpui-full-scene/p3-{gpui,rio}.log`):
 - Mali presentation remains explicitly disabled/fail-closed; all Mali/V3D
   evidence is host mock or device-packet oracle.
 
+## P4 evidence (2026-12-24)
+
+Commits integrated at `f544d051`:
+- `be812dac` r9-gpui: display-release ownership, active-front guard, bounded frame scheduler
+- `abdec64f` orangepi5pro: explicit Mali display fail-closed status
+- `03b077c3` display: bounded present queue and VOP2 full-frame API cleanup
+- `d7012d6c` rio: Mali release mock adaptation and state-change frame scheduling
+
+Results (logs `target/gates/rio-gpui-full-scene/p4-{gpui,display,rio}.log`):
+- r9-gpui twice: 153 passed, 0 failed, 1 ignored; new release/single-buffer/scheduler tests.
+- drivers twice: 834 passed, 0 failed; 13 VOP2 tests, 14 present tests; aarch64
+  OPi5Pro+VOP2+HDMI and drv-mali builds pass.
+- rio twice: 419 passed, 0 failed, 1 ignored; full_frame 13/13, fail-closed
+  release-unavailable Mali tests and frame-scheduler coalescing/idle tests pass.
+- Mali presentation remains explicitly fail-closed: platform logs
+  `MALI_DISPLAY_FAIL_CLOSED_REASON` and never publishes a display backend;
+  production namespace `wait_display_release` fails closed.
+- Physical vblank IRQ timing, scanout release, V3D/Mali/VOP2 pixels remain
+  pending; `port/src/devdraw.rs` dirty hint remains unedited (ignored by VOP2
+  and SimpleFB full-frame paths), and non-OPi display dirty paths
+  (raspi4b/virt/q35) remain outside this workstream's scope.
+
 ## Current baseline
 
-- P0/P1/P2/P3 complete; P4 vsync/release/scheduling is next.
-- Production rio uses full-scene presentation; CPU software, VOP2, SimpleFB and
-  GPUI software/Mali/V3D/Venus presenters render complete frames with ordered
-  primitives, clips, backgrounds, shared atlases, backend-tagged identity and
-  revision fingerprints.
+- P0-P4 complete; P5 GPUI explicit pipeline landed, rio P5 integration next.
+- Production rio uses full-scene presentation and state-change scheduling;
+  CPU software, VOP2, SimpleFB and GPUI presenters render complete frames with
+  ordered primitives, clips, backgrounds, shared atlases, backend-tagged
+  identity, revision fingerprints, release ownership and bounded queues.
 - No model files or proprietary artifacts were changed or downloaded.
