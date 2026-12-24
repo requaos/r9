@@ -2190,6 +2190,8 @@ const PCI_DRIVERS: &[PciDriver<(), PciDevice>] = &[
 pub fn init_devices(dt: &DeviceTree) {
     let cmdline = chosen_bootargs(dt);
     let mut ctx = ();
+    #[cfg(feature = "drv-lt8711uxd")]
+    super::lt8711uxd::init_boot_power();
     super::rtc::init(dt);
     let _ = probe_fdt_table_cmdline(dt, FDT_DRIVERS, &mut ctx, cmdline);
     let _ = probe_pci_table_cmdline(&[YT6801_DEVICE], PCI_DRIVERS, &mut ctx, cmdline);

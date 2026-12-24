@@ -16,6 +16,8 @@ pub mod gic;
 pub mod hdmi;
 #[cfg(feature = "drv-mali")]
 pub mod mali;
+#[cfg(feature = "drv-lt8711uxd")]
+pub mod lt8711uxd;
 pub mod mailbox;
 pub mod mem;
 #[cfg(feature = "drv-rknn")]
