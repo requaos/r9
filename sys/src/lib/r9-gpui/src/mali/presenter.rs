@@ -1,12 +1,13 @@
 //! The native Mali presenter and its safe device transport seam.
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::io;
 use std::rc::Rc;
 
-use crate::atlas::{AtlasKind, AtlasUpload, GlyphAtlas};
+use crate::atlas::{AtlasKind, AtlasUpload, GlyphAtlas, SharedGlyphAtlas};
 use crate::presenter::{
-    GpuWindowFactory, PresentedFrame, PresenterCapabilities, PresenterError, ScenePresenter,
+    GpuWindowFactory, Presentation, PresentedFrame, PresenterCapabilities, PresenterError,
+    ScenePresenter,
 };
 use crate::scene::Scene;
 
@@ -110,6 +111,13 @@ impl MaliPresenterStats {
 /// scanout) is not exposed by [`MaliDevice`] yet; deferred mode enforces the
 /// conservative GPU-fence-before-reuse rule and the rio composition seam
 /// models full display release ownership in [`crate::composition::FrameSwapchain`].
+///
+/// Shared-atlas writes are also deferred: whenever a pending atlas upload
+/// exists, all pending target fences are waited before any atlas BO write so
+/// an earlier in-flight frame cannot still sample pixels being overwritten.
+/// The production `MaliDisplayBackend` is not published yet; the namespace
+/// path below remains fail-closed (factory availability requires a bound
+/// `#G/mali/display/mode`), and host mocks are contract evidence only.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum MaliWaitMode {
     WaitBeforeFlip,
@@ -217,7 +225,7 @@ pub struct MaliPresenter {
     info: MaliDeviceInfo,
     width: u32,
     height: u32,
-    atlas: GlyphAtlas,
+    atlas: SharedGlyphAtlas,
     pipeline_bo: MaliBo,
     targets: Vec<MaliTarget>,
     current_target: usize,
@@ -238,7 +246,12 @@ impl MaliPresenter {
         width: u32,
         height: u32,
     ) -> Result<Self, PresenterError> {
-        Self::from_shared(Rc::new(RefCell::new(device)), width, height)
+        Self::with_shared_atlas(
+            device,
+            width,
+            height,
+            GlyphAtlas::shared_with_size(1, 2, ATLAS_DIM, ATLAS_DIM),
+        )
     }
 
     pub fn new_with_config(
@@ -247,7 +260,44 @@ impl MaliPresenter {
         height: u32,
         config: MaliPresenterConfig,
     ) -> Result<Self, PresenterError> {
-        Self::from_shared_with_config(Rc::new(RefCell::new(device)), width, height, config)
+        Self::with_shared_atlas_and_config(
+            device,
+            width,
+            height,
+            config,
+            GlyphAtlas::shared_with_size(1, 2, ATLAS_DIM, ATLAS_DIM),
+        )
+    }
+
+    pub fn with_shared_atlas(
+        device: Box<dyn MaliDevice>,
+        width: u32,
+        height: u32,
+        atlas: SharedGlyphAtlas,
+    ) -> Result<Self, PresenterError> {
+        Self::from_shared_with_config_and_atlas(
+            Rc::new(RefCell::new(device)),
+            width,
+            height,
+            MaliPresenterConfig::default(),
+            atlas,
+        )
+    }
+
+    pub fn with_shared_atlas_and_config(
+        device: Box<dyn MaliDevice>,
+        width: u32,
+        height: u32,
+        config: MaliPresenterConfig,
+        atlas: SharedGlyphAtlas,
+    ) -> Result<Self, PresenterError> {
+        Self::from_shared_with_config_and_atlas(
+            Rc::new(RefCell::new(device)),
+            width,
+            height,
+            config,
+            atlas,
+        )
     }
 
     pub fn from_shared(
@@ -255,7 +305,13 @@ impl MaliPresenter {
         width: u32,
         height: u32,
     ) -> Result<Self, PresenterError> {
-        Self::from_shared_with_config(device, width, height, MaliPresenterConfig::default())
+        Self::from_shared_with_config_and_atlas(
+            device,
+            width,
+            height,
+            MaliPresenterConfig::default(),
+            GlyphAtlas::shared_with_size(1, 2, ATLAS_DIM, ATLAS_DIM),
+        )
     }
 
     pub fn from_shared_with_config(
@@ -264,6 +320,45 @@ impl MaliPresenter {
         height: u32,
         config: MaliPresenterConfig,
     ) -> Result<Self, PresenterError> {
+        Self::from_shared_with_config_and_atlas(
+            device,
+            width,
+            height,
+            config,
+            GlyphAtlas::shared_with_size(1, 2, ATLAS_DIM, ATLAS_DIM),
+        )
+    }
+
+    pub fn from_shared_with_atlas(
+        device: Rc<RefCell<Box<dyn MaliDevice>>>,
+        width: u32,
+        height: u32,
+        atlas: SharedGlyphAtlas,
+    ) -> Result<Self, PresenterError> {
+        Self::from_shared_with_config_and_atlas(
+            device,
+            width,
+            height,
+            MaliPresenterConfig::default(),
+            atlas,
+        )
+    }
+
+    pub fn from_shared_with_config_and_atlas(
+        device: Rc<RefCell<Box<dyn MaliDevice>>>,
+        width: u32,
+        height: u32,
+        config: MaliPresenterConfig,
+        atlas: SharedGlyphAtlas,
+    ) -> Result<Self, PresenterError> {
+        {
+            let atlas = atlas.borrow();
+            if atlas.dimensions(AtlasKind::Monochrome) != (ATLAS_DIM, ATLAS_DIM)
+                || atlas.dimensions(AtlasKind::Polychrome) != (ATLAS_DIM, ATLAS_DIM)
+            {
+                return Err(frame_error("mali: shared atlas must be 1024x1024"));
+            }
+        }
         let target_count = usize::from(config.target_count);
         if !(1..=3).contains(&target_count) {
             return Err(frame_error("mali: target count must be between 1 and 3"));
@@ -296,7 +391,7 @@ impl MaliPresenter {
             info,
             width,
             height,
-            atlas: GlyphAtlas::with_size(1, 2, ATLAS_DIM, ATLAS_DIM),
+            atlas,
             pipeline_bo,
             targets,
             current_target: 0,
@@ -314,8 +409,12 @@ impl MaliPresenter {
         Ok(presenter)
     }
 
-    pub fn atlas_mut(&mut self) -> &mut GlyphAtlas {
-        &mut self.atlas
+    pub fn atlas_mut(&self) -> RefMut<'_, GlyphAtlas> {
+        self.atlas.borrow_mut()
+    }
+
+    pub fn shared_atlas(&self) -> SharedGlyphAtlas {
+        Rc::clone(&self.atlas)
     }
 
     pub fn device_info(&self) -> MaliDeviceInfo {
@@ -340,7 +439,7 @@ impl MaliPresenter {
 
     pub fn stats(&self) -> MaliPresenterStats {
         let mut stats = self.stats.clone();
-        let atlas = self.atlas.stats();
+        let atlas = self.atlas.borrow().stats();
         stats.atlas_inserts = atlas.inserts;
         stats.atlas_updates = atlas.updates;
         stats.atlas_exhaustions = atlas.exhausted;
@@ -352,7 +451,7 @@ impl MaliPresenter {
     }
 
     pub fn atlas_stats(&self) -> crate::atlas::AtlasStats {
-        self.atlas.stats()
+        self.atlas.borrow().stats()
     }
 
     pub fn device_stats(&mut self) -> Result<MaliStats, PresenterError> {
@@ -470,9 +569,28 @@ impl MaliPresenter {
         Ok(())
     }
 
+    fn wait_pending_target_fences(&mut self) -> Result<(), PresenterError> {
+        // Shared atlas BOs are about to be overwritten. Every frame still in
+        // flight (deferred multi-target mode) may sample the previous atlas
+        // contents, so wait all pending target fences first.
+        for index in 0..self.targets.len() {
+            let Some(fence) = self.targets[index].pending_fence else { continue };
+            self.device.borrow_mut().wait_fence(fence)?;
+            self.targets[index].pending_fence = None;
+            self.stats.fences_waited += 1;
+        }
+        Ok(())
+    }
+
     fn render_inner(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
         let mut uploads = std::mem::take(&mut self.pending_uploads);
-        uploads.extend(self.atlas.take_uploads());
+        uploads.extend(self.atlas.borrow_mut().take_uploads());
+        if !uploads.is_empty()
+            && let Err(err) = self.wait_pending_target_fences()
+        {
+            self.pending_uploads = uploads;
+            return Err(err);
+        }
         let mut applied = 0usize;
         let mut index = 0usize;
         while index < uploads.len() {
@@ -556,7 +674,7 @@ impl MaliPresenter {
         self.mono_dirty = false;
         self.poly_dirty = false;
         Ok(PresentedFrame {
-            gpu_res_id: Some(target.bo.id),
+            presentation: Presentation::MaliSlot { slot: target.bo.id, fence },
             width: self.width,
             height: self.height,
             fence: Some(fence),
@@ -655,6 +773,14 @@ impl MaliWindowFactory {
     }
 
     /// Open `<prefix>/mali` on a live r9 namespace.
+    ///
+    /// Availability is fail-closed: the namespace device requires a readable
+    /// `#G/mali/display/mode` (and present node) plus a bound render context.
+    /// The production `MaliDisplayBackend` is not published by the platform,
+    /// so the kernel's display seam rejects mode reads until that backend
+    /// exists; in that state this factory returns `NoGpu` and callers stay on
+    /// the software path. Host mocks do not claim physical Mali display
+    /// success.
     #[cfg(target_os = "r9")]
     pub fn open(prefix: &std::path::Path) -> Result<Self, PresenterError> {
         let device = super::namespace::NamespaceMaliDevice::open(prefix)?;
@@ -663,7 +789,8 @@ impl MaliWindowFactory {
     }
 
     /// Use the namespace's native Mali device when one is present, else
-    /// return an unavailable factory for the software fallback.
+    /// return an unavailable factory for the software fallback. Remains
+    /// fail-closed until a production `MaliDisplayBackend` is published.
     #[cfg(target_os = "r9")]
     pub fn system() -> Self {
         for prefix in ["/dev/gpu", "/n/#G", "#G"] {

@@ -17,7 +17,7 @@ use r9_desktop_config::{FontSpec, ResolvedDesktop};
 use r9_draw::{Color, Rectangle};
 use r9_font::UiFont;
 
-use crate::atlas::{AtlasError, AtlasKind, AtlasTile, GlyphAtlas, GlyphKey};
+use crate::atlas::{AtlasError, AtlasKind, AtlasTile, GlyphAtlas, GlyphKey, SharedGlyphAtlas};
 use crate::scene::{MonochromeSprite, Scene, ScenePrimitive};
 use crate::theme::Theme;
 
@@ -31,7 +31,7 @@ pub const CELL_H: i32 = 14;
 /// configured TTF face (`r9-font`) is present, glyphs rasterize into one cell;
 /// otherwise the builtin 5x7 table is the fallback.
 pub struct TextPainter {
-    atlas: RefCell<GlyphAtlas>,
+    atlas: SharedGlyphAtlas,
     font_id: Cell<u32>,
     font: RefCell<Rc<UiFont>>,
     font_key: RefCell<Option<FontSpec>>,
@@ -42,25 +42,39 @@ pub struct TextPainter {
 impl TextPainter {
     pub fn new() -> Self {
         Self::from_font(
-            GlyphAtlas::with_size(1, 2, 1024, 1024),
+            GlyphAtlas::shared_with_size(1, 2, 1024, 1024),
             Rc::new(UiFont::load_active()),
             None,
         )
     }
 
     pub fn with_atlas(atlas: GlyphAtlas) -> Self {
-        Self::from_font(atlas, Rc::new(UiFont::load_active()), None)
+        Self::from_font(Rc::new(RefCell::new(atlas)), Rc::new(UiFont::load_active()), None)
     }
 
     /// Build a painter around an owned font.  The next `ensure_font` or
     /// `set_resolved_font` call with a different spec replaces it.
     pub fn with_font(atlas: GlyphAtlas, font: Rc<UiFont>) -> Self {
+        Self::from_font(Rc::new(RefCell::new(atlas)), font, None)
+    }
+
+    /// Share the presenter's atlas handle so rasterized glyphs upload into the
+    /// presenter's GPU atlas.
+    pub fn with_shared_atlas(atlas: SharedGlyphAtlas) -> Self {
+        Self::from_font(atlas, Rc::new(UiFont::load_active()), None)
+    }
+
+    pub fn with_shared_atlas_and_font(atlas: SharedGlyphAtlas, font: Rc<UiFont>) -> Self {
         Self::from_font(atlas, font, None)
     }
 
-    fn from_font(atlas: GlyphAtlas, font: Rc<UiFont>, key: Option<FontSpec>) -> Self {
+    pub fn shared_atlas(&self) -> SharedGlyphAtlas {
+        Rc::clone(&self.atlas)
+    }
+
+    fn from_font(atlas: SharedGlyphAtlas, font: Rc<UiFont>, key: Option<FontSpec>) -> Self {
         Self {
-            atlas: RefCell::new(atlas),
+            atlas,
             font_id: Cell::new(1),
             font: RefCell::new(font),
             font_key: RefCell::new(key),
@@ -113,6 +127,10 @@ impl TextPainter {
         self.atlas.borrow_mut().clear_plane(AtlasKind::Monochrome);
     }
 
+    pub fn atlas_mut(&self) -> std::cell::RefMut<'_, GlyphAtlas> {
+        self.atlas.borrow_mut()
+    }
+
     /// The active font generation (`GlyphKey.font_id`).
     pub fn font_generation(&self) -> u32 {
         self.font_id.get()
@@ -150,6 +168,10 @@ impl TextPainter {
 
     pub fn atlas_len(&self) -> usize {
         self.atlas.borrow().len()
+    }
+
+    pub fn atlas_stats(&self) -> crate::atlas::AtlasStats {
+        self.atlas.borrow().stats()
     }
 
     /// Advance width of one glyph cell at `scale`.

@@ -100,12 +100,13 @@ fn scene_batcher_packs_all_five_families_and_stages_venus() {
     batcher.push_scene(&scene, &mut atlas).unwrap();
     assert_eq!(batcher.total_instances(), 5);
     assert_eq!(batcher.uploads().len(), 2);
-    let families = batcher.families();
-    assert_eq!(families[0].bytes.len(), 96);
-    assert_eq!(families[1].bytes.len(), 64);
-    assert_eq!(families[2].bytes.len(), 64);
-    assert_eq!(families[3].bytes.len(), 64);
-    assert_eq!(families[4].bytes.len(), 64);
+    let batches = batcher.batches();
+    assert_eq!(batches.len(), 5);
+    assert_eq!(batches[0].bytes.len(), 96);
+    assert_eq!(batches[1].bytes.len(), 64);
+    assert_eq!(batches[2].bytes.len(), 64);
+    assert_eq!(batches[3].bytes.len(), 64);
+    assert_eq!(batches[4].bytes.len(), 64);
 
     let gpu = MockGpu::new();
     let state = gpu.shared();
@@ -113,8 +114,11 @@ fn scene_batcher_packs_all_five_families_and_stages_venus() {
     let frame = batcher.stage(&ctx, 99, &ScenePipelines::default(), 1, 1, 64, 64).expect("frame");
     assert_eq!(frame.target, 99);
     assert_eq!(frame.instances, 5);
-    assert_eq!(frame.draw_calls.len(), 5);
-    assert_eq!(frame.bytes_staged, 352);
+    assert_eq!(frame.draw_calls.len(), 6, "background quad + five family runs");
+    assert_eq!(frame.draw_calls[0].byte_offset, 0);
+    assert_eq!(frame.draw_calls[0].instances, 1);
+    assert_eq!(frame.bytes_staged, 448 + 64 + 16);
+    assert_eq!(frame.upload_offsets.len(), 2);
     assert_eq!(frame.atlas_uploads.len(), 2);
     assert_eq!(frame.fence, 1);
     assert_eq!(frame.staging.size_bytes, 4096);
@@ -136,7 +140,50 @@ fn scene_with_all_primitives_has_stable_instance_encoding() {
         batcher.push(primitive);
     }
     assert_eq!(batcher.total_instances(), 5);
-    assert_eq!(batcher.families().iter().map(|family| family.instances).sum::<u32>(), 5);
-    assert_eq!(batcher.families()[0].bytes.len(), 96);
-    assert_eq!(batcher.families()[3].bytes.len(), 64);
+    assert_eq!(batcher.batches().iter().map(|batch| batch.instances).sum::<u32>(), 5);
+    assert_eq!(batcher.batches()[0].bytes.len(), 96);
+    assert_eq!(batcher.batches()[3].bytes.len(), 64);
+}
+
+#[test]
+fn scene_batcher_merges_consecutive_runs_without_reordering_families() {
+    let bounds = Rectangle::from_coords(0, 0, 64, 64);
+    let mut batcher = SceneBatcher::new(bounds);
+    let rect = Rectangle::from_coords(1, 1, 9, 9);
+    batcher.push(&ScenePrimitive::Quad(Quad::new(rect, Color::RED)));
+    batcher.push(&ScenePrimitive::Shadow(Shadow::new(rect, Color::BLACK, 0.0)));
+    batcher.push(&ScenePrimitive::Quad(Quad::new(rect, Color::GREEN)));
+    batcher.push(&ScenePrimitive::Quad(Quad::new(rect, Color::BLUE)));
+    let kinds: Vec<_> = batcher.batches().iter().map(|batch| batch.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            r9_gpui::PrimitiveKind::Quad,
+            r9_gpui::PrimitiveKind::Shadow,
+            r9_gpui::PrimitiveKind::Quad,
+        ],
+        "a family change starts a new batch; consecutive quads share one"
+    );
+    assert_eq!(batcher.batches()[0].instances, 1);
+    assert_eq!(batcher.batches()[1].instances, 1);
+    assert_eq!(batcher.batches()[2].instances, 2);
+    assert_eq!(batcher.batches()[2].bytes.len(), 2 * 96);
+    assert_eq!(batcher.total_instances(), 4);
+
+    let gpu = MockGpu::new();
+    let ctx = GpuContext::open(gpu).expect("gpu context");
+    let frame = batcher
+        .stage(&ctx, 77, &ScenePipelines::default(), 1, 1, 64, 64)
+        .expect("frame");
+    let pipelines: Vec<_> = frame.draw_calls.iter().map(|call| call.pipeline).collect();
+    let defaults = ScenePipelines::default();
+    assert_eq!(
+        pipelines,
+        vec![defaults.quad, defaults.quad, defaults.shadow, defaults.quad],
+        "background quad, then the scene's batches in order"
+    );
+    let offsets: Vec<_> = frame.draw_calls.iter().map(|call| call.byte_offset).collect();
+    assert_eq!(offsets, vec![0, 96, 192, 256]);
+    assert_eq!(frame.draw_calls[0].instances, 1, "background quad first");
+    assert_eq!(frame.draw_calls[3].instances, 2, "consecutive quads batched");
 }

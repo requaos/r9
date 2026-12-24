@@ -11,7 +11,7 @@ use r9_gpui::scene::{
 };
 use r9_gpui::presenter::PresenterCapabilities;
 use r9_gpui::{
-    GpuWindowFactory, PresentedFrame, PresenterError, R9Platform, ScenePresenter,
+    GpuWindowFactory, Presentation, PresentedFrame, PresenterError, R9Platform, ScenePresenter,
     V3dBo, V3dDevice, V3dDeviceInfo, V3dJobBo, V3dPresenter, V3dStats, V3dSubmit,
     V3dWindowFactory, WindowOptions, WindowRenderPath,
 };
@@ -736,7 +736,10 @@ fn v3d_presenter_alternates_front_and_back_scanout() {
         [(0u64, front, 0usize), (1, back, 1), (2, front, 2), (3, back, 3)]
     {
         let frame = presenter.render(&scene).expect("frame");
-        assert_eq!(frame.gpu_res_id, Some(expected_target));
+        assert_eq!(
+            frame.presentation,
+            Presentation::V3dTarget { target: expected_target, fence: i + 1 }
+        );
         assert_eq!(state.borrow().flips.len(), expected_flips);
         let _ = i;
     }
@@ -1014,7 +1017,7 @@ fn v3d_presenter_sizes_atlas_for_1080p_full_screen() {
         back_gpu_va: Some(0x2020_0000),
     };
     let device = MockDevice { state: Rc::clone(&state), info };
-    let mut presenter = V3dPresenter::new(Box::new(device), 1920, 1080).expect("presenter");
+    let presenter = V3dPresenter::new(Box::new(device), 1920, 1080).expect("presenter");
     assert_eq!(presenter.atlas_mut().dimensions(AtlasKind::Polychrome), (2048, 2048));
     let observed = state.borrow();
     assert!(observed.sizes.values().any(|&size| size == 2048 * 2048));

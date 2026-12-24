@@ -540,6 +540,11 @@ impl CompositionLayer {
         for shadow in &self.shadows {
             extent = extent.union(shadow.bounds.canonical().union(shadow.clip.canonical()));
         }
+        for primitive in &self.primitives {
+            extent = extent.union(
+                primitive_bounds(primitive).canonical().union(primitive_clip(primitive).canonical()),
+            );
+        }
         extent.intersect(screen).unwrap_or_default()
     }
 
@@ -653,6 +658,69 @@ fn shadow_hash(shadows: &[Shadow]) -> u64 {
         shadow.corner_radius.to_bits().hash(&mut hasher);
     }
     shadows.len().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn hash_tile(tile: AtlasTile, hasher: &mut DefaultHasher) {
+    (tile.kind as u8).hash(hasher);
+    tile.rect.x.hash(hasher);
+    tile.rect.y.hash(hasher);
+    tile.rect.width.hash(hasher);
+    tile.rect.height.hash(hasher);
+    tile.image.hash(hasher);
+}
+
+fn primitive_hash(primitives: &[ScenePrimitive]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    primitives.len().hash(&mut hasher);
+    for primitive in primitives {
+        match primitive {
+            ScenePrimitive::Quad(quad) => {
+                0u8.hash(&mut hasher);
+                quad.bounds.hash(&mut hasher);
+                quad.clip.hash(&mut hasher);
+                quad.background.0.hash(&mut hasher);
+                quad.border.0.hash(&mut hasher);
+                for radius in quad.corner_radii {
+                    radius.to_bits().hash(&mut hasher);
+                }
+                for width in quad.border_widths {
+                    width.to_bits().hash(&mut hasher);
+                }
+            }
+            ScenePrimitive::Shadow(shadow) => {
+                1u8.hash(&mut hasher);
+                shadow.bounds.hash(&mut hasher);
+                shadow.clip.hash(&mut hasher);
+                shadow.color.0.hash(&mut hasher);
+                shadow.blur_radius.to_bits().hash(&mut hasher);
+                shadow.corner_radius.to_bits().hash(&mut hasher);
+            }
+            ScenePrimitive::MonochromeSprite(sprite) => {
+                2u8.hash(&mut hasher);
+                sprite.bounds.hash(&mut hasher);
+                sprite.clip.hash(&mut hasher);
+                hash_tile(sprite.tile, &mut hasher);
+                sprite.color.0.hash(&mut hasher);
+                sprite.mask.hash(&mut hasher);
+            }
+            ScenePrimitive::PolychromeSprite(sprite) => {
+                3u8.hash(&mut hasher);
+                sprite.bounds.hash(&mut hasher);
+                sprite.clip.hash(&mut hasher);
+                hash_tile(sprite.tile, &mut hasher);
+                sprite.opacity.to_bits().hash(&mut hasher);
+            }
+            ScenePrimitive::Underline(underline) => {
+                4u8.hash(&mut hasher);
+                underline.bounds.hash(&mut hasher);
+                underline.clip.hash(&mut hasher);
+                underline.color.0.hash(&mut hasher);
+                underline.thickness.to_bits().hash(&mut hasher);
+                underline.wavy.hash(&mut hasher);
+            }
+        }
+    }
     hasher.finish()
 }
 
@@ -830,6 +898,7 @@ struct LayerSnapshot {
     footprint: Rectangle,
     extent: Rectangle,
     shadow_hash: u64,
+    primitive_hash: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -865,6 +934,7 @@ impl CompositionSnapshot {
                 footprint: layer.footprint(screen),
                 extent: layer.damage_extent(screen),
                 shadow_hash: shadow_hash(&layer.shadows),
+                primitive_hash: primitive_hash(&layer.primitives),
             })
             .collect();
         let cursor =
@@ -997,7 +1067,8 @@ impl CompositionTracker {
                         || old_layer.clip != new_layer.clip
                         || old_layer.opaque != new_layer.opaque
                         || old_layer.revision != new_layer.revision
-                        || old_layer.shadow_hash != new_layer.shadow_hash;
+                        || old_layer.shadow_hash != new_layer.shadow_hash
+                        || old_layer.primitive_hash != new_layer.primitive_hash;
                     if changed {
                         for rect in rects_for_layer(old, old_index) {
                             self.pending.invalidate(rect);

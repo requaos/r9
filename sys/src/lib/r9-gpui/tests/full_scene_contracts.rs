@@ -1,14 +1,14 @@
-//! P0 full-scene contract and oracle tests.
+//! Full-scene contract and oracle tests (P0 contracts, P3 semantics).
 //!
-//! Test classes (no physical-hardware gate is run or claimed in P0):
+//! Test classes (no physical-hardware gate is run or claimed here):
 //! - `[host mock]`: software surface, SharedDisplay/MockDraw, Mali/V3D
 //!   presenters over mock devices, R9Platform/MockWsys, CompositionTracker.
 //! - `[device-packet oracle]`: decoded MaliJob, V3D BCL/RCL, or Venus command
 //!   stream/staging; these model device packets, not real GPU pixels.
-//! - Physical hardware gates: none in P0 (Mali/V3D/Venus physical paths remain
-//!   unverified pending hardware runs).
+//! - Physical hardware gates: none here (Mali/V3D/Venus physical paths remain
+//!   unverified pending hardware runs; mocks are not hardware evidence).
 //!
-//! Each test is labeled below with its class and expected P0 status.
+//! Each test is labeled below with its class.
 
 mod full_scene_oracle;
 mod mali_support;
@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use r9_draw::{Color, Rectangle};
 use r9_font::UiFont;
-use r9_gpui::atlas::{AtlasKind, GlyphAtlas, GlyphKey};
+use r9_gpui::atlas::{AtlasKind, GlyphAtlas, GlyphKey, SharedGlyphAtlas};
 use r9_gpui::composition::{CompositionLayer, CompositionModel, CompositionTracker};
 use r9_gpui::mali::pipeline::{MALI_TEXTURE_MONO, pack_color};
 use r9_gpui::scene::{
@@ -29,18 +29,18 @@ use r9_gpui::scene::{
 use r9_gpui::software::SharedDisplay;
 use r9_gpui::text::TextPainter;
 use r9_gpui::{
-    GpuWindowFactory, MaliDevice, MaliPresenter, MaliWindowFactory, PrimitiveKind, R9Platform,
-    SceneBatcher, ScenePipelines, ScenePresenter, SoftwareScenePresenter, SoftwareSurface,
-    V3dDevice, V3dPresenter, V3dWindowFactory, VenusWindowFactory, WindowOptions,
-    WindowRenderPath,
+    GpuWindowFactory, MaliDevice, MaliPresenter, MaliWindowFactory, Presentation, PrimitiveKind,
+    R9Platform, SceneBatcher, ScenePipelines, ScenePresenter, SoftwareScenePresenter,
+    SoftwareSurface, V3dDevice, V3dPresenter, V3dWindowFactory, VenusScenePresenter,
+    VenusWindowFactory, WindowOptions, WindowRenderPath,
 };
 use r9_venus::GpuContext;
 
 use full_scene_oracle::draw_server::{DrawServer, FrameUpload};
 use full_scene_oracle::mali::{mali_draw_stream, render_mali_last_submit};
-use full_scene_oracle::v3d::{self, MockV3dDevice, V3dShaderKind};
+use full_scene_oracle::v3d::{self, MockV3dDevice, V3dMockEvent, V3dShaderKind};
 use full_scene_oracle::venus::{
-    copy_buffer_to_image_count, decode_venus_stream, frame_encodes_background,
+    VenusPacket, copy_buffer_to_image_count, decode_venus_stream, frame_encodes_background,
     last_staging_bytes, venus_draw_stream,
 };
 use full_scene_oracle::{
@@ -119,9 +119,9 @@ fn render_shared_frame(
     upload
 }
 
-fn text_scene() -> (Scene, MonochromeSprite) {
+fn text_scene(atlas: SharedGlyphAtlas) -> (Scene, MonochromeSprite) {
     let font = Rc::new(UiFont::from_paths(&[], 14.5, true));
-    let painter = TextPainter::with_font(GlyphAtlas::with_size(1, 2, 1024, 1024), font);
+    let painter = TextPainter::with_shared_atlas_and_font(atlas, font);
     let mut scene = Scene::new(SCREEN);
     painter.begin_frame();
     painter.draw_text(&mut scene, SCREEN, 2, 2, "A", Color::WHITE, 1);
@@ -388,7 +388,27 @@ fn venus_scene_batcher_preserves_interleaved_back_to_front_order() {
         last_staging_bytes(&state)
     };
     let draws = venus_draw_stream(&packets, &staging);
-    let actual: Vec<(OracleKind, Rectangle)> = draws
+    let background = draws.first().expect("first draw must be the background clear");
+    assert_eq!(
+        background.kind,
+        PrimitiveKind::Quad,
+        "background must be encoded as the first full-target Quad draw"
+    );
+    let background_bounds = background.bounds.expect("background quad bounds");
+    assert!(
+        background_bounds.min.x <= scene.bounds.min.x
+            && background_bounds.min.y <= scene.bounds.min.y
+            && background_bounds.max.x >= scene.bounds.max.x
+            && background_bounds.max.y >= scene.bounds.max.y,
+        "background quad {background_bounds:?} must cover the complete target {:?}",
+        scene.bounds
+    );
+    assert_eq!(
+        background.background_color,
+        Some(scene.background),
+        "first draw must clear to Scene.background"
+    );
+    let actual: Vec<(OracleKind, Rectangle)> = draws[1..]
         .iter()
         .map(|draw| {
             (
@@ -398,6 +418,11 @@ fn venus_scene_batcher_preserves_interleaved_back_to_front_order() {
         })
         .collect();
     let expected = oracle_draws(&scene, 64, 64);
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "exactly the scene's primitives follow the background draw"
+    );
     assert_draw_order("Venus SceneBatcher interleaved scene", &actual, &expected);
 }
 
@@ -657,14 +682,17 @@ fn mali_full_scene_pixel_oracle_matches_reference() {
 // Shared text/presenter atlas identity and upload commands.
 // ---------------------------------------------------------------------------
 
-// [host mock] RED: TextPainter glyphs never upload into the presenter's Mali
-// atlas BO.
+// [host mock] TextPainter and Mali presenter share one atlas handle, so
+// rasterized glyph pixels upload into the presenter's mono atlas BO.
 #[test]
 fn mali_presenter_receives_text_painter_glyph_atlas_upload() {
     let (device, state) = MockMaliDevice::new();
-    let mut presenter = MaliPresenter::new(Box::new(device), 1280, 720).expect("Mali presenter");
+    let atlas = GlyphAtlas::shared_with_size(1, 2, 1024, 1024);
+    let mut presenter = MaliPresenter::with_shared_atlas(Box::new(device), 1280, 720, atlas.clone())
+        .expect("Mali presenter");
+    assert!(Rc::ptr_eq(&presenter.shared_atlas(), &atlas), "presenter must keep the shared handle");
     state.borrow_mut().record_writes = true;
-    let (scene, sprite) = text_scene();
+    let (scene, sprite) = text_scene(atlas);
     let frame = presenter.render(&scene).expect("render text scene");
     let state = state.borrow();
     let mono_id = state
@@ -693,14 +721,17 @@ fn mali_presenter_receives_text_painter_glyph_atlas_upload() {
     }
 }
 
-// [host mock] RED: TextPainter glyphs never upload into the presenter's V3D
-// atlas BO.
+// [host mock] TextPainter and V3D presenter share one atlas handle, so
+// rasterized glyph pixels upload into the presenter's mono atlas BO.
 #[test]
 fn v3d_presenter_receives_text_painter_glyph_atlas_upload() {
     let (device, state) = MockV3dDevice::new();
-    let mut presenter = V3dPresenter::new(Box::new(device), 1280, 720).expect("V3D presenter");
+    let atlas = GlyphAtlas::shared_with_size(1, 2, 1024, 1024);
+    let mut presenter = V3dPresenter::with_shared_atlas(Box::new(device), 1280, 720, atlas.clone())
+        .expect("V3D presenter");
+    assert!(Rc::ptr_eq(&presenter.shared_atlas(), &atlas), "presenter must keep the shared handle");
     state.borrow_mut().record_writes = true;
-    let (scene, sprite) = text_scene();
+    let (scene, sprite) = text_scene(atlas);
     let frame = presenter.render(&scene).expect("render text scene");
     let state = state.borrow();
     let mono_id = state
@@ -729,48 +760,294 @@ fn v3d_presenter_receives_text_painter_glyph_atlas_upload() {
     }
 }
 
-// [device-packet oracle] RED: SceneBatcher stages atlas uploads but emits no
-// copy/upload command in the Venus command stream.
+// [device-packet oracle] Venus stages every pending AtlasUpload's pixels and
+// emits one copy command per upload before rendering. The wire API has no
+// buffer-offset/destination-rect fields, so packet verification checks the
+// bound staging object, destination image, extent, and staged pixel bytes at
+// the recorded 4-byte-aligned offsets.
 #[test]
 fn venus_scene_batcher_emits_atlas_upload_commands() {
     let gpu = MockGpu::new();
     let state = gpu.shared();
     let ctx = GpuContext::open(gpu).expect("open mock Venus context");
     let mut atlas = GlyphAtlas::with_size(10, 20, 64, 64);
-    let tile = atlas
-        .insert(
-            GlyphKey::new(1, 1, 8, AtlasKind::Monochrome),
-            8,
-            8,
-            &[0x55; 64],
-        )
+    let mono_pixels: Vec<u8> = (0..64).map(|i| (i * 3 + 5) as u8).collect();
+    let poly_pixels: Vec<u8> = (0..24).map(|i| (i * 7 + 1) as u8).collect();
+    let mono_tile = atlas
+        .insert(GlyphKey::new(1, 1, 8, AtlasKind::Monochrome), 8, 8, &mono_pixels)
         .expect("mono tile");
+    let tail_pixels: Vec<u8> = (0..15).map(|i| (i * 11 + 9) as u8).collect();
+    let tail_tile = atlas
+        .insert(GlyphKey::new(1, 3, 8, AtlasKind::Monochrome), 5, 3, &tail_pixels)
+        .expect("tail mono tile");
+    let poly_tile = atlas
+        .insert(GlyphKey::new(2, 2, 8, AtlasKind::Polychrome), 3, 2, &poly_pixels)
+        .expect("poly tile");
     let mut scene = Scene::new(SCREEN);
-    scene.push(ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
-        Rectangle::from_coords(4, 4, 12, 12),
-        tile,
-        Color::WHITE,
-    )));
+    scene
+        .push(ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
+            Rectangle::from_coords(4, 4, 12, 12),
+            mono_tile,
+            Color::WHITE,
+        )))
+        .push(ScenePrimitive::PolychromeSprite(PolychromeSprite::new(
+            Rectangle::from_coords(16, 4, 22, 8),
+            poly_tile,
+        )))
+        .push(ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
+            Rectangle::from_coords(24, 4, 29, 7),
+            tail_tile,
+            Color::WHITE,
+        )));
     let mut batcher = SceneBatcher::new(scene.bounds);
     batcher.push_scene(&scene, &mut atlas).expect("push scene");
-    assert_eq!(batcher.uploads().len(), 1);
+    assert_eq!(batcher.uploads().len(), 3);
     let frame = batcher
         .stage(&ctx, 99, &ScenePipelines::default(), 1, 1, 64, 64)
         .expect("stage scene");
-    assert_eq!(frame.atlas_uploads.len(), 1);
+    assert_eq!(frame.atlas_uploads.len(), 3);
+    assert_eq!(frame.upload_offsets.len(), 3);
     let packets = decode_venus_stream(frame.commands.as_bytes());
-    let copies = copy_buffer_to_image_count(&packets);
+    let staging = {
+        let state = state.borrow();
+        last_staging_bytes(&state)
+    };
+    let staging_object = packets
+        .iter()
+        .find_map(|packet| match packet {
+            VenusPacket::BindBlob { object_id, .. } => Some(*object_id),
+            _ => None,
+        })
+        .expect("staging blob bind packet");
+    let copies: Vec<(u64, u64, u32, u32)> = packets
+        .iter()
+        .filter_map(|packet| match packet {
+            VenusPacket::CopyBufferToImage { buffer, image, width, height } => {
+                Some((*buffer, *image, *width, *height))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copy_buffer_to_image_count(&packets), copies.len());
+    assert_eq!(
+        copies.len(),
+        frame.atlas_uploads.len(),
+        "one copy command per staged AtlasUpload"
+    );
+    let begin_rendering = packets
+        .iter()
+        .position(|packet| matches!(packet, VenusPacket::BeginRendering { .. }))
+        .expect("begin rendering packet");
+    let first_copy = packets
+        .iter()
+        .position(|packet| matches!(packet, VenusPacket::CopyBufferToImage { .. }))
+        .expect("copy packet");
+    assert!(first_copy < begin_rendering, "atlas uploads must be copied before rendering");
+
+    let expected_images = [10u64, 10, 20];
+    let expected_extents = [(8u32, 8u32), (5, 3), (3, 2)];
+    let expected_bytes: [&[u8]; 3] = [&mono_pixels, &tail_pixels, &poly_pixels];
+    for (index, upload) in frame.atlas_uploads.iter().enumerate() {
+        let (buffer, image, width, height) = copies[index];
+        assert_eq!(buffer, staging_object, "copy {index} names the bound staging object");
+        assert_eq!(image, upload.image, "copy {index} destination image");
+        assert_eq!(image, expected_images[index], "copy {index} destination image id");
+        assert_eq!(
+            (width, height),
+            (upload.rect.width, upload.rect.height),
+            "copy {index} extent matches the upload rect"
+        );
+        assert_eq!((width, height), expected_extents[index]);
+        assert_eq!(upload.bytes, expected_bytes[index], "upload {index} pixel bytes");
+        let offset = frame.upload_offsets[index] as usize;
+        assert_eq!(offset % 4, 0, "upload {index} staging offset must be 4-byte aligned");
+        assert_eq!(
+            &staging[offset..offset + upload.bytes.len()],
+            upload.bytes.as_slice(),
+            "staging bytes at offset {offset} match upload {index}"
+        );
+    }
+    let ordered_offsets = [288usize, 352, 368];
+    let expected_offsets: Vec<usize> =
+        frame.upload_offsets.iter().map(|offset| *offset as usize).collect();
+    assert_eq!(expected_offsets, ordered_offsets, "uploads follow primitives in order");
+    assert_eq!(
+        frame.bytes_staged,
+        288 + mono_pixels.len() + tail_pixels.len() + 1 + poly_pixels.len(),
+        "background + primitive instances + 4-byte-aligned upload payloads"
+    );
+    assert_eq!(staging[367], 0, "one padding byte aligns the third upload to 4 bytes");
+}
+
+// [device-packet oracle] VenusScenePresenter renders a complete target with
+// background first, ordered primitives, staged shared-atlas glyph uploads, and
+// backend-tagged VenusResource presentation.
+#[test]
+fn venus_presenter_renders_complete_target_with_background_and_atlas_uploads() {
+    let gpu = MockGpu::new();
+    let state = gpu.shared();
+    let ctx = GpuContext::open(gpu).expect("open mock Venus context");
+    let atlas = GlyphAtlas::shared_with_size(10, 20, 64, 64);
+    let mut presenter = VenusScenePresenter::with_shared_atlas(
+        Arc::clone(&ctx),
+        64,
+        64,
+        ScenePipelines::default(),
+        1,
+        atlas.clone(),
+    )
+    .expect("Venus presenter");
+    let font = Rc::new(UiFont::from_paths(&[], 14.5, true));
+    let painter = TextPainter::with_shared_atlas_and_font(atlas.clone(), font);
+    let mut scene = scene64(Color::rgba(0x23, 0x45, 0x67, 255));
+    scene.push(quad(Rectangle::from_coords(4, 4, 20, 16), Color::RED));
+    painter.draw_text(&mut scene, SCREEN, 2, 2, "A", Color::WHITE, 1);
+    let frame = presenter.render(&scene).expect("Venus frame");
+    assert_eq!(
+        frame.presentation,
+        Presentation::VenusResource(presenter.target_resource())
+    );
+    assert_eq!(frame.atlas_uploads, 1);
+    let command_bytes = state.borrow().cmd_bytes();
+    let packets = decode_venus_stream(&command_bytes);
     let staging = {
         let state = state.borrow();
         last_staging_bytes(&state)
     };
     assert!(
-        copies > 0,
-        "Venus SceneBatcher staged {} AtlasUpload(s) but emitted no upload/copy command in its {} packet command stream (staging {} bytes)",
-        frame.atlas_uploads.len(),
-        packets.len(),
-        staging.len()
+        frame_encodes_background(
+            &packets,
+            &command_bytes,
+            &staging,
+            scene.bounds,
+            scene.background,
+        ),
+        "Venus presenter frame must clear the complete target with Scene.background"
     );
+    let draws = venus_draw_stream(&packets, &staging);
+    assert_eq!(draws.first().map(|draw| draw.kind), Some(PrimitiveKind::Quad));
+    assert_eq!(draws.first().and_then(|draw| draw.background_color), Some(scene.background));
+    let actual: Vec<(OracleKind, Rectangle)> = draws[1..]
+        .iter()
+        .map(|draw| (oracle_kind(draw.kind), draw.bounds.expect("bounds")))
+        .collect();
+    let expected: Vec<(OracleKind, Rectangle)> = oracle_draws(&scene, 64, 64)
+        .iter()
+        .map(|draw| (draw.kind, draw.bounds))
+        .collect();
+    assert_eq!(
+        actual, expected,
+        "Venus presenter must preserve exact back-to-front primitive order after background"
+    );
+    let copies: Vec<(u64, u64, u32, u32)> = packets
+        .iter()
+        .filter_map(|packet| match packet {
+            VenusPacket::CopyBufferToImage { buffer, image, width, height } => {
+                Some((*buffer, *image, *width, *height))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copies.len(), 1);
+    let expected_tile = scene
+        .primitives()
+        .iter()
+        .find_map(|primitive| match primitive {
+            ScenePrimitive::MonochromeSprite(sprite) => Some(sprite.tile),
+            _ => None,
+        })
+        .expect("glyph sprite");
+    assert_eq!(copies[0].1, expected_tile.image, "copy targets the shared atlas image");
+    assert_eq!(
+        (copies[0].2, copies[0].3),
+        (expected_tile.rect.width, expected_tile.rect.height),
+        "copy extent matches the glyph tile"
+    );
+}
+
+// [host mock] V3D waits the prior frame's fence synchronously before writing a
+// later shared-atlas update into its atlas BO.
+#[test]
+fn v3d_synchronous_wait_precedes_shared_atlas_write() {
+    let (device, state) = MockV3dDevice::new();
+    let atlas = GlyphAtlas::shared_with_size(1, 2, 1024, 1024);
+    let mut presenter = V3dPresenter::with_shared_atlas(Box::new(device), 1280, 720, atlas.clone())
+        .expect("V3D presenter");
+    let screen = Rectangle::from_coords(0, 0, 1280, 720);
+    let frame0 = presenter.render(&Scene::new(screen)).expect("frame 0");
+    assert!(matches!(frame0.presentation, Presentation::V3dTarget { fence: 1, .. }));
+    let tile = atlas
+        .borrow_mut()
+        .insert(GlyphKey::new(1, 1, 8, AtlasKind::Monochrome), 4, 4, &[0x33; 16])
+        .expect("shared atlas tile");
+    let mut scene = Scene::new(screen);
+    scene.push(ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
+        Rectangle::from_coords(4, 4, 8, 8),
+        tile,
+        Color::WHITE,
+    )));
+    let frame1 = presenter.render(&scene).expect("frame 1 with shared-atlas upload");
+    assert!(matches!(frame1.presentation, Presentation::V3dTarget { fence: 2, .. }));
+    let st = state.borrow();
+    let mono_id = st
+        .sizes
+        .iter()
+        .find_map(|(&id, &size)| (size == 1024 * 1024).then_some(id))
+        .expect("V3D mono atlas BO");
+    let wait_pos = st
+        .events
+        .iter()
+        .position(|event| *event == V3dMockEvent::Wait(1))
+        .expect("prior frame fence wait");
+    let write_pos = st
+        .events
+        .iter()
+        .position(|event| *event == V3dMockEvent::WriteBo(mono_id))
+        .expect("mono atlas BO write");
+    assert!(
+        wait_pos < write_pos,
+        "wait_fence for the earlier in-flight frame must precede the shared-atlas write_bo: {:?}",
+        st.events
+    );
+    assert_eq!(st.waited, vec![1, 2]);
+}
+
+// [host mock] One shared atlas handle connects TextPainter and every presenter
+// (Mali, V3D, Venus) without independent atlas copies.
+#[test]
+fn text_painter_and_presenters_share_one_atlas_handle() {
+    let (device, _state) = MockMaliDevice::new();
+    let mali_atlas = GlyphAtlas::shared_with_size(1, 2, 1024, 1024);
+    let mali = MaliPresenter::with_shared_atlas(Box::new(device), 1280, 720, mali_atlas.clone())
+        .expect("Mali presenter");
+    assert!(Rc::ptr_eq(&mali.shared_atlas(), &mali_atlas));
+
+    let (device, _state) = MockV3dDevice::new();
+    let v3d_atlas = GlyphAtlas::shared_with_size(1, 2, 1024, 1024);
+    let v3d = V3dPresenter::with_shared_atlas(Box::new(device), 1280, 720, v3d_atlas.clone())
+        .expect("V3D presenter");
+    assert!(Rc::ptr_eq(&v3d.shared_atlas(), &v3d_atlas));
+
+    let gpu = MockGpu::new();
+    let ctx = GpuContext::open(gpu).expect("open mock Venus context");
+    let venus_atlas = GlyphAtlas::shared_with_size(10, 20, 64, 64);
+    let venus = VenusScenePresenter::with_shared_atlas(
+        Arc::clone(&ctx),
+        64,
+        64,
+        ScenePipelines::default(),
+        1,
+        venus_atlas.clone(),
+    )
+    .expect("Venus presenter");
+    assert!(Rc::ptr_eq(&venus.shared_atlas(), &venus_atlas));
+
+    let font = Rc::new(UiFont::from_paths(&[], 14.5, true));
+    let painter = TextPainter::with_shared_atlas_and_font(mali_atlas.clone(), font);
+    assert!(Rc::ptr_eq(&painter.shared_atlas(), &mali_atlas));
+    let mut scene = Scene::new(SCREEN);
+    painter.draw_text(&mut scene, SCREEN, 2, 2, "A", Color::WHITE, 1);
+    assert!(mali_atlas.borrow().pending_len() > 0, "painter queues into shared atlas");
 }
 
 // ---------------------------------------------------------------------------
@@ -807,6 +1084,11 @@ fn mali_window_does_not_write_bind_gpu_after_native_flip() {
         1,
         "native Mali should flip exactly once for one drawn frame"
     );
+    let Presentation::MaliSlot { slot, fence } = frame.presentation else {
+        panic!("expected backend-tagged MaliSlot presentation, got {:?}", frame.presentation);
+    };
+    assert_eq!(frame.fence, Some(fence));
+    assert_eq!(mali_state.borrow().flips, vec![(slot, fence)]);
     let commands = mock.commands_to(window.id());
     assert!(
         !commands.iter().any(|command| command.contains("bind-gpu")),
@@ -837,8 +1119,10 @@ fn v3d_window_single_native_flip_without_bind_gpu() {
     assert_eq!(window.render_path(), WindowRenderPath::Venus);
     let mut scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
     scene.background = Color::BLACK;
-    window.draw(&scene).expect("V3D frame 0");
-    window.draw(&scene).expect("V3D frame 1");
+    let frame0 = window.draw(&scene).expect("V3D frame 0");
+    let frame1 = window.draw(&scene).expect("V3D frame 1");
+    assert!(matches!(frame0.presentation, Presentation::V3dTarget { .. }));
+    assert!(matches!(frame1.presentation, Presentation::V3dTarget { .. }));
     assert_eq!(
         v3d_state.borrow().flips,
         vec![true],
@@ -874,12 +1158,19 @@ fn v3d_gpu_va_is_never_published_as_venus_resource_id() {
     let mut scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
     scene.background = Color::BLACK;
     let frame = window.draw(&scene).expect("V3D frame");
-    let gpu_va = frame.gpu_res_id.expect("V3D target GPU VA");
+    let Presentation::V3dTarget { target: gpu_va, fence } = frame.presentation else {
+        panic!("expected V3dTarget presentation, got {:?}", frame.presentation);
+    };
+    assert_eq!(frame.fence, Some(fence));
     assert!(
         gpu_va >= 0x2000_0000,
         "expected a V3D GPU VA target, got {gpu_va:#x}"
     );
     let commands = mock.commands_to(window.id());
+    assert!(
+        !commands.iter().any(|command| command.contains("bind-gpu")),
+        "V3D GPU VA {gpu_va:#x} must never be published via bind-gpu: {commands:?}"
+    );
     for command in &commands {
         if let Some(rest) = command.strip_prefix("bind-gpu ") {
             let id: u32 = rest
@@ -917,7 +1208,9 @@ fn venus_window_still_writes_bind_gpu_once_for_venus_resource_id() {
     let mut scene = scene64(Color::BLACK);
     scene.push(quad(Rectangle::from_coords(4, 4, 32, 32), Color::RED));
     let frame = window.draw(&scene).expect("Venus window frame");
-    let res_id = frame.gpu_res_id.expect("Venus resource id");
+    let Presentation::VenusResource(res_id) = frame.presentation else {
+        panic!("expected VenusResource presentation, got {:?}", frame.presentation);
+    };
     assert!(res_id < 0x2000_0000, "mock Venus resource id {res_id:#x}");
     let bind_commands: Vec<String> = mock
         .commands_to(window.id())
@@ -982,4 +1275,87 @@ fn composition_tracker_detects_primitive_shadow_change_without_revision_bump() {
         damage_covers(&damage, bounds),
         "CompositionTracker missed primitive shadow change without revision bump: damage {damage:?} does not cover changed layer {bounds:?}"
     );
+}
+
+// [host mock] Primitive geometry, tile, opacity, and mask content changes are
+// fingerprinted without requiring a manual revision bump.
+#[test]
+fn composition_tracker_fingerprints_all_primitive_content_fields() {
+    let bounds = Rectangle::from_coords(20, 20, 120, 100);
+    let mono_prim = ScenePrimitive::MonochromeSprite(
+        MonochromeSprite::new(
+            Rectangle::from_coords(24, 24, 40, 40),
+            make_tile(AtlasKind::Monochrome),
+            Color::WHITE,
+        )
+        .with_mask(vec![0x11; 8 * 8]),
+    );
+    let poly_prim = ScenePrimitive::PolychromeSprite(PolychromeSprite::new(
+        Rectangle::from_coords(30, 30, 50, 50),
+        make_tile(AtlasKind::Polychrome),
+    ));
+    let mut layer = CompositionLayer::new(4, bounds);
+    layer.push(ScenePrimitive::Quad(Quad::new(
+        Rectangle::from_coords(24, 24, 80, 60),
+        Color::RED,
+    )));
+    let mut model = CompositionModel::new(COMPOSITION_SCREEN);
+    model.push_layer(layer);
+    let mut tracker = CompositionTracker::with_default_policy(COMPOSITION_SCREEN);
+    assert_eq!(tracker.update(&model), vec![COMPOSITION_SCREEN]);
+
+    let assert_damages = |tracker: &mut CompositionTracker, model: &CompositionModel, what: &str| {
+        let damage = tracker.update(model);
+        assert!(
+            damage_covers(&damage, bounds),
+            "CompositionTracker missed {what} change without revision bump: {damage:?}"
+        );
+    };
+
+    // Geometry/corner/edit fields on a Quad.
+    if let ScenePrimitive::Quad(q) = &mut model.layers[0].primitives[0] {
+        q.bounds = Rectangle::from_coords(28, 24, 84, 64);
+    } else {
+        unreachable!()
+    }
+    assert_damages(&mut tracker, &model, "quad geometry");
+
+    // Replace the primitive with a mask sprite, then mutate mask, colour, tile.
+    model.layers[0].primitives = vec![mono_prim];
+    assert_damages(&mut tracker, &model, "primitive replacement");
+    if let ScenePrimitive::MonochromeSprite(sprite) = &mut model.layers[0].primitives[0] {
+        sprite.mask[3] = 0xFF;
+    } else {
+        unreachable!()
+    }
+    assert_damages(&mut tracker, &model, "monochrome mask");
+    if let ScenePrimitive::MonochromeSprite(sprite) = &mut model.layers[0].primitives[0] {
+        sprite.color = Color::rgba(255, 128, 0, 255);
+    } else {
+        unreachable!()
+    }
+    assert_damages(&mut tracker, &model, "monochrome colour");
+    if let ScenePrimitive::MonochromeSprite(sprite) = &mut model.layers[0].primitives[0] {
+        sprite.tile.rect.x += 4;
+    } else {
+        unreachable!()
+    }
+    assert_damages(&mut tracker, &model, "atlas tile");
+
+    // Polychrome opacity/tile changes.
+    model.layers[0].primitives = vec![poly_prim];
+    assert_damages(&mut tracker, &model, "polychrome replacement");
+    if let ScenePrimitive::PolychromeSprite(sprite) = &mut model.layers[0].primitives[0] {
+        sprite.opacity = 0.25;
+    } else {
+        unreachable!()
+    }
+    assert_damages(&mut tracker, &model, "polychrome opacity");
+    if let ScenePrimitive::PolychromeSprite(sprite) = &mut model.layers[0].primitives[0] {
+        sprite.tile.rect.y += 8;
+    } else {
+        unreachable!()
+    }
+    assert_damages(&mut tracker, &model, "polychrome tile");
+    assert_eq!(model.layers[0].revision, 0, "no manual revision bump was used");
 }

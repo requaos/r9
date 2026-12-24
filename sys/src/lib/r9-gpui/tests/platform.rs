@@ -8,8 +8,8 @@ use r9_draw::{Color, Rectangle};
 use r9_gpui::gpu::gpu_available;
 use r9_gpui::{
     AtlasKind, Bounds, ClipboardItem, GpuStatus, GpuWindowFactory, MonochromeSprite, Platform,
-    PolychromeSprite, Quad, R9Platform, Scene, ScenePipelines, Shadow, Size, Underline,
-    VenusWindowFactory, WindowOptions, WindowRenderPath, px,
+    PolychromeSprite, Presentation, Quad, R9Platform, Scene, ScenePipelines, Shadow, Size,
+    Underline, VenusWindowFactory, WindowOptions, WindowRenderPath, px,
 };
 use r9_venus::GpuContext;
 use support::{MockDraw, MockGpu, MockWsys, display_with_draw, make_tile, test_display};
@@ -167,12 +167,16 @@ fn venus_scene_is_submitted_presented_and_fence_waited() {
     assert!(frame.uses_gpu());
     assert!(!frame.software);
     assert_eq!(frame.primitives, 5);
-    assert_eq!(frame.draw_calls, 5);
+    assert_eq!(frame.draw_calls, 6, "background clear draw + five primitive draws");
     assert!(frame.fence.is_some());
     assert_eq!(window.render_path(), WindowRenderPath::Venus);
     assert!(window.uses_gpu());
     assert_eq!(window.last_frame(), Some(frame.clone()));
-    assert!(mock.has_command(&format!("bind-gpu {}", frame.gpu_res_id.unwrap())));
+    let venus_id = match frame.presentation {
+        Presentation::VenusResource(id) => id,
+        other => panic!("expected VenusResource presentation, got {other:?}"),
+    };
+    assert!(mock.has_command(&format!("bind-gpu {venus_id}")));
 
     ctx.wait_fence(frame.fence.unwrap()).expect("fence retired");
     let state = gpu_state.borrow();
@@ -196,7 +200,7 @@ fn absent_gpu_selects_the_r9_draw_fallback() {
     let window = platform.open_window(WindowOptions::new("cpu", 64, 64)).expect("window");
     let frame = window.draw(&all_primitives_scene()).expect("cpu frame");
     assert!(frame.software);
-    assert_eq!(frame.gpu_res_id, None);
+    assert_eq!(frame.presentation, Presentation::SoftwareFrame { width: 64, height: 64 });
     assert_eq!(frame.fence, None);
     assert_eq!(frame.draw_calls, 5);
     assert_eq!(window.render_path(), WindowRenderPath::Software);

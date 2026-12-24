@@ -1,14 +1,15 @@
 //! The native V3D scene presenter and its device transport seam.
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::io;
 use std::rc::Rc;
 
 use r9_draw::{Color, Rectangle};
 
-use crate::atlas::{AtlasKind, AtlasRect, AtlasTile, AtlasUpload, GlyphAtlas};
+use crate::atlas::{AtlasKind, AtlasRect, AtlasTile, AtlasUpload, GlyphAtlas, SharedGlyphAtlas};
 use crate::presenter::{
-    GpuWindowFactory, PresentedFrame, PresenterCapabilities, PresenterError, ScenePresenter,
+    GpuWindowFactory, Presentation, PresentedFrame, PresenterCapabilities, PresenterError,
+    ScenePresenter,
 };
 use crate::scene::{Quad, Scene, ScenePrimitive, Shadow};
 
@@ -799,7 +800,7 @@ pub struct V3dPresenter {
     info: V3dDeviceInfo,
     width: u32,
     height: u32,
-    atlas: GlyphAtlas,
+    atlas: SharedGlyphAtlas,
     atlas_dim: u32,
     code_bo: V3dBo,
     data_bo: V3dBo,
@@ -813,6 +814,7 @@ pub struct V3dPresenter {
     code_dirty: bool,
     mono_dirty: bool,
     poly_dirty: bool,
+    pending_fence: Option<u64>,
     stats: V3dPresenterStats,
 }
 
@@ -825,10 +827,37 @@ impl V3dPresenter {
         Self::from_shared(Rc::new(RefCell::new(device)), width, height)
     }
 
+    pub fn with_shared_atlas(
+        device: Box<dyn V3dDevice>,
+        width: u32,
+        height: u32,
+        atlas: SharedGlyphAtlas,
+    ) -> Result<Self, PresenterError> {
+        Self::from_shared_with_atlas(Rc::new(RefCell::new(device)), width, height, atlas)
+    }
+
     pub fn from_shared(
         device: Rc<RefCell<Box<dyn V3dDevice>>>,
         width: u32,
         height: u32,
+    ) -> Result<Self, PresenterError> {
+        Self::from_shared_inner(device, width, height, None)
+    }
+
+    pub fn from_shared_with_atlas(
+        device: Rc<RefCell<Box<dyn V3dDevice>>>,
+        width: u32,
+        height: u32,
+        atlas: SharedGlyphAtlas,
+    ) -> Result<Self, PresenterError> {
+        Self::from_shared_inner(device, width, height, Some(atlas))
+    }
+
+    fn from_shared_inner(
+        device: Rc<RefCell<Box<dyn V3dDevice>>>,
+        width: u32,
+        height: u32,
+        shared_atlas: Option<SharedGlyphAtlas>,
     ) -> Result<Self, PresenterError> {
         let info = device.borrow_mut().info()?;
         if info.width == 0 || info.height == 0 || info.pitch < info.width * 4 {
@@ -836,6 +865,22 @@ impl V3dPresenter {
         }
         let width = width.max(1).min(info.width);
         let height = height.max(1).min(info.height);
+        let atlas_dim = atlas_dim_for(info.width, info.height);
+        let atlas = match shared_atlas {
+            Some(atlas) => {
+                let atlas_guard = atlas.borrow();
+                if atlas_guard.dimensions(AtlasKind::Monochrome) != (atlas_dim, atlas_dim)
+                    || atlas_guard.dimensions(AtlasKind::Polychrome) != (atlas_dim, atlas_dim)
+                {
+                    return Err(io_error(format!(
+                        "v3d: shared atlas must be {atlas_dim}x{atlas_dim}"
+                    )));
+                }
+                drop(atlas_guard);
+                atlas
+            }
+            None => GlyphAtlas::shared_with_size(1, 2, atlas_dim, atlas_dim),
+        };
         let mut allocated = Vec::with_capacity(7);
         let code_bo = alloc_cleanup(&device, &mut allocated, CODE_BO_SIZE, 64)?;
         let data_bo = alloc_cleanup(&device, &mut allocated, 256 * 1024, 64)?;
@@ -847,7 +892,6 @@ impl V3dPresenter {
             tile_alloc_size(info.width, info.height),
             64,
         )?;
-        let atlas_dim = atlas_dim_for(info.width, info.height);
         let mono_bytes = atlas_dim
             .checked_mul(atlas_dim)
             .ok_or_else(|| frame_error("v3d: mono atlas size overflow"))?;
@@ -864,7 +908,7 @@ impl V3dPresenter {
             info,
             width,
             height,
-            atlas: GlyphAtlas::with_size(1, 2, atlas_dim, atlas_dim),
+            atlas,
             atlas_dim,
             code_bo,
             data_bo,
@@ -878,6 +922,7 @@ impl V3dPresenter {
             code_dirty: false,
             mono_dirty: false,
             poly_dirty: false,
+            pending_fence: None,
             stats,
         };
         // On shader upload failure, dropping `presenter` frees all allocations.
@@ -885,8 +930,12 @@ impl V3dPresenter {
         Ok(presenter)
     }
 
-    pub fn atlas_mut(&mut self) -> &mut GlyphAtlas {
-        &mut self.atlas
+    pub fn atlas_mut(&self) -> RefMut<'_, GlyphAtlas> {
+        self.atlas.borrow_mut()
+    }
+
+    pub fn shared_atlas(&self) -> SharedGlyphAtlas {
+        Rc::clone(&self.atlas)
     }
 
     pub fn device_info(&self) -> V3dDeviceInfo {
@@ -899,7 +948,7 @@ impl V3dPresenter {
 
     pub fn stats(&self) -> V3dPresenterStats {
         let mut stats = self.stats.clone();
-        let atlas = self.atlas.stats();
+        let atlas = self.atlas.borrow().stats();
         stats.atlas_inserts = atlas.inserts;
         stats.atlas_updates = atlas.updates;
         stats.atlas_exhaustions = atlas.exhausted;
@@ -911,7 +960,7 @@ impl V3dPresenter {
     }
 
     pub fn atlas_stats(&self) -> crate::atlas::AtlasStats {
-        self.atlas.stats()
+        self.atlas.borrow().stats()
     }
 
     pub fn device_stats(&mut self) -> Result<V3dStats, PresenterError> {
@@ -1174,8 +1223,20 @@ impl V3dPresenter {
         Ok(())
     }
 
+    fn wait_pending_fence(&mut self) -> Result<(), PresenterError> {
+        let Some(fence) = self.pending_fence else { return Ok(()) };
+        self.device.borrow_mut().wait_fence(fence)?;
+        self.pending_fence = None;
+        self.stats.fences_waited += 1;
+        Ok(())
+    }
+
     fn render_inner(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
-        let uploads = self.atlas.take_uploads();
+        // Synchronous frame ordering: a prior frame normally waited before
+        // returning; if that wait failed, finish it before uploading shared
+        // atlas pixels or overwriting any per-frame BOs.
+        self.wait_pending_fence()?;
+        let uploads = self.atlas.borrow_mut().take_uploads();
         let atlas_uploads = uploads.len();
         self.stats.atlas_uploads += atlas_uploads as u64;
         for upload in uploads {
@@ -1222,7 +1283,9 @@ impl V3dPresenter {
             };
             let fence = device.submit(&submit)?;
             self.stats.gpu_submits += 1;
+            self.pending_fence = Some(fence);
             device.wait_fence(fence)?;
+            self.pending_fence = None;
             self.stats.fences_waited += 1;
             let using_back = target_gpu_va != self.info.front_gpu_va;
             if using_back != self.scanout_back {
@@ -1236,7 +1299,7 @@ impl V3dPresenter {
         self.poly_dirty = false;
         self.frame_index = self.frame_index.wrapping_add(1);
         Ok(PresentedFrame {
-            gpu_res_id: Some(target_gpu_va),
+            presentation: Presentation::V3dTarget { target: target_gpu_va, fence },
             width: self.width,
             height: self.height,
             fence: Some(fence),

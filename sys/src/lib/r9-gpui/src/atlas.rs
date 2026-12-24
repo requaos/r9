@@ -5,9 +5,10 @@
 //! the atlas itself is pure safe Rust so the fallback path can still use
 //! tile metadata.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 
 /// Which GPU atlas a tile belongs to.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -232,6 +233,13 @@ fn key_order(a: &GlyphKey, b: &GlyphKey) -> std::cmp::Ordering {
     (a.font_id, a.glyph_id, a.size_px).cmp(&(b.font_id, b.glyph_id, b.size_px))
 }
 
+/// The single atlas handle shared by a text painter and its scene presenter.
+///
+/// Production code constructs one handle per presenter/window producer and
+/// passes clones to both the renderer and [`crate::text::TextPainter`], so
+/// glyphs are rasterized into the exact atlas image the presenter uploads.
+pub type SharedGlyphAtlas = Rc<RefCell<GlyphAtlas>>;
+
 /// A 1-pixel padded rectangle-packed atlas with LRU eviction.
 pub struct GlyphAtlas {
     mono: Plane,
@@ -258,6 +266,19 @@ impl GlyphAtlas {
             epoch: Cell::new(0),
             stats: AtlasStats::default(),
         }
+    }
+
+    pub fn shared(mono_image: u64, poly_image: u64) -> SharedGlyphAtlas {
+        Rc::new(RefCell::new(Self::new(mono_image, poly_image)))
+    }
+
+    pub fn shared_with_size(
+        mono_image: u64,
+        poly_image: u64,
+        width: u32,
+        height: u32,
+    ) -> SharedGlyphAtlas {
+        Rc::new(RefCell::new(Self::with_size(mono_image, poly_image, width, height)))
     }
 
     pub fn stats(&self) -> AtlasStats {

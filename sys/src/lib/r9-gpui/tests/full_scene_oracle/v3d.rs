@@ -14,6 +14,14 @@ use r9_gpui::{PresenterError, V3dBo, V3dDevice, V3dDeviceInfo, V3dSubmit};
 
 use crate::full_scene_oracle::OracleKind;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum V3dMockEvent {
+    WriteBo(u32),
+    Submit(u64),
+    Wait(u64),
+    Flip(bool),
+}
+
 #[derive(Default)]
 pub struct V3dMockState {
     pub next_id: u32,
@@ -28,6 +36,7 @@ pub struct V3dMockState {
     pub next_fence: u64,
     pub record_writes: bool,
     pub writes: Vec<(u32, u32, Vec<u8>)>,
+    pub events: Vec<V3dMockEvent>,
 }
 
 pub struct MockV3dDevice {
@@ -87,6 +96,7 @@ impl V3dDevice for MockV3dDevice {
 
     fn write_bo(&mut self, bo: &V3dBo, offset: u32, data: &[u8]) -> Result<(), PresenterError> {
         let mut state = self.state.borrow_mut();
+        state.events.push(V3dMockEvent::WriteBo(bo.id));
         if state.record_writes {
             state.writes.push((bo.id, offset, data.to_vec()));
         }
@@ -126,17 +136,23 @@ impl V3dDevice for MockV3dDevice {
             }
         }
         state.next_fence += 1;
+        let fence = state.next_fence;
         state.submits.push(submit.clone());
-        Ok(state.next_fence)
+        state.events.push(V3dMockEvent::Submit(fence));
+        Ok(fence)
     }
 
     fn wait_fence(&mut self, fence: u64) -> Result<(), PresenterError> {
-        self.state.borrow_mut().waited.push(fence);
+        let mut state = self.state.borrow_mut();
+        state.waited.push(fence);
+        state.events.push(V3dMockEvent::Wait(fence));
         Ok(())
     }
 
     fn flip(&mut self, back: bool) -> Result<(), PresenterError> {
-        self.state.borrow_mut().flips.push(back);
+        let mut state = self.state.borrow_mut();
+        state.flips.push(back);
+        state.events.push(V3dMockEvent::Flip(back));
         Ok(())
     }
 }

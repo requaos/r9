@@ -223,11 +223,6 @@ impl FamilyBuffer {
     fn new(kind: PrimitiveKind) -> Self {
         Self { kind, bytes: Vec::new(), instances: 0 }
     }
-
-    fn clear(&mut self) {
-        self.bytes.clear();
-        self.instances = 0;
-    }
 }
 
 /// A draw encoded into the frame command buffer.
@@ -239,15 +234,15 @@ pub struct DrawCall {
     pub byte_offset: u32,
 }
 
-/// Packs a [`Scene`] into per-family instance arrays.
+/// Packs a [`Scene`] into stable back-to-front family runs.
+///
+/// Consecutive primitives of the same family share one batch; a family change
+/// starts a new batch, so interleaved primitives are never reordered.
 #[derive(Clone, Debug)]
 pub struct SceneBatcher {
     pub bounds: Rectangle,
-    quads: FamilyBuffer,
-    shadows: FamilyBuffer,
-    mono: FamilyBuffer,
-    poly: FamilyBuffer,
-    underlines: FamilyBuffer,
+    background: Color,
+    batches: Vec<FamilyBuffer>,
     uploads: Vec<AtlasUpload>,
 }
 
@@ -255,21 +250,15 @@ impl SceneBatcher {
     pub fn new(bounds: Rectangle) -> Self {
         Self {
             bounds,
-            quads: FamilyBuffer::new(PrimitiveKind::Quad),
-            shadows: FamilyBuffer::new(PrimitiveKind::Shadow),
-            mono: FamilyBuffer::new(PrimitiveKind::MonochromeSprite),
-            poly: FamilyBuffer::new(PrimitiveKind::PolychromeSprite),
-            underlines: FamilyBuffer::new(PrimitiveKind::Underline),
+            background: Color::BLACK,
+            batches: Vec::new(),
             uploads: Vec::new(),
         }
     }
 
     pub fn clear(&mut self) {
-        self.quads.clear();
-        self.shadows.clear();
-        self.mono.clear();
-        self.poly.clear();
-        self.underlines.clear();
+        self.background = Color::BLACK;
+        self.batches.clear();
         self.uploads.clear();
     }
 
@@ -277,12 +266,30 @@ impl SceneBatcher {
         &self.uploads
     }
 
-    pub fn families(&self) -> [&FamilyBuffer; 5] {
-        [&self.quads, &self.shadows, &self.mono, &self.poly, &self.underlines]
+    pub fn background(&self) -> Color {
+        self.background
+    }
+
+    pub fn set_background(&mut self, background: Color) {
+        self.background = background;
+    }
+
+    /// Ordered back-to-front batches; consecutive same-family runs are merged.
+    pub fn batches(&self) -> &[FamilyBuffer] {
+        &self.batches
     }
 
     pub fn total_instances(&self) -> u32 {
-        self.families().iter().map(|family| family.instances).sum()
+        self.batches.iter().map(|batch| batch.instances).sum()
+    }
+
+    fn push_bytes(&mut self, kind: PrimitiveKind, bytes: &[u8]) {
+        if self.batches.last().is_none_or(|batch| batch.kind != kind) {
+            self.batches.push(FamilyBuffer::new(kind));
+        }
+        let batch = self.batches.last_mut().expect("batch pushed above");
+        batch.bytes.extend_from_slice(bytes);
+        batch.instances += 1;
     }
 
     pub fn push(&mut self, primitive: &ScenePrimitive) {
@@ -299,8 +306,7 @@ impl SceneBatcher {
                 for width in quad.border_widths {
                     push_f32(&mut bytes, width);
                 }
-                self.quads.bytes.extend_from_slice(&bytes);
-                self.quads.instances += 1;
+                self.push_bytes(PrimitiveKind::Quad, &bytes);
             }
             ScenePrimitive::Shadow(shadow) => {
                 let mut bytes = Vec::with_capacity(PrimitiveKind::Shadow.instance_size());
@@ -311,8 +317,7 @@ impl SceneBatcher {
                 push_f32(&mut bytes, shadow.corner_radius);
                 push_f32(&mut bytes, 0.0);
                 push_f32(&mut bytes, 0.0);
-                self.shadows.bytes.extend_from_slice(&bytes);
-                self.shadows.instances += 1;
+                self.push_bytes(PrimitiveKind::Shadow, &bytes);
             }
             ScenePrimitive::MonochromeSprite(sprite) => {
                 let mut bytes = Vec::with_capacity(PrimitiveKind::MonochromeSprite.instance_size());
@@ -320,8 +325,7 @@ impl SceneBatcher {
                 push_rect(&mut bytes, sprite.clip);
                 push_color(&mut bytes, sprite.color);
                 push_tile(&mut bytes, sprite.tile);
-                self.mono.bytes.extend_from_slice(&bytes);
-                self.mono.instances += 1;
+                self.push_bytes(PrimitiveKind::MonochromeSprite, &bytes);
             }
             ScenePrimitive::PolychromeSprite(sprite) => {
                 let mut bytes = Vec::with_capacity(PrimitiveKind::PolychromeSprite.instance_size());
@@ -332,8 +336,7 @@ impl SceneBatcher {
                 push_f32(&mut bytes, 0.0);
                 push_f32(&mut bytes, 0.0);
                 push_f32(&mut bytes, 0.0);
-                self.poly.bytes.extend_from_slice(&bytes);
-                self.poly.instances += 1;
+                self.push_bytes(PrimitiveKind::PolychromeSprite, &bytes);
             }
             ScenePrimitive::Underline(underline) => {
                 let mut bytes = Vec::with_capacity(PrimitiveKind::Underline.instance_size());
@@ -344,8 +347,7 @@ impl SceneBatcher {
                 push_f32(&mut bytes, if underline.wavy { 1.0 } else { 0.0 });
                 push_f32(&mut bytes, 0.0);
                 push_f32(&mut bytes, 0.0);
-                self.underlines.bytes.extend_from_slice(&bytes);
-                self.underlines.instances += 1;
+                self.push_bytes(PrimitiveKind::Underline, &bytes);
             }
         }
     }
@@ -355,6 +357,7 @@ impl SceneBatcher {
         if self.bounds != scene.bounds {
             self.bounds = scene.bounds;
         }
+        self.background = scene.background;
         for primitive in scene.primitives() {
             self.push(primitive);
         }
@@ -363,6 +366,22 @@ impl SceneBatcher {
     }
 
     /// Allocate the staging blob, encode the command stream, and submit.
+    ///
+    /// Staging layout: a full-target background Quad instance first, the
+    /// ordered primitive batches next, then each pending atlas upload's pixel
+    /// bytes in order, each 4-byte aligned (offsets recorded in
+    /// `VenusFrame::upload_offsets`).
+    ///
+    /// Wire contract limitation: the `r9-venus` wire builder for
+    /// `cmd_copy_buffer_to_image` has no buffer-offset or destination-rect
+    /// fields (it encodes `command_buffer`, `buffer`, `image`, extent width and
+    /// height only). This encoder therefore emits, after `begin_command_buffer`
+    /// and before `cmd_begin_rendering`, one copy per `AtlasUpload` in upload
+    /// order with `buffer` = the bound staging object id, `image` =
+    /// `AtlasUpload::image`, and extent = the upload rect size; the staging
+    /// offset and destination rect `(x, y)` are implicit in the ordered staging
+    /// payload and `AtlasUpload::rect`, not representable on the wire. Full
+    /// offset/rect copies and a transfer barrier require extending `r9-venus`.
     #[allow(clippy::too_many_arguments)]
     pub fn stage<T: GpuTransport>(
         &self,
@@ -374,20 +393,61 @@ impl SceneBatcher {
         width: u32,
         height: u32,
     ) -> Result<VenusFrame<T>, SceneError> {
+        let width = width.max(1);
+        let height = height.max(1);
+        let target_rect = Rectangle::from_coords(0, 0, width as i32, height as i32);
+        let background_bounds = target_rect.union(self.bounds);
         let mut staging = Vec::new();
         let mut draw_calls = Vec::new();
-        for family in self.families() {
-            if family.instances == 0 {
+
+        // Complete-target background clear as the first Quad draw.
+        let mut background_bytes = Vec::with_capacity(PrimitiveKind::Quad.instance_size());
+        push_rect(&mut background_bytes, background_bounds);
+        push_rect(&mut background_bytes, target_rect);
+        push_color(&mut background_bytes, self.background);
+        push_color(&mut background_bytes, Color::TRANSPARENT);
+        for _ in 0..4 {
+            push_f32(&mut background_bytes, 0.0);
+        }
+        for _ in 0..4 {
+            push_f32(&mut background_bytes, 0.0);
+        }
+        staging.extend_from_slice(&background_bytes);
+        draw_calls.push(DrawCall {
+            kind: PrimitiveKind::Quad,
+            pipeline: pipelines.quad,
+            instances: 1,
+            byte_offset: 0,
+        });
+
+        for batch in &self.batches {
+            if batch.instances == 0 {
                 continue;
             }
-            let offset = staging.len();
-            staging.extend_from_slice(&family.bytes);
+            let offset = u32::try_from(staging.len()).map_err(|_| SceneError::Overflow)?;
+            staging.extend_from_slice(&batch.bytes);
             draw_calls.push(DrawCall {
-                kind: family.kind,
-                pipeline: family.kind.pipeline(pipelines),
-                instances: family.instances,
-                byte_offset: offset as u32,
+                kind: batch.kind,
+                pipeline: batch.kind.pipeline(pipelines),
+                instances: batch.instances,
+                byte_offset: offset,
             });
+        }
+
+        let mut upload_offsets = Vec::with_capacity(self.uploads.len());
+        for upload in &self.uploads {
+            let aligned = staging.len().checked_add(3).ok_or(SceneError::Overflow)? & !3;
+            if aligned > staging.len() {
+                staging.resize(aligned, 0);
+            }
+            let offset = u32::try_from(staging.len()).map_err(|_| SceneError::Overflow)?;
+            let end = staging
+                .len()
+                .checked_add(upload.bytes.len())
+                .ok_or(SceneError::Overflow)?;
+            u32::try_from(end).map_err(|_| SceneError::Overflow)?;
+            upload_offsets.push(offset);
+            staging.extend_from_slice(&upload.bytes);
         }
 
         let size = staging.len().max(4096);
@@ -400,27 +460,29 @@ impl SceneBatcher {
         let mut commands = VenusCmdBuf::with_capacity(1024);
         commands.bind_blob(staging_object, blob.gpu_res_id, 0, blob.size_bytes as u64)?;
         commands.begin_command_buffer(command_buffer)?;
+        for upload in &self.uploads {
+            commands.cmd_copy_buffer_to_image(
+                command_buffer,
+                staging_object,
+                upload.image,
+                VkExtent2D { width: upload.rect.width, height: upload.rect.height },
+            )?;
+        }
         commands.cmd_begin_rendering(
             command_buffer,
-            VkExtent2D { width: width.max(1), height: height.max(1) },
+            VkExtent2D { width, height },
             target,
         )?;
-        commands.cmd_set_viewport(
-            command_buffer,
-            0.0,
-            0.0,
-            width.max(1) as f32,
-            height.max(1) as f32,
-        )?;
+        commands.cmd_set_viewport(command_buffer, 0.0, 0.0, width as f32, height as f32)?;
         commands.cmd_set_scissor(
             command_buffer,
-            VkRect2D { x: 0, y: 0, width: width.max(1), height: height.max(1) },
+            VkRect2D { x: 0, y: 0, width, height },
         )?;
 
         for call in &draw_calls {
             let mut constants = Vec::with_capacity(16);
-            push_f32(&mut constants, width.max(1) as f32);
-            push_f32(&mut constants, height.max(1) as f32);
+            push_f32(&mut constants, width as f32);
+            push_f32(&mut constants, height as f32);
             push_u32(&mut constants, call.byte_offset);
             push_u32(&mut constants, 0);
             commands.cmd_push_constants(command_buffer, pipelines.layout, 1, 0, &constants)?;
@@ -441,11 +503,12 @@ impl SceneBatcher {
             commands,
             fence,
             target,
-            width: width.max(1),
-            height: height.max(1),
+            width,
+            height,
             instances: self.total_instances(),
             draw_calls,
             atlas_uploads: self.uploads.clone(),
+            upload_offsets,
             bytes_staged: staging.len(),
         })
     }
@@ -462,6 +525,9 @@ pub struct VenusFrame<T: GpuTransport> {
     pub instances: u32,
     pub draw_calls: Vec<DrawCall>,
     pub atlas_uploads: Vec<AtlasUpload>,
+    /// Staging offsets of `atlas_uploads` bytes (4-byte aligned, upload order).
+    pub upload_offsets: Vec<u32>,
+    /// Total staged bytes: background + primitive instances + atlas payloads.
     pub bytes_staged: usize,
 }
 

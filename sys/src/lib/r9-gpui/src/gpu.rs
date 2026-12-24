@@ -1,12 +1,15 @@
 //! The `#G` Venus scene presenter and its per-window factory.
 
+use std::cell::RefMut;
 use std::sync::Arc;
 
 use r9_draw::Rectangle;
 use r9_venus::{BlobUsage, GpuBlob, GpuContext, GpuTransport, VenusError, VkExtent2D};
 
-use crate::atlas::GlyphAtlas;
-use crate::presenter::{GpuWindowFactory, PresentedFrame, PresenterError, ScenePresenter};
+use crate::atlas::{GlyphAtlas, SharedGlyphAtlas};
+use crate::presenter::{
+    GpuWindowFactory, Presentation, PresentedFrame, PresenterError, ScenePresenter,
+};
 use crate::scene::{Scene, SceneBatcher, ScenePipelines};
 
 /// A Venus renderer: one persistent render target and one staging frame
@@ -16,9 +19,10 @@ pub struct VenusScenePresenter<T: GpuTransport> {
     target: GpuBlob<T>,
     pipelines: ScenePipelines,
     queue: u64,
-    atlas: GlyphAtlas,
+    atlas: SharedGlyphAtlas,
     width: u32,
     height: u32,
+    pending_fence: Option<r9_venus::FenceId>,
 }
 
 impl<T: GpuTransport + 'static> VenusScenePresenter<T> {
@@ -35,16 +39,48 @@ impl<T: GpuTransport + 'static> VenusScenePresenter<T> {
             GpuBlob::alloc(&ctx, target_bytes(width, height), BlobUsage::DeviceRenderTarget)?;
         let mono_image = ctx.alloc_venus_object_id();
         let poly_image = ctx.alloc_venus_object_id();
-        let atlas = GlyphAtlas::new(mono_image, poly_image);
-        Ok(Self { ctx, target, pipelines, queue, atlas, width, height })
+        let atlas = GlyphAtlas::shared(mono_image, poly_image);
+        Ok(Self { ctx, target, pipelines, queue, atlas, width, height, pending_fence: None })
+    }
+
+    /// Build a Venus presenter around a shared atlas handle (for example one
+    /// also handed to [`crate::text::TextPainter`]). Callers must construct the
+    /// atlas with Venus image object ids from this context so upload copies
+    /// target valid atlas resources.
+    pub fn with_shared_atlas(
+        ctx: Arc<GpuContext<T>>,
+        width: u32,
+        height: u32,
+        pipelines: ScenePipelines,
+        queue: u64,
+        atlas: SharedGlyphAtlas,
+    ) -> Result<Self, PresenterError> {
+        let width = width.max(1);
+        let height = height.max(1);
+        let target =
+            GpuBlob::alloc(&ctx, target_bytes(width, height), BlobUsage::DeviceRenderTarget)?;
+        Ok(Self { ctx, target, pipelines, queue, atlas, width, height, pending_fence: None })
     }
 
     pub fn target_resource(&self) -> u32 {
         self.target.gpu_res_id
     }
 
-    pub fn atlas_mut(&mut self) -> &mut GlyphAtlas {
-        &mut self.atlas
+    pub fn shared_atlas(&self) -> SharedGlyphAtlas {
+        std::rc::Rc::clone(&self.atlas)
+    }
+
+    pub fn atlas_mut(&self) -> RefMut<'_, GlyphAtlas> {
+        self.atlas.borrow_mut()
+    }
+}
+
+impl<T: GpuTransport + 'static> VenusScenePresenter<T> {
+    fn wait_pending_fence(&mut self) -> Result<(), PresenterError> {
+        let Some(fence) = self.pending_fence else { return Ok(()) };
+        self.ctx.wait_fence(fence)?;
+        self.pending_fence = None;
+        Ok(())
     }
 }
 
@@ -55,6 +91,8 @@ impl<T: GpuTransport + 'static> ScenePresenter for VenusScenePresenter<T> {
         if width == self.width && height == self.height {
             return Ok(());
         }
+        // Do not release the old target while an unwaited frame may use it.
+        self.wait_pending_fence()?;
         self.target =
             GpuBlob::alloc(&self.ctx, target_bytes(width, height), BlobUsage::DeviceRenderTarget)?;
         self.width = width;
@@ -63,8 +101,14 @@ impl<T: GpuTransport + 'static> ScenePresenter for VenusScenePresenter<T> {
     }
 
     fn render(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
+        // Synchronous wait ordering: if a prior wait failed, finish it before
+        // queueing new atlas copies or rendering on top of its target.
+        self.wait_pending_fence()?;
         let mut batcher = SceneBatcher::new(scene.bounds);
-        batcher.push_scene(scene, &mut self.atlas)?;
+        {
+            let mut atlas = self.atlas.borrow_mut();
+            batcher.push_scene(scene, &mut atlas)?;
+        }
         let command_buffer = self.ctx.alloc_venus_object_id();
         let frame = batcher.stage(
             &self.ctx,
@@ -75,9 +119,11 @@ impl<T: GpuTransport + 'static> ScenePresenter for VenusScenePresenter<T> {
             self.width,
             self.height,
         )?;
+        self.pending_fence = Some(frame.fence);
         frame.wait(&self.ctx)?;
+        self.pending_fence = None;
         Ok(PresentedFrame {
-            gpu_res_id: Some(self.target.gpu_res_id),
+            presentation: Presentation::VenusResource(self.target.gpu_res_id),
             width: self.width,
             height: self.height,
             fence: Some(frame.fence),

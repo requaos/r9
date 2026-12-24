@@ -6,7 +6,9 @@ use std::io;
 use r9_draw::display::DrawTransport;
 use r9_draw::{Color, Display, Image, Point, RGBA32, Rectangle};
 
-use crate::presenter::{PresentedFrame, PresenterCapabilities, PresenterError, ScenePresenter};
+use crate::presenter::{
+    Presentation, PresentedFrame, PresenterCapabilities, PresenterError, ScenePresenter,
+};
 use crate::scene::{MonochromeSprite, Scene, ScenePrimitive};
 
 /// The tiny `/dev/draw` surface the CPU presenter needs.
@@ -326,7 +328,10 @@ impl ScenePresenter for SoftwareScenePresenter {
         }
         self.surface.flush()?;
         Ok(PresentedFrame {
-            gpu_res_id: None,
+            presentation: Presentation::SoftwareFrame {
+                width: self.width,
+                height: self.height,
+            },
             width: self.width,
             height: self.height,
             fence: None,
