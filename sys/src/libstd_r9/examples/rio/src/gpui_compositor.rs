@@ -14,19 +14,29 @@
 //! [`GpuiDiagnostic`] so the caller can route effects to the native renderer.
 //! External `#G` surfaces are always opaque: the host blit never blends.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
+
 use r9_desktop_config::{ResolvedDesktop, Rgba, ShadowSpec};
 use r9_draw::{Color, Rectangle};
 use r9_gpui::atlas::AtlasTile;
+use r9_gpui::composition::{
+    CompositionLayer, CompositionModel, CompositionTracker, ComposedFrame, SoftwareCursor,
+    SweepOverlay,
+};
 use r9_gpui::presenter::PresenterCapabilities;
 use r9_gpui::scene::{PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow};
-use r9_gpui::{PresentedFrame, PresenterError, ScenePresenter};
+use r9_gpui::{
+    GpuWindowFactory, MaliWindowFactory, PresentedFrame, PresenterError, ScenePresenter,
+    SoftwareScenePresenter, SoftwareSurface, WindowRenderPath,
+};
 
 use crate::effects::{scale_alpha, shadow_extent_rounded};
 use crate::geometry::WindowGeometry;
 use crate::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use crate::vdesk::VdeskManager;
 use crate::window::{
-    BODY_COLOR, DESKTOP_COLOR, FOCUS_BORDER, IDLE_BORDER, TITLE_COLOR, WinId, WindowManager,
+    BODY_COLOR, DESKTOP_COLOR, FOCUS_BORDER, IDLE_BORDER, TITLE_COLOR, WinId, Window, WindowManager,
 };
 use crate::wsys::CompositorStats;
 
@@ -40,6 +50,10 @@ pub const VDBAR_ACTIVE: u32 = 0x2E7D_32FF;
 pub const VDBAR_TAB: u32 = 0x3B4A_5FFF;
 /// The external-surface placeholder fill.
 pub const GPU_SURFACE_BG: u32 = 0x2A2A_2AFF;
+/// Layer id of the desktop/wallpaper base layer in a [`CompositionModel`].
+pub const BASE_LAYER_ID: u32 = 0;
+/// Layer id of the virtual-desktop bar overlay layer.
+pub const VDBAR_LAYER_ID: u32 = u32::MAX;
 
 /// One externally rendered `#G` surface composited above the scene.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -69,6 +83,40 @@ pub struct GpuiFrame {
     pub diagnostics: Vec<GpuiDiagnostic>,
     /// Whether scene quads may carry translucent alpha.
     pub alpha_capable: bool,
+}
+
+/// Optional overlays composed on top of the GPUI/rio scene.
+#[derive(Clone, Debug)]
+pub struct GpuiOverlay {
+    /// Selection/sweep outline rectangle.
+    pub sweep: Option<Rectangle>,
+    pub sweep_thickness: i32,
+    /// Defaults to the configured theme's sweep colour.
+    pub sweep_color: Option<Color>,
+    /// Software cursor overlay (VOP2 has no legacy hardware cursor plane).
+    pub cursor: Option<SoftwareCursor>,
+    /// Exclusive overlay that hides/clips the cursor beneath it.
+    pub cursor_overlay: Option<Rectangle>,
+}
+
+impl Default for GpuiOverlay {
+    fn default() -> Self {
+        Self {
+            sweep: None,
+            sweep_thickness: 2,
+            sweep_color: None,
+            cursor: None,
+            cursor_overlay: None,
+        }
+    }
+}
+
+/// A layered/sweep/cursor-composed GPUI frame.
+#[derive(Clone, Debug)]
+pub struct GpuiLayeredFrame {
+    pub frame: GpuiFrame,
+    pub composed: ComposedFrame,
+    pub model: CompositionModel,
 }
 
 /// A configured effect the frame left out or kept opaque.
@@ -161,11 +209,35 @@ const LEGACY_VDBAR: VdbarColors = VdbarColors {
     badge: Color(0x0B12_20FF),
 };
 
+#[derive(Clone, Debug)]
+struct WindowSpan {
+    id: WinId,
+    start: usize,
+    end: usize,
+    bounds: Rectangle,
+    opaque: bool,
+}
+
+#[derive(Clone, Debug)]
+struct VdbarSpan {
+    start: usize,
+    end: usize,
+    bounds: Rectangle,
+    opaque: bool,
+}
+
+struct GpuiBuilt {
+    frame: GpuiFrame,
+    windows: Vec<WindowSpan>,
+    vdbar: Option<VdbarSpan>,
+}
+
 struct FrameBuilder {
     scene: Scene,
     stats: CompositorStats,
     gpu_surfaces: Vec<GpuSurface>,
     diagnostics: Vec<GpuiDiagnostic>,
+    windows: Vec<WindowSpan>,
 }
 
 impl FrameBuilder {
@@ -278,21 +350,37 @@ impl GpuiCompositor {
 
     /// Build one scene and its external-surface descriptors.
     pub fn build_frame(&self, wm: &WindowManager) -> GpuiFrame {
-        self.build_with(wm, self.caps)
+        self.build_built(wm, self.caps).frame
     }
 
-    fn build_with(&self, wm: &WindowManager, caps: PresenterCapabilities) -> GpuiFrame {
+    fn build_built(&self, wm: &WindowManager, caps: PresenterCapabilities) -> GpuiBuilt {
         let mut out = FrameBuilder {
             scene: Scene::new(self.screen),
             stats: CompositorStats::default(),
             gpu_surfaces: Vec::new(),
             diagnostics: Vec::new(),
+            windows: Vec::new(),
         };
-        match &self.style {
+        let record_vdbar = |out: &mut FrameBuilder, bar: Rectangle, bg: Color, colors: &VdbarColors| {
+            let start = out.scene.len();
+            self.push_vdbar(&mut out.scene, &wm.vdesk, colors);
+            let end = out.scene.len();
+            if end > start && !bar.is_empty() {
+                Some(VdbarSpan {
+                    start,
+                    end,
+                    bounds: bar,
+                    opaque: bg.a() == 255,
+                })
+            } else {
+                None
+            }
+        };
+        let vdbar = match &self.style {
             None => {
                 out.quad(Quad::new(self.screen, Color(DESKTOP_COLOR)));
                 self.push_legacy_windows(&mut out, wm);
-                self.push_vdbar(&mut out.scene, &wm.vdesk, &LEGACY_VDBAR);
+                record_vdbar(&mut out, self.vdbar_rect(), LEGACY_VDBAR.bg, &LEGACY_VDBAR)
             }
             Some(style) => {
                 let paint = Painter { alpha: caps.alpha };
@@ -316,21 +404,151 @@ impl GpuiCompositor {
                     text: paint.color(t.vdbar_text),
                     badge: paint.color(t.vdbar_badge),
                 };
-                self.push_vdbar(&mut out.scene, &wm.vdesk, &vdbar);
+                record_vdbar(&mut out, self.vdbar_rect(), vdbar.bg, &vdbar)
             }
+        };
+        GpuiBuilt {
+            frame: GpuiFrame {
+                scene: out.scene,
+                gpu_surfaces: out.gpu_surfaces,
+                stats: out.stats,
+                diagnostics: out.diagnostics,
+                alpha_capable: caps.alpha,
+            },
+            windows: out.windows,
+            vdbar,
         }
-        GpuiFrame {
-            scene: out.scene,
-            gpu_surfaces: out.gpu_surfaces,
-            stats: out.stats,
-            diagnostics: out.diagnostics,
-            alpha_capable: caps.alpha,
+    }
+
+    fn style_stamp(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        format!("{:?}", self.style).hash(&mut hasher);
+        self.caps.shadows.hash(&mut hasher);
+        self.caps.polychrome.hash(&mut hasher);
+        self.caps.alpha.hash(&mut hasher);
+        self.wallpaper_tile
+            .map(|tile| (tile.kind, tile.rect.x, tile.rect.y, tile.rect.width, tile.rect.height, tile.image))
+            .hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn window_revision(window: &Window, style_stamp: u64) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        style_stamp.hash(&mut hasher);
+        window.id.hash(&mut hasher);
+        window.label.hash(&mut hasher);
+        window.rect.hash(&mut hasher);
+        window.hidden.hash(&mut hasher);
+        window.current.hash(&mut hasher);
+        window.scrolling.hash(&mut hasher);
+        window.gpu_res_id.hash(&mut hasher);
+        window.gpu_width.hash(&mut hasher);
+        window.gpu_height.hash(&mut hasher);
+        window.console.len().hash(&mut hasher);
+        window.console.total_written().hash(&mut hasher);
+        window.console.dropped().hash(&mut hasher);
+        window.border_width().hash(&mut hasher);
+        window.corner_radius().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn model_from_built(
+        &self,
+        wm: &WindowManager,
+        built: &GpuiBuilt,
+        overlay: &GpuiOverlay,
+    ) -> CompositionModel {
+        let style_stamp = self.style_stamp();
+        let primitives = built.frame.scene.primitives();
+        let base_end = built
+            .windows
+            .first()
+            .map(|span| span.start)
+            .or_else(|| built.vdbar.as_ref().map(|span| span.start))
+            .unwrap_or(primitives.len());
+        let mut model = CompositionModel::new(self.screen);
+        model.background = built.frame.scene.background;
+        if base_end > 0 {
+            let base = CompositionLayer::new(BASE_LAYER_ID, self.screen)
+                .with_clip(self.screen)
+                .with_opaque(true)
+                .with_revision(style_stamp)
+                .with_primitives(primitives[..base_end].to_vec());
+            model.push_layer(base);
         }
+        for span in &built.windows {
+            if span.end <= span.start {
+                continue;
+            }
+            let mut shadows = Vec::new();
+            let mut content = Vec::new();
+            for primitive in &primitives[span.start..span.end] {
+                match primitive {
+                    ScenePrimitive::Shadow(shadow) => shadows.push(shadow.clone()),
+                    other => content.push(other.clone()),
+                }
+            }
+            let revision = wm
+                .window(span.id)
+                .map_or(style_stamp, |window| Self::window_revision(window, style_stamp));
+            let layer = CompositionLayer::new(span.id, span.bounds)
+                .with_clip(span.bounds)
+                .with_opaque(span.opaque)
+                .with_revision(revision)
+                .with_shadows(shadows)
+                .with_primitives(content);
+            model.push_layer(layer);
+        }
+        if let Some(vdbar) = &built.vdbar {
+            let layer = CompositionLayer::new(VDBAR_LAYER_ID, vdbar.bounds)
+                .with_clip(vdbar.bounds)
+                .with_opaque(vdbar.opaque)
+                .with_revision(style_stamp)
+                .with_primitives(primitives[vdbar.start..vdbar.end].to_vec());
+            model.push_layer(layer);
+        }
+        if let Some(rect) = overlay.sweep {
+            let color = overlay.sweep_color.unwrap_or_else(|| {
+                self.style
+                    .as_ref()
+                    .map(|style| to_draw_color(style.theme.sweep))
+                    .unwrap_or(Color::WHITE)
+            });
+            model.sweep = Some(SweepOverlay::new(rect, overlay.sweep_thickness.max(1), color));
+        }
+        model.cursor = overlay.cursor.clone();
+        model.cursor_overlay = overlay.cursor_overlay;
+        model
+    }
+
+    /// Build the layered P3 composition model for `wm` plus optional overlays.
+    pub fn build_composition_model(
+        &self,
+        wm: &WindowManager,
+        overlay: &GpuiOverlay,
+    ) -> CompositionModel {
+        let built = self.build_built(wm, self.caps);
+        self.model_from_built(wm, &built, overlay)
+    }
+
+    /// Build a layered/composed frame with occlusion culling, sweep and cursor.
+    pub fn build_layered_frame(
+        &self,
+        wm: &WindowManager,
+        overlay: &GpuiOverlay,
+    ) -> GpuiLayeredFrame {
+        let built = self.build_built(wm, self.caps);
+        let model = self.model_from_built(wm, &built, overlay);
+        let composed = model.compose();
+        let mut frame = built.frame;
+        frame.scene = composed.scene.clone();
+        GpuiLayeredFrame { frame, composed, model }
     }
 
     fn push_legacy_windows(&self, out: &mut FrameBuilder, wm: &WindowManager) {
         for id in wm.visible_windows() {
             let Some(window) = wm.window(id) else { continue };
+            let start = out.scene.len();
             let border = if window.current { FOCUS_BORDER } else { IDLE_BORDER };
             let width = if window.current { 4.0 } else { 2.0 };
             out.quad(Quad::new(window.rect, Color(border)).with_border(Color(border), [width; 4]));
@@ -362,6 +580,13 @@ impl GpuiCompositor {
                 out.stats.damaged += 1;
             }
             out.stats.windows += 1;
+            out.windows.push(WindowSpan {
+                id,
+                start,
+                end: out.scene.len(),
+                bounds: window.rect,
+                opaque: true,
+            });
         }
     }
 
@@ -382,6 +607,7 @@ impl GpuiCompositor {
         }
         for id in wm.visible_windows() {
             let Some(window) = wm.window(id) else { continue };
+            let start = out.scene.len();
             let focused = window.current;
             let geom =
                 WindowGeometry::new(window.rect, t.border_width, true).with_radius(t.window_corner_radius);
@@ -481,6 +707,13 @@ impl GpuiCompositor {
                 out.stats.damaged += 1;
             }
             out.stats.windows += 1;
+            out.windows.push(WindowSpan {
+                id,
+                start,
+                end: out.scene.len(),
+                bounds: window.rect,
+                opaque: !translucent,
+            });
         }
     }
 
@@ -552,12 +785,237 @@ impl GpuiCompositor {
         presenter: &mut dyn ScenePresenter,
     ) -> Result<(PresentedFrame, GpuiFrame), PresenterError> {
         presenter.resize(self.screen.dx().max(1) as u32, self.screen.dy().max(1) as u32)?;
-        let frame = self.build_with(wm, self.caps.intersect(presenter.capabilities()));
+        let frame = self
+            .build_built(wm, self.caps.intersect(presenter.capabilities()))
+            .frame;
         let presented = presenter.render(&frame.scene)?;
         for window in wm.windows_mut() {
             window.dirty = false;
         }
         Ok((presented, frame))
+    }
+}
+
+/// Which backend is presenting a rio scene.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RioPresenterState {
+    Mali,
+    SoftwareFallback { reason: String },
+}
+
+impl RioPresenterState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Mali => "mali",
+            Self::SoftwareFallback { .. } => "software_fallback",
+        }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Mali => None,
+            Self::SoftwareFallback { reason } => Some(reason),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RioPresenterStats {
+    pub frames: u64,
+    pub mali_frames: u64,
+    pub software_frames: u64,
+    pub fallbacks: u64,
+    pub full_repaints: u64,
+}
+
+/// Presents composed rio scenes through Mali when available and falls back to
+/// a CPU-rendered presenter on init, resize, render or reset failure.
+pub struct RioScenePresenter {
+    surface: Rc<dyn SoftwareSurface>,
+    presenter: Box<dyn ScenePresenter>,
+    width: u32,
+    height: u32,
+    state: RioPresenterState,
+    stats: RioPresenterStats,
+    full_repaint_pending: bool,
+}
+
+impl RioScenePresenter {
+    pub fn new(
+        factory: Option<Rc<dyn GpuWindowFactory>>,
+        surface: Rc<dyn SoftwareSurface>,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        let mut stats = RioPresenterStats::default();
+        let (presenter, state): (Box<dyn ScenePresenter>, RioPresenterState) = match factory {
+            Some(factory) => match factory.create(width, height) {
+                Ok(presenter) if presenter.uses_gpu() => (presenter, RioPresenterState::Mali),
+                Ok(_) => {
+                    stats.fallbacks = 1;
+                    (
+                        Box::new(SoftwareScenePresenter::new(Rc::clone(&surface), width, height)),
+                        RioPresenterState::SoftwareFallback {
+                            reason: String::from("factory returned a software presenter"),
+                        },
+                    )
+                }
+                Err(err) => {
+                    stats.fallbacks = 1;
+                    (
+                        Box::new(SoftwareScenePresenter::new(Rc::clone(&surface), width, height)),
+                        RioPresenterState::SoftwareFallback {
+                            reason: describe_presenter_error("init failed", err),
+                        },
+                    )
+                }
+            },
+            None => {
+                stats.fallbacks = 1;
+                (
+                    Box::new(SoftwareScenePresenter::new(Rc::clone(&surface), width, height)),
+                    RioPresenterState::SoftwareFallback {
+                        reason: String::from("no GPU window factory (software fallback)"),
+                    },
+                )
+            }
+        };
+        let full_repaint_pending = !matches!(state, RioPresenterState::Mali);
+        Self { surface, presenter, width, height, state, stats, full_repaint_pending }
+    }
+
+    /// Construct with the Mali window factory and software fallback.
+    pub fn with_mali(
+        factory: MaliWindowFactory,
+        surface: Rc<dyn SoftwareSurface>,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let factory: Rc<dyn GpuWindowFactory> = Rc::new(factory);
+        Self::new(Some(factory), surface, width, height)
+    }
+
+    pub fn state(&self) -> &RioPresenterState {
+        &self.state
+    }
+
+    pub fn uses_gpu(&self) -> bool {
+        self.presenter.uses_gpu()
+    }
+
+    pub fn stats(&self) -> RioPresenterStats {
+        self.stats
+    }
+
+    pub fn render_path(&self) -> WindowRenderPath {
+        if self.presenter.uses_gpu() {
+            WindowRenderPath::Venus
+        } else if self.stats.fallbacks > 0 {
+            WindowRenderPath::SoftwareFallback
+        } else {
+            WindowRenderPath::Software
+        }
+    }
+
+    /// Switch to the CPU presenter, forcing a full repaint on the next frame.
+    pub fn fallback(&mut self, reason: impl Into<String>) -> bool {
+        if !self.presenter.uses_gpu() {
+            return false;
+        }
+        self.stats.fallbacks += 1;
+        self.presenter =
+            Box::new(SoftwareScenePresenter::new(Rc::clone(&self.surface), self.width, self.height));
+        self.state = RioPresenterState::SoftwareFallback { reason: reason.into() };
+        self.full_repaint_pending = true;
+        true
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), PresenterError> {
+        let width = width.max(1);
+        let height = height.max(1);
+        match self.presenter.resize(width, height) {
+            Ok(()) => {
+                self.width = width;
+                self.height = height;
+                self.full_repaint_pending = true;
+                Ok(())
+            }
+            Err(err) if self.presenter.uses_gpu() => {
+                self.fallback(format!("resize failed: {err}"));
+                self.presenter.resize(width, height)?;
+                self.width = width;
+                self.height = height;
+                self.full_repaint_pending = true;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn render(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
+        let was_gpu = self.presenter.uses_gpu();
+        match self.presenter.render(scene) {
+            Ok(frame) => {
+                self.note_success(was_gpu);
+                Ok(frame)
+            }
+            Err(err) if was_gpu => {
+                self.fallback(format!("render failed: {err}"));
+                let frame = self.presenter.render(scene)?;
+                self.note_success(false);
+                Ok(frame)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn note_success(&mut self, was_gpu: bool) {
+        self.stats.frames += 1;
+        if was_gpu {
+            self.stats.mali_frames += 1;
+        } else {
+            self.stats.software_frames += 1;
+        }
+        if self.full_repaint_pending {
+            self.stats.full_repaints += 1;
+            self.full_repaint_pending = false;
+        }
+    }
+
+    /// Render only when `damage` is non-empty or a fallback/resize full
+    /// repaint is pending. Returns `None` for idle frames.
+    pub fn render_damaged(
+        &mut self,
+        scene: &Scene,
+        damage: &[Rectangle],
+    ) -> Result<Option<PresentedFrame>, PresenterError> {
+        if damage.is_empty() && !self.full_repaint_pending {
+            return Ok(None);
+        }
+        self.render(scene).map(Some)
+    }
+
+    /// Update a composition tracker and present only dirty frames.
+    pub fn render_model(
+        &mut self,
+        model: &CompositionModel,
+        tracker: &mut CompositionTracker,
+    ) -> Result<Option<PresentedFrame>, PresenterError> {
+        let damage = tracker.update(model);
+        if damage.is_empty() && !self.full_repaint_pending {
+            return Ok(None);
+        }
+        let composed = model.compose();
+        self.render(&composed.scene).map(Some)
+    }
+}
+
+fn describe_presenter_error(prefix: &str, err: PresenterError) -> String {
+    match err {
+        PresenterError::NoGpu => format!("{prefix}: mali unavailable (NoGpu)"),
+        other => format!("{prefix}: {other}"),
     }
 }
 

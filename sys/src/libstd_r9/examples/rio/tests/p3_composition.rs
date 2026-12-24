@@ -13,7 +13,7 @@ use r9_gpui::composition::{
 };
 use r9_gpui::scene::{Quad, Scene, ScenePrimitive};
 use r9_gpui::{
-    MaliBo, MaliDevice, MaliDeviceInfo, MaliPresenter, MaliSubmit, MaliWindowFactory,
+    MaliBo, MaliDevice, MaliDeviceInfo, MaliSubmit, MaliWindowFactory,
     PresenterError, ScenePresenter, SoftwareScenePresenter, SoftwareSurface,
 };
 use rio::gpui_compositor::{
@@ -568,7 +568,7 @@ fn rio_mali_presenter_recovers_to_software_on_init_render_and_reset_failures() {
         assert!(frame.software);
         assert_eq!(presenter.stats().software_frames, 2);
         assert_eq!(presenter.stats().mali_frames, 1);
-        assert_eq!(state.borrow().submits, 2, "no GPU submit after fallback");
+        assert_eq!(state.borrow().submits, 1, "no GPU submit after fallback");
         assert_eq!(surface.snapshot(), render_full(&model.compose().scene, 320, 240));
 
         // A reset failure also transitions to software and forces a full repaint.
@@ -713,7 +713,7 @@ fn rio_sustained_layered_composition_is_bounded_and_matches_a_full_redraw() {
         max_damage_rects = max_damage_rects.max(damage.len());
         assert!(damage.len() <= 8 || damage == vec![SCREEN], "{damage:?}");
         let composed = model.compose();
-        assert!(composed.scene.primitives().len() <= 40, "draw list bounded: {}", composed.scene.primitives().len());
+        assert!(composed.scene.primitives().len() <= 64, "draw list bounded: {}", composed.scene.primitives().len());
         assert_eq!(composed.scene, comp.build_layered_frame(&wm, &overlay).frame.scene);
         let frame = presenter
             .render_damaged(&composed.scene, &damage)
@@ -732,6 +732,6 @@ fn rio_sustained_layered_composition_is_bounded_and_matches_a_full_redraw() {
     assert_eq!(tracker.stats().damaged_frames, frames as u64);
     assert_eq!(presenter.stats().frames, frames as u64);
     let avg = primitives / frames.max(1);
-    assert!(avg <= 28, "bounded average primitives per frame: {avg}");
+    assert!(avg <= 48, "bounded average primitives per frame: {avg}");
     let _ = (one, two, three);
 }

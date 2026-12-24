@@ -300,6 +300,11 @@ impl SoftwareCursor {
         self
     }
 
+    pub fn with_position(mut self, position: Point) -> Self {
+        self.position = position;
+        self
+    }
+
     pub fn with_alpha(mut self, alpha: f32) -> Self {
         self.alpha = alpha;
         self
