@@ -1578,6 +1578,10 @@ impl V3dRecovery {
         }
     }
 
+    pub(super) fn hardware_frames(&self) -> u64 {
+        self.hardware_frames
+    }
+
     pub(super) fn state_log_line(&self) -> String {
         match &self.state {
             V3dState::Hardware => format!(
@@ -2147,6 +2151,10 @@ impl MaliRecovery {
             MaliState::TemporarySoftware { next_retry_at, .. } => Some(*next_retry_at),
             _ => None,
         }
+    }
+
+    pub(super) fn hardware_frames(&self) -> u64 {
+        self.hardware_frames
     }
 
     pub(super) fn state_log_line(&self) -> String {
@@ -3587,6 +3595,9 @@ mod tests {
         fail_submit: bool,
         fail_submit_remaining: u32,
         fail_reset: bool,
+        fail_display_release: bool,
+        releases_waited: Vec<u64>,
+        events: Vec<String>,
     }
 
     struct MockMali(Rc<RefCell<MockMaliState>>);
@@ -3653,17 +3664,33 @@ mod tests {
             st.next_fence += 1;
             let fence = st.next_fence;
             st.busy.push((submit.target.id, fence));
+            st.events.push(format!("submit fence={fence} target={}", submit.target.id));
             Ok(fence)
         }
 
         fn wait_fence(&mut self, fence: u64) -> Result<(), PresenterError> {
             let mut st = self.0.borrow_mut();
             st.busy.retain(|(_, pending)| *pending > fence);
+            st.events.push(format!("wait_fence fence={fence}"));
             Ok(())
         }
 
-        fn flip(&mut self, _slot: u32, _fence: u64) -> Result<(), PresenterError> {
-            self.0.borrow_mut().flips += 1;
+        fn flip(&mut self, slot: u32, fence: u64) -> Result<(), PresenterError> {
+            let mut st = self.0.borrow_mut();
+            st.flips += 1;
+            st.events.push(format!("flip fence={fence} slot={slot}"));
+            Ok(())
+        }
+
+        fn wait_display_release(&mut self, fence: u64) -> Result<(), PresenterError> {
+            let mut st = self.0.borrow_mut();
+            st.events.push(format!("wait_display_release fence={fence}"));
+            if st.fail_display_release {
+                return Err(PresenterError::Io(std::io::Error::other(
+                    "mock display release failure",
+                )));
+            }
+            st.releases_waited.push(fence);
             Ok(())
         }
 
@@ -3671,6 +3698,7 @@ mod tests {
             let mut st = self.0.borrow_mut();
             st.reset_calls += 1;
             st.busy.clear();
+            st.events.push("reset".into());
             if st.fail_reset {
                 return Err(PresenterError::Io(std::io::Error::other("mock reset failure")));
             }
@@ -3884,6 +3912,94 @@ mod tests {
         assert!(mali.take_software_invalidate());
         mali.note_software_frame(0);
         assert_eq!(mali.diagnostics().software_frames, 1);
+    }
+
+    #[test]
+    fn mali_display_release_wait_orders_before_target_reuse_and_fails_closed() {
+        // Host mock: target reuse waits for display release before resubmitting.
+        let state = Rc::new(RefCell::new(MockMaliState::default()));
+        let mut mali = MaliRecovery::from_device(
+            Box::new(MockMali(Rc::clone(&state))),
+            800,
+            600,
+            mali_config(3, &[100, 200, 400], 1),
+            0,
+        );
+        let (mut renderer, desk, gui) = test_env();
+        let first = mali
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 0)
+            .expect("first frame");
+        assert_eq!(first, V3dPresentOutcome::Hardware);
+        let second = mali
+            .present(&mut renderer, &desk, &gui, Point::new(70, 60), 10)
+            .expect("reused target frame");
+        assert_eq!(second, V3dPresentOutcome::Hardware);
+        {
+            let st = state.borrow();
+            assert_eq!(st.submits, 2);
+            assert_eq!(st.flips, 2);
+            assert_eq!(st.releases_waited, vec![1]);
+            let release_at = st
+                .events
+                .iter()
+                .position(|event| event.contains("wait_display_release fence=1"))
+                .expect("display release wait recorded");
+            let reuse_at = st
+                .events
+                .iter()
+                .position(|event| event.contains("submit fence=2"))
+                .expect("second submit recorded");
+            assert!(release_at < reuse_at, "release must precede target reuse: {:?}", st.events);
+        }
+        let d = mali.diagnostics();
+        assert_eq!(d.hardware_frames, 2);
+        assert_eq!(d.presenter.display_releases_waited, 1);
+        assert_eq!(d.presenter.display_release_failures, 0);
+
+        // Fail-closed host mock: unavailable display release falls back to
+        // software without resubmitting or flipping over the active front.
+        let failed = Rc::new(RefCell::new(MockMaliState {
+            fail_display_release: true,
+            ..Default::default()
+        }));
+        let mut mali = MaliRecovery::from_device(
+            Box::new(MockMali(Rc::clone(&failed))),
+            800,
+            600,
+            mali_config(3, &[100, 200, 400], 1),
+            0,
+        );
+        let (mut renderer, desk, gui) = test_env();
+        let first = mali
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 0)
+            .expect("first frame");
+        assert_eq!(first, V3dPresentOutcome::Hardware);
+        let second = mali
+            .present(&mut renderer, &desk, &gui, Point::new(70, 60), 10)
+            .expect("fail-closed present");
+        assert_eq!(second, V3dPresentOutcome::Software);
+        assert!(mali.take_software_invalidate());
+        {
+            let st = failed.borrow();
+            assert_eq!(st.submits, 1, "active front target is not resubmitted");
+            assert_eq!(st.flips, 1, "no flip overwrites the unreleased front");
+            assert!(st.releases_waited.is_empty());
+            assert_eq!(st.bos.len(), 1, "display-owned target BO is retained, not freed");
+        }
+        let d = mali.diagnostics();
+        assert_eq!(d.hardware_frames, 1);
+        assert_eq!(d.resets, 1);
+        assert_eq!(d.presenter.display_releases_waited, 0);
+        assert_eq!(d.presenter.display_release_failures, 1);
+        match mali.state() {
+            MaliState::TemporarySoftware { reason, .. } => {
+                assert!(reason.contains("mock display release failure"), "{reason}");
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+        mali.note_software_frame(10);
+        assert_eq!(mali.diagnostics().software_frames, 1);
+        assert_eq!(mali.diagnostics().temporary_software_frames, 1);
     }
 
     #[test]

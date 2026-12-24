@@ -36,6 +36,7 @@ use r9_draw::input::{
     BUTTON_1, BUTTON_2, BUTTON_3, Keyboardctl, MOUSEX_PATH, MouseEvent, Mousectl, PointerSample,
     PointerSource, ResetCause,
 };
+use r9_gpui::FrameScheduler;
 use r9_gpui::theme::{CLASSIC_BORDER_WIDTH, Theme, bevel_highlight, bevel_shadow};
 
 use crate::config::{
@@ -2961,10 +2962,14 @@ pub enum GuiMode {
     Legacy,
 }
 
-/// The B2 damage poll interval: one frame.
+/// GUI damage-poll interval only: how often rio reads `/dev/draw/<cid>/damage`
+/// while a GUI client is active. This is not a render timer or a vsync claim;
+/// frame requests come from state changes and presentation timing is governed
+/// by backend GPU fences, vblank flips and display-release fences.
 pub const FRAME_MS: u64 = 16;
 
-/// The `/dev/draw/<cid>/damage` stream, read at most once per frame.
+/// The `/dev/draw/<cid>/damage` stream, read at most once per GUI damage-poll
+/// interval. Returned damage is a scheduling hint only.
 pub struct DamagePoller {
     reader: DamageReader,
     next: u64,
@@ -2997,7 +3002,8 @@ impl Composite {
         }
     }
 
-    /// When the loop must wake for damage; only while a GUI client exists.
+    /// When the loop must wake for the next GUI damage poll; only while a GUI
+    /// client exists. This poll cadence is not a render timer or vsync.
     pub fn deadline(&self, gui_active: bool) -> Option<u64> {
         match self {
             Composite::Enabled(p) if gui_active => Some(p.next),
@@ -3005,7 +3011,9 @@ impl Composite {
         }
     }
 
-    /// Damage in screen coordinates, read at most once per [`FRAME_MS`] and only with GUI clients.
+    /// Damage in screen coordinates, read at most once per [`FRAME_MS`] GUI
+    /// damage-poll interval and only with GUI clients. The result only decides
+    /// whether to request a frame; it never selects partial painting/scanout.
     pub fn poll(&mut self, now: u64, gui_active: bool) -> Vec<Rectangle> {
         let Composite::Enabled(p) = self else { return Vec::new() };
         if !gui_active || now < p.next {
@@ -3926,6 +3934,26 @@ fn spawn_probe_worker(tx: &mpsc::Sender<InputEvent>) -> io::Result<mpsc::Sender<
     Ok(probe_tx)
 }
 
+/// State-change signals gathered by one event-loop wakeup. A pure idle timeout
+/// with no change leaves every field false so presentation is skipped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LoopChanges {
+    /// A channel event woke the loop or was drained into the input batch.
+    event: bool,
+    /// The session view changed or invalidated a full repaint.
+    seat: bool,
+    /// Desktop state, actions, config activation or composite damage changed.
+    dirty: bool,
+    /// A V3D/Mali recovery retry deadline is due.
+    retry_due: bool,
+}
+
+impl LoopChanges {
+    fn frame_requested(self) -> bool {
+        self.event || self.seat || self.dirty || self.retry_due
+    }
+}
+
 /// The device side of the native desktop.
 struct Native {
     managed: bool,
@@ -3939,6 +3967,9 @@ struct Native {
     plumb: PlumbPort,
     v3d: v3d_present::V3dRecovery,
     mali: v3d_present::MaliRecovery,
+    /// Bounded state-change frame scheduling; presentation timing stays with
+    /// the backend fences/vblank/display-release contracts.
+    scheduler: FrameScheduler,
 }
 
 mod session_view;
@@ -4040,6 +4071,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
         plumb,
         v3d,
         mali,
+        scheduler: FrameScheduler::new(),
     };
     let mut presenter = FullScenePresenter::new(composite.mode());
     let stats = std::env::var_os("R9_RIO_STATS").is_some_and(|v| v == "1");
@@ -4055,9 +4087,10 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
     }
     let launch_actions = desktop.apply_launch(&launch);
     native.run(&mut desktop, launch_actions);
-    native.sync_live_windows(&mut desktop);
+    let _ = native.sync_live_windows(&mut desktop);
     crate::timing::mark("rio-startup-children-spawned");
     let mut pointer_at = desktop.mouse.xy;
+    native.request_frame();
     native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at, elapsed_ms(clock))?;
 
     if let Some(mousex) = mousex {
@@ -4079,7 +4112,9 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
         eprintln!("rio: session compositor ready");
     }
 
-    // Scene changes are found by the presenter's snapshot diff; the loop only feeds state.
+    // FRAME_MS only throttles GUI damage polling; state changes explicitly
+    // request frames through Native's FrameScheduler and the backends govern
+    // presentation timing. Idle wakeups request nothing and paint nothing.
     loop {
         let gui_active = desktop.terms.values().any(|t| t.gui_active);
         let deadline = [
@@ -4107,10 +4142,15 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                 Err(_) => break,
             },
         };
+        let woke_with_event = first.is_some();
         let mut batch = drain_input_events(&rx, first, &mut last_pointer);
+        let mut changes = LoopChanges {
+            event: woke_with_event || !batch.is_empty(),
+            ..Default::default()
+        };
 
         if let Some(seat) = seat.as_mut() {
-            seat.sync(
+            changes.seat |= seat.sync(
                 &mut native.display,
                 &mut device,
                 &mut presenter,
@@ -4118,19 +4158,23 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                 &mut batch,
                 elapsed_ms(clock),
             )?;
+            changes.event |= !batch.is_empty();
         }
         for event in batch {
             if let Some(seat)=seat.as_mut() && seat.forward(&event)? {continue;}
             match event {
                 InputEvent::Rune(rune) => {
-                    let (action, _) = desktop.handle_rune(rune);
-                    native.run(&mut desktop, vec![action]);
+                    let (action, dirty) = desktop.handle_rune(rune);
+                    let ran = native.run(&mut desktop, vec![action]);
+                    changes.dirty |= dirty || ran;
                 }
                 InputEvent::Pointer { sample, at } => {
                     // The drawn pointer follows the device even while a chord is pending.
+                    let previous_pointer = pointer_at;
                     if !sample.event.resized {
                         pointer_at = sample.event.xy;
                     }
+                    changes.dirty |= pointer_at != previous_pointer;
                     let fb = input.feed(&mut desktop, &sample, at);
                     if fb.modifier_warning {
                         eprintln!("rio: modifier mouse bindings ignored: pointer source reports no modifiers");
@@ -4143,17 +4187,22 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                         let (sw, sh) = screen_size(rect);
                         native.v3d.resize(sw, sh, elapsed_ms(clock));
                         native.mali.resize(sw, sh, elapsed_ms(clock));
+                        changes.dirty = true;
                     }
-                    native.run(&mut desktop, fb.actions);
+                    let fb_dirty = fb.dirty;
+                    let had_actions = !fb.actions.is_empty();
+                    let ran = native.run(&mut desktop, fb.actions);
+                    changes.dirty |= fb_dirty || had_actions || ran;
                 }
                 InputEvent::ShellOutput { win_id, text } => {
-                    desktop.apply_shell_output(win_id, &text);
+                    changes.dirty |= desktop.apply_shell_output(win_id, &text);
                 }
                 InputEvent::ShellExited { win_id } => {
                     if let Some(live) = native.windows.remove(&win_id) {
                         live.teardown(&native.display, &native.devs, false);
                     }
-                    desktop.remove_window(win_id);
+                    let _ = desktop.remove_window(win_id);
+                    changes.dirty = true;
                 }
                 InputEvent::Config(prepared) => {
                     native.watcher.offer(*prepared);
@@ -4161,6 +4210,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                 InputEvent::ConfigPointer(reading) => {
                     if let Some(request) = native.watcher.observe(reading) {
                         spawn_prepare(request, &native.tx, native.display.screen_rect());
+                        changes.dirty = true;
                     }
                 }
                 #[cfg(target_os = "r9")]
@@ -4259,6 +4309,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                     })();
                     if reload_requested {
                         eprintln!("rio: config reload requested via wctl");
+                        changes.dirty = true;
                         match native.watcher.reload() {
                             ReloadStep::Load(request) => {
                                 spawn_prepare(request, &native.tx, native.display.screen_rect())
@@ -4272,6 +4323,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                         presenter.invalidate_all();
                         native.v3d.invalidate_all();
                         native.mali.invalidate_all();
+                        changes.dirty = true;
                     }
                 }
                 InputEvent::Screen(reply) => {
@@ -4283,10 +4335,14 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
 
         let now = elapsed_ms(clock);
         let fb = input.tick(&mut desktop, now);
-        native.run(&mut desktop, fb.actions);
+        let fb_dirty = fb.dirty;
+        let had_actions = !fb.actions.is_empty();
+        let ran = native.run(&mut desktop, fb.actions);
+        changes.dirty |= fb_dirty || had_actions || ran;
         if desktop.take_capture_lost() {
+            changes.dirty = true;
             let fb = input.cancel(&mut desktop, CancelReason::CaptureDestroyed);
-            native.run(&mut desktop, fb.actions);
+            let _ = native.run(&mut desktop, fb.actions);
         }
         if let Some(probe) = native.watcher.poll_probe(now) {
             let _ = native.probe_tx.send(probe);
@@ -4311,17 +4367,30 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
             for live in native.windows.values() {
                 live.shared.set_scroll_source(desktop.scroll_file.clone());
             }
+            changes.dirty = true;
         }
         log_all(native.watcher.take_diagnostics());
 
-        for rect in composite.poll(now, desktop.terms.values().any(|t| t.gui_active)) {
-            presenter.invalidate(rect);
-            native.v3d.invalidate(rect);
-            native.mali.invalidate(rect);
+        let damage = composite.poll(now, desktop.terms.values().any(|t| t.gui_active));
+        if !damage.is_empty() {
+            for rect in damage {
+                presenter.invalidate(rect);
+                native.v3d.invalidate(rect);
+                native.mali.invalidate(rect);
+            }
+            changes.dirty = true;
         }
-        native.sync_live_windows(&mut desktop);
-        native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at, now)?;
-        if let Some(seat)=seat.as_mut() {seat.paint(&mut native.display,&mut device,pointer_at)?;}
+        changes.dirty |= native.sync_live_windows(&mut desktop);
+        changes.retry_due = native.v3d.next_deadline().is_some_and(|at| now >= at)
+            || native.mali.next_deadline().is_some_and(|at| now >= at);
+        if changes.frame_requested() {
+            native.request_frame();
+        }
+        let frame_begun =
+            native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at, now)?;
+        if frame_begun && let Some(seat) = seat.as_mut() {
+            seat.paint(&mut native.display, &mut device, pointer_at)?;
+        }
         log_all(renderer.take_diagnostics());
         if stats {
             let mut perf = PerfCounters { damage_polls: composite.polls(), ..presenter.perf(&renderer) };
@@ -4391,6 +4460,16 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
 }
 
 impl Native {
+    /// Request a complete frame for a state change. Repeated requests coalesce
+    /// into the scheduler's single pending slot (bounded depth one).
+    fn request_frame(&mut self) {
+        self.scheduler.request();
+    }
+
+    /// Gate presentation on the frame scheduler. Returns true when a requested
+    /// frame was begun (so callers can paint session views), false on an idle
+    /// skip. The ticket completes as presented only when a complete frame was
+    /// actually rendered/presented, and as dropped on error or no-op.
     fn present<S: AssetSource>(
         &mut self,
         device: &mut DeviceSurface,
@@ -4399,10 +4478,29 @@ impl Native {
         desktop: &WindowedDesktop,
         at: Point,
         now_ms: u64,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
+        if self.scheduler.begin_frame().is_none() {
+            return Ok(false);
+        }
+        let result = self.present_scheduled(device, presenter, renderer, desktop, at, now_ms);
+        let presented = matches!(result, Ok(true));
+        self.scheduler.complete(presented);
+        result.map(|_| true)
+    }
+
+    fn present_scheduled<S: AssetSource>(
+        &mut self,
+        device: &mut DeviceSurface,
+        presenter: &mut FullScenePresenter,
+        renderer: &mut SceneRenderer<S>,
+        desktop: &WindowedDesktop,
+        at: Point,
+        now_ms: u64,
+    ) -> io::Result<bool> {
         let gui = v3d_present::DrawGuiPixels {
             imgs: self.windows.iter().filter_map(|(&id, l)| Some((id, l.draw_img.as_ref()?))).collect(),
         };
+        let v3d_frames_before = self.v3d.hardware_frames();
         let outcome = self
             .v3d
             .present(renderer, desktop, &gui, at, now_ms)
@@ -4412,11 +4510,12 @@ impl Native {
             if invalidate_software {
                 presenter.invalidate_all();
             }
-            return Ok(());
+            return Ok(self.v3d.hardware_frames() != v3d_frames_before);
         }
         if invalidate_software {
             presenter.invalidate_all();
         }
+        let mali_frames_before = self.mali.hardware_frames();
         let outcome = self
             .mali
             .present(renderer, desktop, &gui, at, now_ms)
@@ -4426,7 +4525,7 @@ impl Native {
             if invalidate_software {
                 presenter.invalidate_all();
             }
-            return Ok(());
+            return Ok(self.mali.hardware_frames() != mali_frames_before);
         }
         if invalidate_software {
             presenter.invalidate_all();
@@ -4436,17 +4535,18 @@ impl Native {
         let frames_before = presenter.counters.frames;
         let cursor_before = presenter.counters.cursor_moves;
         let result = presenter.present(&mut target, renderer, desktop, at);
-        if result.is_ok()
+        let presented = result.is_ok()
             && (presenter.counters.frames != frames_before
-                || presenter.counters.cursor_moves != cursor_before)
-        {
+                || presenter.counters.cursor_moves != cursor_before);
+        if presented {
             self.v3d.note_software_frame(now_ms);
             self.mali.note_software_frame(now_ms);
         }
-        result
+        result.map(|_| presented)
     }
 
-    fn sync_live_windows(&mut self, desktop: &mut WindowedDesktop) {
+    fn sync_live_windows(&mut self, desktop: &mut WindowedDesktop) -> bool {
+        let mut changed = false;
         let focused = desktop.wm.focused();
         for (&id, live) in self.windows.iter_mut() {
             let Some(win) = desktop.wm.window(id) else { continue };
@@ -4457,6 +4557,7 @@ impl Native {
             {
                 live.draw_img = Some(new_img);
                 live.published_rect = publish;
+                changed = true;
             }
             live.shared.set_screen_rect(win.rect);
             live.shared.set_window_state(publish, focused == Some(id), win.hidden);
@@ -4469,6 +4570,7 @@ impl Native {
             if stamp != live.text_stamp {
                 live.shared.set_text(term.contents());
                 live.text_stamp = stamp;
+                changed = true;
             }
         }
         let table = desktop.wm.vdesk.format_vdesk_table();
@@ -4486,6 +4588,7 @@ impl Native {
             ));
         }
         self.devs.set_vdesk_snapshots(table, map);
+        changed
     }
 
     /// Apply desktop actions; true when the scene changed.
@@ -5725,5 +5828,14 @@ mod tests {
         );
         assert!(desk.wm.vdesk.has_slot(3));
         assert!(!desk.wm.vdesk.has_slot(4));
+    }
+
+    #[test]
+    fn loop_changes_request_frames_only_for_real_state_changes() {
+        assert!(!LoopChanges::default().frame_requested(), "pure idle timeout requests nothing");
+        assert!(LoopChanges { event: true, ..Default::default() }.frame_requested());
+        assert!(LoopChanges { seat: true, ..Default::default() }.frame_requested());
+        assert!(LoopChanges { dirty: true, ..Default::default() }.frame_requested());
+        assert!(LoopChanges { retry_due: true, ..Default::default() }.frame_requested());
     }
 }
