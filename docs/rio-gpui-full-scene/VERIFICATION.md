@@ -8,8 +8,8 @@ hardware configuration, memory/frame-time measurements, and limitations for ever
 
 | Gate | Required evidence | Status | Date / commit / evidence |
 |---|---|---|---|
-| P0 production map | V3D → Mali → CPU priority and `RioScenePresenter` test-only status are documented | Pending | — |
-| P0 RED oracles | Alternating disjoint VOP2 damage, software removed content/empty scenes, background, ordering, clipping, atlas, double presentation, revision, and pending flips fail as expected | Pending | — |
+| P0 production map | V3D → Mali → CPU priority and `RioScenePresenter` test-only status are documented | PASS (host/docs) | 2026-12-24 `91c8dd02` — `docs/rio-gpui-full-scene/PRODUCTION-WIRING.md` |
+| P0 RED oracles | Alternating disjoint VOP2 damage, software removed content/empty scenes, background, ordering, clipping, atlas, double presentation, revision, and pending flips fail as expected | PASS (RED host/packet) | 2026-12-24 `facfc9b3` — 2 VOP2 + 1 PresentQueue + 3 rio + 18 r9-gpui RED failures reproduced; logs `target/gates/rio-gpui-full-scene/p0-{display,rio,gpui}-red.log`; physical gates pending |
 | P1 software frames | Background, clipping, removed content, and complete upload match a from-scratch oracle | Pending | — |
 | P1 VOP2 | Alternating disjoint updates never revert; complete back-buffer copy and vblank/release ordering pass | Pending | — |
 | P2 production presenter | `Native.present` uses `FullScenePresenter`; no legacy damage presenter or partial scanout remains | Pending | — |
@@ -77,11 +77,36 @@ with each phase and summarize the final result here.
 | Pending flips / release errors | Pending |
 | Raw log | Pending |
 
+## P0 baseline evidence (2026-12-24)
+
+Commits integrated into `main` at `facfc9b3`:
+
+- `91c8dd02` docs: record full-scene plan and P0 production wiring map
+- `6bd04f86` display: add P0 full-scene RED contract tests
+- `c5e6bb5e` rio: add full-frame oracle scenarios and legacy presenter RED contract
+- `d753487f` r9-gpui: add full-scene oracle harness and P0 RED contracts
+
+Baseline commands and results (logs under `target/gates/rio-gpui-full-scene/`):
+
+| Command | Result |
+|---|---|
+| `cargo test -p drivers display::vop2_tests::p0_red -- --nocapture` | FAIL as expected: alternating disjoint damage corrupts 1024/2048 pixels per flip; queue_flip while pending returns `Err("vop2: flip already pending")` |
+| `cargo test -p drivers display::vop2_tests::baseline_vop2_display_release_ownership_and_fence_timing -- --exact` | PASS (host baseline ownership oracle) |
+| `cargo test -p drivers -- --skip p0_red` | PASS 827 tests |
+| `cargo test --manifest-path sys/src/libstd_r9/examples/rio/Cargo.toml --test full_frame -- --nocapture` | 9 PASS, 3 FAIL as expected: legacy Presenter emits partial upload/show per damage rect and zero uploads on pointer-only move; 7 oracle scenarios match from-scratch renders |
+| `cargo test --manifest-path sys/src/lib/r9-gpui/Cargo.toml --test full_scene_contracts -- --nocapture` | 8 PASS, 18 FAIL as expected: software background/clips/removal, SharedDisplay full upload, Venus background/order/upload, split text/presenter atlases, R9Window double presentation/GPU-VA namespace, revision miss; Mali/V3D packet clear/order/clip oracles pass |
+| `cargo test --manifest-path sys/src/lib/r9-gpui/Cargo.toml --test full_scene_contracts` (repeat) | same 8 PASS / 18 FAIL baseline |
+
+Test classifications recorded in source comments and `PRODUCTION-WIRING.md`:
+P0 tests are host mocks or device-packet oracles; physical V3D/Mali/Venus/VOP2
+hardware gates remain pending and are not claimed satisfied.
+
 ## Current baseline
 
-- No implementation or physical acceptance has been recorded.
+- P0 complete; no production implementation phase has landed yet.
 - V3D already performs full-target clears; Mali scene compilation is complete but
   its production display backend is incomplete.
-- CPU `/dev/draw` is damage-driven, and VOP2 has a plausible alternating-buffer
-  stale-pixel defect.
-- No code, tests, model files, or proprietary artifacts were changed or downloaded.
+- CPU `/dev/draw` is damage-driven, and VOP2 has an alternating-buffer stale-pixel
+  defect reproduced by the P0 oracle.
+- No code, tests, model files, or proprietary artifacts were changed or downloaded
+  outside the P0 test harnesses and documentation.
