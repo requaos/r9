@@ -1,6 +1,6 @@
-# Default Plan r9 Orange Pi RV2 headless bring-up profile (A3 schema/profile plumbing).
-# The userland image manifest and SD installer packaging remain pending; this profile
-# pins the canonical riscv64 architecture, board defaults and boot settings.
+# Default Plan r9 Orange Pi RV2 headless bring-up profile.
+# Pins the canonical riscv64 architecture, board defaults and boot settings;
+# mesh/CPU services stay off for the first serial/paqfs bring-up milestone.
 { lib, ... }:
 {
   imports = [ ../hardware/boards/orangepi-rv2.nix ];
@@ -10,10 +10,11 @@
     domain = lib.mkDefault "glenda.r9";
   };
 
-  mesh.authority = {
-    enable = true;
-    mode = "standalone";
-  };
+  mesh.authority.enable = lib.mkDefault false;
+  mesh.join.enable = lib.mkDefault true;
+  mesh.discover.enable = lib.mkDefault false;
+  services.cpu.enable = lib.mkDefault false;
+  services.cpu.migration.enable = lib.mkDefault false;
 
   system = {
     arch = "riscv64";
