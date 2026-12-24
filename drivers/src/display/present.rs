@@ -1,6 +1,6 @@
 //! Portable present queue/swapchain core: GPU completion fences into atomic
-//! page flips, double/triple buffering, damage coalescing, software cursor
-//! helpers and CPU-rendered recovery.
+//! full-frame page flips, double/triple buffering, scheduling/diagnostic
+//! damage helpers, software cursor helpers and CPU-rendered recovery.
 //!
 //! The VOP2 integration adapter note lives on [`FlipTarget`]: this core keeps
 //! the existing `Vop2Display` scanout path unchanged and only consumes the
@@ -39,7 +39,6 @@ pub const ERR_PRESENT_UNKNOWN_BUFFER: &str = "present: buffer is not part of thi
 pub const ERR_PRESENT_NOT_ACQUIRED: &str = "present: buffer was not acquired before submit";
 pub const ERR_PRESENT_BUFFER_BUSY: &str = "present: buffer reuse rejected before release";
 pub const ERR_PRESENT_GPU_RECOVERY: &str = "present: GPU path disabled during CPU recovery";
-pub const ERR_PRESENT_EMPTY_DAMAGE: &str = "present: no-op frame cannot carry a GPU fence";
 pub const ERR_PRESENT_GPU_TIMEOUT: &str = "present: GPU completion fence timeout";
 pub const ERR_PRESENT_RESIZE_BUSY: &str = "present: resize requires a quiescent present queue";
 pub const ERR_PRESENT_VBLANK_ORDER: &str = "present: non-monotonic vblank timestamp or sequence";
@@ -111,7 +110,6 @@ pub enum RecoveryReason {
 pub enum SubmitOutcome {
     PendingGpu,
     Ready,
-    NoOp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,7 +134,6 @@ pub struct SlotInfo {
 #[derive(Clone, Debug)]
 pub struct FrameSubmission {
     pub buffer: DmaBufHandle,
-    pub damage: Vec<Rect>,
     pub gpu_fence: Option<FenceId>,
     pub out_fence: Option<FenceId>,
 }
@@ -162,7 +159,11 @@ pub struct TargetVblank {
 
 /// Atomic display target seam.
 ///
-/// VOP2 integration note: `Vop2Display::queue_flip(target_phys, fb, dirty,
+/// Every `queue_flip` presents the complete surface described by
+/// [`FlipSurface`] as a full frame; no partial damage rectangles are passed or
+/// consumed.
+///
+/// VOP2 integration note: `Vop2Display::queue_flip(target_phys, fb, _dirty,
 /// mem, out_fence, now_ns)` maps to `queue_flip` with `surface.display_addr`
 /// set from the VOP2 display device mapping (never a Mali GPU VA), and
 /// `Vop2Display::handle_vblank`'s `displayed_phys`/`released_phys`/`out_fence`
@@ -171,12 +172,7 @@ pub struct TargetVblank {
 /// that translation so the existing VOP2 path semantics stay intact.
 pub trait FlipTarget {
     fn set_mode(&mut self, mode: DisplayMode) -> Result<()>;
-    fn queue_flip(
-        &mut self,
-        surface: FlipSurface,
-        damage: &[Rect],
-        out_fence: Option<FenceId>,
-    ) -> Result<()>;
+    fn queue_flip(&mut self, surface: FlipSurface, out_fence: Option<FenceId>) -> Result<()>;
     fn vblank(&mut self, timestamp_ns: u64) -> Result<Option<TargetVblank>>;
     fn release(&mut self) -> Result<()>;
     fn has_pending_flip(&self) -> bool;
@@ -209,7 +205,6 @@ pub struct PresentStats {
     pub submitted: u64,
     pub gpu_frames: u64,
     pub cpu_frames: u64,
-    pub noop_frames: u64,
     pub flips_queued: u64,
     pub vblanks: u64,
     pub frames_displayed: u64,
@@ -223,7 +218,6 @@ pub struct PresentStats {
     pub reuse_rejected: u64,
     pub out_fences_completed: u64,
     pub max_queued_gpu: usize,
-    pub max_damage_rects: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -245,7 +239,6 @@ struct InFlightFlip {
 struct PendingGpuFrame {
     slot: usize,
     handle: DmaBufHandle,
-    damage: Vec<Rect>,
     fence: FenceId,
     out_fence: Option<FenceId>,
     submitted_at_ns: u64,
@@ -255,7 +248,6 @@ struct PendingGpuFrame {
 struct ReadyFrame {
     slot: usize,
     handle: DmaBufHandle,
-    damage: Vec<Rect>,
     out_fence: Option<FenceId>,
 }
 
@@ -540,21 +532,6 @@ impl PresentQueue {
                 return Err(ERR_PRESENT_BUFFER_BUSY);
             }
         }
-        let bounds = Rect::from_coords(0, 0, self.mode.width as i32, self.mode.height as i32);
-        let damage = coalesce_damage(&frame.damage, bounds, MAX_DAMAGE_RECTS);
-        if damage.len() > self.stats.max_damage_rects {
-            self.stats.max_damage_rects = damage.len();
-        }
-        if damage.is_empty() {
-            if frame.gpu_fence.is_some() {
-                return Err(ERR_PRESENT_EMPTY_DAMAGE);
-            }
-            self.slots[idx].state = SlotState::Free;
-            self.slots[idx].release_fence = None;
-            self.stats.submitted += 1;
-            self.stats.noop_frames += 1;
-            return Ok(SubmitOutcome::NoOp);
-        }
         if let Some(fence) = frame.gpu_fence {
             if self.path == PresentPath::CpuRecovery {
                 return Err(ERR_PRESENT_GPU_RECOVERY);
@@ -564,7 +541,6 @@ impl PresentQueue {
             self.pending_gpu.push_back(PendingGpuFrame {
                 slot: idx,
                 handle: frame.buffer,
-                damage,
                 fence,
                 out_fence: frame.out_fence,
                 submitted_at_ns: now_ns,
@@ -582,7 +558,6 @@ impl PresentQueue {
             self.ready.push_back(ReadyFrame {
                 slot: idx,
                 handle: frame.buffer,
-                damage,
                 out_fence: frame.out_fence,
             });
             self.stats.submitted += 1;
@@ -637,7 +612,7 @@ impl PresentQueue {
                 height: self.mode.height,
                 stride: mapped.stride,
             };
-            match target.queue_flip(surface, &frame.damage, frame.out_fence) {
+            match target.queue_flip(surface, frame.out_fence) {
                 Ok(()) => {
                     self.slots[idx].state = SlotState::Queued;
                     self.slots[idx].release_fence = Some(release_fence);
@@ -684,7 +659,6 @@ impl PresentQueue {
                     self.ready.push_back(ReadyFrame {
                         slot: p.slot,
                         handle: p.handle,
-                        damage: p.damage,
                         out_fence: p.out_fence,
                     });
                     self.stats.gpu_completed += 1;
@@ -726,7 +700,6 @@ impl PresentQueue {
                     self.ready.push_back(ReadyFrame {
                         slot: p.slot,
                         handle: p.handle,
-                        damage: p.damage,
                         out_fence: p.out_fence,
                     });
                     self.stats.gpu_completed += 1;

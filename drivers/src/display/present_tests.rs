@@ -42,7 +42,6 @@ struct TargetShared {
     pending: Option<PendingFlip>,
     front: Option<FlipSurface>,
     front_content: Option<FrameContent>,
-    last_damage: Vec<Rect>,
     queued: u64,
     seq: u32,
     released: Vec<FlipSurface>,
@@ -63,7 +62,6 @@ impl MockFlipTarget {
                 pending: None,
                 front: None,
                 front_content: None,
-                last_damage: Vec::new(),
                 queued: 0,
                 seq: 0,
                 released: Vec::new(),
@@ -89,8 +87,12 @@ impl MockFlipTarget {
         self.shared.borrow().pending.as_ref().map(|p| p.surface.handle)
     }
 
-    fn last_damage(&self) -> Vec<Rect> {
-        self.shared.borrow().last_damage.clone()
+    fn pending_surface(&self) -> Option<FlipSurface> {
+        self.shared.borrow().pending.as_ref().map(|p| p.surface)
+    }
+
+    fn pending_content(&self) -> Option<FrameContent> {
+        self.shared.borrow().pending.as_ref().map(|p| p.snapshot.clone())
     }
 
     fn queued_count(&self) -> u64 {
@@ -117,12 +119,7 @@ impl FlipTarget for MockFlipTarget {
         Ok(())
     }
 
-    fn queue_flip(
-        &mut self,
-        surface: FlipSurface,
-        damage: &[Rect],
-        out_fence: Option<FenceId>,
-    ) -> Result<()> {
+    fn queue_flip(&mut self, surface: FlipSurface, out_fence: Option<FenceId>) -> Result<()> {
         let mut shared = self.shared.borrow_mut();
         if shared.fail_queue {
             return Err("present-test: injected target queue failure");
@@ -137,19 +134,12 @@ impl FlipTarget for MockFlipTarget {
         {
             return Err("present-test: surface does not match target mode");
         }
-        let bounds = Rect::from_coords(0, 0, mode.width as i32, mode.height as i32);
-        for rect in damage {
-            if rect.is_empty() || rect.intersect(bounds) != Some(*rect) {
-                return Err("present-test: unnormalized damage rectangle");
-            }
-        }
         let snapshot = shared
             .memory
             .borrow()
             .get(&surface.handle)
             .cloned()
             .unwrap_or_else(|| FrameContent::tag(PARTIAL_TAG));
-        shared.last_damage = damage.to_vec();
         shared.pending = Some(PendingFlip { surface, out_fence, snapshot });
         shared.queued += 1;
         Ok(())
@@ -343,8 +333,8 @@ fn set_tag(
     memory.borrow_mut().insert(handle, FrameContent::tag(tag));
 }
 
-fn cpu_frame(handle: DmaBufHandle, damage: Vec<Rect>) -> FrameSubmission {
-    FrameSubmission { buffer: handle, damage, gpu_fence: None, out_fence: None }
+fn cpu_frame(handle: DmaBufHandle) -> FrameSubmission {
+    FrameSubmission { buffer: handle, gpu_fence: None, out_fence: None }
 }
 
 fn full_rect(mode: DisplayMode) -> Rect {
@@ -508,22 +498,22 @@ fn double_buffering_vblank_no_tearing_and_release_fence_gating() {
     let mem = memory();
     let mut target = MockFlipTarget::new(mode, mem.clone());
     let mut source = MockGpuFence::new();
-    let bounds = full_rect(mode);
 
+    // Idle frames are not submitted: an empty pump schedules no flip.
+    let idle = present.pump(&mut source, &mut target, 0).expect("idle pump");
+    assert_eq!(idle.flips_queued, 0);
+    assert_eq!(present.stats().submitted, 0);
+    assert_eq!(target.queued_count(), 0);
+    assert_eq!(present.front_handle(), None);
+
+    // First frame is queued atomically but front does not change until vblank.
     let a = present.acquire_buffer().expect("acquire a");
     assert_eq!(present.slot_info(0).expect("slot0").state, SlotState::Acquired);
     let b_initial = present.slot_info(1).expect("slot1").handle;
     assert_ne!(a, b_initial);
-    // Submitting a no-op frame releases the acquired slot without a flip.
-    assert_eq!(present.submit_frame(cpu_frame(a, vec![]), 0).expect("noop"), SubmitOutcome::NoOp);
-    assert_eq!(present.stats().noop_frames, 1);
-    assert_eq!(present.slot_info(0).expect("slot0").state, SlotState::Free);
-
-    // First frame is queued atomically but front does not change until vblank.
-    let a = present.acquire_buffer().expect("acquire a again");
     set_tag(&mem, a, 1);
     assert_eq!(
-        present.submit_frame(cpu_frame(a, vec![bounds]), 1_000).expect("submit a"),
+        present.submit_frame(cpu_frame(a), 1_000).expect("submit a"),
         SubmitOutcome::Ready
     );
     let report = present.pump(&mut source, &mut target, 1_000).expect("pump 1");
@@ -543,7 +533,7 @@ fn double_buffering_vblank_no_tearing_and_release_fence_gating() {
     assert_ne!(a, b);
     set_tag(&mem, b, 2);
     assert_eq!(
-        present.submit_frame(cpu_frame(b, vec![bounds]), 2_000).expect("submit b"),
+        present.submit_frame(cpu_frame(b), 2_000).expect("submit b"),
         SubmitOutcome::Ready
     );
     let report = present.pump(&mut source, &mut target, 2_000).expect("pump 2");
@@ -557,15 +547,15 @@ fn double_buffering_vblank_no_tearing_and_release_fence_gating() {
     assert_eq!(present.mode(), mode);
     let rejected = present.stats().reuse_rejected;
     assert_eq!(
-        err(present.submit_frame(cpu_frame(a, vec![bounds]), 2_500)),
+        err(present.submit_frame(cpu_frame(a), 2_500)),
         ERR_PRESENT_BUFFER_BUSY
     );
     assert_eq!(
-        err(present.submit_frame(cpu_frame(b, vec![bounds]), 2_500)),
+        err(present.submit_frame(cpu_frame(b), 2_500)),
         ERR_PRESENT_BUFFER_BUSY
     );
     assert_eq!(present.stats().reuse_rejected, rejected + 2);
-    assert_eq!(err(present.submit_frame(cpu_frame(DmaBufHandle::new(DmaBufId(999), 1), vec![bounds]), 2_500)), ERR_PRESENT_UNKNOWN_BUFFER);
+    assert_eq!(err(present.submit_frame(cpu_frame(DmaBufHandle::new(DmaBufId(999), 1)), 2_500)), ERR_PRESENT_UNKNOWN_BUFFER);
 
     // Vblank swaps only at vblank. B is queued for the next vblank; A remains
     // busy with a pending release fence until it is actually released.
@@ -602,10 +592,16 @@ fn double_buffering_vblank_no_tearing_and_release_fence_gating() {
     assert!(!present.flip_pending());
     assert_eq!(present.last_vblank_ns(), 33_333_333);
 
-    // Released buffer is reusable and another no-op leaves the front intact.
+    // Released buffer is reusable; an idle tick with no submission leaves the
+    // front intact and queues no flip.
     let a2 = present.acquire_buffer().expect("reacquire a");
     assert_eq!(a2, a);
-    assert_eq!(present.submit_frame(cpu_frame(a2, vec![]), 40_000_000).expect("noop"), SubmitOutcome::NoOp);
+    let submitted_before = present.stats().submitted;
+    let flips_before = present.stats().flips_queued;
+    let idle = present.pump(&mut source, &mut target, 40_000_000).expect("idle pump");
+    assert_eq!(idle.flips_queued, 0);
+    assert_eq!(present.stats().submitted, submitted_before);
+    assert_eq!(present.stats().flips_queued, flips_before);
     assert_eq!(present.front_handle(), Some(b));
 
     // Non-monotonic vblank timestamp rejected without changing front.
@@ -621,8 +617,6 @@ fn triple_buffering_rotation_and_out_of_order_gpu_fences() {
     let mem = memory();
     let mut target = MockFlipTarget::new(mode, mem.clone());
     let mut source = MockGpuFence::new();
-    let bounds = full_rect(mode);
-    let dmg = vec![Rect::from_coords(0, 0, 16, 16), Rect::from_coords(32, 16, 64, 32)];
 
     let b0 = present.acquire_buffer().expect("b0");
     let b1 = present.acquire_buffer().expect("b1");
@@ -638,7 +632,6 @@ fn triple_buffering_rotation_and_out_of_order_gpu_fences() {
             .submit_frame(
                 FrameSubmission {
                     buffer: b0,
-                    damage: dmg.clone(),
                     gpu_fence: Some(FenceId(10)),
                     out_fence: Some(FenceId(100)),
                 },
@@ -652,7 +645,6 @@ fn triple_buffering_rotation_and_out_of_order_gpu_fences() {
             .submit_frame(
                 FrameSubmission {
                     buffer: b1,
-                    damage: dmg.clone(),
                     gpu_fence: Some(FenceId(11)),
                     out_fence: Some(FenceId(101)),
                 },
@@ -666,7 +658,6 @@ fn triple_buffering_rotation_and_out_of_order_gpu_fences() {
             .submit_frame(
                 FrameSubmission {
                     buffer: b2,
-                    damage: dmg.clone(),
                     gpu_fence: Some(FenceId(12)),
                     out_fence: Some(FenceId(102)),
                 },
@@ -749,7 +740,6 @@ fn triple_buffering_rotation_and_out_of_order_gpu_fences() {
             .submit_frame(
                 FrameSubmission {
                     buffer: reused,
-                    damage: vec![bounds],
                     gpu_fence: Some(FenceId(13)),
                     out_fence: Some(FenceId(103)),
                 },
@@ -783,7 +773,6 @@ fn triple_buffering_rotation_and_out_of_order_gpu_fences() {
     assert_eq!(present.stats().frames_displayed, 4);
     assert_eq!(present.vblank_sequence(), 4);
     assert_eq!(present.last_vblank_ns(), 4_000_000);
-    assert_eq!(target.last_damage(), vec![bounds]);
 }
 
 trait PresentQueueTestExt {
@@ -826,18 +815,24 @@ fn sustained_1080p60_atomic_flips_out_of_order_gpu_fences_and_resize() {
             let fence = FenceId(next_fence);
             next_fence += 1;
             let x = (tag as i32 * 13) % 1800;
-            let damage = vec![
+            let raw_damage = vec![
                 Rect::from_coords(x, 100, x + 120, 340),
                 Rect::from_coords(x + 60, 240, x + 180, 420),
                 Rect::from_coords(-40, -40, 64, 64),
                 Rect::from_coords(1900, 1000, 2050, 1200),
                 Rect::from_coords(x, 100, x + 120, 340),
             ];
+            // Scheduling/diagnostic damage never affects the full-frame submit.
+            let damage = coalesce_damage(&raw_damage, bounds, MAX_DAMAGE_RECTS);
+            assert!(!damage.is_empty());
+            assert!(damage.len() <= MAX_DAMAGE_RECTS);
+            for r in &damage {
+                assert_eq!(r.intersect(bounds), Some(*r));
+            }
             let outcome = present
                 .submit_frame(
                     FrameSubmission {
                         buffer: handle,
-                        damage,
                         gpu_fence: Some(fence),
                         out_fence: Some(FenceId(100_000 + u64::from(tag))),
                     },
@@ -905,12 +900,6 @@ fn sustained_1080p60_atomic_flips_out_of_order_gpu_fences_and_resize() {
             displayed_tags.push(content.tag);
             assert_eq!(target.front_handle(), present.front_handle());
         }
-        let damage = target.last_damage();
-        assert!(damage.len() <= MAX_DAMAGE_RECTS);
-        for r in damage {
-            assert!(!r.is_empty());
-            assert_eq!(r.intersect(bounds), Some(r));
-        }
         assert!(present.pending_gpu_len() <= 3);
         assert!(present.ready_len() <= 3);
     }
@@ -964,7 +953,6 @@ fn sustained_1080p60_atomic_flips_out_of_order_gpu_fences_and_resize() {
         assert_eq!(present.slot_info(idx).expect("slot").state, SlotState::Free);
     }
 
-    let bounds2 = full_rect(new_mode);
     for tag in 1..=2u32 {
         let h = present.acquire_buffer().expect("acquire post-resize");
         set_tag(&mem, h, 200 + tag);
@@ -972,7 +960,6 @@ fn sustained_1080p60_atomic_flips_out_of_order_gpu_fences_and_resize() {
             .submit_frame(
                 FrameSubmission {
                     buffer: h,
-                    damage: vec![bounds2],
                     gpu_fence: None,
                     out_fence: Some(FenceId(500 + u64::from(tag))),
                 },
@@ -989,7 +976,6 @@ fn sustained_1080p60_atomic_flips_out_of_order_gpu_fences_and_resize() {
         assert!(ev.flipped);
         assert_eq!(target.front_handle(), present.front_handle());
         assert_eq!(target.front_content().expect("content").tag, 200 + tag);
-        assert_eq!(target.last_damage(), vec![bounds2]);
         ts += 2 * tick_ns;
     }
     assert_eq!(present.registry().stats().map_ops, 12);
@@ -1012,12 +998,11 @@ fn cpu_recovery_on_gpu_fence_failure_drops_stale_frames_and_explicit_resume() {
     let mem = memory();
     let mut target = MockFlipTarget::new(mode, mem.clone());
     let mut source = MockGpuFence::new();
-    let bounds = full_rect(mode);
 
     // Establish a displayed CPU frame.
     let a = present.acquire_buffer().expect("a");
     set_tag(&mem, a, 1);
-    assert_eq!(present.submit_frame(cpu_frame(a, vec![bounds]), 0).expect("cpu a"), SubmitOutcome::Ready);
+    assert_eq!(present.submit_frame(cpu_frame(a), 0).expect("cpu a"), SubmitOutcome::Ready);
     present.pump(&mut source, &mut target, 1).expect("pump a");
     let ev = present.handle_vblank(&mut target, 1_000_000).expect("vb a").expect("ev");
     assert_eq!(ev.displayed, Some(a));
@@ -1032,7 +1017,6 @@ fn cpu_recovery_on_gpu_fence_failure_drops_stale_frames_and_explicit_resume() {
             .submit_frame(
                 FrameSubmission {
                     buffer: b,
-                    damage: vec![bounds],
                     gpu_fence: Some(FenceId(10)),
                     out_fence: Some(FenceId(200)),
                 },
@@ -1053,7 +1037,6 @@ fn cpu_recovery_on_gpu_fence_failure_drops_stale_frames_and_explicit_resume() {
             .submit_frame(
                 FrameSubmission {
                     buffer: c,
-                    damage: vec![bounds],
                     gpu_fence: Some(FenceId(11)),
                     out_fence: Some(FenceId(201)),
                 },
@@ -1098,7 +1081,6 @@ fn cpu_recovery_on_gpu_fence_failure_drops_stale_frames_and_explicit_resume() {
         err(present.submit_frame(
             FrameSubmission {
                 buffer: a2,
-                damage: vec![bounds],
                 gpu_fence: Some(FenceId(12)),
                 out_fence: None,
             },
@@ -1109,7 +1091,7 @@ fn cpu_recovery_on_gpu_fence_failure_drops_stale_frames_and_explicit_resume() {
     set_tag(&mem, a2, 3);
     present.cpu_write_sync(a2, 0, 128).expect("explicit cpu write sync");
     let before_cpu_calls = sync_shared.calls.borrow().len();
-    assert_eq!(present.submit_frame(cpu_frame(a2, vec![bounds]), 18_000_000).expect("cpu recovery frame"), SubmitOutcome::Ready);
+    assert_eq!(present.submit_frame(cpu_frame(a2), 18_000_000).expect("cpu recovery frame"), SubmitOutcome::Ready);
     assert!(sync_shared.calls.borrow().len() > before_cpu_calls);
     assert_eq!(present.stats().cpu_frames, 2);
     present.pump(&mut source, &mut target, 19_000_000).expect("pump cpu recovery");
@@ -1136,7 +1118,6 @@ fn cpu_recovery_on_gpu_fence_failure_drops_stale_frames_and_explicit_resume() {
             .submit_frame(
                 FrameSubmission {
                     buffer: b2,
-                    damage: vec![bounds],
                     gpu_fence: Some(FenceId(12)),
                     out_fence: Some(FenceId(202)),
                 },
@@ -1163,7 +1144,6 @@ fn cpu_recovery_on_gpu_completion_timeout_and_wait_failure() {
     let mem = memory();
     let mut target = MockFlipTarget::new(mode, mem.clone());
     let mut source = MockGpuFence::new();
-    let bounds = full_rect(mode);
     present.set_gpu_timeout_ns(50_000_000).expect("timeout setter");
 
     let h = present.acquire_buffer().expect("h");
@@ -1173,7 +1153,6 @@ fn cpu_recovery_on_gpu_completion_timeout_and_wait_failure() {
             .submit_frame(
                 FrameSubmission {
                     buffer: h,
-                    damage: vec![bounds],
                     gpu_fence: Some(FenceId(20)),
                     out_fence: None,
                 },
@@ -1201,7 +1180,7 @@ fn cpu_recovery_on_gpu_completion_timeout_and_wait_failure() {
     let h2 = present.acquire_buffer().expect("recover acquire");
     assert_eq!(h2, h);
     set_tag(&mem, h2, 1);
-    assert_eq!(present.submit_frame(cpu_frame(h2, vec![bounds]), 61_000_000).expect("cpu recovery"), SubmitOutcome::Ready);
+    assert_eq!(present.submit_frame(cpu_frame(h2), 61_000_000).expect("cpu recovery"), SubmitOutcome::Ready);
     assert_eq!(present.pump(&mut source, &mut target, 62_000_000).expect("pump recovery").flips_queued, 1);
     let ev = present.handle_vblank(&mut target, 70_000_000).expect("vb recovery").expect("ev");
     assert_eq!(ev.displayed, Some(h2));
@@ -1218,7 +1197,6 @@ fn cpu_recovery_on_gpu_completion_timeout_and_wait_failure() {
             .submit_frame(
                 FrameSubmission {
                     buffer: h3,
-                    damage: vec![bounds],
                     gpu_fence: Some(FenceId(21)),
                     out_fence: None,
                 },
@@ -1247,7 +1225,6 @@ fn cpu_recovery_on_gpu_completion_timeout_and_wait_failure() {
             .submit_frame(
                 FrameSubmission {
                     buffer: h4,
-                    damage: vec![bounds],
                     gpu_fence: Some(FenceId(22)),
                     out_fence: None,
                 },
@@ -1365,7 +1342,7 @@ fn full_rio_like_sustained_composition_occlusion_sweep_resize_cursor_and_cache_s
             present.cpu_write_sync(h, 0, info.size).expect("cpu write sync");
             let before_calls = sync_shared.calls.borrow().len();
             assert_eq!(
-                present.submit_frame(cpu_frame(h, damage.clone()), ts + 1).expect("submit cpu"),
+                present.submit_frame(cpu_frame(h), ts + 1).expect("submit cpu"),
                 SubmitOutcome::Ready
             );
             assert!(sync_shared.calls.borrow().len() > before_calls);
@@ -1382,7 +1359,6 @@ fn full_rio_like_sustained_composition_occlusion_sweep_resize_cursor_and_cache_s
                     .submit_frame(
                         FrameSubmission {
                             buffer: h,
-                            damage: damage.clone(),
                             gpu_fence: Some(fence),
                             out_fence: Some(FenceId(2000 + u64::from(i))),
                         },
@@ -1404,7 +1380,6 @@ fn full_rio_like_sustained_composition_occlusion_sweep_resize_cursor_and_cache_s
             let report = present.pump(&mut source, &mut target, ts + 3).expect("pump gpu");
             assert_eq!(report.gpu_completed, 1);
             assert_eq!(report.flips_queued, 1);
-            assert_eq!(target.last_damage(), damage);
         }
         // Front changes only at vblank.
         let front_before = present.front_handle();
@@ -1415,14 +1390,14 @@ fn full_rio_like_sustained_composition_occlusion_sweep_resize_cursor_and_cache_s
         if let Some(queued) = present.queued_handle() {
             let rejected_before = present.stats().reuse_rejected;
             assert_eq!(
-                err(present.submit_frame(cpu_frame(queued, vec![bounds]), ts + 4)),
+                err(present.submit_frame(cpu_frame(queued), ts + 4)),
                 ERR_PRESENT_BUFFER_BUSY
             );
             assert_eq!(present.stats().reuse_rejected, rejected_before + 1);
         }
         if let Some(front) = present.front_handle() {
             assert_eq!(
-                err(present.submit_frame(cpu_frame(front, vec![bounds]), ts + 4)),
+                err(present.submit_frame(cpu_frame(front), ts + 4)),
                 ERR_PRESENT_BUFFER_BUSY
             );
         }
@@ -1501,6 +1476,7 @@ fn full_rio_like_sustained_composition_occlusion_sweep_resize_cursor_and_cache_s
             acc.add(r);
         }
         let damage = acc.take();
+        assert!(!damage.is_empty());
         let expected = render_scene(mode.width, mode.height, sweep2 + 12, panel2, &cursor);
         let expected_pixels = expected.pixels().to_vec();
         sweep2 += 12;
@@ -1512,7 +1488,6 @@ fn full_rio_like_sustained_composition_occlusion_sweep_resize_cursor_and_cache_s
                     .submit_frame(
                         FrameSubmission {
                             buffer: h,
-                            damage: damage.clone(),
                             gpu_fence: Some(fence),
                             out_fence: Some(FenceId(4000)),
                         },
@@ -1528,7 +1503,7 @@ fn full_rio_like_sustained_composition_occlusion_sweep_resize_cursor_and_cache_s
         } else {
             mem.borrow_mut().insert(h, FrameContent::pixels(101, expected_pixels.clone()));
             assert_eq!(
-                present.submit_frame(cpu_frame(h, damage), ts + 2).expect("submit post-resize cpu"),
+                present.submit_frame(cpu_frame(h), ts + 2).expect("submit post-resize cpu"),
                 SubmitOutcome::Ready
             );
             let report = present.pump(&mut source, &mut target, ts + 3).expect("pump post-resize cpu");
@@ -1551,7 +1526,6 @@ fn full_rio_like_sustained_composition_occlusion_sweep_resize_cursor_and_cache_s
     assert!(!present.flip_pending());
     assert!(!target.has_pending_flip());
     let stats = present.stats();
-    assert!(stats.max_damage_rects <= MAX_DAMAGE_RECTS);
     assert!(stats.max_queued_gpu <= 3);
     assert!(stats.cpu_frames >= 2);
     assert!(stats.gpu_frames >= 1);
@@ -1574,10 +1548,9 @@ fn target_queue_failure_rolls_back_scanout_fence_and_retries() {
     let mem = memory();
     let mut target = MockFlipTarget::new(mode, mem.clone());
     let mut source = MockGpuFence::new();
-    let bounds = full_rect(mode);
     let h = present.acquire_buffer().expect("h");
     set_tag(&mem, h, 7);
-    assert_eq!(present.submit_frame(cpu_frame(h, vec![bounds]), 1).expect("submit"), SubmitOutcome::Ready);
+    assert_eq!(present.submit_frame(cpu_frame(h), 1).expect("submit"), SubmitOutcome::Ready);
     target.set_fail_queue(true);
     assert_eq!(err(present.pump(&mut source, &mut target, 2)), "present-test: injected target queue failure");
     assert!(!present.flip_pending());
@@ -1603,7 +1576,6 @@ fn cpu_recovery_on_gpu_init_failure_requires_explicit_gpu_resume() {
     let mem = memory();
     let mut target = MockFlipTarget::new(mode, mem.clone());
     let mut source = MockGpuFence::new();
-    let bounds = full_rect(mode);
 
     present.recover_cpu(RecoveryReason::GpuInitFailed).expect("init failure recovery");
     assert_eq!(present.path(), PresentPath::CpuRecovery);
@@ -1616,7 +1588,6 @@ fn cpu_recovery_on_gpu_init_failure_requires_explicit_gpu_resume() {
         err(present.submit_frame(
             FrameSubmission {
                 buffer: h,
-                damage: vec![bounds],
                 gpu_fence: Some(FenceId(1)),
                 out_fence: None,
             },
@@ -1625,7 +1596,7 @@ fn cpu_recovery_on_gpu_init_failure_requires_explicit_gpu_resume() {
         ERR_PRESENT_GPU_RECOVERY
     );
     set_tag(&mem, h, 42);
-    assert_eq!(present.submit_frame(cpu_frame(h, vec![bounds]), 2).expect("cpu frame"), SubmitOutcome::Ready);
+    assert_eq!(present.submit_frame(cpu_frame(h), 2).expect("cpu frame"), SubmitOutcome::Ready);
     assert_eq!(present.pump(&mut source, &mut target, 3).expect("pump").flips_queued, 1);
     let ev = present.handle_vblank(&mut target, 16_000_000).expect("vb").expect("ev");
     assert_eq!(ev.displayed, Some(h));
@@ -1642,7 +1613,6 @@ fn cpu_recovery_on_gpu_init_failure_requires_explicit_gpu_resume() {
             .submit_frame(
                 FrameSubmission {
                     buffer: next,
-                    damage: vec![bounds],
                     gpu_fence: Some(FenceId(2)),
                     out_fence: Some(FenceId(10)),
                 },
@@ -1659,19 +1629,15 @@ fn cpu_recovery_on_gpu_init_failure_requires_explicit_gpu_resume() {
     assert_eq!(target.front_content().expect("content").tag, 43);
 }
 
-// P0 RED contract test.
+// P2 full-frame contract test (updated from the P0 RED baseline).
 // Classification: HOST MOCK (PresentQueue + MockFlipTarget + MockGpuFence).
 // Not a device-packet oracle.
 // PHYSICAL HARDWARE GATE PENDING: Orange Pi 5 Pro display presentation path.
 //
-// P0 baseline: FrameSubmission and FlipTarget still carry partial damage rects
-// and PresentQueue forwards them unchanged to the display target. P2 must make
-// FrameSubmission/FlipTarget full-frame operations (or force the full screen
-// internally, never consuming partial rectangles). This test pins the target
-// contract: every scheduled CPU or GPU frame presents complete full-screen
-// damage. Existing partial-damage tests (e.g. the rio-like composition test's
-// exact target.last_damage() assertion) intentionally encode the old partial
-// behavior and conflict with this contract until P2 updates them.
+// P2 contract: FrameSubmission carries no partial damage and
+// FlipTarget::queue_flip takes only the complete FlipSurface. Every scheduled
+// CPU or GPU frame queues a full-mode surface and presents complete content;
+// idle frames are not submitted.
 #[test]
 fn p0_red_full_frame_present_target_damage_contract() {
     let owner = ctx(1);
@@ -1680,27 +1646,24 @@ fn p0_red_full_frame_present_target_damage_contract() {
     let mem = memory();
     let mut target = MockFlipTarget::new(mode, mem.clone());
     let mut source = MockGpuFence::new();
-    let bounds = full_rect(mode);
-    let left = Rect::from_coords(0, 0, 32, 32);
-    let right = Rect::from_coords(32, 0, 64, 32);
-    let mut observed: Vec<(&'static str, Vec<Rect>)> = Vec::new();
+    let mut observed: Vec<(&'static str, FlipSurface, u32)> = Vec::new();
 
-    // CPU-ready frame carrying only left-half scheduling damage.
+    // CPU-ready complete frame (no partial damage is expressible).
     let h_cpu = present.acquire_buffer().expect("acquire cpu");
     set_tag(&mem, h_cpu, 1);
     assert_eq!(
-        present
-            .submit_frame(cpu_frame(h_cpu, vec![left]), 1_000)
-            .expect("submit cpu partial"),
+        present.submit_frame(cpu_frame(h_cpu), 1_000).expect("submit cpu"),
         SubmitOutcome::Ready
     );
     let report = present.pump(&mut source, &mut target, 1_001).expect("pump cpu");
     assert_eq!(report.flips_queued, 1);
-    observed.push(("cpu", target.last_damage()));
+    let surface = target.pending_surface().expect("cpu pending surface");
+    let content = target.pending_content().expect("cpu pending content");
+    observed.push(("cpu", surface, content.tag));
     let ev = present.handle_vblank(&mut target, 16_666_667).expect("vblank cpu").expect("event");
     assert!(ev.flipped);
 
-    // GPU-ready frame carrying only right-half scheduling damage.
+    // GPU-ready complete frame.
     let h_gpu = present.acquire_buffer().expect("acquire gpu");
     set_tag(&mem, h_gpu, 2);
     let fence = FenceId(10);
@@ -1709,13 +1672,12 @@ fn p0_red_full_frame_present_target_damage_contract() {
             .submit_frame(
                 FrameSubmission {
                     buffer: h_gpu,
-                    damage: vec![right],
                     gpu_fence: Some(fence),
                     out_fence: Some(FenceId(20)),
                 },
                 20_000_000
             )
-            .expect("submit gpu partial"),
+            .expect("submit gpu"),
         SubmitOutcome::PendingGpu
     );
     let report = present.pump(&mut source, &mut target, 20_000_001).expect("pump pending");
@@ -1723,13 +1685,18 @@ fn p0_red_full_frame_present_target_damage_contract() {
     source.complete(fence);
     let report = present.pump(&mut source, &mut target, 20_000_002).expect("pump gpu");
     assert_eq!(report.flips_queued, 1);
-    observed.push(("gpu", target.last_damage()));
+    let surface = target.pending_surface().expect("gpu pending surface");
+    let content = target.pending_content().expect("gpu pending content");
+    observed.push(("gpu", surface, content.tag));
     let ev = present.handle_vblank(&mut target, 33_333_333).expect("vblank gpu").expect("event");
     assert!(ev.flipped);
 
-    assert_eq!(
-        observed,
-        vec![("cpu", vec![bounds]), ("gpu", vec![bounds])],
-        "P2 full-frame contract: target must receive complete full-screen damage, not partial rects"
-    );
+    for (kind, surface, tag) in &observed {
+        assert_eq!(surface.width, mode.width, "{kind} full-frame width");
+        assert_eq!(surface.height, mode.height, "{kind} full-frame height");
+        assert_eq!(surface.stride, mode.width * 4, "{kind} full-frame stride");
+        let expected_tag = if *kind == "cpu" { 1 } else { 2 };
+        assert_eq!(*tag, expected_tag, "{kind} presents complete frame content");
+    }
+    assert_eq!(observed.len(), 2);
 }
