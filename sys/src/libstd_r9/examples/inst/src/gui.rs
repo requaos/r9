@@ -12,9 +12,10 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use r9_draw::{Color, Rectangle};
+use r9_draw::Rectangle;
 use r9_gpui::event::{EventLoop, PlatformEvent, ScrollDelta};
-use r9_gpui::scene::{Quad, Scene, ScenePrimitive};
+use r9_gpui::scene::Scene;
+use r9_gpui::theme::Theme as SharedTheme;
 use r9_gpui::{
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PresentedFrame,
     PresenterError, WindowOptions,
@@ -29,8 +30,8 @@ use crate::widget::flow::{
     ApplyPhase, CascadeOutcome, FieldId, FlowState, Page, StubNetworkIntegration, WifiScanEntry,
     welcome_lines,
 };
-use crate::widget::render::{DEFAULT_THEME, Theme, Widgets};
-use crate::widget::text::{CELL_H, CELL_W, TextPainter};
+use crate::widget::render::{Theme, Widgets};
+use crate::widget::text::{TextPainter, wrap_text};
 use crate::wizard::{
     SasFingerprint, TopologyChoice, WizardCore, WizardStep, compute_sas_fingerprint,
 };
@@ -45,17 +46,6 @@ const FOOTER_H: i32 = 44;
 const CONTENT_PAD: i32 = 14;
 const LIST_HEADER_H: i32 = 18;
 const LIST_ROW_H: i32 = 20;
-const BG: Color = Color(0xF8FA_FCFF);
-const SIDEBAR_BG: Color = Color(0xE2E8_F0FF);
-const TEXT: Color = Color(0x0F17_2AFF);
-const MUTED: Color = Color(0x6474_8BFF);
-const ACCENT: Color = Color(0x0F76_6EFF);
-const BORDER: Color = Color(0xCBD5_E1FF);
-const CARD_BG: Color = Color(0xFFFF_FFFF);
-const CARD_SELECTED: Color = Color(0xCCFB_F1FF);
-const OK: Color = Color(0x15_803DFF);
-const WARN: Color = Color(0xB453_09FF);
-const ERROR_BG: Color = Color(0xFEE2_E2FF);
 
 /// Whether this namespace can open a graphical window: a draw surface
 /// and a window system serving `/dev/wsys`.  The gen-0000 installer
@@ -404,6 +394,87 @@ impl<'a> InstGui<'a> {
         std::mem::take(&mut self.preview_reload)
     }
 
+    /// Resolve the current desktop settings into the shared theme, refresh
+    /// the painter font when its spec changed, and project installer roles,
+    /// geometry and effects.  Interior mutability keeps `build_scene(&self)`
+    /// usable while allowing live font changes on the next frame.
+    fn sync_theme(&self) -> Theme {
+        let shared = SharedTheme::from_desktop(&self.core.desktop.settings);
+        self.painter.ensure_font(&shared);
+        Theme::from_shared(&shared)
+    }
+
+    /// The active installer theme projection (test/inspection seam).
+    pub fn theme(&self) -> Theme {
+        self.sync_theme()
+    }
+
+    /// The active glyph generation, bumped whenever the font spec changes.
+    pub fn painter_font_generation(&self) -> u32 {
+        self.painter.font_generation()
+    }
+
+    /// The active painter's compact cell size `(width, height)`.
+    pub fn painter_cell_size(&self) -> (i32, i32) {
+        (self.cell_w(), self.cell_h())
+    }
+
+    /// The active painter's cell size at a widget `scale`.
+    pub fn painter_cell_size_at(&self, scale: i32) -> (i32, i32) {
+        (self.painter.cell_width(scale).max(1), self.painter.cell_height(scale).max(1))
+    }
+
+    /// The active painter's row pitch including line spacing.
+    pub fn painter_line_height(&self) -> i32 {
+        self.line_h()
+    }
+
+    /// Width of `text` at compact scale using the active painter.
+    pub fn painter_text_width(&self, text: &str) -> i32 {
+        self.painter.text_width(text, 1)
+    }
+
+    fn cell_w(&self) -> i32 {
+        self.painter.cell_width(1).max(1)
+    }
+
+    fn cell_h(&self) -> i32 {
+        self.painter.cell_height(1).max(1)
+    }
+
+    fn line_h(&self) -> i32 {
+        self.painter.line_height(1).max(1)
+    }
+
+    fn row_h(&self) -> i32 {
+        (self.painter.cell_height(1) + 6).max(LIST_ROW_H)
+    }
+
+    fn list_header_h(&self) -> i32 {
+        (self.painter.cell_height(1) + 4).max(LIST_HEADER_H)
+    }
+
+    fn header_h(&self) -> i32 {
+        let title = self.painter.cell_height(2);
+        (4 + title + 2 + self.painter.cell_height(1) + 4).max(HEADER_H)
+    }
+
+    fn footer_h(&self) -> i32 {
+        (self.painter.cell_height(1) + 20).max(FOOTER_H)
+    }
+
+    fn sidebar_w(&self) -> i32 {
+        let widest = self
+            .painter
+            .text_width("9. AutoStart", 1)
+            .max(self.painter.text_width("user + NIC/Wi-Fi", 1));
+        SIDEBAR_W.max(widest + 48)
+    }
+
+    fn step_h(&self) -> i32 {
+        (self.painter.cell_height(1) * 2 + 14).max(42)
+    }
+
     fn preview_after_settings_change(
         &mut self,
         before: r9_nixcfg::r9_desktop_config::DesktopSettings,
@@ -729,14 +800,18 @@ impl<'a> InstGui<'a> {
 
     fn control_height(&self, control: &Control) -> i32 {
         match control {
-            Control::Field(_) => 30,
-            Control::Checkbox(_) => 24,
-            Control::Choice(_) => 28,
-            Control::Button(_) => 30,
+            Control::Field(_) => (self.cell_h() + 16).max(30),
+            Control::Checkbox(_) => (self.cell_h() + 10).max(24),
+            Control::Choice(_) => (self.cell_h() + 14).max(28),
+            Control::Button(_) => (self.cell_h() + 16).max(30),
             Control::List(list) => {
                 let count = self.list_row_count(*list);
                 let visible = count.min(self.max_rows_for_list(*list)).max(1);
-                LIST_HEADER_H + visible as i32 * LIST_ROW_H + 6
+                let gap = self.sync_theme().item_gap;
+                self.list_header_h()
+                    + visible as i32 * self.row_h()
+                    + (visible.saturating_sub(1) as i32) * gap
+                    + 6
             }
         }
     }
@@ -749,15 +824,17 @@ impl<'a> InstGui<'a> {
             ListId::Rio => 4,
             ListId::StorageDisks => 3,
             ListId::Services | ListId::Packages => {
-                let content_h = (self.height - HEADER_H - FOOTER_H - 18).max(0);
+                let theme = self.sync_theme();
+                let content_h = (self.height - self.header_h() - self.footer_h() - 18).max(0);
                 let fixed: i32 = self
                     .page_controls()
                     .into_iter()
                     .filter(|control| !matches!(control, Control::List(_)))
                     .map(|control| self.control_height(&control) + 4)
                     .sum();
-                let avail = content_h - fixed - LIST_HEADER_H - 6 - 8;
-                ((avail / LIST_ROW_H).max(1) as usize).min(64)
+                let avail = content_h - fixed - self.list_header_h() - 6 - 8;
+                let pitch = (self.row_h() + theme.item_gap).max(1);
+                ((avail / pitch).max(1) as usize).min(64)
             }
             _ => 8,
         }
@@ -1080,26 +1157,36 @@ impl<'a> InstGui<'a> {
     }
 
     fn compute_layout_with_scroll(&self, scroll: i32) -> GuiLayout {
-        let header = Rectangle::from_coords(0, 0, self.width, HEADER_H);
+        let theme = self.sync_theme();
+        self.compute_layout_with_scroll_and_theme(scroll, &theme)
+    }
+
+    fn compute_layout_with_scroll_and_theme(&self, scroll: i32, theme: &Theme) -> GuiLayout {
+        let header_h = self.header_h();
+        let footer_h = self.footer_h();
+        let sidebar_w = self.sidebar_w();
+        let row_h = self.row_h();
+        let list_header_h = self.list_header_h();
+        let header = Rectangle::from_coords(0, 0, self.width, header_h);
         let sidebar =
-            Rectangle::from_coords(0, HEADER_H, SIDEBAR_W, (self.height - FOOTER_H).max(HEADER_H));
+            Rectangle::from_coords(0, header_h, sidebar_w, (self.height - footer_h).max(header_h));
         let footer = Rectangle::from_coords(
             0,
-            (self.height - FOOTER_H).max(HEADER_H),
+            (self.height - footer_h).max(header_h),
             self.width,
             self.height,
         );
         let content = Rectangle::from_coords(
-            SIDEBAR_W + CONTENT_PAD,
-            HEADER_H + 10,
+            sidebar_w + CONTENT_PAD,
+            header_h + 10,
             self.width - CONTENT_PAD,
             footer.min.y - 8,
         );
         let mut steps = Vec::new();
-        let step_h = 42;
+        let step_h = self.step_h();
         for index in 0..Page::ALL.len() {
-            let y = HEADER_H + 12 + index as i32 * step_h;
-            steps.push(Rectangle::from_coords(10, y, SIDEBAR_W - 10, y + step_h - 6));
+            let y = header_h + 12 + index as i32 * step_h;
+            steps.push(Rectangle::from_coords(10, y, sidebar_w - 10, y + step_h - 6));
         }
         let page = self.page();
         let page_controls = self.page_controls();
@@ -1115,11 +1202,14 @@ impl<'a> InstGui<'a> {
         } else {
             (column_right - content.min.x).max(1)
         };
+        let commit_offset = 50 + 4 * (self.cell_h() + 4) + 10;
         let mut y = if page == Page::Commit {
-            content.min.y + 132 - scroll
+            content.min.y + commit_offset - scroll
         } else {
             content.min.y - scroll
         };
+        let row_pitch = row_h + theme.item_gap;
+        let item_inset = theme.item_inset;
         for control in page_controls {
             let height = self.control_height(&control);
             let rect =
@@ -1132,7 +1222,7 @@ impl<'a> InstGui<'a> {
                 let scrollbar = if max_scroll > 0 && visible > 0 {
                     let track = Rectangle::from_coords(
                         rect.max.x - 10,
-                        rect.min.y + LIST_HEADER_H,
+                        rect.min.y + list_header_h,
                         rect.max.x - 2,
                         rect.max.y - 3,
                     );
@@ -1158,16 +1248,16 @@ impl<'a> InstGui<'a> {
                 };
                 let row_right = if scrollbar.is_some() { rect.max.x - 14 } else { rect.max.x - 4 };
                 let mut rows = Vec::new();
-                let row_area_y = rect.min.y + LIST_HEADER_H;
+                let row_area_y = rect.min.y + list_header_h;
                 for (slot, row) in (start..end).enumerate() {
-                    let ry = row_area_y + slot as i32 * LIST_ROW_H;
+                    let ry = row_area_y + slot as i32 * row_pitch;
                     rows.push((
                         row,
                         Rectangle::from_coords(
-                            rect.min.x + 4,
+                            rect.min.x + 4 + item_inset,
                             ry,
-                            row_right,
-                            ry + LIST_ROW_H - 2,
+                            row_right - item_inset,
+                            ry + row_h - 2,
                         ),
                     ));
                 }
@@ -1217,7 +1307,9 @@ impl<'a> InstGui<'a> {
                 Control::Button(button) => self.button_label(*button, control),
                 _ => String::new(),
             };
-            let width = (TextPainter::text_width(&label, 1) + 24).clamp(86, 220);
+            let natural = self.painter.text_width(&label, 1) + 24;
+            let max_w = (220 * self.cell_w() / 8).clamp(220, 420);
+            let width = natural.clamp(86, max_w);
             let rect =
                 Rectangle::from_coords(right - width, footer.min.y + 8, right, footer.max.y - 8);
             footer_rects.push((control.clone(), rect));
@@ -1232,32 +1324,34 @@ impl<'a> InstGui<'a> {
                 && self.state.first_field_error().is_some())
         {
             Some(Rectangle::from_coords(
-                SIDEBAR_W + CONTENT_PAD,
+                sidebar_w + CONTENT_PAD,
                 footer.min.y + 4,
-                (right - 6).max(SIDEBAR_W + CONTENT_PAD + 60),
+                (right - 6).max(sidebar_w + CONTENT_PAD + 60),
                 footer.max.y - 4,
             ))
         } else {
             None
         };
         let dialog = if self.state.dialog.is_some() {
+            let dialog_h = (self.cell_h() * 10 + 120).max(240);
             let panel = Rectangle::from_coords(
                 (self.width - 640) / 2,
-                (self.height - 240) / 2,
+                (self.height - dialog_h) / 2,
                 (self.width + 640) / 2,
-                (self.height + 240) / 2,
+                (self.height + dialog_h) / 2,
             );
+            let button_h = (self.cell_h() + 16).max(30);
             Some(DialogLayout {
                 panel,
                 continue_rect: Rectangle::from_coords(
                     panel.min.x + 360,
-                    panel.max.y - 46,
+                    panel.max.y - button_h - 16,
                     panel.min.x + 470,
                     panel.max.y - 16,
                 ),
                 cancel_rect: Rectangle::from_coords(
                     panel.min.x + 486,
-                    panel.max.y - 46,
+                    panel.max.y - button_h - 16,
                     panel.min.x + 596,
                     panel.max.y - 16,
                 ),
@@ -1273,18 +1367,19 @@ impl<'a> InstGui<'a> {
                 panel.min.x + (panel.dx() * 68 / 100),
                 panel.max.y - 58,
             );
+            let button_h = (self.cell_h() + 16).max(30);
             Some(EditorLayout {
                 panel,
                 canvas,
                 save_rect: Rectangle::from_coords(
                     panel.max.x - 220,
-                    panel.max.y - 46,
+                    panel.max.y - button_h - 16,
                     panel.max.x - 116,
                     panel.max.y - 16,
                 ),
                 cancel_rect: Rectangle::from_coords(
                     panel.max.x - 104,
-                    panel.max.y - 46,
+                    panel.max.y - button_h - 16,
                     panel.max.x - 16,
                     panel.max.y - 16,
                 ),
@@ -2188,49 +2283,59 @@ impl<'a> InstGui<'a> {
 
     /// Build the scene.
     pub fn build_scene(&self) -> Scene {
+        let theme = self.sync_theme();
         self.painter.begin_frame();
         let mut scene = Scene::new(Rectangle::from_coords(0, 0, self.width, self.height));
-        let layout = self.compute_layout();
-        let theme = DEFAULT_THEME;
+        let layout = self.compute_layout_with_scroll_and_theme(self.page_scroll, &theme);
         {
             let mut w = Widgets::new(&mut scene, &self.painter, theme);
-            w.fill(Rectangle::from_coords(0, 0, self.width, self.height), BG);
-            w.fill(layout.sidebar, SIDEBAR_BG);
+            w.fill(Rectangle::from_coords(0, 0, self.width, self.height), theme.bg);
+            w.fill(layout.sidebar, theme.sidebar_bg);
             w.header(
-                Rectangle::from_coords(0, 0, layout.header.max.x - 270, HEADER_H),
+                Rectangle::from_coords(0, 0, layout.header.max.x - 270, layout.header.max.y),
                 &format!("Plan r9 installer — {}", self.page().title()),
                 "First-boot wizard • apply is destructive only after confirmation at step 9",
             );
-            let badge = Rectangle::from_coords(self.width - 260, 6, self.width - 14, HEADER_H - 6);
+            let badge = Rectangle::from_coords(
+                self.width - 260,
+                6,
+                self.width - 14,
+                layout.header.max.y - 6,
+            );
             w.badge(badge, &format!("SAS {}  {}", self.sas.hex_code, self.sas.word_code), true);
             // Sidebar nine steps with real labels.
+            let cell_h = self.cell_h();
             for (index, step) in Page::ALL.iter().enumerate() {
                 let rect = layout.steps[index];
                 let selected = index == self.step_index;
-                let quad = Quad::new(rect, if selected { CARD_SELECTED } else { SIDEBAR_BG })
-                    .with_border(if selected { ACCENT } else { BORDER }, [1.0; 4])
-                    .with_radius([6.0; 4]);
-                w.scene().push(ScenePrimitive::Quad(quad));
+                w.control_panel(
+                    rect,
+                    if selected { theme.selected_bg } else { theme.sidebar_bg },
+                    if selected { theme.accent } else { theme.border },
+                    [theme.control_radius; 4],
+                );
                 if selected {
+                    let bar_w = theme.border_width.max(2.0) as i32;
                     w.fill(
                         Rectangle::from_coords(
-                            rect.min.x - 2,
+                            rect.min.x - bar_w,
                             rect.min.y + 4,
-                            rect.min.x + 1,
+                            rect.min.x,
                             rect.max.y - 4,
                         ),
-                        ACCENT,
+                        theme.accent,
                     );
                 }
+                let title_rect = Rectangle::from_coords(
+                    rect.min.x + 8,
+                    rect.min.y,
+                    rect.max.x - 4,
+                    (rect.min.y + cell_h).min(rect.max.y),
+                );
                 w.label_in_rect(
-                    Rectangle::from_coords(
-                        rect.min.x + 8,
-                        rect.min.y,
-                        rect.max.x - 4,
-                        rect.min.y + 18,
-                    ),
+                    title_rect,
                     &format!("{}. {}", index + 1, step.short_title()),
-                    if selected { ACCENT } else { TEXT },
+                    if selected { theme.accent } else { theme.text },
                     1,
                     0,
                 );
@@ -2248,21 +2353,21 @@ impl<'a> InstGui<'a> {
                 w.label_in_rect(
                     Rectangle::from_coords(
                         rect.min.x + 16,
-                        rect.min.y + 17,
+                        (rect.min.y + cell_h).min(rect.max.y),
                         rect.max.x - 4,
                         rect.max.y - 1,
                     ),
                     hint,
-                    MUTED,
+                    theme.muted,
                     1,
                     0,
                 );
             }
             // Footer baseline and status bar.
-            w.fill(layout.footer, Color(0xF1F5_F9FF));
+            w.fill(layout.footer, theme.surface_bg);
             w.fill(
                 Rectangle::from_coords(0, layout.footer.min.y, self.width, layout.footer.min.y + 1),
-                BORDER,
+                theme.border,
             );
             if let Some(status_rect) = layout.status_rect {
                 let status = self
@@ -2282,8 +2387,14 @@ impl<'a> InstGui<'a> {
                         || value.contains("error")
                         || value.starts_with("validation")
                 }) || self.state.first_field_error().is_some();
-                w.fill(status_rect, if is_error { ERROR_BG } else { Color(0xE6FF_FAFF) });
-                w.label_in_rect(status_rect, &status, if is_error { WARN } else { TEXT }, 1, 8);
+                w.fill(status_rect, if is_error { theme.danger_bg } else { theme.status_ok_bg });
+                w.label_in_rect(
+                    status_rect,
+                    &status,
+                    if is_error { theme.warn } else { theme.text },
+                    1,
+                    8,
+                );
             }
             // Page controls, decorations and lists are clipped to the
             // scrollable content viewport; footer buttons stay outside it.
@@ -2300,27 +2411,31 @@ impl<'a> InstGui<'a> {
                 self.paint_control(&mut w, entry, &layout);
             }
             if let Some(bar) = &layout.scrollbar {
-                w.fill(bar.track, Color(0xDDE3_EBFF));
-                w.fill(bar.thumb, ACCENT);
+                w.fill_rounded(bar.track, theme.scrollbar_track, theme.scrollbar_track_radius);
+                w.fill_rounded(bar.thumb, theme.scrollbar_thumb, theme.scrollbar_thumb_radius);
             }
             // Dialog.
             if let (Some(dialog), Some(dialog_layout)) = (&self.state.dialog, &layout.dialog) {
-                w.fill(Rectangle::from_coords(0, 0, self.width, self.height), Color(0x0F17_2A99));
-                w.panel(dialog_layout.panel, CARD_BG, WARN, [8.0; 4]);
+                w.fill(
+                    Rectangle::from_coords(0, 0, self.width, self.height),
+                    theme.overlay,
+                );
+                w.panel(dialog_layout.panel, theme.card, theme.warn, [theme.panel_radius; 4]);
+                let title_h = self.painter.cell_height(2);
                 let title_rect = Rectangle::from_coords(
                     dialog_layout.panel.min.x + 18,
                     dialog_layout.panel.min.y + 12,
                     dialog_layout.panel.max.x - 18,
-                    dialog_layout.panel.min.y + 36,
+                    dialog_layout.panel.min.y + 12 + title_h,
                 );
-                w.label_in_rect(title_rect, "Dependency warning", WARN, 2, 0);
+                w.label_in_rect(title_rect, "Dependency warning", theme.warn, 2, 0);
                 let message_rect = Rectangle::from_coords(
                     dialog_layout.panel.min.x + 18,
-                    dialog_layout.panel.min.y + 44,
+                    title_rect.max.y + 8,
                     dialog_layout.panel.max.x - 18,
                     dialog_layout.panel.max.y - 58,
                 );
-                w.wrapped(message_rect, &dialog.message, TEXT, 1, 0);
+                w.wrapped(message_rect, &dialog.message, theme.text, 1, 0);
                 w.button(
                     dialog_layout.continue_rect,
                     "Continue",
@@ -2343,14 +2458,15 @@ impl<'a> InstGui<'a> {
                     let canvas = editor.canvas();
                     w.fill(
                         Rectangle::from_coords(0, 0, self.width, self.height),
-                        Color(0x0F17_2A99),
+                        theme.overlay,
                     );
-                    w.panel(editor_layout.panel, CARD_BG, ACCENT, [8.0; 4]);
+                    w.panel(editor_layout.panel, theme.card, theme.accent, [theme.panel_radius; 4]);
+                    let title_h = self.painter.cell_height(2);
                     let title_rect = Rectangle::from_coords(
                         editor_layout.panel.min.x + 16,
                         editor_layout.panel.min.y + 10,
                         editor_layout.panel.max.x - 16,
-                        editor_layout.panel.min.y + 34,
+                        editor_layout.panel.min.y + 10 + title_h,
                     );
                     w.label_in_rect(
                         title_rect,
@@ -2362,11 +2478,16 @@ impl<'a> InstGui<'a> {
                             canvas.interaction_mode,
                             if canvas.grid_snap { "on" } else { "off" }
                         ),
-                        TEXT,
+                        theme.text,
                         2,
                         0,
                     );
-                    w.panel(editor_layout.canvas, Color(0x0B12_20FF), BORDER, [4.0; 4]);
+                    w.panel(
+                        editor_layout.canvas,
+                        theme.editor_canvas_bg,
+                        theme.border,
+                        [theme.control_radius; 4],
+                    );
                     self.paint_editor_canvas(&mut w, editor_layout.canvas, &canvas);
                     let help_rect = Rectangle::from_coords(
                         editor_layout.canvas.max.x + 12,
@@ -2375,17 +2496,17 @@ impl<'a> InstGui<'a> {
                         editor_layout.canvas.max.y,
                     );
                     let help = "Move dummy windows; resize mode [r]; grid [g]; focus [Tab]; workspace [ / ]; z-order [z], raise [Home], lower [End]; delete [Delete]; Save [s], Cancel [Esc]. Mouse drag/resize updates the same pure layout model.";
-                    w.wrapped(help_rect, help, MUTED, 1, 0);
+                    w.wrapped(help_rect, help, theme.muted, 1, 0);
                     if let Some(notice) = &canvas.notice {
                         w.wrapped(
                             Rectangle::from_coords(
                                 help_rect.min.x,
-                                help_rect.min.y + 110,
+                                help_rect.min.y + self.line_h() * 7,
                                 help_rect.max.x,
                                 help_rect.max.y,
                             ),
                             notice,
-                            WARN,
+                            theme.warn,
                             1,
                             0,
                         );
@@ -2399,6 +2520,7 @@ impl<'a> InstGui<'a> {
 
     fn paint_control(&self, w: &mut Widgets<'_>, entry: &LayoutControl, layout: &GuiLayout) {
         let focused = self.focused_control().as_ref() == Some(&entry.control);
+        let theme = w.theme;
         match &entry.control {
             Control::Field(field) => {
                 let focused_now = focused;
@@ -2438,26 +2560,35 @@ impl<'a> InstGui<'a> {
             }
             Control::Choice(choice) => {
                 let (label, value) = self.choice_label(*choice);
-                w.panel(
+                w.control_panel(
                     entry.rect,
-                    if focused { theme_focus(DEFAULT_THEME) } else { CARD_BG },
-                    if focused { ACCENT } else { BORDER },
-                    [4.0; 4],
+                    if focused { theme.focus_bg } else { theme.card },
+                    if focused { theme.accent } else { theme.border },
+                    [theme.control_radius; 4],
                 );
+                let label_w = (self.painter.text_width(&label, 1) + 16)
+                    .min(entry.rect.dx() / 2)
+                    .max(60);
                 let label_rect = Rectangle::from_coords(
                     entry.rect.min.x + 8,
                     entry.rect.min.y,
-                    entry.rect.min.x + 170,
+                    entry.rect.min.x + 8 + label_w,
                     entry.rect.max.y,
                 );
-                w.label_in_rect(label_rect, &label, MUTED, 1, 0);
+                w.label_in_rect(label_rect, &label, theme.muted, 1, 0);
                 let value_rect = Rectangle::from_coords(
                     label_rect.max.x + 4,
                     entry.rect.min.y,
                     entry.rect.max.x - 8,
                     entry.rect.max.y,
                 );
-                w.label_in_rect(value_rect, &format!("{value}  (Space/←→ to change)"), TEXT, 1, 0);
+                w.label_in_rect(
+                    value_rect,
+                    &format!("{value}  (Space/←→ to change)"),
+                    theme.text,
+                    1,
+                    0,
+                );
             }
             Control::Button(button) => {
                 let label = self.button_label(*button, &entry.control);
@@ -2486,33 +2617,36 @@ impl<'a> InstGui<'a> {
 
     fn paint_list(&self, w: &mut Widgets<'_>, list: &ListLayout) {
         let focused = self.focused_control() == Some(Control::List(list.id));
+        let theme = w.theme;
+        let header_h = self.list_header_h();
         let header_rect = Rectangle::from_coords(
             list.rect.min.x,
             list.rect.min.y,
             list.rect.max.x,
-            list.rect.min.y + LIST_HEADER_H,
+            list.rect.min.y + header_h,
         );
         w.label_in_rect(
             header_rect,
             self.list_title(list.id),
-            if focused { ACCENT } else { MUTED },
+            if focused { theme.accent } else { theme.muted },
             1,
             2,
         );
         if list.rows.is_empty() {
+            let inset = 4 + theme.item_inset;
             let row_rect = Rectangle::from_coords(
-                list.rect.min.x + 4,
-                list.rect.min.y + LIST_HEADER_H,
-                list.rect.max.x - 4,
-                list.rect.min.y + LIST_HEADER_H + LIST_ROW_H - 2,
+                list.rect.min.x + inset,
+                list.rect.min.y + header_h,
+                list.rect.max.x - inset,
+                list.rect.min.y + header_h + self.row_h() - 2,
             );
             let placeholder = match list.id {
                 ListId::Nics => "(no network interfaces probed)",
                 ListId::Wifi => "(no Wi-Fi networks; press Scan Wi-Fi)",
                 _ => "(empty)",
             };
-            w.panel(row_rect, CARD_BG, BORDER, [3.0; 4]);
-            w.label_in_rect(row_rect, placeholder, MUTED, 1, 6);
+            w.control_panel(row_rect, theme.card, theme.border, [theme.control_radius; 4]);
+            w.label_in_rect(row_rect, placeholder, theme.muted, 1, 6);
         }
         for (row, rect) in &list.rows {
             let (primary, secondary, checked) = self.list_row_parts(list.id, *row);
@@ -2540,13 +2674,16 @@ impl<'a> InstGui<'a> {
             }
         }
         if let Some(bar) = &list.scrollbar {
-            w.fill(bar.track, Color(0xDDE3_EBFF));
-            w.fill(bar.thumb, ACCENT);
+            w.fill_rounded(bar.track, theme.scrollbar_track, theme.scrollbar_track_radius);
+            w.fill_rounded(bar.thumb, theme.scrollbar_thumb, theme.scrollbar_thumb_radius);
         }
     }
 
     fn paint_page(&self, w: &mut Widgets<'_>, layout: &GuiLayout) {
         let content = layout.content;
+        let theme = w.theme;
+        let cell_h = self.cell_h();
+        let strip_h = (cell_h + 4).max(18);
         match self.page() {
             Page::Welcome => {
                 let panel = Rectangle::from_coords(
@@ -2555,16 +2692,17 @@ impl<'a> InstGui<'a> {
                     content.max.x,
                     content.max.y,
                 );
-                w.panel(panel, CARD_BG, BORDER, [8.0; 4]);
+                w.panel(panel, theme.card, theme.border, [theme.panel_radius; 4]);
+                let title_h = self.painter.cell_height(2);
                 let mut y = panel.min.y + 18;
                 w.label_in_rect(
-                    Rectangle::from_coords(panel.min.x + 18, y, panel.max.x - 18, y + 28),
+                    Rectangle::from_coords(panel.min.x + 18, y, panel.max.x - 18, y + title_h),
                     "Plan r9 first-boot provisioning",
-                    TEXT,
+                    theme.text,
                     2,
                     0,
                 );
-                y += 40;
+                y += title_h + 12;
                 for line in welcome_lines(self.core) {
                     let rect = Rectangle::from_coords(
                         panel.min.x + 18,
@@ -2575,40 +2713,46 @@ impl<'a> InstGui<'a> {
                     w.wrapped(
                         rect,
                         &line,
-                        if line.starts_with("RE-ENTRY") { WARN } else { TEXT },
+                        if line.starts_with("RE-ENTRY") { theme.warn } else { theme.text },
                         1,
                         0,
                     );
-                    let chars_per_line = ((rect.dx() / CELL_W).max(1)) as usize;
-                    let line_count =
-                        crate::widget::text::wrap_text(&line, chars_per_line).len().max(1);
-                    y += line_count as i32 * (CELL_H + 2) + 8;
+                    let chars_per_line = ((rect.dx() / self.cell_w()).max(1)) as usize;
+                    let line_count = wrap_text(&line, chars_per_line).len().max(1);
+                    y += line_count as i32 * self.line_h() + 8;
                 }
                 if self.state.reentry {
+                    let warn_h = (cell_h * 2 + 26).max(54);
                     let warn_rect = Rectangle::from_coords(
                         panel.min.x + 18,
-                        panel.max.y - 70,
+                        panel.max.y - warn_h - 16,
                         panel.max.x - 18,
                         panel.max.y - 16,
                     );
-                    w.panel(warn_rect, ERROR_BG, WARN, [4.0; 4]);
+                    w.control_panel(
+                        warn_rect,
+                        theme.danger_bg,
+                        theme.warn,
+                        [theme.control_radius; 4],
+                    );
                     w.label_in_rect(
                         warn_rect,
                         "Re-entry on gen-0000: all prior users, credentials, configurations and data will be erased on apply.",
-                        WARN,
+                        theme.warn,
                         1,
                         8,
                     );
                 }
             }
             Page::Identity => {
+                let hint_h = (cell_h * 2 + 30).max(66);
                 let hint_rect = Rectangle::from_coords(
                     content.min.x,
-                    content.max.y - 66,
+                    content.max.y - hint_h,
                     content.max.x,
                     content.max.y,
                 );
-                w.panel(hint_rect, CARD_BG, BORDER, [4.0; 4]);
+                w.panel(hint_rect, theme.card, theme.border, [theme.panel_radius; 4]);
                 let hint = if self.state.reentry {
                     "Reinstall warning: applying erases prior users, credentials, configurations and data; type ERASE at step 9. Join imports an authority-issued endpoint/bundle instead of creating a CA."
                 } else {
@@ -2622,7 +2766,7 @@ impl<'a> InstGui<'a> {
                         hint_rect.max.y - 4,
                     ),
                     hint,
-                    if self.state.reentry { WARN } else { MUTED },
+                    if self.state.reentry { theme.warn } else { theme.muted },
                     1,
                     0,
                 );
@@ -2631,18 +2775,18 @@ impl<'a> InstGui<'a> {
                 let summary = self.state.check_connectivity_status_text();
                 let rect = Rectangle::from_coords(
                     content.min.x,
-                    content.max.y - 18,
+                    content.max.y - strip_h,
                     content.max.x,
                     content.max.y,
                 );
-                w.fill(rect, Color(0xF1F5_F9FF));
-                w.label_in_rect(rect, &format!("connectivity: {summary}"), MUTED, 1, 4);
+                w.fill(rect, theme.surface_bg);
+                w.label_in_rect(rect, &format!("connectivity: {summary}"), theme.muted, 1, 4);
             }
             Page::Desktop => {
                 let changes = self.state.changed_desktop_leaves();
                 let rect = Rectangle::from_coords(
                     content.min.x,
-                    content.max.y - 18,
+                    content.max.y - strip_h,
                     content.max.x,
                     content.max.y,
                 );
@@ -2664,18 +2808,24 @@ impl<'a> InstGui<'a> {
                             )
                         }
                     ),
-                    MUTED,
+                    theme.muted,
                     1,
                     2,
                 );
                 if let Some(error) = &self.state.desktop_edit_error {
                     let err_rect = Rectangle::from_coords(
                         content.min.x,
-                        content.max.y - 36,
+                        content.max.y - strip_h * 2,
                         content.max.x,
-                        content.max.y - 18,
+                        content.max.y - strip_h,
                     );
-                    w.label_in_rect(err_rect, &format!("services.desktop: {error}"), WARN, 1, 2);
+                    w.label_in_rect(
+                        err_rect,
+                        &format!("services.desktop: {error}"),
+                        theme.warn,
+                        1,
+                        2,
+                    );
                 }
             }
             Page::Services => {
@@ -2683,14 +2833,14 @@ impl<'a> InstGui<'a> {
                 if !warnings.is_empty() {
                     let rect = Rectangle::from_coords(
                         content.min.x,
-                        content.max.y - 18,
+                        content.max.y - strip_h,
                         content.max.x,
                         content.max.y,
                     );
                     w.label_in_rect(
                         rect,
                         &format!("warnings: {}", warnings.join("; ")),
-                        WARN,
+                        theme.warn,
                         1,
                         2,
                     );
@@ -2703,17 +2853,17 @@ impl<'a> InstGui<'a> {
                 if let Some(mesh) = mesh {
                     let rect = Rectangle::from_coords(
                         content.min.x,
-                        content.max.y - 36,
+                        content.max.y - strip_h * 2,
                         content.max.x,
-                        content.max.y - 18,
+                        content.max.y - strip_h,
                     );
-                    w.label_in_rect(rect, &mesh, MUTED, 1, 2);
+                    w.label_in_rect(rect, &mesh, theme.muted, 1, 2);
                 }
             }
             Page::Packages => {
                 let rect = Rectangle::from_coords(
                     content.min.x,
-                    content.max.y - 24,
+                    content.max.y - (cell_h + 10).max(24),
                     content.max.x,
                     content.max.y,
                 );
@@ -2722,13 +2872,13 @@ impl<'a> InstGui<'a> {
                     self.state.package_source_label(),
                     self.state.package_fetch_status
                 );
-                w.label_in_rect(rect, &fetch, MUTED, 1, 2);
+                w.label_in_rect(rect, &fetch, theme.muted, 1, 2);
             }
             Page::AutoStart => {
                 let apps = self.state.selected_autostart_apps();
                 let rect = Rectangle::from_coords(
                     content.min.x,
-                    content.max.y - 52,
+                    content.max.y - (cell_h * 2 + 16).max(52),
                     content.max.x,
                     content.max.y,
                 );
@@ -2754,7 +2904,7 @@ impl<'a> InstGui<'a> {
                         if windows.is_empty() { "none".to_owned() } else { windows.join(", ") }
                     )
                 };
-                w.label_in_rect(rect, &text, MUTED, 1, 2);
+                w.label_in_rect(rect, &text, theme.muted, 1, 2);
             }
             Page::Review => {
                 let summary = self.state.summary_lines(self.core);
@@ -2777,23 +2927,23 @@ impl<'a> InstGui<'a> {
                     content.min.x + (content.dx() * 42 / 100).max(280),
                     content.max.y,
                 );
-                w.panel(summary_panel, CARD_BG, BORDER, [4.0; 4]);
+                w.panel(summary_panel, theme.card, theme.border, [theme.panel_radius; 4]);
                 let mut y = summary_panel.min.y + 6;
-                let chars_per_line = ((summary_panel.dx() - 18) / CELL_W).max(16) as usize;
+                let chars_per_line = ((summary_panel.dx() - 18) / self.cell_w()).max(16) as usize;
                 for line in summary {
-                    let color = if line.starts_with("warning") { WARN } else { TEXT };
-                    for wrapped in crate::widget::text::wrap_text(&line, chars_per_line) {
-                        if y + CELL_H > summary_panel.max.y - 4 {
+                    let color = if line.starts_with("warning") { theme.warn } else { theme.text };
+                    for wrapped in wrap_text(&line, chars_per_line) {
+                        if y + cell_h > summary_panel.max.y - 4 {
                             break;
                         }
                         let row = Rectangle::from_coords(
                             summary_panel.min.x + 8,
                             y,
                             summary_panel.max.x - 4,
-                            y + CELL_H,
+                            y + cell_h,
                         );
                         w.label_in_rect(row, &wrapped, color, 1, 0);
-                        y += CELL_H + 1;
+                        y += self.line_h();
                     }
                     y += 1;
                 }
@@ -2826,49 +2976,64 @@ impl<'a> InstGui<'a> {
                 }
             }
             Page::Commit => {
+                let warning_h = cell_h + 28;
                 let warning_rect = Rectangle::from_coords(
                     content.min.x,
                     content.min.y,
                     content.max.x,
-                    content.min.y + 42,
+                    content.min.y + warning_h,
                 );
-                w.panel(warning_rect, ERROR_BG, WARN, [4.0; 4]);
+                w.control_panel(
+                    warning_rect,
+                    theme.danger_bg,
+                    theme.warn,
+                    [theme.control_radius; 4],
+                );
                 w.wrapped(
-                    Rectangle::from_coords(warning_rect.min.x + 8, warning_rect.min.y + 4, warning_rect.max.x - 8, warning_rect.max.y - 4),
+                    Rectangle::from_coords(
+                        warning_rect.min.x + 8,
+                        warning_rect.min.y + 4,
+                        warning_rect.max.x - 8,
+                        warning_rect.max.y - 4,
+                    ),
                     "DESTRUCTIVE APPLY: validation/staging run first; then the entire NVRAM, old generations/configs, CA/server/user keys, PSKs, vaults, Wi-Fi credentials, CRLs, tickets, user data and service state are erased. gen-0000 recovery is preserved.",
-                    WARN,
+                    theme.warn,
                     1,
                     0,
                 );
-                let mut y = content.min.y + 50;
+                let mut y = warning_rect.max.y + 8;
                 let validation = match &self.core.last_validation {
                     Ok(digest) => {
                         format!("validation: GREEN (digest {})", &digest[..24.min(digest.len())])
                     }
                     Err(error) => format!("validation: BLOCKED — {error}"),
                 };
-                let row = Rectangle::from_coords(content.min.x, y, content.max.x, y + CELL_H);
+                let row = Rectangle::from_coords(content.min.x, y, content.max.x, y + cell_h);
                 w.label_in_rect(
                     row,
                     &validation,
-                    if self.core.last_validation.is_ok() { OK } else { WARN },
+                    if self.core.last_validation.is_ok() { theme.ok } else { theme.warn },
                     1,
                     2,
                 );
-                y += CELL_H + 4;
+                y += cell_h + 4;
                 let deps = match self.state.validate_dependencies(self.core) {
                     Ok(()) => "dependencies: GREEN".to_owned(),
                     Err(error) => format!("dependencies: BLOCKED — {error}"),
                 };
-                let row = Rectangle::from_coords(content.min.x, y, content.max.x, y + CELL_H);
+                let row = Rectangle::from_coords(content.min.x, y, content.max.x, y + cell_h);
                 w.label_in_rect(
                     row,
                     &deps,
-                    if self.state.validate_dependencies(self.core).is_ok() { OK } else { WARN },
+                    if self.state.validate_dependencies(self.core).is_ok() {
+                        theme.ok
+                    } else {
+                        theme.warn
+                    },
                     1,
                     2,
                 );
-                y += CELL_H + 4;
+                y += cell_h + 4;
                 let phase = match &self.apply_phase {
                     ApplyPhase::Idle => "apply phase: idle".to_owned(),
                     ApplyPhase::Validating => "apply phase: validating".to_owned(),
@@ -2880,28 +3045,32 @@ impl<'a> InstGui<'a> {
                     ApplyPhase::Ready => "apply phase: staged/ready".to_owned(),
                     ApplyPhase::Failed(error) => format!("apply phase: FAILED — {error}"),
                 };
-                let row = Rectangle::from_coords(content.min.x, y, content.max.x, y + CELL_H);
+                let row = Rectangle::from_coords(content.min.x, y, content.max.x, y + cell_h);
                 w.label_in_rect(
                     row,
                     &phase,
-                    if matches!(self.apply_phase, ApplyPhase::Failed(_)) { WARN } else { MUTED },
+                    if matches!(self.apply_phase, ApplyPhase::Failed(_)) {
+                        theme.warn
+                    } else {
+                        theme.muted
+                    },
                     1,
                     2,
                 );
-                y += CELL_H + 4;
+                y += cell_h + 4;
                 let auth_line = if self.state.reentry {
                     "authorization: checkbox + typed ERASE (factory-reset authorization, not --yes)"
                 } else {
                     "authorization: destructive checkbox required (factory-reset authorization, not --yes)"
                 };
-                let row = Rectangle::from_coords(content.min.x, y, content.max.x, y + CELL_H);
-                w.label_in_rect(row, auth_line, MUTED, 1, 2);
-                y += CELL_H + 4;
+                let row = Rectangle::from_coords(content.min.x, y, content.max.x, y + cell_h);
+                w.label_in_rect(row, auth_line, theme.muted, 1, 2);
+                y += cell_h + 4;
                 if let Some(error) = self.status.clone().or_else(|| self.state.first_field_error())
                 {
                     let error_rect =
-                        Rectangle::from_coords(content.min.x, y, content.max.x, y + CELL_H * 3);
-                    w.wrapped(error_rect, &format!("status: {error}"), WARN, 1, 2);
+                        Rectangle::from_coords(content.min.x, y, content.max.x, y + cell_h * 3);
+                    w.wrapped(error_rect, &format!("status: {error}"), theme.warn, 1, 2);
                 }
             }
         }
@@ -2914,29 +3083,40 @@ impl<'a> InstGui<'a> {
         title: &str,
         lines: &[String],
     ) {
-        w.panel(rect, CARD_BG, BORDER, [4.0; 4]);
+        let theme = w.theme;
+        let cell_h = self.cell_h();
+        let header_h = self.list_header_h();
+        w.panel(rect, theme.card, theme.border, [theme.panel_radius; 4]);
         w.fill(
-            Rectangle::from_coords(rect.min.x, rect.min.y, rect.max.x, rect.min.y + 18),
-            Color(0xF1F5_F9FF),
+            Rectangle::from_coords(rect.min.x, rect.min.y, rect.max.x, rect.min.y + header_h),
+            theme.surface_bg,
         );
         w.label_in_rect(
-            Rectangle::from_coords(rect.min.x + 4, rect.min.y, rect.max.x - 4, rect.min.y + 18),
+            Rectangle::from_coords(
+                rect.min.x + 4,
+                rect.min.y,
+                rect.max.x - 4,
+                rect.min.y + header_h,
+            ),
             title,
-            ACCENT,
+            theme.accent,
             1,
             0,
         );
-        let visible_lines = ((rect.dy() - 24) / (CELL_H + 1)).max(1) as usize;
+        let line_step = self.line_h() + 1;
+        let top = rect.min.y + header_h + 4;
+        let visible_lines = ((rect.max.y - (cell_h + 4) - top) / line_step).max(1) as usize;
         let scroll = self.preview_scroll.min(lines.len().saturating_sub(visible_lines));
         for (row, line) in lines.iter().skip(scroll).take(visible_lines).enumerate() {
-            let y = rect.min.y + 22 + row as i32 * (CELL_H + 1);
-            let line_rect = Rectangle::from_coords(rect.min.x + 4, y, rect.max.x - 4, y + CELL_H);
-            w.label_in_rect(line_rect, line, TEXT, 1, 0);
+            let y = top + row as i32 * line_step;
+            let line_rect = Rectangle::from_coords(rect.min.x + 4, y, rect.max.x - 4, y + cell_h);
+            w.label_in_rect(line_rect, line, theme.text, 1, 0);
         }
         if lines.len() > visible_lines {
+            let hint_h = (cell_h + 2).max(12);
             let hint = Rectangle::from_coords(
                 rect.min.x + 4,
-                rect.max.y - 12,
+                rect.max.y - hint_h,
                 rect.max.x - 4,
                 rect.max.y - 1,
             );
@@ -2948,7 +3128,7 @@ impl<'a> InstGui<'a> {
                     (scroll + visible_lines).min(lines.len()),
                     lines.len()
                 ),
-                MUTED,
+                theme.muted,
                 1,
                 0,
             );
@@ -2956,6 +3136,7 @@ impl<'a> InstGui<'a> {
     }
 
     fn paint_editor_canvas(&self, w: &mut Widgets<'_>, rect: Rectangle, canvas: &EditorCanvasView) {
+        let theme = w.theme;
         let cw = canvas.width.max(1) as f32;
         let ch = canvas.height.max(1) as f32;
         let scale = (rect.dx() as f32 / cw).min(rect.dy() as f32 / ch);
@@ -2965,7 +3146,12 @@ impl<'a> InstGui<'a> {
         let origin_y = rect.min.y + ((rect.dy() - draw_h) / 2).max(0);
         let canvas_rect =
             Rectangle::from_coords(origin_x, origin_y, origin_x + draw_w, origin_y + draw_h);
-        w.panel(canvas_rect, Color(0x1620_35FF), ACCENT, [2.0; 4]);
+        w.panel(
+            canvas_rect,
+            theme.editor_canvas_bg,
+            theme.accent,
+            [theme.control_radius; 4],
+        );
         for window in &canvas.windows {
             let x0 = origin_x + (window.x as f32 * scale) as i32;
             let y0 = origin_y + (window.y as f32 * scale) as i32;
@@ -2977,13 +3163,16 @@ impl<'a> InstGui<'a> {
                 (x0 + ww).min(canvas_rect.max.x),
                 (y0 + wh).min(canvas_rect.max.y),
             );
-            let bg = if window.focused { Color(0x0F76_6EFF) } else { Color(0x2434_4EFF) };
-            w.panel(wr, bg, if window.focused { OK } else { BORDER }, [2.0; 4]);
+            let bg = if window.focused { theme.accent } else { theme.editor_window_bg };
+            let border = if window.focused { theme.ok } else { theme.border };
+            let radius = theme.control_radius.min(ww.min(wh) as f32 / 2.0).max(0.0);
+            w.panel(wr, bg, border, [radius; 4]);
             let label = format!("{}  ws{}", window.label, window.workspace);
+            let fg = if window.focused { theme.on_accent } else { theme.editor_window_fg };
             w.label_in_rect(
                 Rectangle::from_coords(wr.min.x + 2, wr.min.y + 2, wr.max.x - 2, wr.max.y - 2),
                 &label,
-                Color::WHITE,
+                fg,
                 1,
                 0,
             );
@@ -2992,7 +3181,7 @@ impl<'a> InstGui<'a> {
             w.label_in_rect(
                 canvas_rect,
                 "(no dummy windows; select auto-start apps first)",
-                MUTED,
+                theme.muted,
                 1,
                 8,
             );
@@ -3447,10 +3636,6 @@ fn key_text(event: &KeyDownEvent) -> Option<String> {
         }
     }
     None
-}
-
-fn theme_focus(theme: Theme) -> Color {
-    theme.focus_bg
 }
 
 fn rectangle_contains(rect: Rectangle, x: i32, y: i32) -> bool {

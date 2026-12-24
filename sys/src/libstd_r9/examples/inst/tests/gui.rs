@@ -13,6 +13,9 @@ use inst::widget::editor::{
 use inst::widget::flow::{
     FieldId, Page, StubNetworkIntegration,
 };
+use inst::widget::theme::{
+    MAX_INNER_BORDER_WIDTH, MAX_PANEL_RADIUS, Theme as InstTheme,
+};
 use inst::wizard::{
     GIB, HardwareInventory, ProbedDisk, ProbedNic, TopologyChoice, WizardCore, RESET_CONFIRM_PHRASE,
 };
@@ -21,7 +24,9 @@ use r9_draw::input::{BUTTON_1, MouseEvent};
 use r9_gpui::event::{EventLoop, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
 use r9_gpui::keymap::Modifiers;
 use r9_gpui::{KeyDownEvent, Keystroke, MouseButton};
-use r9_nixcfg::r9_desktop_config::{self, GeometryValue, StartupWindow};
+use r9_nixcfg::r9_desktop_config::{
+    self, FontSource, GeometryValue, Preset, StartupWindow,
+};
 
 fn inventory() -> HardwareInventory {
     HardwareInventory {
@@ -1198,4 +1203,334 @@ fn gui_long_pages_have_a_scrollbar_that_scrolls_hidden_controls_into_view() {
     };
     assert_eq!(view.handle_key(&alt_down), GuiAction::Changed);
     assert_eq!(view.page(), Page::UserNetwork);
+}
+
+fn repo_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(5)
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn scene_quads(scene: &r9_gpui::scene::Scene) -> Vec<&r9_gpui::scene::Quad> {
+    scene
+        .primitives()
+        .iter()
+        .filter_map(|primitive| match primitive {
+            r9_gpui::scene::ScenePrimitive::Quad(quad) => Some(quad),
+            _ => None,
+        })
+        .collect()
+}
+
+fn quad_color_count(scene: &r9_gpui::scene::Scene, color: r9_draw::Color) -> usize {
+    scene_quads(scene)
+        .into_iter()
+        .filter(|quad| quad.background == color)
+        .count()
+}
+
+fn sprite_masks(scene: &r9_gpui::scene::Scene) -> Vec<Vec<u8>> {
+    scene
+        .primitives()
+        .iter()
+        .filter_map(|primitive| match primitive {
+            r9_gpui::scene::ScenePrimitive::MonochromeSprite(sprite) => Some(sprite.mask.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn nerd_fonts() -> std::path::PathBuf {
+    repo_root().join("xtask/fixtures/fonts/nerd")
+}
+
+#[test]
+fn live_theme_control_edit_rethemes_scene_and_writes_preview() {
+    let dir = stage("live-theme");
+    fs::create_dir_all(&dir).unwrap();
+    let fixture = fs::read(
+        repo_root().join("sys/src/lib/r9-desktop-config/fixtures/gen-0000-installer.cfg"),
+    )
+    .unwrap();
+    let source = dir.join("gen-0000.cfg");
+    let preview = dir.join("r9-inst-preview.cfg");
+    fs::write(&source, &fixture).unwrap();
+
+    let mut core = new_core("live-theme");
+    let mut view = InstGui::new(&mut core, 1180, 760);
+    view.configure_preview(&preview, &source);
+    assert!(view.write_preview());
+    assert!(view.take_preview_reload());
+
+    // Default gen-0000/classic theme paints the classic shared roles.
+    let classic = view.theme();
+    assert_eq!(classic, InstTheme::classic());
+    let classic_scene = view.build_scene();
+    assert!(quad_color_count(&classic_scene, classic.bg) >= 1);
+    assert!(quad_color_count(&classic_scene, classic.sidebar_bg) >= 1);
+
+    navigate(&mut view, Page::Desktop);
+    view.focus_control(&Control::List(ListId::Desktop));
+    let preset_index = view
+        .state()
+        .desktop_controls()
+        .iter()
+        .position(|control| control.path == "theme.preset")
+        .expect("theme.preset control");
+    view.set_cursor(preset_index);
+    view.handle_key(&key("space"));
+    assert_eq!(view.core().desktop.settings.theme.preset, Preset::Dark);
+    assert!(view.take_preview_reload(), "preset edit writes preview and reloads rio");
+    let preview_doc = r9_desktop_config::decode(&fs::read(&preview).unwrap()).unwrap();
+    assert_eq!(preview_doc.settings.theme.preset, Preset::Dark);
+
+    // The next frame re-themes all inner controls live from the same core state.
+    let dark = view.theme();
+    assert_eq!(dark, InstTheme::from_desktop(&view.core().desktop.settings));
+    assert_ne!(dark.bg, classic.bg);
+    assert_ne!(dark.sidebar_bg, classic.sidebar_bg);
+    assert_ne!(dark.text, classic.text);
+    let dark_scene = view.build_scene();
+    assert!(quad_color_count(&dark_scene, dark.bg) >= 1);
+    assert!(quad_color_count(&dark_scene, dark.sidebar_bg) >= 1);
+    assert!(quad_color_count(&dark_scene, dark.card) >= 1);
+    assert!(quad_color_count(&dark_scene, dark.accent) >= 1);
+
+    // Cycling back to classic restores the classic roles.
+    view.handle_key(&key("space"));
+    assert_eq!(view.core().desktop.settings.theme.preset, Preset::Light);
+    view.handle_key(&key("space"));
+    assert_eq!(view.core().desktop.settings.theme.preset, Preset::Plan9Classic);
+    let restored = view.build_scene();
+    let theme = view.theme();
+    assert_eq!(theme, classic);
+    assert!(quad_color_count(&restored, classic.bg) >= 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_font_change_updates_metrics_glyph_tiles_and_hit_rects_without_stale_tiles() {
+    let fonts = nerd_fonts();
+    let primary = fonts.join("HackNerdFontMono-Regular.ttf").to_string_lossy().into_owned();
+    let fallback = fonts.join("DejaVuSansMNerdFontMono-Regular.ttf").to_string_lossy().into_owned();
+
+    let mut core = new_core("live-font");
+    let mut view = InstGui::new(&mut core, 1180, 760);
+    navigate(&mut view, Page::Packages);
+    view.core_mut()
+        .set_desktop_font(
+            FontSource::Ttf,
+            Some(primary.clone()),
+            0,
+            "normal",
+            true,
+            2,
+            vec![fallback.clone()],
+        )
+        .unwrap();
+
+    let scene1 = view.build_scene();
+    let gen1 = view.painter_font_generation();
+    let (w1, h1) = view.painter_cell_size();
+    let (w1_large, h1_large) = view.painter_cell_size_at(2);
+    let sizes1 = [(w1 * h1) as usize, (w1_large * h1_large) as usize];
+    let row1 = view.hit_rect(&HitTarget::ListRow(ListId::Packages, 0)).expect("package row");
+    let masks1 = sprite_masks(&scene1);
+    assert!(!masks1.is_empty(), "package page paints glyph tiles");
+    assert!(view.painter_atlas_tiles() > 0);
+    assert!(
+        masks1.iter().all(|mask| sizes1.contains(&mask.len())),
+        "ttf tiles use the current scale-1/scale-2 cell metrics"
+    );
+
+    // Larger size and scale change painter metrics, row layout and tiles.
+    view.core_mut()
+        .set_desktop_font(
+            FontSource::Ttf,
+            Some(primary.clone()),
+            24,
+            "normal",
+            true,
+            4,
+            vec![fallback.clone()],
+        )
+        .unwrap();
+    let scene2 = view.build_scene();
+    let gen2 = view.painter_font_generation();
+    let (w2, h2) = view.painter_cell_size();
+    let (w2_large, h2_large) = view.painter_cell_size_at(2);
+    let sizes2 = [(w2 * h2) as usize, (w2_large * h2_large) as usize];
+    let row2 = view.hit_rect(&HitTarget::ListRow(ListId::Packages, 0)).expect("package row");
+    let masks2 = sprite_masks(&scene2);
+    assert!(gen2 > gen1, "font change bumps glyph generation");
+    assert!(w2 > w1 && h2 > h1, "cell metrics grow with size/scale: {w1}x{h1} -> {w2}x{h2}");
+    assert!(row2.dy() > row1.dy(), "list row height follows font metrics");
+    assert!(view.painter_atlas_tiles() > 0, "new generation repopulates atlas");
+    assert_ne!(masks1, masks2, "glyph masks change with the font");
+    assert!(
+        masks2.iter().all(|mask| sizes2.contains(&mask.len())),
+        "new tiles match new cell metrics (no stale old-size tiles)"
+    );
+    assert!(
+        masks2.iter().all(|mask| !sizes1.contains(&mask.len()) || (w2 * h2) as usize == mask.len()),
+        "old-size tiles were invalidated"
+    );
+    assert!(
+        scene_quads(&scene2).iter().any(|quad| quad.bounds == row2),
+        "painted list row matches the hit rectangle after font change"
+    );
+
+    // Antialias change bumps generation, rebuilds tiles and changes coverage.
+    view.core_mut()
+        .set_desktop_font(
+            FontSource::Ttf,
+            Some(primary),
+            24,
+            "normal",
+            false,
+            4,
+            vec![fallback],
+        )
+        .unwrap();
+    let scene3 = view.build_scene();
+    let gen3 = view.painter_font_generation();
+    let masks3 = sprite_masks(&scene3);
+    assert!(gen3 > gen2, "antialias change bumps glyph generation");
+    assert!(view.painter_atlas_tiles() > 0);
+    assert_ne!(masks2, masks3, "antialias changes rasterized coverage");
+    assert!(
+        masks3.iter().flatten().all(|&byte| byte == 0 || byte == 255),
+        "antialias off produces binary coverage"
+    );
+}
+
+#[test]
+fn geometry_radius_scrollbar_bevel_and_shadow_settings_affect_scene_primitives() {
+    let mut core = new_core("geometry");
+    let mut view = InstGui::new(&mut core, 1180, 760);
+    navigate(&mut view, Page::Services);
+    view.core_mut()
+        .update_desktop_settings(|raw| {
+            raw.theme_border_width = 2;
+            raw.theme_menu_corner_radius = 9;
+            raw.theme_menu_item_corner_radius = 5;
+            raw.theme_menu_item_gap = 3;
+            raw.theme_menu_item_inset = 4;
+            raw.theme_window_bevel_enable = true;
+            raw.theme_menu_item_bevel_enable = true;
+            raw.theme_menu_item_bevel_thickness = 2;
+            raw.theme_scrollbar_track_corner_radius = 6;
+            raw.theme_scrollbar_thumb_corner_radius = 7;
+            raw.shadow_enable = true;
+            raw.shadow_offset_x = 6;
+            raw.shadow_offset_y = 4;
+            raw.shadow_radius = 10;
+            raw.shadow_spread = 2;
+            raw.shadow_color = "#112233".into();
+            raw.shadow_opacity = 60;
+        })
+        .unwrap();
+
+    let theme = view.theme();
+    assert_eq!(theme.panel_radius, 9.0);
+    assert_eq!(theme.control_radius, 5.0);
+    assert_eq!(theme.border_width, 2.0);
+    assert_eq!(theme.item_gap, 3);
+    assert_eq!(theme.item_inset, 4);
+    assert_eq!(theme.scrollbar_track_radius, 6.0);
+    assert_eq!(theme.scrollbar_thumb_radius, 7.0);
+    assert!(theme.window_bevel);
+    assert!(theme.item_bevel);
+    assert_eq!(theme.item_bevel_thickness, 2);
+    let shadow = theme.shadow.expect("drop shadow enabled");
+
+    let scene = view.build_scene();
+    let quads = scene_quads(&scene);
+    assert!(
+        scene
+            .primitives()
+            .iter()
+            .any(|primitive| matches!(primitive, r9_gpui::scene::ScenePrimitive::Shadow(s) if s.color == shadow.color)),
+        "drop shadow projects into scene primitives"
+    );
+    assert!(
+        quads.iter().any(|quad| quad.corner_radii == [theme.control_radius; 4]),
+        "control radius reaches inner controls"
+    );
+    assert!(
+        quads.iter().any(|quad| quad.border_widths == [theme.border_width; 4]),
+        "border width reaches inner controls"
+    );
+    assert!(
+        quads.iter().any(|quad| {
+            quad.background == theme.scrollbar_track
+                && quad.corner_radii == [theme.scrollbar_track_radius; 4]
+        }),
+        "scrollbar track uses scrollbar radius"
+    );
+    assert!(
+        quads.iter().any(|quad| {
+            quad.background == theme.scrollbar_thumb
+                && quad.corner_radii == [theme.scrollbar_thumb_radius; 4]
+        }),
+        "scrollbar thumb uses scrollbar radius"
+    );
+    assert!(
+        quads.iter().any(|quad| {
+            quad.background == InstTheme::bevel_highlight(theme.card)
+                || quad.background == InstTheme::bevel_highlight(theme.sidebar_bg)
+        }),
+        "item bevel paints highlight edges"
+    );
+    // The same panel radius reaches full-page panels on pages that draw them.
+    navigate(&mut view, Page::Welcome);
+    let welcome_scene = view.build_scene();
+    assert!(
+        scene_quads(&welcome_scene)
+            .iter()
+            .any(|quad| quad.corner_radii == [theme.panel_radius; 4]),
+        "panel radius reaches full-page panels"
+    );
+    navigate(&mut view, Page::Services);
+    let scene = view.build_scene();
+
+    // itemGap/itemInset affect list layout and painted/hit rects stay in sync.
+    let list = view.hit_rect(&HitTarget::Control(Control::List(ListId::Services))).unwrap();
+    let row0 = view.hit_rect(&HitTarget::ListRow(ListId::Services, 0)).unwrap();
+    let row1 = view.hit_rect(&HitTarget::ListRow(ListId::Services, 1)).unwrap();
+    let row_h = (view.painter_cell_size().1 + 6).max(20);
+    assert_eq!(row0.min.x, list.min.x + 4 + theme.item_inset);
+    assert_eq!(row1.min.y - row0.min.y, row_h + theme.item_gap);
+    assert_eq!(row0.dy(), row_h - 2);
+    assert!(
+        scene_quads(&scene).iter().any(|quad| quad.bounds == row0),
+        "painted row matches hit rect with gap/inset"
+    );
+
+    // Extreme preview values clamp radii/widths instead of producing unusable controls.
+    view.core_mut()
+        .update_desktop_settings(|raw| {
+            raw.theme_border_width = 16;
+            raw.theme_menu_corner_radius = 64;
+            raw.theme_menu_item_corner_radius = 32;
+            raw.theme_menu_item_gap = 16;
+            raw.theme_menu_item_inset = 16;
+            raw.theme_scrollbar_track_corner_radius = 32;
+            raw.theme_scrollbar_thumb_corner_radius = 32;
+        })
+        .unwrap();
+    let clamped = view.theme();
+    assert_eq!(clamped.panel_radius, MAX_PANEL_RADIUS);
+    assert_eq!(clamped.border_width, MAX_INNER_BORDER_WIDTH as f32);
+    let clamped_scene = view.build_scene();
+    for quad in scene_quads(&clamped_scene) {
+        for radius in quad.corner_radii {
+            assert!(radius <= MAX_PANEL_RADIUS, "radius clamped: {radius}");
+        }
+        for width in quad.border_widths {
+            assert!(width <= MAX_INNER_BORDER_WIDTH as f32, "border clamped: {width}");
+        }
+    }
 }
