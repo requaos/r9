@@ -12,6 +12,8 @@ pub mod bootconf;
 pub mod devcons;
 pub mod drivers;
 pub mod gic;
+#[cfg(all(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))]
+pub mod hdmi;
 pub mod mailbox;
 pub mod mem;
 #[cfg(feature = "drv-rknn")]

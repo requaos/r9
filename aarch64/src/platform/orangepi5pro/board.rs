@@ -2207,6 +2207,8 @@ pub fn init_devices(dt: &DeviceTree) {
     }
     #[cfg(feature = "drv-rknn")]
     super::npu::init(dt);
+    #[cfg(all(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))]
+    super::hdmi::init(dt);
     // Console RX is SPI 333 -> INTID 365; arm it for the future trap dispatch.
     super::gic::enable(super::uart::CONSOLE_INTID, 0xA0);
 }
