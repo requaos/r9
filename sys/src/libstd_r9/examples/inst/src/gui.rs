@@ -3630,6 +3630,8 @@ impl<'a> InstGui<'a> {
                             } else {
                                 None
                             };
+                        } else {
+                            self.desktop_click_origin = None;
                         }
                         action
                     }
