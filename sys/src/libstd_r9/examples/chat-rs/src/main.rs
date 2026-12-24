@@ -5,9 +5,9 @@
 use std::io::{self, BufRead, Read, Write};
 
 use chat_rs::{
-    ChatAction, ChatServer, ChatWorkspace, Principal, USAGE, client::ChatClient, loopback,
-    ui::SIDEBAR_W,
+    ChatServer, ChatWorkspace, Principal, USAGE, client::ChatClient, loopback, poll_theme,
 };
+use r9_gpui::theme::{DEFAULT_POLL_INTERVAL, ThemeWatcher};
 use r9_gpui::{R9Platform, WindowOptions};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,15 +231,53 @@ fn load_room(client: &mut ChatClient, ui: &mut ChatWorkspace, room: &str) -> Res
     Ok(())
 }
 
+/// Open the chat window and keep it live on the active theme.  The window
+/// runs on its own thread so the stdin client loop can continue; each valid
+/// config change redraws the scene with the new shared theme.
 fn show_gui(ui: &ChatWorkspace) -> Result<(), String> {
-    let platform = R9Platform::new("chat-rs").map_err(|err| err.to_string())?;
-    let window = platform
-        .open_window(WindowOptions::new("chat-rs", ui.width as u32, ui.height as u32))
-        .map_err(|err| err.to_string())?;
-    window.draw(&ui.build_scene()).map_err(|err| err.to_string())?;
-    let _ = SIDEBAR_W;
-    let _ = ChatAction::None;
-    Ok(())
+    let workspace = ui.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    std::thread::Builder::new()
+        .name("chat-gui".into())
+        .spawn(move || run_gui_session(workspace, ready_tx))
+        .map_err(|err| format!("spawn chat-gui: {err}"))?;
+    ready_rx.recv().map_err(|_| String::from("chat-gui thread exited before opening a window"))?
+}
+
+fn run_gui_session(mut ui: ChatWorkspace, ready: std::sync::mpsc::Sender<Result<(), String>>) {
+    let platform = match R9Platform::new("chat-rs") {
+        Ok(platform) => platform,
+        Err(err) => {
+            let _ = ready.send(Err(err.to_string()));
+            return;
+        }
+    };
+    let window = match platform.open_window(WindowOptions::new(
+        "chat-rs",
+        ui.width as u32,
+        ui.height as u32,
+    )) {
+        Ok(window) => window,
+        Err(err) => {
+            let _ = ready.send(Err(err.to_string()));
+            return;
+        }
+    };
+    let mut watcher = ThemeWatcher::active();
+    // A valid active config selects the startup theme; a missing or invalid
+    // config keeps the classic default already in the workspace.
+    poll_theme(&mut ui, &mut watcher);
+    if let Err(err) = window.draw(&ui.build_scene()) {
+        let _ = ready.send(Err(err.to_string()));
+        return;
+    }
+    let _ = ready.send(Ok(()));
+    loop {
+        std::thread::sleep(DEFAULT_POLL_INTERVAL);
+        if poll_theme(&mut ui, &mut watcher) && window.draw(&ui.build_scene()).is_err() {
+            break;
+        }
+    }
 }
 
 struct Stdio;

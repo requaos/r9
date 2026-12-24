@@ -8,8 +8,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use r9_desktop_config::{ColorRole, Rgba};
 use r9_draw::{Color, Rectangle};
 use r9_gpui::scene::{Quad, Scene, ScenePrimitive};
+use r9_gpui::theme::{Theme, ThemeWatcher, to_draw_color};
 use r9_gpui::{
     Chord, KeyDownEvent, MouseButton, MouseDownEvent, PresentedFrame, PresenterError,
     ScenePresenter, ScrollWheelEvent,
@@ -31,18 +33,72 @@ pub const MESSAGE_H: i32 = 56;
 /// The transcript and compose padding.
 pub const PAD: i32 = 10;
 
-const BG: Color = Color(0x0F17_2AFF);
-const SIDEBAR_BG: Color = Color(0x1E29_3BFF);
-const PANEL_BG: Color = Color(0x1118_27FF);
-const CARD_OTHER: Color = Color(0x1F2A_3BFF);
-const CARD_SELF: Color = Color(0x1734_5EFF);
-const ACCENT: Color = Color(0x38BD_F8FF);
-const MUTED: Color = Color(0x6474_8BFF);
-const TEXT: Color = Color(0xE2E8_F0FF);
-const BORDER: Color = Color(0x3341_55FF);
-const DANGER: Color = Color(0x7F1D_1DFF);
-const DANGER_TEXT: Color = Color(0xFCA5_A5FF);
-const INPUT_BG: Color = Color(0x0B12_20FF);
+/// How much of the `Sweep` danger role is tinted into `WindowBg` for the
+/// denied/status banner background.
+pub const DANGER_TINT_PERCENT: u32 = 35;
+/// How much of the `IdleBorder` role is tinted into `WindowBg` for the compose
+/// input surface.
+pub const INPUT_TINT_PERCENT: u32 = 15;
+
+/// Chat scene colors derived from the shared desktop [`Theme`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ChatColors {
+    pub bg: Color,
+    pub sidebar_bg: Color,
+    pub panel_bg: Color,
+    pub card_other: Color,
+    pub card_self: Color,
+    pub accent: Color,
+    pub muted: Color,
+    pub text: Color,
+    pub border: Color,
+    pub danger: Color,
+    pub danger_text: Color,
+    pub input_bg: Color,
+}
+
+impl ChatColors {
+    /// Map the shared palette roles to the chat scene.
+    pub fn from_theme(theme: &Theme) -> Self {
+        let window_bg = theme.rgba(ColorRole::WindowBg);
+        let danger = mix_rgba(window_bg, theme.rgba(ColorRole::Sweep), DANGER_TINT_PERCENT);
+        let input_bg = mix_rgba(window_bg, theme.rgba(ColorRole::IdleBorder), INPUT_TINT_PERCENT);
+        Self {
+            bg: theme.color(ColorRole::WindowBg),
+            sidebar_bg: theme.color(ColorRole::TitleBg),
+            panel_bg: theme.color(ColorRole::MenuBg),
+            card_other: theme.color(ColorRole::MenuItemBg),
+            card_self: theme.color(ColorRole::SelectionBg),
+            accent: theme.color(ColorRole::FocusBorder),
+            muted: theme.color(ColorRole::TitleIdle),
+            text: theme.color(ColorRole::WindowFg),
+            border: theme.color(ColorRole::IdleBorder),
+            danger: to_draw_color(danger),
+            danger_text: to_draw_color(theme.contrast_text(danger)),
+            input_bg: to_draw_color(input_bg),
+        }
+    }
+}
+
+/// Linear blend of `tint` over `base` by `percent` (0..=100), rounded half up.
+fn mix_rgba(base: Rgba, tint: Rgba, percent: u32) -> Rgba {
+    let p = percent.min(100);
+    let mix = |b: u8, t: u8| ((b as u32 * (100 - p) + t as u32 * p + 50) / 100) as u8;
+    Rgba { r: mix(base.r, tint.r), g: mix(base.g, tint.g), b: mix(base.b, tint.b), a: 0xFF }
+}
+
+/// Poll a live [`ThemeWatcher`] and apply any changed theme to `ui`.
+/// Returns `true` when the workspace theme changed and the scene should be
+/// redrawn.
+pub fn poll_theme(ui: &mut ChatWorkspace, watcher: &mut ThemeWatcher) -> bool {
+    match watcher.poll() {
+        Some(theme) => {
+            ui.set_theme(theme);
+            true
+        }
+        None => false,
+    }
+}
 
 /// A room row in the sidebar.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -127,6 +183,8 @@ pub struct ChatWorkspace {
     pub height: i32,
     /// A one-line status or error banner.
     pub status: Option<String>,
+    /// The resolved desktop theme used by [`Self::build_scene`].
+    pub theme: Theme,
 }
 
 impl ChatWorkspace {
@@ -144,7 +202,24 @@ impl ChatWorkspace {
             width: width.max(320),
             height: height.max(240),
             status: None,
+            theme: Theme::classic(),
         }
+    }
+
+    /// Replace the theme used for subsequent scenes.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
+    /// Set the theme as a builder.
+    pub fn with_theme(mut self, theme: Theme) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    /// The current theme.
+    pub fn theme(&self) -> &Theme {
+        &self.theme
     }
 
     /// Replace the visible room list.
@@ -526,28 +601,34 @@ impl ChatWorkspace {
     pub fn build_scene(&self) -> Scene {
         let mut scene = Scene::new(Rectangle::from_coords(0, 0, self.width, self.height));
         let layout = self.layout();
+        let colors = ChatColors::from_theme(&self.theme);
+        let item_radius = self.theme.menu_item_corner_radius as f32;
+        let border_width = self.theme.border_width as f32;
+        let scrollbar_track_radius = self.theme.scrollbar_track_corner_radius as f32;
+        let scrollbar_thumb_radius = self.theme.scrollbar_thumb_corner_radius as f32;
         for rect in [layout.sidebar, layout.header, layout.transcript, layout.compose] {
             let color = if rect == layout.sidebar {
-                SIDEBAR_BG
+                colors.sidebar_bg
             } else if rect == layout.transcript {
-                BG
+                colors.bg
             } else {
-                PANEL_BG
+                colors.panel_bg
             };
             push_quad(&mut scene, rect, color);
         }
         push_quad(
             &mut scene,
             Rectangle::from_coords(SIDEBAR_W - 1, 0, SIDEBAR_W + 1, self.height),
-            BORDER,
+            colors.border,
         );
 
         for (index, row) in layout.room_rows.iter().enumerate() {
             let selected = index == self.active;
-            let bg = if selected { CARD_SELF } else { SIDEBAR_BG };
-            let border = if selected { ACCENT } else { BORDER };
-            let quad =
-                Quad::new(*row, bg).with_border(border, [1.0, 1.0, 1.0, 1.0]).with_radius([4.0; 4]);
+            let bg = if selected { colors.card_self } else { colors.sidebar_bg };
+            let border = if selected { colors.accent } else { colors.border };
+            let quad = Quad::new(*row, bg)
+                .with_border(border, [border_width; 4])
+                .with_radius([item_radius; 4]);
             scene.push(ScenePrimitive::Quad(quad));
             push_text_line(
                 &mut scene,
@@ -557,7 +638,7 @@ impl ChatWorkspace {
                     row.max.x - 36,
                     row.min.y + 13,
                 ),
-                if self.rooms[index].denied { DANGER_TEXT } else { TEXT },
+                if self.rooms[index].denied { colors.danger_text } else { colors.text },
             );
             if self.rooms[index].unread > 0 {
                 push_quad(
@@ -568,7 +649,7 @@ impl ChatWorkspace {
                         row.max.x - 8,
                         row.min.y + 21,
                     ),
-                    ACCENT,
+                    colors.accent,
                 );
             }
             if self.rooms[index].denied {
@@ -580,7 +661,7 @@ impl ChatWorkspace {
                         row.max.x - 4,
                         row.min.y + 26,
                     ),
-                    DANGER_TEXT,
+                    colors.danger_text,
                 );
             }
         }
@@ -594,7 +675,7 @@ impl ChatWorkspace {
                     layout.header.max.x - PAD,
                     layout.header.min.y + 16,
                 ),
-                TEXT,
+                colors.text,
             );
             push_text_line(
                 &mut scene,
@@ -604,7 +685,7 @@ impl ChatWorkspace {
                     layout.header.min.x + 180,
                     layout.header.min.y + 27,
                 ),
-                MUTED,
+                colors.muted,
             );
             if room.denied {
                 push_quad(
@@ -615,7 +696,7 @@ impl ChatWorkspace {
                         layout.transcript.max.x - PAD,
                         layout.transcript.min.y + PAD + 44,
                     ),
-                    DANGER,
+                    colors.danger,
                 );
                 push_text_line(
                     &mut scene,
@@ -625,7 +706,7 @@ impl ChatWorkspace {
                         layout.transcript.max.x - PAD - 8,
                         layout.transcript.min.y + PAD + 22,
                     ),
-                    DANGER_TEXT,
+                    colors.danger_text,
                 );
             }
         }
@@ -634,11 +715,11 @@ impl ChatWorkspace {
         for row in &layout.message_rows {
             let Some(message) = messages.get(row.index) else { continue };
             let self_message = message.uid == self.local_user.uid;
-            let card = if self_message { CARD_SELF } else { CARD_OTHER };
-            let border = if self_message { ACCENT } else { BORDER };
+            let card = if self_message { colors.card_self } else { colors.card_other };
+            let border = if self_message { colors.accent } else { colors.border };
             let quad = Quad::new(row.rect, card)
-                .with_border(border, [1.0, 1.0, 1.0, 1.0])
-                .with_radius([5.0; 4]);
+                .with_border(border, [border_width; 4])
+                .with_radius([item_radius; 4]);
             scene.push(ScenePrimitive::Quad(quad));
             push_text_line(
                 &mut scene,
@@ -648,7 +729,7 @@ impl ChatWorkspace {
                     row.rect.max.x - 8,
                     row.rect.min.y + 12,
                 ),
-                if self_message { ACCENT } else { MUTED },
+                if self_message { colors.accent } else { colors.muted },
             );
             let body_lines: Vec<&str> = message.body.lines().take(3).collect();
             for (line, text) in body_lines.iter().enumerate() {
@@ -662,7 +743,7 @@ impl ChatWorkspace {
                         row.rect.min.x + 8 + width.max(24),
                         row.rect.min.y + 25 + line as i32 * 12,
                     ),
-                    TEXT,
+                    colors.text,
                 );
             }
         }
@@ -676,7 +757,7 @@ impl ChatWorkspace {
                     self.width,
                     layout.compose.min.y,
                 ),
-                DANGER,
+                colors.danger,
             );
             push_text_line(
                 &mut scene,
@@ -686,7 +767,7 @@ impl ChatWorkspace {
                     self.width - PAD,
                     layout.compose.min.y - 11,
                 ),
-                DANGER_TEXT,
+                colors.danger_text,
             );
             let _ = status;
         }
@@ -697,7 +778,7 @@ impl ChatWorkspace {
             layout.compose.max.x - 92,
             layout.compose.max.y - 10,
         );
-        push_quad(&mut scene, input_rect, INPUT_BG);
+        push_quad(&mut scene, input_rect, colors.input_bg);
         push_quad(
             &mut scene,
             Rectangle::from_coords(
@@ -706,7 +787,7 @@ impl ChatWorkspace {
                 input_rect.max.x - 10,
                 layout.compose.max.y - 12,
             ),
-            ACCENT,
+            colors.accent,
         );
         let caret_x = input_rect.min.x
             + 6
@@ -725,7 +806,7 @@ impl ChatWorkspace {
                 (caret_x + 2).min(input_rect.max.x - 4),
                 input_rect.max.y - 6,
             ),
-            TEXT,
+            colors.text,
         );
         let input_lines: Vec<&str> = self.input.lines().take(2).collect();
         for (line, text) in input_lines.iter().enumerate() {
@@ -739,12 +820,12 @@ impl ChatWorkspace {
                     input_rect.min.x + 6 + width.max(18),
                     input_rect.min.y + 13 + line as i32 * 11,
                 ),
-                TEXT,
+                colors.text,
             );
         }
 
-        push_quad(&mut scene, layout.scrollbar, PANEL_BG);
-        push_quad(&mut scene, layout.scroll_thumb, ACCENT);
+        push_rounded_quad(&mut scene, layout.scrollbar, colors.panel_bg, scrollbar_track_radius);
+        push_rounded_quad(&mut scene, layout.scroll_thumb, colors.accent, scrollbar_thumb_radius);
         scene
     }
 
@@ -771,6 +852,12 @@ impl ChatWorkspace {
 fn push_quad(scene: &mut Scene, rect: Rectangle, color: Color) {
     if !rect.is_empty() {
         scene.push(ScenePrimitive::Quad(Quad::new(rect, color)));
+    }
+}
+
+fn push_rounded_quad(scene: &mut Scene, rect: Rectangle, color: Color, radius: f32) {
+    if !rect.is_empty() {
+        scene.push(ScenePrimitive::Quad(Quad::new(rect, color).with_radius([radius; 4])));
     }
 }
 

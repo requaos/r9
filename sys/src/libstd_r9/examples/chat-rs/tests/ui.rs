@@ -3,9 +3,14 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use chat_rs::ui::{ChatAction, ChatWorkspace};
+use chat_rs::ui::{ChatAction, ChatColors, ChatWorkspace, PAD, poll_theme};
 use chat_rs::{MemberPerms, Message, Principal, RoomInfo, RoomMode};
+use r9_desktop_config::{
+    ColorRole, DesktopFile, DesktopSettings, LaunchMeta, Preset, ResolvedDesktop, encode,
+};
 use r9_draw::{Color, Rectangle};
+use r9_gpui::scene::{Quad, ScenePrimitive};
+use r9_gpui::theme::{Theme, ThemeWatcher};
 use r9_gpui::{
     Chord, KeyDownEvent, Keystroke, PresentedFrame, PresenterError, Scene, ScenePresenter,
     ScrollDelta, ScrollWheelEvent, SoftwareScenePresenter, SoftwareSurface, TouchPhase,
@@ -43,6 +48,239 @@ fn workspace() -> ChatWorkspace {
         ],
     );
     ui
+}
+
+fn theme_for(preset: Preset) -> Theme {
+    let mut settings = DesktopSettings::default();
+    settings.theme.preset = preset;
+    Theme::from_desktop(&settings)
+}
+
+fn cfg_bytes(preset: Preset) -> Vec<u8> {
+    let mut settings = DesktopSettings::default();
+    settings.theme.preset = preset;
+    encode(&DesktopFile {
+        launch: LaunchMeta {
+            vdbar: false,
+            workspaces: 1,
+            autolaunch: Vec::new(),
+            startup_windows: Vec::new(),
+        },
+        settings,
+        legacy: false,
+    })
+    .unwrap()
+}
+
+fn quads_at(scene: &Scene, bounds: Rectangle) -> Vec<Quad> {
+    scene
+        .primitives()
+        .iter()
+        .filter_map(|primitive| match primitive {
+            ScenePrimitive::Quad(quad) if quad.bounds == bounds => Some(quad.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn find_quad(scene: &Scene, bounds: Rectangle) -> Quad {
+    quads_at(scene, bounds).into_iter().next().unwrap_or_else(|| panic!("no quad at {bounds:?}"))
+}
+
+fn last_quad(scene: &Scene, bounds: Rectangle) -> Quad {
+    quads_at(scene, bounds).into_iter().last().unwrap_or_else(|| panic!("no quad at {bounds:?}"))
+}
+
+fn assert_theme_scene(theme: Theme) {
+    let mut ui = workspace();
+    ui.set_theme(theme.clone());
+    let layout = ui.layout();
+    let colors = ChatColors::from_theme(&theme);
+    let scene = ui.build_scene();
+
+    assert_eq!(find_quad(&scene, layout.sidebar).background, colors.sidebar_bg);
+    assert_eq!(find_quad(&scene, layout.header).background, colors.panel_bg);
+    assert_eq!(find_quad(&scene, layout.transcript).background, colors.bg);
+    assert_eq!(find_quad(&scene, layout.compose).background, colors.panel_bg);
+    let divider =
+        Rectangle::from_coords(chat_rs::SIDEBAR_W - 1, 0, chat_rs::SIDEBAR_W + 1, ui.height);
+    assert_eq!(find_quad(&scene, divider).background, colors.border);
+
+    for (index, row) in layout.room_rows.iter().enumerate() {
+        let quad = find_quad(&scene, *row);
+        if index == ui.active {
+            assert_eq!(quad.background, colors.card_self);
+            assert_eq!(quad.border, colors.accent);
+        } else {
+            assert_eq!(quad.background, colors.sidebar_bg);
+            assert_eq!(quad.border, colors.border);
+        }
+        assert_eq!(quad.border_widths, [theme.border_width as f32; 4]);
+        assert_eq!(quad.corner_radii, [theme.menu_item_corner_radius as f32; 4]);
+    }
+
+    for row in &layout.message_rows {
+        let message = &ui.active_messages()[row.index];
+        let quad = find_quad(&scene, row.rect);
+        if message.uid == ui.local_user.uid {
+            assert_eq!(quad.background, colors.card_self);
+            assert_eq!(quad.border, colors.accent);
+        } else {
+            assert_eq!(quad.background, colors.card_other);
+            assert_eq!(quad.border, colors.border);
+        }
+        assert_eq!(quad.border_widths, [theme.border_width as f32; 4]);
+        assert_eq!(quad.corner_radii, [theme.menu_item_corner_radius as f32; 4]);
+    }
+
+    let input_rect = Rectangle::from_coords(
+        layout.compose.min.x + PAD,
+        layout.compose.min.y + 10,
+        layout.compose.max.x - 92,
+        layout.compose.max.y - 10,
+    );
+    assert_eq!(find_quad(&scene, input_rect).background, colors.input_bg);
+    let track = find_quad(&scene, layout.scrollbar);
+    assert_eq!(track.background, colors.panel_bg);
+    assert_eq!(track.corner_radii, [theme.scrollbar_track_corner_radius as f32; 4]);
+    let thumb = last_quad(&scene, layout.scroll_thumb);
+    assert_eq!(thumb.background, colors.accent);
+    assert_eq!(thumb.corner_radii, [theme.scrollbar_thumb_corner_radius as f32; 4]);
+}
+
+#[test]
+fn classic_theme_maps_roles_and_derived_tints() {
+    let theme = Theme::classic();
+    let colors = ChatColors::from_theme(&theme);
+    assert_eq!(colors.bg, theme.color(ColorRole::WindowBg));
+    assert_eq!(colors.sidebar_bg, theme.color(ColorRole::TitleBg));
+    assert_eq!(colors.panel_bg, theme.color(ColorRole::MenuBg));
+    assert_eq!(colors.card_other, theme.color(ColorRole::MenuItemBg));
+    assert_eq!(colors.card_self, theme.color(ColorRole::SelectionBg));
+    assert_eq!(colors.accent, theme.color(ColorRole::FocusBorder));
+    assert_eq!(colors.muted, theme.color(ColorRole::TitleIdle));
+    assert_eq!(colors.text, theme.color(ColorRole::WindowFg));
+    assert_eq!(colors.border, theme.color(ColorRole::IdleBorder));
+    assert_eq!(colors.danger, Color(0xF3B7_B7FF));
+    assert_eq!(colors.danger_text, Color(0x0000_00FF));
+    assert_eq!(colors.input_bg, Color(0xF0FC_FCFF));
+    assert_theme_scene(theme);
+}
+
+#[test]
+fn dark_and_light_themes_color_the_scene() {
+    for preset in [Preset::Dark, Preset::Light] {
+        let theme = theme_for(preset);
+        assert_ne!(theme, Theme::classic());
+        let colors = ChatColors::from_theme(&theme);
+        assert_eq!(colors.bg, theme.color(ColorRole::WindowBg));
+        assert_eq!(colors.sidebar_bg, theme.color(ColorRole::TitleBg));
+        assert_eq!(colors.panel_bg, theme.color(ColorRole::MenuBg));
+        assert_eq!(colors.card_other, theme.color(ColorRole::MenuItemBg));
+        assert_eq!(colors.card_self, theme.color(ColorRole::SelectionBg));
+        assert_eq!(colors.accent, theme.color(ColorRole::FocusBorder));
+        assert_eq!(colors.muted, theme.color(ColorRole::TitleIdle));
+        assert_eq!(colors.text, theme.color(ColorRole::WindowFg));
+        assert_eq!(colors.border, theme.color(ColorRole::IdleBorder));
+        assert_theme_scene(theme);
+    }
+
+    let dark = ChatColors::from_theme(&theme_for(Preset::Dark));
+    assert_eq!(dark.danger, Color(0x6F43_43FF));
+    assert_eq!(dark.danger_text, Color(0xFFFF_FFFF));
+    assert_eq!(dark.input_bg, Color(0x282D_35FF));
+
+    let light = ChatColors::from_theme(&theme_for(Preset::Light));
+    assert_eq!(light.danger, Color(0xE8B7_B7FF));
+    assert_eq!(light.danger_text, Color(0x0000_00FF));
+    assert_eq!(light.input_bg, Color(0xF2F6_F8FF));
+}
+
+#[test]
+fn switching_theme_changes_scene_colors() {
+    let mut ui = workspace();
+    assert_eq!(ui.theme, Theme::classic());
+    let layout = ui.layout();
+    let classic_scene = ui.build_scene();
+    let classic_sidebar = find_quad(&classic_scene, layout.sidebar).background;
+
+    let dark = theme_for(Preset::Dark);
+    ui.set_theme(dark.clone());
+    assert_eq!(ui.theme, dark);
+    let dark_scene = ui.build_scene();
+    let dark_sidebar = find_quad(&dark_scene, layout.sidebar).background;
+    assert_ne!(dark_sidebar, classic_sidebar);
+    assert_eq!(dark_sidebar, dark.color(ColorRole::TitleBg));
+    assert_eq!(
+        find_quad(&dark_scene, layout.transcript).background,
+        dark.color(ColorRole::WindowBg)
+    );
+
+    let light = theme_for(Preset::Light);
+    let ui = ChatWorkspace::new(Principal::native(1001), 1024, 720).with_theme(light.clone());
+    assert_eq!(ui.theme, light);
+    let light_scene = ui.build_scene();
+    let light_sidebar = find_quad(&light_scene, layout.sidebar).background;
+    assert_eq!(light_sidebar, light.color(ColorRole::TitleBg));
+    assert_ne!(light_sidebar, dark_sidebar);
+}
+
+#[test]
+fn shared_geometry_sets_row_card_and_scrollbar_radii_and_borders() {
+    let theme = Theme::from_resolved(&ResolvedDesktop {
+        border_width: 3,
+        menu_item_corner_radius: 7,
+        scrollbar_track_corner_radius: 5,
+        scrollbar_thumb_corner_radius: 6,
+        ..ResolvedDesktop::default()
+    });
+    let mut ui = workspace();
+    ui.set_theme(theme);
+    let layout = ui.layout();
+    let scene = ui.build_scene();
+
+    let row = find_quad(&scene, layout.room_rows[0]);
+    assert_eq!(row.corner_radii, [7.0; 4]);
+    assert_eq!(row.border_widths, [3.0; 4]);
+
+    let card = find_quad(&scene, layout.message_rows[0].rect);
+    assert_eq!(card.corner_radii, [7.0; 4]);
+    assert_eq!(card.border_widths, [3.0; 4]);
+
+    assert_eq!(find_quad(&scene, layout.scrollbar).corner_radii, [5.0; 4]);
+    assert_eq!(last_quad(&scene, layout.scroll_thumb).corner_radii, [6.0; 4]);
+}
+
+#[test]
+fn watcher_poll_switches_workspace_theme_and_redraws_only_on_change() {
+    let dir = std::env::temp_dir().join(format!("chat-rs-theme-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("desktop.cfg");
+    std::fs::write(&path, cfg_bytes(Preset::Dark)).unwrap();
+
+    let mut watcher = ThemeWatcher::for_path(path.to_string_lossy().into_owned());
+    let mut ui = workspace();
+    let layout = ui.layout();
+
+    assert!(poll_theme(&mut ui, &mut watcher));
+    let dark = theme_for(Preset::Dark);
+    assert_eq!(ui.theme, dark);
+    let scene = ui.build_scene();
+    assert_eq!(find_quad(&scene, layout.transcript).background, dark.color(ColorRole::WindowBg));
+    assert!(!poll_theme(&mut ui, &mut watcher));
+
+    std::fs::write(&path, cfg_bytes(Preset::Light)).unwrap();
+    assert!(poll_theme(&mut ui, &mut watcher));
+    let light = theme_for(Preset::Light);
+    assert_eq!(ui.theme, light);
+    let scene = ui.build_scene();
+    assert_eq!(find_quad(&scene, layout.transcript).background, light.color(ColorRole::WindowBg));
+
+    std::fs::write(&path, b"version=1\n").unwrap();
+    assert!(!poll_theme(&mut ui, &mut watcher));
+    assert_eq!(ui.theme, light);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

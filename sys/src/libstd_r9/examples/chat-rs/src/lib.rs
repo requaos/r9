@@ -19,7 +19,8 @@ pub use model::{
 };
 pub use srv::{CHAT_ROOT, ChatAux, ChatNode, ChatServer, ChatState, CompiledPolicy};
 pub use ui::{
-    ChatAction, ChatLayout, ChatWorkspace, HEADER_H, MESSAGE_H, MessageRow, ROOM_ROW_H, SIDEBAR_W,
+    ChatAction, ChatColors, ChatLayout, ChatWorkspace, DANGER_TINT_PERCENT, HEADER_H,
+    INPUT_TINT_PERCENT, MESSAGE_H, MessageRow, ROOM_ROW_H, SIDEBAR_W, poll_theme,
 };
 
 /// Usage for the chat binary.
