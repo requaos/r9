@@ -371,6 +371,7 @@ fn dtd_edge_cases_and_initial_mode_selection() {
 
     let mut bad = encode_dtd(&Mode::MODE_1080P60);
     bad[0] = 0;
+    bad[1] = 0;
     assert_eq!(parse_dtd(&bad), None);
 
     // Truncated hblank (hfp + hsync > hblank) rejected.
