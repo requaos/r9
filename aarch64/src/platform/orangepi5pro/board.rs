@@ -1935,7 +1935,7 @@ struct LiveSimpleFb {
 static LIVE_SIMPLEFB: SyncUnsafeCell<Option<LiveSimpleFb>> = SyncUnsafeCell::new(None);
 
 #[cfg(any(test, feature = "drv-simplefb"))]
-fn simplefb_scanout(fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
+fn simplefb_scanout(fb: &Framebuffer2D, _dirty: Option<Rect>) -> Result<()> {
     // SAFETY: LIVE_SIMPLEFB is published once during single-CPU boot before
     // set_scanout_hook exposes this callback; read-only thereafter.
     let live = unsafe { &*LIVE_SIMPLEFB.get() };
@@ -1946,7 +1946,8 @@ fn simplefb_scanout(fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
     // SAFETY: va maps live.config.size bytes of the simple-framebuffer MMIO
     // region for the kernel lifetime; scanout is serialized by devdraw.
     let dst = unsafe { core::slice::from_raw_parts_mut(live.va as *mut u8, len) };
-    live.config.scanout_flush(dst, fb, dirty)
+    // Full-frame scanout contract: the devdraw dirty hint is ignored.
+    live.config.scanout_flush(dst, fb)
 }
 
 #[cfg(any(test, feature = "drv-simplefb"))]

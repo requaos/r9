@@ -140,7 +140,7 @@ fn blit_packs_all_formats_exactly() {
         let mut mem = vec![0xA5u8; 64];
         let mut fb = Framebuffer2D::new(1, 1, RGBA);
         fb.put_pixel(0, 0, RGBA);
-        config.blit(&mut mem, &fb, None).expect("blit");
+        config.blit(&mut mem, &fb).expect("blit");
         assert_eq!(&mem[..bpp], &raw.to_le_bytes()[..bpp], "{format:?}");
         // The stride padding and tail remain sentinel bytes.
         assert!(mem[bpp..].iter().all(|&b| b == 0xA5), "{format:?} touched padding");
@@ -168,7 +168,7 @@ fn blit_clips_to_smaller_destination_and_preserves_stride_padding() {
     let fb = pattern_fb(6, 5);
     let config = SimpleFbConfig::new(0, 128, 4, 3, 20, PixelFormat::A8B8G8R8);
     let mut mem = vec![0xCCu8; 128];
-    config.blit(&mut mem, &fb, None).expect("blit");
+    config.blit(&mut mem, &fb).expect("blit");
     for y in 0..3 {
         for x in 0..4 {
             assert_eq!(config.pixel(&mem, x, y), fb.pixel(x, y), "pixel ({x},{y})");
@@ -185,7 +185,7 @@ fn blit_clips_to_smaller_source() {
     let fb = pattern_fb(3, 2);
     let config = SimpleFbConfig::new(0, 256, 5, 4, 32, PixelFormat::A8R8G8B8);
     let mut mem = vec![0x5Au8; 256];
-    config.blit(&mut mem, &fb, None).expect("blit");
+    config.blit(&mut mem, &fb).expect("blit");
     for y in 0..4 {
         for x in 0..5 {
             if x < 3 && y < 2 {
@@ -202,102 +202,64 @@ fn blit_clips_to_smaller_source() {
 }
 
 #[test]
-fn dirty_rect_blits_intersect_source_destination_and_dirty_bounds() {
+fn full_frame_blit_replaces_all_in_bounds_pixels_and_preserves_padding() {
     let fb = pattern_fb(8, 8);
-    let config = SimpleFbConfig::new(0, 512, 6, 6, 32, PixelFormat::A8R8G8B8);
-    let sentinel = config.format.pack(0x00FF_00FF);
-    let mut mem = vec![0u8; 512];
+    let config = SimpleFbConfig::new(0, 512, 6, 6, 32, PixelFormat::A8B8G8R8);
+    let mut mem = vec![0xA5u8; 512];
+    config.blit(&mut mem, &fb).expect("full-frame blit");
     for y in 0..6 {
         for x in 0..6 {
-            assert!(config.put_pixel(&mut mem, x, y, 0x00FF_00FF));
+            assert_eq!(config.pixel(&mem, x, y), fb.pixel(x as i32, y as i32), "pixel ({x},{y})");
         }
+        // 6 pixels * 4 bytes = 24 bytes per row, stride 32 leaves 8 padding bytes.
+        let row = y as usize * 32;
+        assert!(mem[row + 24..row + 32].iter().all(|&b| b == 0xA5), "padding row {y}");
     }
-    let original = mem.clone();
-    let dirty = Rect::from_coords(1, 1, 4, 4);
-    config.blit(&mut mem, &fb, Some(dirty)).expect("dirty blit");
-    for y in 0..6 {
-        for x in 0..6 {
-            let inside = (1..4).contains(&x) && (1..4).contains(&y);
-            if inside {
-                assert_eq!(config.pixel(&mem, x, y), fb.pixel(x, y), "dirty ({x},{y})");
-            } else {
-                assert_eq!(config.pixel(&mem, x, y), Some(0x00FF_00FF), "outside dirty ({x},{y})");
-            }
-        }
-    }
-    assert_eq!(config.raw_pixel(&mem, 0, 0), Some(sentinel));
-    assert_eq!(&mem[..4], &original[..4]);
+    assert!(mem[6 * 32..].iter().all(|&b| b == 0xA5));
 
-    // Negative and oversized dirty rectangles clip to the screen.
-    let mut clipped = original.clone();
-    let dirty = Rect::from_coords(-5, -3, 2, 2);
-    config.blit(&mut clipped, &fb, Some(dirty)).expect("clipped blit");
+    // A second scheduled frame replaces all previous screen content.
+    let mut next = pattern_fb(6, 6);
+    next.put_pixel(0, 0, 0x1122_33FF);
+    config.blit(&mut mem, &next).expect("second full-frame blit");
+    for y in 0..6 {
+        for x in 0..6 {
+            assert_eq!(config.pixel(&mem, x, y), next.pixel(x, y), "replaced pixel ({x},{y})");
+        }
+    }
+    assert!(mem[6 * 32..].iter().all(|&b| b == 0xA5));
+
+    // Source clipping: pixels beyond the smaller source are left untouched.
+    let small = pattern_fb(2, 2);
+    let mut source_clip = vec![0xA5u8; 512];
+    config.blit(&mut source_clip, &small).expect("source clip");
     for y in 0..6 {
         for x in 0..6 {
             if x < 2 && y < 2 {
-                assert_eq!(config.pixel(&clipped, x, y), fb.pixel(x, y));
+                assert_eq!(config.pixel(&source_clip, x, y), small.pixel(x, y));
             } else {
-                assert_eq!(config.pixel(&clipped, x, y), Some(0x00FF_00FF));
-            }
-        }
-    }
-
-    let mut beyond = original.clone();
-    let dirty = Rect::from_coords(5, 5, 99, 99);
-    config.blit(&mut beyond, &fb, Some(dirty)).expect("clipped edge");
-    assert_eq!(config.pixel(&beyond, 5, 5), fb.pixel(5, 5));
-    for y in 0..5 {
-        for x in 0..5 {
-            assert_eq!(config.pixel(&beyond, x, y), Some(0x00FF_00FF));
-        }
-    }
-
-    // Dirty rectangles wholly outside, empty or inverted touch nothing.
-    for dirty in [
-        Rect::from_coords(6, 0, 10, 10),
-        Rect::from_coords(0, 6, 10, 10),
-        Rect::from_coords(-10, -10, 0, 0),
-        Rect::from_coords(3, 2, 3, 5),
-        Rect::from_coords(4, 4, 2, 2),
-    ] {
-        let mut untouched = original.clone();
-        config.blit(&mut untouched, &fb, Some(dirty)).expect("empty dirty");
-        assert_eq!(untouched, original, "dirty {dirty:?} wrote bytes");
-    }
-
-    // Source clipping also limits the dirty rectangle.
-    let small = pattern_fb(2, 2);
-    let mut source_clip = original.clone();
-    config
-        .blit(&mut source_clip, &small, Some(Rect::from_coords(1, 1, 6, 6)))
-        .expect("source clip");
-    for y in 0..6 {
-        for x in 0..6 {
-            if x == 1 && y == 1 {
-                assert_eq!(config.pixel(&source_clip, x, y), small.pixel(1, 1));
-            } else {
-                assert_eq!(config.pixel(&source_clip, x, y), Some(0x00FF_00FF));
+                assert_eq!(
+                    config.raw_pixel(&source_clip, x, y),
+                    Some(0xA5A5_A5A5),
+                    "untouched pixel ({x},{y})"
+                );
             }
         }
     }
 }
 
 #[test]
-fn clip_dirty_reports_the_intersection() {
+fn clip_area_reports_the_full_frame_intersection() {
     let fb = Framebuffer2D::new(4, 3, 0);
     let config = SimpleFbConfig::new(0, 0x1000, 6, 5, 24, PixelFormat::X8R8G8B8);
     assert_eq!(
-        config.clip_dirty(&fb, None),
+        config.clip_area(&fb),
         Some(Rect::from_coords(0, 0, 4, 3)),
-        "None clips to min(fb, screen)"
+        "source clips to min(fb, screen)"
     );
-    assert_eq!(
-        config.clip_dirty(&fb, Some(Rect::from_coords(-2, 1, 99, 99))),
-        Some(Rect::from_coords(0, 1, 4, 3))
-    );
-    assert_eq!(config.clip_dirty(&fb, Some(Rect::from_coords(4, 0, 8, 8))), None);
-    assert_eq!(config.clip_dirty(&fb, Some(Rect::from_coords(0, 3, 2, 4))), None);
-    assert_eq!(config.clip_dirty(&fb, Some(Rect::from_coords(2, 2, 2, 3))), None);
+    let large = Framebuffer2D::new(8, 8, 0);
+    assert_eq!(config.clip_area(&large), Some(Rect::from_coords(0, 0, 6, 5)));
+    let empty = Framebuffer2D::new(0, 3, 0);
+    assert_eq!(config.clip_area(&empty), None);
 }
 
 #[test]
@@ -305,15 +267,14 @@ fn blit_rejects_short_buffer_and_invalid_config() {
     let fb = Framebuffer2D::new(4, 4, 0xFFFF_FFFF);
     let config = SimpleFbConfig::new(0, 256, 4, 4, 16, PixelFormat::R5G6B5);
     let mut short = vec![0u8; 63];
-    assert_eq!(config.blit(&mut short, &fb, None), Err("simplefb: destination buffer too small"));
+    assert_eq!(config.blit(&mut short, &fb), Err("simplefb: destination buffer too small"));
     assert!(short.iter().all(|&b| b == 0));
     let mut exact = vec![0u8; 64];
-    assert_eq!(config.blit(&mut exact, &fb, None), Ok(()));
-    assert_eq!(config.blit(&mut exact, &fb, Some(Rect::from_coords(0, 0, 0, 0))), Ok(()));
+    assert_eq!(config.blit(&mut exact, &fb), Ok(()));
 
     let bad = SimpleFbConfig::new(0, 16, 4, 4, 16, PixelFormat::R5G6B5);
     let mut buf = vec![0u8; 64];
-    assert_eq!(bad.blit(&mut buf, &fb, None), Err("simplefb: framebuffer region too small"));
+    assert_eq!(bad.blit(&mut buf, &fb), Err("simplefb: framebuffer region too small"));
 }
 
 fn push_bytes(words: &mut Vec<u32>, bytes: &[u8]) {
@@ -695,11 +656,11 @@ fn gop_adapts_rgbx_bgrx_and_bitmask_formats() {
     };
     let bgrx_config = bgrx.to_config(0x8000_0000, 0x1000).expect("bgrx config");
     let mut bgrx_mem = vec![0u8; 0x1000];
-    bgrx_config.blit(&mut bgrx_mem, &fb, None).expect("bgrx blit");
+    bgrx_config.blit(&mut bgrx_mem, &fb).expect("bgrx blit");
     assert_eq!(&bgrx_mem[..4], &[0x56, 0x34, 0x12, 0x00]);
     let rgbx_config = rgbx.to_config(0x8000_0000, 0x1000).expect("rgbx config");
     let mut rgbx_mem = vec![0u8; 0x1000];
-    rgbx_config.blit(&mut rgbx_mem, &fb, None).expect("rgbx blit");
+    rgbx_config.blit(&mut rgbx_mem, &fb).expect("rgbx blit");
     assert_eq!(&rgbx_mem[..4], &[0x12, 0x34, 0x56, 0x00]);
 
     let cases = [
@@ -763,7 +724,7 @@ fn simple_framebuffer_core_presents_and_reads_back() {
     let mut surface = SimpleFramebuffer::new(config).expect("surface");
     assert_eq!(surface.bytes().len(), 48);
     assert_eq!(surface.config(), &config);
-    surface.present(&fb, None).expect("present");
+    surface.present(&fb).expect("present");
     assert_eq!(surface.pixel(0, 0), Some(0x1122_33FF));
     assert_eq!(surface.pixel(3, 2), Some(0x1122_33FF));
     assert_eq!(surface.raw_pixel(0, 0), Some(config.format.pack(0x1122_33FF)));
@@ -773,20 +734,20 @@ fn simple_framebuffer_core_presents_and_reads_back() {
     assert!(!surface.put_pixel(4, 0, 0));
 
     fb.put_pixel(2, 2, 0xFF00_00FF);
-    surface.blit(&fb, Some(Rect::from_coords(2, 2, 3, 3))).expect("dirty present");
+    surface.blit(&fb).expect("full-frame present");
     assert_eq!(surface.pixel(2, 2), Some(0xFF00_00FF));
-    assert_eq!(surface.pixel(1, 1), Some(0xAABB_CCDD), "outside dirty rect untouched");
+    assert_eq!(surface.pixel(1, 1), Some(0x1122_33FF), "complete frame replaces prior pixel");
 
     let mode = GopModeInfo::new(4, 3, GOP_PIXEL_BGRX, [0; 4], 4);
     let mut gop = SimpleFramebuffer::from_gop(&mode, 0x9000_0000, 256).expect("gop surface");
-    gop.present(&fb, None).expect("gop present");
+    gop.present(&fb).expect("gop present");
     assert_eq!(gop.pixel(2, 2), Some(0xFF00_00FF));
     assert_eq!(gop.config().format, PixelFormat::X8R8G8B8);
 
     let blob = minimal_dtb("r5g6b5", 1920 * 2, 0x40_0000);
     let dt = DeviceTree::new(&blob).expect("dt");
     let mut from_fdt = SimpleFramebuffer::from_fdt(&dt).expect("fdt surface");
-    from_fdt.present(&fb, None).expect("fdt present");
+    from_fdt.present(&fb).expect("fdt present");
     assert_eq!(from_fdt.config().format, PixelFormat::R5G6B5);
     assert_eq!(from_fdt.pixel(2, 2).map(|p| p & 0xFF00_0000), Some(0xFF00_0000));
 
@@ -795,18 +756,20 @@ fn simple_framebuffer_core_presents_and_reads_back() {
 }
 
 #[test]
-fn scanout_flush_alias_matches_blit_contract() {
+fn scanout_flush_alias_matches_full_frame_blit_contract() {
     let mut fb = Framebuffer2D::new(2, 2, 0);
     fb.put_pixel(0, 0, 0x0102_03FF);
     fb.put_pixel(1, 1, 0xFE9C_8DFF);
+    fb.put_pixel(1, 0, 0x3366_99FF);
     let config = SimpleFbConfig::new(0, 64, 2, 2, 8, PixelFormat::R5G6B5);
     let mut a = vec![0u8; 64];
     let mut b = vec![0u8; 64];
-    let dirty = Some(Rect::from_coords(1, 0, 2, 2));
-    config.scanout_flush(&mut a, &fb, dirty).expect("flush alias");
-    config.blit(&mut b, &fb, dirty).expect("blit");
+    config.scanout_flush(&mut a, &fb).expect("flush alias");
+    config.blit(&mut b, &fb).expect("blit");
     assert_eq!(a, b);
-    assert_eq!(config.raw_pixel(&a, 0, 0), Some(0));
+    assert_eq!(config.raw_pixel(&a, 0, 0), Some(PixelFormat::R5G6B5.pack(0x0102_03FF)));
+    assert_eq!(config.raw_pixel(&a, 1, 0), Some(PixelFormat::R5G6B5.pack(0x3366_99FF)));
+    assert_eq!(config.raw_pixel(&a, 0, 1), Some(PixelFormat::R5G6B5.pack(0)));
     assert_eq!(
         config.pixel(&a, 1, 1),
         Some(PixelFormat::R5G6B5.unpack(PixelFormat::R5G6B5.pack(0xFE9C_8DFF)))
