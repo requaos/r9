@@ -424,28 +424,28 @@ struct LiveHdmi {
     hpd_irq: u32,
 }
 
-fn native_scanout(fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
+fn native_scanout(fb: &Framebuffer2D, _dirty: Option<Rect>) -> Result<()> {
     let node = LockNode::new();
     let mut guard = LIVE.lock(&node);
     let Some(live) = guard.as_mut() else {
         return Err("orangepi5pro-hdmi: not initialized");
     };
+    let now = now_ns();
+    if live.vop.is_pending()
+        && let Err(err) = live.vop.poll_flip_timeout(now)
+    {
+        // Timeout recovery restored the front plane; queue the latest frame below.
+        println!("orangepi5pro: hdmi flip timeout recovered: {err}");
+    }
     let front_phys = live.vop.front_phys().ok_or("orangepi5pro-hdmi: inactive")?;
     let target_phys = if live.front.phys == front_phys {
         live.back.phys
     } else {
         live.front.phys
     };
-    let now = now_ns();
-    if live.vop.is_pending() {
-        live.vop.poll_flip_timeout(now)?;
-        if live.vop.is_pending() {
-            return Err("orangepi5pro-hdmi: flip still pending");
-        }
-    }
     let LiveHdmi { vop, mem, next_fence, .. } = live;
     let fence = *next_fence;
-    vop.queue_flip(target_phys, fb, dirty, mem, Some(fence), now)?;
+    vop.queue_flip(target_phys, fb, None, mem, Some(fence), now)?;
     *next_fence = fence.wrapping_add(1);
     Ok(())
 }

@@ -631,7 +631,8 @@ fn repeated_1080p60_flips_no_tearing_monotonic_and_no_reuse_before_release() {
     let mut mem = MockMem::new();
     mem.register(FRONT_PA, stride as usize * 1080);
     mem.register(BACK_PA, stride as usize * 1080);
-    let mut fb = Framebuffer2D::new(1920, 1080, 0x000000FF);
+    let base = xrgb(0x102030FF);
+    let mut fb = Framebuffer2D::new(1920, 1080, 0x102030FF);
     let mut disp = Vop2Display::new(mmio.clone(), platform);
     disp.enable(
         Mode::MODE_1080P60,
@@ -642,8 +643,8 @@ fn repeated_1080p60_flips_no_tearing_monotonic_and_no_reuse_before_release() {
         0,
     )
     .unwrap();
-    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 0, 0), 0);
-    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 1919, 1079), 0);
+    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 0, 0), base);
+    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 1919, 1079), base);
 
     let mut last_seq = 0u32;
     let mut last_ts = 0u64;
@@ -664,16 +665,20 @@ fn repeated_1080p60_flips_no_tearing_monotonic_and_no_reuse_before_release() {
         assert!(disp.is_buffer_busy(back));
         assert!(disp.is_buffer_busy(front));
         assert_ne!(disp.last_signaled_fence(), Some(fence), "out fence before vblank");
-        // No buffer reuse before release: pending target and front are both busy.
-        assert!(disp.queue_flip(back, &fb, Some(rect), &mut mem, Some(999), ts).is_err());
+        // Pending target coalesces the latest complete frame; active front is
+        // still rejected while scanned out.
+        disp.queue_flip(back, &fb, Some(rect), &mut mem, Some(fence), ts)
+            .expect("pending target coalesces latest complete frame");
         assert!(disp.queue_flip(front, &fb, Some(rect), &mut mem, Some(999), ts).is_err());
+        assert_eq!(disp.pending_phys(), Some(back));
         assert_eq!(
             mem.raw_pixel(back, stride, 100, 50),
             xrgb(rgba),
-            "dirty rect copied into back buffer"
+            "updated rect copied into back buffer"
         );
-        // Pixel outside dirty rect in the back buffer is untouched.
-        assert_eq!(mem.raw_pixel(back, stride, 0, 0), 0);
+        // Dirty hint is ignored: every pixel outside the rect is copied too.
+        assert_eq!(mem.raw_pixel(back, stride, 0, 0), base);
+        assert_full_frame(&mem, back, stride, &fb, "complete frame in pending back buffer");
 
         mmio.trigger_vblank();
         let event = disp.handle_vblank(ts).expect("vblank").expect("vblank event");
@@ -733,7 +738,8 @@ fn dirty_rect_clipping_stride_and_pixel_format() {
 
     // Back buffer is still zero. Queue a smaller source framebuffer with a
     // dirty rect extending outside both source and destination.
-    let mut fb = Framebuffer2D::new(80, 60, 0x000000FF);
+    let base = xrgb(0x102030FF);
+    let mut fb = Framebuffer2D::new(80, 60, 0x102030FF);
     let inside = Rect::from_coords(10, 5, 70, 40); // clipped to x<64, y<32
     fb.fill_rect(inside, 0xA1B2C3FF);
     // A pixel outside the clipped destination (x=66) is written to the source
@@ -741,12 +747,16 @@ fn dirty_rect_clipping_stride_and_pixel_format() {
     fb.fill_rect(Rect::from_coords(66, 5, 80, 40), 0xDEADBEFF);
     disp.queue_flip(BACK_PA, &fb, Some(Rect::from_coords(8, 3, 70, 40)), &mut mem, Some(7), 0)
         .unwrap();
-    // Dirty region (8..64, 3..32) copied; outside remains zero.
-    assert_eq!(mem.raw_pixel(BACK_PA, stride, 9, 4), 0);
+    // Dirty hint ignored: the complete clipped 64x32 source frame is copied.
+    assert_eq!(mem.raw_pixel(BACK_PA, stride, 0, 0), base);
+    assert_eq!(mem.raw_pixel(BACK_PA, stride, 9, 4), base);
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 10, 5), xrgb(0xA1B2C3FF));
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 63, 31), xrgb(0xA1B2C3FF));
-    assert_eq!(mem.raw_pixel(BACK_PA, stride, 0, 0), 0);
+    assert_eq!(mem.raw_pixel(BACK_PA, stride, 63, 0), base);
+    assert_eq!(mem.raw_pixel(BACK_PA, stride, 0, 31), base);
+    // Stride padding and clipped-off source columns remain untouched.
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 64, 5), 0);
+    assert_eq!(mem.raw_pixel(BACK_PA, stride, 79, 31), 0);
     // Raw byte order for 0xA1B2C3FF -> XRGB 0x00A1B2C3 LE [C3,B2,A1,00].
     let off = (5 * stride + 10 * 4) as usize;
     assert_eq!(mem.byte(BACK_PA, off), 0xC3);
@@ -759,8 +769,10 @@ fn dirty_rect_clipping_stride_and_pixel_format() {
     disp.handle_vblank(10).unwrap().unwrap();
     let next = FRONT_PA;
     disp.queue_flip(next, &fb, None, &mut mem, Some(8), 20).unwrap();
-    assert_eq!(mem.raw_pixel(next, stride, 0, 0), xrgb(0x000000FF));
+    assert_eq!(mem.raw_pixel(next, stride, 0, 0), base);
     assert_eq!(mem.raw_pixel(next, stride, 64 - 1, 31), xrgb(0xA1B2C3FF));
+    assert_eq!(mem.raw_pixel(next, stride, 63, 0), base);
+    assert_eq!(mem.raw_pixel(next, stride, 64, 5), 0);
     // Outside source fb dimensions (source is 80x60 > dest 64x32 clipped); all
     // destination pixels are within 64x32.
     _mmio.trigger_vblank();
@@ -829,12 +841,13 @@ fn software_cursor_compositing_move_blend_and_hide() {
     mmio.trigger_vblank();
     disp.handle_vblank(210).unwrap().unwrap();
 
-    // Hide: buffer that still holds the earlier cursor at (10,5) gets restored.
+    // Hide: full-frame copy restores every pixel previously covered by a cursor.
     disp.hide_cursor();
     disp.queue_flip(BACK_PA, &fb, Some(Rect::from_coords(0, 0, 1, 1)), &mut mem, Some(3), 300)
         .unwrap();
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 10, 5), base);
-    assert_eq!(mem.raw_pixel(BACK_PA, stride, 20, 10), 0);
+    assert_eq!(mem.raw_pixel(BACK_PA, stride, 20, 10), base);
+    assert_full_frame(&mem, BACK_PA, stride, &fb, "hidden cursor leaves complete frame");
     mmio.trigger_vblank();
     disp.handle_vblank(310).unwrap().unwrap();
 
@@ -953,6 +966,37 @@ fn p0_red_vop2_alternating_disjoint_damage_requires_full_frame_copy() {
         violations.join("\n")
     );
     assert_eq!(seq, 4, "all four alternating flips should complete");
+}
+
+#[test]
+fn pending_flip_coalesce_updates_deadline_fence_and_leaves_front_untouched() {
+    let stride = 64 * 4;
+    let (mut disp, mmio, _shared, mut mem, _mode) = enable_small(64, 32, stride);
+    let initial = Framebuffer2D::new(64, 32, 0x102030FF);
+    let mut first = Framebuffer2D::new(64, 32, 0x111111FF);
+    first.fill_rect(Rect::from_coords(0, 0, 16, 16), 0x0000FFFF);
+    let mut latest = first.clone();
+    latest.fill_rect(Rect::from_coords(24, 8, 56, 28), 0x00FF00FF);
+    // Dirty hints are ignored on both the initial queue and the coalesce.
+    let ts0 = 1_000u64;
+    disp.queue_flip(BACK_PA, &first, Some(Rect::from_coords(0, 0, 1, 1)), &mut mem, Some(1), ts0)
+        .unwrap();
+    let ts1 = ts0 + FLIP_TIMEOUT_NS / 2;
+    disp.queue_flip(BACK_PA, &latest, Some(Rect::from_coords(0, 0, 1, 1)), &mut mem, Some(2), ts1)
+        .expect("coalesce latest complete frame into pending target");
+    assert_eq!(disp.front_phys(), Some(FRONT_PA));
+    assert_eq!(disp.pending_phys(), Some(BACK_PA));
+    assert_eq!(disp.last_signaled_fence(), None);
+    assert_full_frame(&mem, BACK_PA, stride, &latest, "coalesced latest frame");
+    assert_full_frame(&mem, FRONT_PA, stride, &initial, "active front untouched");
+
+    // Coalescing refreshed the flip deadline from ts0 to ts1.
+    disp.poll_flip_timeout(ts0 + FLIP_TIMEOUT_NS).expect("coalesced deadline not due");
+    assert!(disp.is_pending());
+    assert!(disp.poll_flip_timeout(ts1 + FLIP_TIMEOUT_NS).unwrap_err().contains("timeout"));
+    assert!(!disp.is_pending());
+    assert_eq!(disp.last_signaled_fence(), None);
+    assert_eq!(mmio.reg(YRGB_MST), FRONT_PA as u32, "timeout restores front plane");
 }
 
 // P0 RED contract test.

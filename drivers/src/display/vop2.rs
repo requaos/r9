@@ -244,14 +244,6 @@ fn clipped_dimensions(mode: &Mode, fb: &Framebuffer2D) -> (i32, i32) {
     (width, height)
 }
 
-fn clip_to_fb(mode: &Mode, fb: &Framebuffer2D, rect: Rect) -> Option<Rect> {
-    let (width, height) = clipped_dimensions(mode, fb);
-    if width <= 0 || height <= 0 {
-        return None;
-    }
-    rect.intersect(Rect::from_coords(0, 0, width, height))
-}
-
 fn full_clip(mode: &Mode, fb: &Framebuffer2D) -> Option<Rect> {
     let (width, height) = clipped_dimensions(mode, fb);
     if width <= 0 || height <= 0 {
@@ -339,44 +331,23 @@ fn draw_cursor<M: FrameMemory>(
     Ok(())
 }
 
-/// Compose dirty source pixels plus software cursor into `buffer`.
-/// Returns the clipped cursor rectangle left in the buffer (if visible).
+/// Copy the complete source framebuffer into `buffer`, clipped to the source
+/// framebuffer and active mode, then draw the software cursor on top. Previous
+/// cursor pixels are naturally restored by the complete copy.
 fn compose<M: FrameMemory>(
     mode: &Mode,
     buffer: BufferConfig,
     fb: &Framebuffer2D,
-    dirty: Option<Rect>,
     cursor: Option<&Cursor>,
-    old_cursor_rect: Option<Rect>,
     mem: &mut M,
-) -> Result<Option<Rect>> {
-    match dirty {
-        None => {
-            if let Some(area) = full_clip(mode, fb) {
-                copy_rect(mem, buffer, fb, area)?;
-            }
-        }
-        Some(rect) => {
-            if let Some(area) = clip_to_fb(mode, fb, rect) {
-                copy_rect(mem, buffer, fb, area)?;
-            }
-        }
-    }
-    if let Some(old) = old_cursor_rect
-        && let Some(area) = clip_to_fb(mode, fb, old)
-    {
+) -> Result<()> {
+    if let Some(area) = full_clip(mode, fb) {
         copy_rect(mem, buffer, fb, area)?;
     }
-    let new_rect = cursor.filter(|c| !c.image.pixels.is_empty()).and_then(|c| cursor_rect(c, mode));
-    if let Some(rect) = new_rect {
-        if let Some(area) = clip_to_fb(mode, fb, rect) {
-            copy_rect(mem, buffer, fb, area)?;
-        }
-        if let Some(c) = cursor {
-            draw_cursor(mem, buffer, mode, c)?;
-        }
+    if let Some(c) = cursor {
+        draw_cursor(mem, buffer, mode, c)?;
     }
-    Ok(new_rect)
+    Ok(())
 }
 
 fn validate_buffer(buffer: BufferConfig, mode: &Mode) -> Result<()> {
@@ -423,7 +394,6 @@ pub struct Vop2Display<M: Vop2Mmio, P: Vop2Platform> {
     last_vblank_ns: u64,
     last_signaled_fence: Option<u32>,
     cursor: Option<Cursor>,
-    buffer_cursor_rect: [Option<Rect>; 2],
 }
 
 impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
@@ -440,7 +410,6 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
             last_vblank_ns: 0,
             last_signaled_fence: None,
             cursor: None,
-            buffer_cursor_rect: [None; 2],
         }
     }
 
@@ -530,15 +499,7 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         }
         // Prepare the initial scanout buffer before enabling the controller;
         // memory failure leaves all hardware untouched.
-        let cursor_rect = compose(
-            &mode,
-            front,
-            fb,
-            None,
-            self.cursor.as_ref(),
-            None,
-            mem,
-        )?;
+        compose(&mode, front, fb, self.cursor.as_ref(), mem)?;
         mem.sync_for_device(front.phys)?;
 
         self.platform.enable_power()?;
@@ -575,7 +536,6 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         self.enabled = true;
         self.buffers = [front, back];
         self.front = 0;
-        self.buffer_cursor_rect = [cursor_rect, None];
         self.pending = None;
         self.vblank_seq = 0;
         self.last_vblank_ns = now_ns;
@@ -615,16 +575,13 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         &mut self,
         target_phys: u64,
         fb: &Framebuffer2D,
-        dirty: Option<Rect>,
+        _dirty: Option<Rect>,
         mem: &mut impl FrameMemory,
         out_fence: Option<u32>,
         now_ns: u64,
     ) -> Result<()> {
         if !self.enabled {
             return Err("vop2: display not enabled");
-        }
-        if self.pending.is_some() {
-            return Err("vop2: flip already pending");
         }
         let mode = self.mode.ok_or("vop2: no active mode")?;
         let target_slot = if self.buffers[0].phys == target_phys {
@@ -637,19 +594,11 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         if target_slot == self.front {
             return Err("vop2: scanout buffer still front (not released)");
         }
+        // A pending flip targets this same non-front buffer, so coalesce the
+        // latest complete frame into it and replace the pending fence/deadline.
         let buffer = self.buffers[target_slot];
-        let old_cursor_rect = self.buffer_cursor_rect[target_slot];
-        let cursor_rect = compose(
-            &mode,
-            buffer,
-            fb,
-            dirty,
-            self.cursor.as_ref(),
-            old_cursor_rect,
-            mem,
-        )?;
+        compose(&mode, buffer, fb, self.cursor.as_ref(), mem)?;
         mem.sync_for_device(target_phys)?;
-        self.buffer_cursor_rect[target_slot] = cursor_rect;
         self.mmio
             .write32(CLUSTER0_BASE + CLUSTER_WIN_YRGB_MST, target_phys as u32);
         self.cfg_done();
