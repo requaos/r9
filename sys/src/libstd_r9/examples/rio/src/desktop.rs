@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use guitools::pixel::{Image, Rgba as Px};
 use r9_desktop_config::{
-    GeometryValue, LaunchMeta, Modifiers, ResolvedDesktop, Rgba, ScrollStep, StartupWindow,
+    ColorRole, GeometryValue, LaunchMeta, Modifiers, ResolvedDesktop, Rgba, ScrollStep,
+    StartupWindow,
 };
 use r9_draw::color::{Color, RGBA32};
 use r9_draw::damage::{CompositeSupport, DamageReader};
@@ -35,6 +36,7 @@ use r9_draw::input::{
     BUTTON_1, BUTTON_2, BUTTON_3, Keyboardctl, MOUSEX_PATH, MouseEvent, Mousectl, PointerSample,
     PointerSource, ResetCause,
 };
+use r9_gpui::theme::{CLASSIC_BORDER_WIDTH, Theme, bevel_highlight, bevel_shadow};
 
 use crate::config::{
     CfgRoot, ConfigWatcher, PointerProbe, PointerReading, Prepared, ReloadRequest,
@@ -56,7 +58,6 @@ use crate::scroll::{
 };
 use crate::shell_edit::{EDIT_MENU, EditItem, ShellAction, ShellEditor, ShellText};
 use crate::shellfont::{CellMetrics, FontDiagnostic, ShellFont};
-use crate::theme::{CLASSIC_BORDER_WIDTH, Theme, bevel_highlight, bevel_shadow};
 use crate::wallpaper::{self, AssetSource, FsAssets, PreparedWallpaper, WallpaperCache};
 use crate::windev::{WinCursor, WinDevNotice, WinDevRegistry, WinDevShared, serve_windows};
 use crate::window::{MIN_WIN_H, MIN_WIN_W, WinId, WindowManager};
@@ -989,7 +990,7 @@ pub fn prepare_style_with(
     screen: Option<(u32, u32)>,
 ) -> PreparedStyle {
     let mut prepared = prepare_style(resolved, fonts);
-    let fallback = prepared.style.theme.desktop;
+    let fallback = prepared.style.theme.rgba(ColorRole::Desktop);
     prepared.wallpaper =
         resolved.wallpaper.as_ref().map(|spec| wallpaper::prepare(assets, spec, fallback, screen));
     prepared
@@ -2159,8 +2160,8 @@ pub fn pointer_image(theme: &Theme) -> Image {
         .iter()
         .flat_map(|row| row.bytes())
         .map(|ch| match ch {
-            b'1' => px(theme.pointer_fill),
-            b'2' => px(theme.pointer_outline),
+            b'1' => px(theme.rgba(ColorRole::PointerFill)),
+            b'2' => px(theme.rgba(ColorRole::PointerOutline)),
             _ => Px::TRANSPARENT,
         })
         .collect();
@@ -2318,9 +2319,13 @@ fn body_painter<'a>(
         }
         let Some(term) = term.filter(|t| !t.gui_active) else { return };
         let sb = g.scroll();
-        cv.fill_rounded(sb, theme.scrollbar_track_corner_radius as i32, px(theme.scroll_bg));
+        cv.fill_rounded(
+            sb,
+            theme.scrollbar_track_corner_radius as i32,
+            px(theme.rgba(ColorRole::ScrollBg)),
+        );
         if let Some(rule) = g.scroll_rule() {
-            cv.fill(rule, px(theme.scroll_rule));
+            cv.fill(rule, px(theme.rgba(ColorRole::ScrollRule)));
         }
         let layout = ConsoleLayout::new(g.text(), style.cell);
         let text = term.wrapped(&layout);
@@ -2329,13 +2334,16 @@ fn body_painter<'a>(
             cv.fill_rounded(
                 thumb,
                 theme.scrollbar_thumb_corner_radius as i32,
-                px(theme.scroll_thumb),
+                px(theme.rgba(ColorRole::ScrollThumb)),
             );
         }
         let selection = term.shell.selection(term).filter(|s| !s.is_empty());
-        let base_fg = px(theme.window_fg);
+        let base_fg = px(theme.rgba(ColorRole::WindowFg));
         let base_bg = px(theme.window_background(focused));
-        let (sel_fg, sel_bg) = (px(theme.selection_fg), px(theme.selection_bg));
+        let (sel_fg, sel_bg) = (
+            px(theme.rgba(ColorRole::SelectionFg)),
+            px(theme.rgba(ColorRole::SelectionBg)),
+        );
         let history_len = term.transcript.lines.len();
         let mut font = font.borrow_mut();
         for (n, i) in layout.visible(text.len(), back).enumerate() {
@@ -2418,7 +2426,7 @@ fn body_painter<'a>(
             && back == 0
             && let Some(caret) = layout.caret_rect(&text, back)
         {
-            cv.fill(caret, px(theme.caret));
+            cv.fill(caret, px(theme.rgba(ColorRole::Cursor)));
         }
     })
 }
@@ -2431,13 +2439,17 @@ fn menu_painter<'a>(theme: &'a Theme, menu: &'a ContextMenu) -> Painter<'a> {
         let inner = mr.inset(MENU_BORDER);
         let inner_radius = (outer_radius - MENU_BORDER).max(0);
         cv.set_clip_shape(mr, outer_radius);
-        cv.fill_rounded(mr, outer_radius, px(theme.menu_border));
-        cv.fill_rounded(inner, inner_radius, px(theme.menu_bg));
+        cv.fill_rounded(mr, outer_radius, px(theme.rgba(ColorRole::MenuBorder)));
+        cv.fill_rounded(inner, inner_radius, px(theme.rgba(ColorRole::MenuBg)));
         for (idx, item) in menu.items.iter().enumerate() {
             let ir = layout.item_rect(idx);
             let radius = layout.item_radius(idx);
             let hovered = menu.hovered == Some(idx);
-            let face = if hovered { theme.menu_hover } else { theme.menu_item_bg };
+            let face = if hovered {
+                theme.rgba(ColorRole::MenuHover)
+            } else {
+                theme.rgba(ColorRole::MenuItemBg)
+            };
             if theme.menu_item_bevel {
                 cv.fill_beveled_rounded(
                     ir,
@@ -2447,10 +2459,14 @@ fn menu_painter<'a>(theme: &'a Theme, menu: &'a ContextMenu) -> Painter<'a> {
                     px(bevel_highlight(face)),
                     px(bevel_shadow(face)),
                 );
-            } else if hovered || face != theme.menu_bg {
+            } else if hovered || face != theme.rgba(ColorRole::MenuBg) {
                 cv.fill_rounded(ir, radius, px(face));
             }
-            let fg = if hovered { theme.menu_hover_text } else { theme.menu_text };
+            let fg = if hovered {
+                theme.rgba(ColorRole::MenuHoverText)
+            } else {
+                theme.rgba(ColorRole::MenuText)
+            };
             let (at, max_chars) = layout.text(idx, SMALL_CHAR_W);
             let label: String = item.label.chars().take(max_chars).collect();
             cv.text(at.x, at.y, &label, 1, px(fg));
@@ -2477,7 +2493,7 @@ fn wallpaper_backdrop<'a, S: AssetSource>(
     w: u32,
     h: u32,
 ) -> Backdrop<'a> {
-    let d = style.theme.desktop;
+    let d = style.theme.rgba(ColorRole::Desktop);
     let fallback = Rgba::rgb(d.r, d.g, d.b);
     let Some(spec) = style.resolved.wallpaper.as_ref() else { return Backdrop::Solid(px(fallback)) };
     let Some((source, Some(image))) = cache.cached_source(&spec.path) else {
@@ -2601,7 +2617,10 @@ impl<S: AssetSource> SceneRenderer<S> {
             wall_rescales: 0,
             backdrop_serial: 0,
             pointer: pointer_image(theme),
-            pointer_roles: (theme.pointer_fill, theme.pointer_outline),
+            pointer_roles: (
+                theme.rgba(ColorRole::PointerFill),
+                theme.rgba(ColorRole::PointerOutline),
+            ),
         }
     }
 
@@ -2654,7 +2673,10 @@ impl<S: AssetSource> SceneRenderer<S> {
 
     /// The pointer image in the current theme's roles.
     pub fn pointer(&mut self, theme: &Theme) -> &Image {
-        let roles = (theme.pointer_fill, theme.pointer_outline);
+        let roles = (
+            theme.rgba(ColorRole::PointerFill),
+            theme.rgba(ColorRole::PointerOutline),
+        );
         if roles != self.pointer_roles {
             self.pointer = pointer_image(theme);
             self.pointer_roles = roles;
@@ -2738,7 +2760,11 @@ impl<S: AssetSource> SceneRenderer<S> {
             return;
         }
         if let Some(rect) = desk.sweep_frame() {
-            compositor.paint_layer(frame, clip, Layer::Frame { rect, thickness: 2, color: px(theme.sweep) });
+            compositor.paint_layer(
+                frame,
+                clip,
+                Layer::Frame { rect, thickness: 2, color: px(theme.rgba(ColorRole::Sweep)) },
+            );
         }
         if let Some(menu) = &desk.menu {
             let mr = menu.rect();

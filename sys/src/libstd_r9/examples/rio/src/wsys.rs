@@ -4,13 +4,13 @@
 use std::sync::{Arc, Mutex};
 
 use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat, VolatilityClass};
-use r9_desktop_config::ResolvedDesktop;
+use r9_desktop_config::{ColorRole, ResolvedDesktop};
 use r9_draw::color::{Channel, Color, RGB24};
 use r9_draw::display::{Display, DrawTransport};
 use r9_draw::geom::Rectangle;
+use r9_gpui::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 
 use crate::geometry::{bevel_is_highlight, rounded_row_span};
-use crate::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use crate::vdesk::VdeskEffect;
 use crate::window::{
     BODY_COLOR, DESKTOP_COLOR, FOCUS_BORDER, IDLE_BORDER, TITLE_COLOR, WinId, Window, WindowManager,
@@ -829,7 +829,10 @@ impl<T: DrawTransport + 'static> Compositor<T> {
         let mut stats = CompositorStats::default();
         let screen = wm.screen();
         self.display.resize_screen(screen);
-        let desktop = self.theme.map_or(Color(DESKTOP_COLOR), |t| to_draw_color(t.desktop));
+        let desktop = self
+            .theme
+            .as_ref()
+            .map_or(Color(DESKTOP_COLOR), |t| to_draw_color(t.rgba(ColorRole::Desktop)));
         self.display.fill_screen(screen, desktop)?;
 
         let visible = wm.visible_windows();
@@ -869,8 +872,11 @@ impl<T: DrawTransport + 'static> Compositor<T> {
         };
         let radius = g.outer_radius();
         let inner_radius = g.inner_radius();
-        let body =
-            if window.has_gpu() { t.gpu_placeholder } else { t.window_background(window.current) };
+        let body = if window.has_gpu() {
+            t.rgba(ColorRole::GpuPlaceholder)
+        } else {
+            t.window_background(window.current)
+        };
         if radius == 0 && !t.window_bevel {
             if g.has_border() {
                 for strip in g.border_strips() {
@@ -878,7 +884,7 @@ impl<T: DrawTransport + 'static> Compositor<T> {
                 }
             }
             if let Some(title) = g.titlebar() {
-                fill(title, t.title_bg)?;
+                fill(title, t.rgba(ColorRole::TitleBg))?;
             }
             return fill(g.content(), body);
         }
@@ -898,7 +904,13 @@ impl<T: DrawTransport + 'static> Compositor<T> {
             )?;
         }
         if let Some(title) = g.titlebar() {
-            fill_clipped_rounded(&self.display, title, g.inner(), inner_radius, t.title_bg)?;
+            fill_clipped_rounded(
+                &self.display,
+                title,
+                g.inner(),
+                inner_radius,
+                t.rgba(ColorRole::TitleBg),
+            )?;
         }
         fill_clipped_rounded(&self.display, g.content(), g.inner(), inner_radius, body)
     }

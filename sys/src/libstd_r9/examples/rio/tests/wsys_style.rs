@@ -1,14 +1,14 @@
 //! The resolved style threaded through `WindowManager` geometry and the
 //! stdio wsys compositor.
 
-use r9_desktop_config::{Palette, Preset, ResolvedDesktop, Rgba, ScrollStep};
+use r9_desktop_config::{ColorRole, Palette, Preset, ResolvedDesktop, Rgba, ScrollStep};
 use r9_draw::color::Color;
 use r9_draw::geom::{Point, Rectangle};
 use r9_draw::input::parse_mouse_packet;
+use r9_gpui::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use rio::WsysFs;
 use rio::geometry::WindowGeometry;
 use rio::gpui_compositor::GpuiCompositor;
-use rio::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use rio::window::{MIN_WIN_H, MIN_WIN_W, TITLEBAR_PX, WinId, WindowManager};
 use rio::wsys::{CaptureTransport, Compositor};
 
@@ -102,28 +102,32 @@ fn a_configured_dark_theme_paints_every_role() {
     let style = resolved(Preset::Dark, 3);
     wm.apply_style(&style);
     let t = Theme::from_resolved(&style);
-    let drawn = fills(&compose(Some(t), &mut wm));
+    let drawn = fills(&compose(Some(t.clone()), &mut wm));
     let c = to_draw_color;
-    assert_eq!(drawn[0], (wm.screen(), c(t.desktop)));
+    assert_eq!(drawn[0], (wm.screen(), c(t.rgba(ColorRole::Desktop))));
 
-    let mut expect = vec![(wm.screen(), c(t.desktop))];
+    let mut expect = vec![(wm.screen(), c(t.rgba(ColorRole::Desktop)))];
     for id in wm.visible_windows() {
         let w = wm.window(id).unwrap();
         let g = WindowGeometry::new(w.rect, 3, true);
         for strip in g.border_strips() {
             expect.push((strip, c(t.border(w.current))));
         }
-        expect.push((g.titlebar().unwrap(), c(t.title_bg)));
-        let body = if w.has_gpu() { t.gpu_placeholder } else { t.window_background(w.current) };
+        expect.push((g.titlebar().unwrap(), c(t.rgba(ColorRole::TitleBg))));
+        let body = if w.has_gpu() {
+            t.rgba(ColorRole::GpuPlaceholder)
+        } else {
+            t.window_background(w.current)
+        };
         expect.push((g.content(), c(body)));
     }
     assert_eq!(drawn, expect);
     assert!(drawn.iter().all(|(r, _)| !r.is_empty()));
     let classic = Theme::classic();
-    assert_ne!(t.focus_border, classic.focus_border);
-    assert!(drawn.iter().any(|f| f.1 == c(t.idle_border)));
-    assert!(drawn.iter().any(|f| f.1 == c(t.focus_border)));
-    assert!(drawn.iter().any(|f| f.1 == c(t.window_bg_unfocused)));
+    assert_ne!(t.rgba(ColorRole::FocusBorder), classic.rgba(ColorRole::FocusBorder));
+    assert!(drawn.iter().any(|f| f.1 == c(t.rgba(ColorRole::IdleBorder))));
+    assert!(drawn.iter().any(|f| f.1 == c(t.rgba(ColorRole::FocusBorder))));
+    assert!(drawn.iter().any(|f| f.1 == c(t.rgba(ColorRole::WindowBgUnfocused))));
 }
 
 #[test]
@@ -134,11 +138,10 @@ fn a_zero_border_paints_no_border_strips() {
     style.palette.0[r9_desktop_config::ColorRole::IdleBorder as usize] = Rgba::rgb(4, 5, 6);
     wm.apply_style(&style);
     let t = Theme::from_resolved(&style);
-    let drawn = fills(&compose(Some(t), &mut wm));
+    let drawn = fills(&compose(Some(t.clone()), &mut wm));
     assert!(
-        drawn
-            .iter()
-            .all(|f| f.1 != to_draw_color(t.focus_border) && f.1 != to_draw_color(t.idle_border))
+        drawn.iter().all(|f| f.1 != to_draw_color(t.rgba(ColorRole::FocusBorder))
+            && f.1 != to_draw_color(t.rgba(ColorRole::IdleBorder)))
     );
     assert_eq!(drawn.len(), 1 + 2 * wm.visible_windows().len());
 }
@@ -282,8 +285,8 @@ fn rounded_theme_clips_corners_and_emits_bevel_colours() {
     style.window_bevel = true;
     wm.apply_style(&style);
     let t = Theme::from_resolved(&style);
-    let drawn = fills(&compose(Some(t), &mut wm));
-    let desktop = to_draw_color(t.desktop);
+    let drawn = fills(&compose(Some(t.clone()), &mut wm));
+    let desktop = to_draw_color(t.rgba(ColorRole::Desktop));
     let focused = wm.focused().unwrap();
     let rect = wm.window(focused).unwrap().rect;
     // The transparent rounded corner is not covered by any non-desktop fill.

@@ -22,7 +22,7 @@ use rio::desktop::{
     WindowedDesktop, apply_activation, pointer_image, prepare_style,
 };
 use rio::effects::{Counters, px};
-use rio::theme::Theme;
+use r9_gpui::theme::Theme;
 use rio::wallpaper::FsAssets;
 use rio::window::WinId;
 
@@ -165,14 +165,14 @@ fn preset_style(preset: &str) -> DesktopStyle {
 fn dark_preset_frame_differs_only_in_role_colours() {
     let classic = Theme::classic();
     let dark_style = preset_style("dark");
-    let dark = dark_style.theme;
+    let dark = dark_style.theme.clone();
     let a = render(&classic_scene().desk);
     let b = render(&scene_with(dark_style).desk);
     assert_ne!(a.pixels, b.pixels);
     type Key = (u8, u8, u8, u8);
     let mut roles: BTreeMap<Key, BTreeSet<Key>> = BTreeMap::new();
     for &role in ColorRole::ALL {
-        let (c, d) = (px(classic.get(role)), px(dark.get(role)));
+        let (c, d) = (px(classic.rgba(role)), px(dark.rgba(role)));
         roles.entry((c.r, c.g, c.b, c.a)).or_default().insert((d.r, d.g, d.b, d.a));
     }
     for (i, (c, d)) in a.pixels.iter().zip(&b.pixels).enumerate() {
@@ -435,7 +435,7 @@ fn blocking_wallpaper_read_never_stalls_pointer_input() {
     entered.recv().unwrap();
 
     // The asset read is blocked; the loop keeps routing samples and painting frames.
-    let desktop_px = px(desk.style.theme.desktop);
+    let desktop_px = px(desk.style.theme.rgba(ColorRole::Desktop));
     let mut forwarded_downs = 0;
     let mut frame = Image::new(1, 1);
     for n in 0..100u64 {
@@ -785,7 +785,10 @@ fn shells_survive_a_style_swap() {
     let mut img = Image::new(1, 1);
     renderer.render(&mut img, desk);
     let r = desk.wm.window(sc.w2).unwrap().rect;
-    assert_eq!(img.pixels[(r.min.y as u32 * img.width + r.min.x as u32 + 20) as usize], px(desk.style.theme.window_bg));
+    assert_eq!(
+        img.pixels[(r.min.y as u32 * img.width + r.min.x as u32 + 20) as usize],
+        px(desk.style.theme.rgba(ColorRole::WindowBg))
+    );
 }
 
 #[test]

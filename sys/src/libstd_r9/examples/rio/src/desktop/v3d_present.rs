@@ -11,10 +11,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use guitools::canvas::glyph_rows;
-use r9_desktop_config::ShadowSpec;
+use r9_desktop_config::{ColorRole, ShadowSpec};
 use r9_draw::{Color, Point, Rectangle};
 use r9_gpui::atlas::{AtlasError, AtlasKind, AtlasTile, GlyphKey};
 use r9_gpui::scene::{MonochromeSprite, PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow};
+use r9_gpui::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use r9_gpui::{
     GlyphAtlas, MaliDevice, MaliPresenter, MaliPresenterConfig, MaliPresenterStats, MaliWaitMode,
     PresentedFrame, PresenterError, ScenePresenter, V3dDevice, V3dDeviceInfo, V3dPresenter,
@@ -31,7 +32,6 @@ use super::{
 use crate::effects::shadow_extent_rounded;
 use crate::geometry::{effective_radius, rect_inside_rounded};
 use crate::shellfont::ShellFont;
-use crate::theme::{bevel_highlight, bevel_shadow, to_draw_color};
 use crate::window::WinId;
 
 const MENU_FONT_ID: u32 = 0xFFFF_0001;
@@ -661,7 +661,8 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         // Build the complete V3D scene.
         let theme = &desk.style.theme;
         let mut scene = Scene::new(screen);
-        scene.background = to_draw_color(r9_desktop_config::Rgba { a: 0xFF, ..theme.desktop });
+        scene.background =
+            to_draw_color(r9_desktop_config::Rgba { a: 0xFF, ..theme.rgba(ColorRole::Desktop) });
 
         for w in &snap.windows {
             let Some(geom) = desk.geometry(w.id) else { continue };
@@ -752,7 +753,7 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
 
         // Sweep / drag outline overlay.
         if let Some(rect) = desk.sweep_frame() {
-            emit_frame_outline(&mut scene, rect, 2, to_draw_color(theme.sweep));
+            emit_frame_outline(&mut scene, rect, 2, to_draw_color(theme.rgba(ColorRole::Sweep)));
         }
 
         // Context menu overlay.
@@ -812,12 +813,15 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         let sb = geom.scroll();
         if !sb.is_empty() {
             scene.push(ScenePrimitive::Quad(
-                Quad::new(sb, to_draw_color(theme.scroll_bg))
+                Quad::new(sb, to_draw_color(theme.rgba(ColorRole::ScrollBg)))
                     .with_radius([theme.scrollbar_track_corner_radius as f32; 4]),
             ));
         }
         if let Some(rule) = geom.scroll_rule() {
-            scene.push(ScenePrimitive::Quad(Quad::new(rule, to_draw_color(theme.scroll_rule))));
+            scene.push(ScenePrimitive::Quad(Quad::new(
+                rule,
+                to_draw_color(theme.rgba(ColorRole::ScrollRule)),
+            )));
         }
         let shape = geom.inner();
         let shape_radius = geom.inner_radius();
@@ -826,16 +830,19 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         let back = layout.clamp_scroll(text.len(), term.scrollback);
         if let Some(thumb) = layout.thumb(sb, text.len(), back) {
             scene.push(ScenePrimitive::Quad(
-                Quad::new(thumb, to_draw_color(theme.scroll_thumb))
+                Quad::new(thumb, to_draw_color(theme.rgba(ColorRole::ScrollThumb)))
                     .with_radius([theme.scrollbar_thumb_corner_radius as f32; 4]),
             ));
         }
 
         let clip = geom.text();
         let selection = term.shell.selection(term).filter(|s| !s.is_empty());
-        let base_fg = super::px(theme.window_fg);
+        let base_fg = super::px(theme.rgba(ColorRole::WindowFg));
         let base_bg = super::px(theme.window_background(focused));
-        let (sel_fg, sel_bg) = (super::px(theme.selection_fg), super::px(theme.selection_bg));
+        let (sel_fg, sel_bg) = (
+            super::px(theme.rgba(ColorRole::SelectionFg)),
+            super::px(theme.rgba(ColorRole::SelectionBg)),
+        );
         let history_len = term.transcript.lines.len();
 
         for (n, i) in layout.visible(text.len(), back).enumerate() {
@@ -933,7 +940,7 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             && let Some(caret) = layout.caret_rect(&text, back)
         {
             if rect_inside_rounded(shape, shape_radius, caret) {
-                let mut q = Quad::new(caret, to_draw_color(theme.caret));
+                let mut q = Quad::new(caret, to_draw_color(theme.rgba(ColorRole::Cursor)));
                 q.clip = clip;
                 scene.push(ScenePrimitive::Quad(q));
             }
@@ -1016,7 +1023,7 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
     fn emit_menu(
         &mut self,
         scene: &mut Scene,
-        theme: &crate::theme::Theme,
+        theme: &Theme,
         menu: &super::ContextMenu,
         shadow: Option<&ShadowSpec>,
         font: &mut ShellFont,
@@ -1031,12 +1038,12 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         }
         let outer_radii = [outer_radius as f32; 4];
         scene.push(ScenePrimitive::Quad(
-            Quad::new(mr, to_draw_color(theme.menu_border)).with_radius(outer_radii),
+            Quad::new(mr, to_draw_color(theme.rgba(ColorRole::MenuBorder))).with_radius(outer_radii),
         ));
         let inner = mr.inset(super::MENU_BORDER);
         let inner_radius = (outer_radius - super::MENU_BORDER).max(0) as f32;
         scene.push(ScenePrimitive::Quad(
-            Quad::new(inner, to_draw_color(theme.menu_bg))
+            Quad::new(inner, to_draw_color(theme.rgba(ColorRole::MenuBg)))
                 .with_radius([inner_radius; 4]),
         ));
         let metrics = font.metrics();
@@ -1046,7 +1053,11 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             let ir = layout.item_rect(idx);
             let radius = layout.item_radius(idx);
             let hovered = menu.hovered == Some(idx);
-            let face = if hovered { theme.menu_hover } else { theme.menu_item_bg };
+            let face = if hovered {
+                theme.rgba(ColorRole::MenuHover)
+            } else {
+                theme.rgba(ColorRole::MenuItemBg)
+            };
             let radii = [radius as f32; 4];
             if theme.menu_item_bevel {
                 scene.push(ScenePrimitive::Quad(
@@ -1060,12 +1071,16 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
                     to_draw_color(bevel_highlight(face)),
                     to_draw_color(bevel_shadow(face)),
                 );
-            } else if hovered || face != theme.menu_bg {
+            } else if hovered || face != theme.rgba(ColorRole::MenuBg) {
                 scene.push(ScenePrimitive::Quad(
                     Quad::new(ir, to_draw_color(face)).with_radius(radii),
                 ));
             }
-            let fg = to_draw_color(if hovered { theme.menu_hover_text } else { theme.menu_text });
+            let fg = to_draw_color(if hovered {
+                theme.rgba(ColorRole::MenuHoverText)
+            } else {
+                theme.rgba(ColorRole::MenuText)
+            });
             let (at, max_chars) = layout.text(idx, step_w);
             let label: String = item.label.chars().take(max_chars).collect();
             if use_shell_font {
@@ -3545,7 +3560,7 @@ mod tests {
         let mut v3d = V3dDesktop::from_device(Box::new(MockV3d(state)), 800, 600).unwrap();
         assert!(v3d.present(&mut renderer, &desk, &gui, Point::new(20, 20)).unwrap().is_some());
         let scene = v3d.base_scene.as_ref().expect("base scene");
-        let theme = desk.style.theme;
+        let theme = &desk.style.theme;
         let geom = desk.geometry(id).unwrap();
         let outer_radii = [geom.outer_radius() as f32; 4];
         let border = quads_with(scene, geom.outer());
@@ -3568,15 +3583,16 @@ mod tests {
         let layout = menu.layout();
         let menu_outer = quads_with(scene, layout.outer());
         assert!(menu_outer.iter().any(|q| q.corner_radii == [14.0; 4]
-            && q.background == to_draw_color(theme.menu_border)));
+            && q.background == to_draw_color(theme.rgba(ColorRole::MenuBorder))));
         let item0 = layout.item_rect(0);
         let item_quads = quads_with(scene, item0);
+        let item_bg = theme.rgba(ColorRole::MenuItemBg);
         assert!(item_quads.iter().any(|q| q.corner_radii == [11.0; 4]
-            && q.background == to_draw_color(theme.menu_item_bg)));
+            && q.background == to_draw_color(item_bg)));
         assert!(item_quads.iter().any(|q| q.clip != q.bounds
-            && q.background == to_draw_color(bevel_highlight(theme.menu_item_bg))));
+            && q.background == to_draw_color(bevel_highlight(item_bg))));
         assert!(item_quads.iter().any(|q| q.clip != q.bounds
-            && q.background == to_draw_color(bevel_shadow(theme.menu_item_bg))));
+            && q.background == to_draw_color(bevel_shadow(item_bg))));
         // The menu shadow follows the menu's rounded shape too.
         assert!(scene.primitives().iter().any(|p| matches!(p,
             ScenePrimitive::Shadow(s) if s.corner_radius == layout.outer_radius() as f32)));

@@ -17,7 +17,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use r9_desktop_config::{ResolvedDesktop, Rgba, ShadowSpec};
+use r9_desktop_config::{ColorRole, ResolvedDesktop, Rgba, ShadowSpec};
 use r9_draw::{Color, Rectangle};
 use r9_gpui::atlas::AtlasTile;
 use r9_gpui::composition::{
@@ -26,6 +26,7 @@ use r9_gpui::composition::{
 };
 use r9_gpui::presenter::PresenterCapabilities;
 use r9_gpui::scene::{PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow};
+use r9_gpui::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use r9_gpui::{
     GpuWindowFactory, MaliWindowFactory, PresentedFrame, PresenterError, ScenePresenter,
     SoftwareScenePresenter, SoftwareSurface, WindowRenderPath,
@@ -33,7 +34,6 @@ use r9_gpui::{
 
 use crate::effects::{scale_alpha, shadow_extent_rounded};
 use crate::geometry::WindowGeometry;
-use crate::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use crate::vdesk::VdeskManager;
 use crate::window::{
     BODY_COLOR, DESKTOP_COLOR, FOCUS_BORDER, IDLE_BORDER, TITLE_COLOR, WinId, Window, WindowManager,
@@ -385,7 +385,7 @@ impl GpuiCompositor {
             Some(style) => {
                 let paint = Painter { alpha: caps.alpha };
                 let t = &style.theme;
-                out.quad(Quad::new(self.screen, paint.opaque(t.desktop)));
+                out.quad(Quad::new(self.screen, paint.opaque(t.rgba(ColorRole::Desktop))));
                 if style.wallpaper {
                     match self.wallpaper_tile.filter(|_| caps.polychrome) {
                         Some(tile) => {
@@ -398,11 +398,11 @@ impl GpuiCompositor {
                 }
                 self.push_styled_windows(&mut out, wm, style, caps, paint);
                 let vdbar = VdbarColors {
-                    bg: paint.color(t.vdbar_bg),
-                    active: paint.color(t.vdbar_active),
-                    tab: paint.color(t.vdbar_tab),
-                    text: paint.color(t.vdbar_text),
-                    badge: paint.color(t.vdbar_badge),
+                    bg: paint.color(t.rgba(ColorRole::VdbarBg)),
+                    active: paint.color(t.rgba(ColorRole::VdbarActive)),
+                    tab: paint.color(t.rgba(ColorRole::VdbarTab)),
+                    text: paint.color(t.rgba(ColorRole::VdbarText)),
+                    badge: paint.color(t.rgba(ColorRole::VdbarBadge)),
                 };
                 record_vdbar(&mut out, self.vdbar_rect(), vdbar.bg, &vdbar)
             }
@@ -617,7 +617,7 @@ impl GpuiCompositor {
             let content = geom.content();
             let opacity = style.opacity(focused);
             let border = paint.color(t.border(focused));
-            let title_bg = paint.color(t.title_bg);
+            let title_bg = paint.color(t.rgba(ColorRole::TitleBg));
             let body = paint.body(t.window_background(focused), opacity);
             let see_through = |c: Color| c.0 & 0xFF != 0xFF;
             let translucent = (geom.has_border() && see_through(border))
@@ -680,7 +680,7 @@ impl GpuiCompositor {
                     out.diagnose(GpuiDiagnostic::ExternalSurfaceOpaque(id));
                 }
                 if !content.is_empty() {
-                    out.quad(body_quad(content, paint.opaque(t.gpu_placeholder)));
+                    out.quad(body_quad(content, paint.opaque(t.rgba(ColorRole::GpuPlaceholder))));
                 }
                 out.gpu_surfaces.push(GpuSurface {
                     window_id: id,

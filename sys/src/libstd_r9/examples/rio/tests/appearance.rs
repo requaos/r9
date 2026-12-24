@@ -8,6 +8,7 @@ use r9_desktop_config::{
 use r9_draw::fontfile::StdFontSource;
 use r9_draw::geom::{Point, Rectangle};
 use r9_draw::input::{BUTTON_1, BUTTON_3, MouseEvent};
+use r9_gpui::theme::{bevel_highlight, bevel_shadow};
 use rio::desktop::{
     DesktopStyle, DragMode, Presenter, SceneRenderer, SoftSurface, SurfaceOp, WindowedDesktop,
     prepare_style,
@@ -17,7 +18,6 @@ use rio::geometry::{
     WindowGeometry, WindowHit, effective_radius, rect_inside_rounded, rounded_contains_pixel,
     rounded_row_span,
 };
-use rio::theme::{bevel_highlight, bevel_shadow};
 use rio::wallpaper::FsAssets;
 
 fn screen() -> Rectangle {
@@ -119,7 +119,7 @@ fn window_rounding_bevel_and_borderless_clipping() {
     raw.theme_colors.insert(ColorRole::FocusBorder, focus.into());
     raw.theme_colors.insert(ColorRole::IdleBorder, idle.into());
     let (s, font) = style(raw);
-    let theme = s.theme;
+    let theme = s.theme.clone();
     let (mut desk, first) = WindowedDesktop::with_style(screen, s);
     desk.remove_window(first);
     let id = desk.alloc_term_window(Some(outer));
@@ -129,7 +129,7 @@ fn window_rounding_bevel_and_borderless_clipping() {
 
     let focus_rgba = Rgba::parse(focus).unwrap();
     let idle_rgba = Rgba::parse(idle).unwrap();
-    let desktop = px(theme.desktop);
+    let desktop = px(theme.rgba(ColorRole::Desktop));
     // Transparent outer corner is the desktop, not the border.
     assert_eq_px(rgb_at(&frame, outer.min.x, outer.min.y), desktop);
     assert_eq_px(rgb_at(&frame, outer.max.x - 1, outer.min.y), desktop);
@@ -171,7 +171,7 @@ fn window_rounding_bevel_and_borderless_clipping() {
     raw.theme_colors.insert(ColorRole::WindowBg, "#112233".into());
     let (s, font) = style(raw);
     let bg = px(Rgba::rgb(0x11, 0x22, 0x33));
-    let desk_color = px(s.theme.desktop);
+    let desk_color = px(s.theme.rgba(ColorRole::Desktop));
     let (mut desk, first) = WindowedDesktop::with_style(screen, s);
     desk.remove_window(first);
     desk.alloc_term_window(Some(outer));
@@ -203,7 +203,7 @@ fn menu_layout_gaps_insets_pills_and_radii() {
     raw.theme_colors.insert(ColorRole::MenuHover, "#6080A0".into());
     raw.theme_colors.insert(ColorRole::MenuBorder, "#FFAA00".into());
     let (s, font) = style(raw);
-    let theme = s.theme;
+    let theme = s.theme.clone();
     let (mut desk, first) = WindowedDesktop::with_style(screen(), s);
     desk.remove_window(first);
     desk.handle_mouse(mouse(300, 200, BUTTON_3));
@@ -245,7 +245,7 @@ fn menu_layout_gaps_insets_pills_and_radii() {
     let outer = layout.outer();
     let item0 = layout.item_rect(0);
     let item1 = layout.item_rect(1);
-    assert_eq_px(rgb_at(&frame, outer.min.x, outer.min.y), px(theme.desktop));
+    assert_eq_px(rgb_at(&frame, outer.min.x, outer.min.y), px(theme.rgba(ColorRole::Desktop)));
     assert_eq_px(rgb_at(&frame, outer.min.x + 60, outer.min.y), px(Rgba::parse("#FFAA00").unwrap()));
     let face0 = Rgba::parse("#304050").unwrap();
     let face1 = Rgba::parse("#6080A0").unwrap();
@@ -258,7 +258,10 @@ fn menu_layout_gaps_insets_pills_and_radii() {
     assert_eq_px(rgb_at(&frame, item1.min.x + 80, item1.min.y), px(bevel_highlight(face1)));
     assert_eq_px(rgb_at(&frame, item1.min.x + 80, item1.max.y - 1), px(bevel_shadow(face1)));
     // Gap between items shows the menu background.
-    assert_eq_px(rgb_at(&frame, outer.min.x + 40, item0.max.y + 1), px(theme.menu_bg));
+    assert_eq_px(
+        rgb_at(&frame, outer.min.x + 40, item0.max.y + 1),
+        px(theme.rgba(ColorRole::MenuBg)),
+    );
 }
 
 #[test]
@@ -276,7 +279,7 @@ fn item_bevel_thickness_one_and_eight_and_independent_radii() {
         raw.theme_colors.insert(ColorRole::MenuItemBg, "#405060".into());
         raw.theme_colors.insert(ColorRole::MenuBorder, "#00FF00".into());
         let (s, font) = style(raw);
-        let theme = s.theme;
+        let theme = s.theme.clone();
         let (mut desk, first) = WindowedDesktop::with_style(screen(), s);
         desk.remove_window(first);
         desk.handle_mouse(mouse(100, 100, BUTTON_3));
@@ -303,7 +306,10 @@ fn item_bevel_thickness_one_and_eight_and_independent_radii() {
             assert_eq_px(rgb_at(&frame, x, item.max.y - 1), sh);
         }
         // Square outer menu corners still paint the menu border.
-        assert_eq_px(rgb_at(&frame, layout.outer().min.x, layout.outer().min.y), px(theme.menu_border));
+        assert_eq_px(
+            rgb_at(&frame, layout.outer().min.x, layout.outer().min.y),
+            px(theme.rgba(ColorRole::MenuBorder)),
+        );
         // A rounded outer menu with square items is independent.
         if radius == 0 {
             let mut raw2 = RawDesktopSettings {
@@ -396,7 +402,10 @@ fn rounded_scrollbars_preserve_geometry_and_wheel_behaviour() {
     assert_eq_px(rgb_at(&frame, thumb.min.x + thumb.dx() / 2, thumb.min.y + thumb.dy() / 2), px(thumb_color));
     // The track itself is rounded too.
     let sb = g1.scroll();
-    assert_eq_px(rgb_at(&frame, sb.min.x, sb.min.y), px(rounded.style.theme.window_bg));
+    assert_eq_px(
+        rgb_at(&frame, sb.min.x, sb.min.y),
+        px(rounded.style.theme.rgba(ColorRole::WindowBg)),
+    );
     let track_y = if thumb.min.y > sb.min.y + 10 { sb.min.y + 10 } else { sb.max.y - 10 };
     assert_eq_px(rgb_at(&frame, sb.min.x + 4, track_y), px(track));
     // Wheel scrolling is identical with and without rounded scrollbars.
@@ -435,7 +444,7 @@ fn rounded_drop_shadows_follow_the_shape() {
     desk.remove_window(first);
     desk.alloc_term_window(Some(outer));
     let frame = render(&desk, font);
-    let desktop = px(desk.style.theme.desktop);
+    let desktop = px(desk.style.theme.rgba(ColorRole::Desktop));
     // Inside the rounded window's transparent corner the rounded shadow is
     // visible (darker than the desktop), not the border and not the plain desktop.
     let corner = rgb_at(&frame, outer.min.x + 2, outer.min.y + 2);
@@ -471,14 +480,17 @@ fn live_style_switch_and_rollback_preserve_session_and_restore_pixels() {
         ..Default::default()
     };
     let (modern, modern_font) = style(modern_raw);
-    let modern_theme = modern.theme;
+    let modern_theme = modern.theme.clone();
     desk.set_style(modern);
     assert_eq!(desk.wm.visible_windows(), ids);
     assert_eq!(desk.wm.z_order(), z.as_slice());
     assert_eq!(desk.wm.focused(), focus);
     let modern_frame = render(&desk, modern_font);
     let rect = desk.wm.window(first).unwrap().rect;
-    assert_eq_px(rgb_at(&modern_frame, rect.min.x, rect.min.y), px(modern_theme.desktop));
+    assert_eq_px(
+        rgb_at(&modern_frame, rect.min.x, rect.min.y),
+        px(modern_theme.rgba(ColorRole::Desktop)),
+    );
 
     let (classic, classic_font) = style(RawDesktopSettings::default());
     desk.set_style(classic);

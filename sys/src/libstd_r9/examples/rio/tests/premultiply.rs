@@ -8,7 +8,7 @@ use std::io;
 use std::rc::Rc;
 
 use guitools::pixel::{Image, Rgba as Px};
-use r9_desktop_config::{Rgba, decode, resolve};
+use r9_desktop_config::{ColorRole, Rgba, decode, resolve};
 use r9_draw::color::{Color, RGBA32, XRGB32};
 use r9_draw::display::{Display, DrawTransport};
 use r9_draw::fontfile::StdFontSource;
@@ -159,7 +159,8 @@ fn example_scene() -> Scene {
     let prepared = prepare_style(&resolved, &StdFontSource);
     let (mut desk, first) = WindowedDesktop::with_style(SCREEN, prepared.style);
     desk.wm.hide_window(first);
-    desk.style.theme.pointer_fill = Rgba { r: 0xFF, g: 0xCA, b: 0x68, a: 0xA0 };
+    desk.style.theme.palette.0[ColorRole::PointerFill as usize] =
+        Rgba { r: 0xFF, g: 0xCA, b: 0x68, a: 0xA0 };
     let gui = desk.alloc_term_window(Some(Rectangle::from_coords(30, 30, 330, 250)));
     desk.terms.get_mut(&gui).unwrap().gui_active = true;
     let unfocused = desk.alloc_term_window(Some(Rectangle::from_coords(120, 90, 400, 290)));
@@ -183,7 +184,7 @@ fn example_scene() -> Scene {
 fn example_frame_on_memdraw_matches_the_software_composite() {
     let Scene { desk, gui, client } = example_scene();
     let publish = desk.geometry(gui).unwrap().publish().unwrap();
-    let theme = desk.style.theme;
+    let theme = desk.style.theme.clone();
     let at = Point::new(200, 200);
 
     let mut soft = SoftSurface::new(SCREEN);

@@ -3,18 +3,18 @@
 
 use std::rc::Rc;
 
-use r9_desktop_config::{Palette, Preset, ResolvedDesktop, Rgba, ShadowSpec};
+use r9_desktop_config::{ColorRole, Palette, Preset, ResolvedDesktop, Rgba, ShadowSpec};
 use r9_draw::{Color, Point, Rectangle};
 use r9_gpui::atlas::{AtlasKind, AtlasRect, AtlasTile};
 use r9_gpui::presenter::PresenterCapabilities;
 use r9_gpui::scene::{Quad, Scene, ScenePrimitive, Shadow};
+use r9_gpui::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use r9_gpui::{
     PresentedFrame, PresenterError, ScenePresenter, SoftwareScenePresenter, SoftwareSurface,
 };
 use rio::effects::{scale_alpha, shadow_extent};
 use rio::geometry::WindowGeometry;
 use rio::gpui_compositor::{GpuiCompositor, GpuiDiagnostic, GpuiFrame, GpuiStyle};
-use rio::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use rio::window::{DESKTOP_COLOR, WindowManager};
 
 const CAPS_ALL: PresenterCapabilities = PresenterCapabilities::ALL;
@@ -28,11 +28,14 @@ fn manager() -> WindowManager {
 }
 
 fn theme(preset: Preset, width: u32) -> Theme {
-    Theme::from_palette(&Palette::preset(preset), width)
+    let mut resolved = ResolvedDesktop::default();
+    resolved.palette = Palette::preset(preset);
+    resolved.border_width = width;
+    Theme::from_resolved(&resolved)
 }
 
-fn style(theme: Theme) -> GpuiStyle {
-    GpuiStyle::new(theme)
+fn style(theme: &Theme) -> GpuiStyle {
+    GpuiStyle::new(theme.clone())
 }
 
 fn quads(frame: &GpuiFrame) -> Vec<&Quad> {
@@ -67,11 +70,18 @@ fn dark_and_light_themes_color_every_role() {
     for preset in [Preset::Dark, Preset::Light] {
         let wm = manager();
         let t = theme(preset, 4);
-        let comp = GpuiCompositor::with_style(wm.screen(), style(t), CAPS_NONE);
+        let comp = GpuiCompositor::with_style(wm.screen(), style(&t), CAPS_NONE);
         let frame = comp.build_frame(&wm);
         let focused = wm.focused().unwrap();
-        assert_eq!(quad_at(&frame, wm.screen()).unwrap().background, c(t.desktop));
-        assert_ne!(c(t.desktop), Color(DESKTOP_COLOR), "{preset:?} must differ from classic");
+        assert_eq!(
+            quad_at(&frame, wm.screen()).unwrap().background,
+            c(t.rgba(ColorRole::Desktop))
+        );
+        assert_ne!(
+            c(t.rgba(ColorRole::Desktop)),
+            Color(DESKTOP_COLOR),
+            "{preset:?} must differ from classic"
+        );
 
         for id in wm.visible_windows() {
             let win = wm.window(id).unwrap();
@@ -82,7 +92,10 @@ fn dark_and_light_themes_color_every_role() {
                 assert_eq!(q.background, c(t.border(f)));
             }
             let title = g.titlebar().unwrap();
-            assert_eq!(quad_at(&frame, title).unwrap().background, c(t.title_bg));
+            assert_eq!(
+                quad_at(&frame, title).unwrap().background,
+                c(t.rgba(ColorRole::TitleBg))
+            );
             assert_eq!(quad_at(&frame, g.content()).unwrap().background, c(t.window_background(f)));
             let label = Rectangle::from_coords(
                 title.min.x + 8,
@@ -94,10 +107,14 @@ fn dark_and_light_themes_color_every_role() {
         }
 
         let bar = quad_at(&frame, comp.vdbar_rect()).unwrap();
-        assert_eq!(bar.background, c(t.vdbar_bg));
+        assert_eq!(bar.background, c(t.rgba(ColorRole::VdbarBg)));
         let colors: Vec<Color> = quads(&frame).iter().map(|q| q.background).collect();
-        for role in [t.vdbar_active, t.vdbar_text, t.vdbar_badge] {
-            assert!(colors.contains(&c(role)), "{preset:?} vdbar role {role:?}");
+        for role in [ColorRole::VdbarActive, ColorRole::VdbarText, ColorRole::VdbarBadge] {
+            assert!(
+                colors.contains(&c(t.rgba(role))),
+                "{preset:?} vdbar role {}",
+                role.key()
+            );
         }
         assert!(frame.diagnostics.is_empty(), "{:?}", frame.diagnostics);
     }
@@ -108,7 +125,7 @@ fn border_widths_zero_three_and_sixteen() {
     for width in [0u32, 3, 16] {
         let wm = manager();
         let t = theme(Preset::Dark, width);
-        let frame = GpuiCompositor::with_style(wm.screen(), style(t), CAPS_NONE).build_frame(&wm);
+        let frame = GpuiCompositor::with_style(wm.screen(), style(&t), CAPS_NONE).build_frame(&wm);
         let focused = wm.focused().unwrap();
         let win = wm.window(focused).unwrap();
         let g = WindowGeometry::new(win.rect, width, true);
@@ -120,7 +137,7 @@ fn border_widths_zero_three_and_sixteen() {
             assert!(border_quads.is_empty(), "width 0 paints no border");
         } else {
             assert_eq!(border_quads.len(), 4);
-            assert!(border_quads.iter().all(|q| q.background == c(t.focus_border)));
+            assert!(border_quads.iter().all(|q| q.background == c(t.rgba(ColorRole::FocusBorder))));
             let top = g.border_strips()[0];
             assert_eq!(top.dy(), width as i32);
             assert!(border_quads.iter().any(|q| q.bounds == top));
@@ -139,7 +156,7 @@ fn shadow_primitive_precedes_its_window_with_a_padded_clip() {
     let spec = shadow_spec();
     let comp = GpuiCompositor::with_style(
         wm.screen(),
-        style(theme(Preset::Dark, 3)).with_shadow(Some(spec.clone())),
+        style(&theme(Preset::Dark, 3)).with_shadow(Some(spec.clone())),
         CAPS_ALL,
     );
     let frame = comp.build_frame(&wm);
@@ -174,7 +191,7 @@ fn unsupported_backend_drops_effects_and_diagnoses() {
     let wm = manager();
     let comp = GpuiCompositor::with_style(
         wm.screen(),
-        style(theme(Preset::Dark, 4))
+        style(&theme(Preset::Dark, 4))
             .with_shadow(Some(shadow_spec()))
             .with_opacity(80, 60)
             .with_wallpaper(true),
@@ -215,7 +232,7 @@ fn compose_intersects_with_the_presenter_capabilities() {
     let mut wm = manager();
     let comp = GpuiCompositor::with_style(
         wm.screen(),
-        style(theme(Preset::Light, 4)).with_shadow(Some(shadow_spec())).with_opacity(50, 50),
+        style(&theme(Preset::Light, 4)).with_shadow(Some(shadow_spec())).with_opacity(50, 50),
         CAPS_ALL,
     );
     assert_eq!(comp.capabilities(), CAPS_ALL);
@@ -234,7 +251,7 @@ fn opacity_scales_body_alpha_only_when_alpha_capable() {
     let t = theme(Preset::Dark, 4);
     let focused = wm.focused().unwrap();
     let caps = PresenterCapabilities { alpha: true, ..CAPS_NONE };
-    let frame = GpuiCompositor::with_style(wm.screen(), style(t).with_opacity(80, 40), caps)
+    let frame = GpuiCompositor::with_style(wm.screen(), style(&t).with_opacity(80, 40), caps)
         .build_frame(&wm);
     assert!(frame.alpha_capable);
     for id in wm.visible_windows() {
@@ -244,14 +261,20 @@ fn opacity_scales_body_alpha_only_when_alpha_capable() {
         let base = t.window_background(f);
         let want = Rgba { a: scale_alpha(base.a, if f { 80 } else { 40 }), ..base };
         assert_eq!(body.background, c(want));
-        assert_eq!(quad_at(&frame, g.titlebar().unwrap()).unwrap().background, c(t.title_bg));
+        assert_eq!(
+            quad_at(&frame, g.titlebar().unwrap()).unwrap().background,
+            c(t.rgba(ColorRole::TitleBg))
+        );
     }
     assert!(frame.diagnostics.is_empty());
 
-    let opaque = GpuiCompositor::with_style(wm.screen(), style(t).with_opacity(80, 40), CAPS_NONE)
+    let opaque = GpuiCompositor::with_style(wm.screen(), style(&t).with_opacity(80, 40), CAPS_NONE)
         .build_frame(&wm);
     let g = WindowGeometry::new(wm.window(focused).unwrap().rect, 4, true);
-    assert_eq!(quad_at(&opaque, g.content()).unwrap().background, c(t.window_bg));
+    assert_eq!(
+        quad_at(&opaque, g.content()).unwrap().background,
+        c(t.rgba(ColorRole::WindowBg))
+    );
 }
 
 #[test]
@@ -260,7 +283,7 @@ fn translucent_external_surfaces_stay_opaque_zero_copy_and_are_diagnosed() {
     wm.window_mut(2).unwrap().bind_gpu(0xDEAD_BEEF, 640, 480);
     let t = theme(Preset::Dark, 3);
     let caps = PresenterCapabilities { alpha: true, ..CAPS_NONE };
-    let frame = GpuiCompositor::with_style(wm.screen(), style(t).with_opacity(70, 70), caps)
+    let frame = GpuiCompositor::with_style(wm.screen(), style(&t).with_opacity(70, 70), caps)
         .build_frame(&wm);
     assert_eq!(frame.gpu_surfaces.len(), 1);
     let g = WindowGeometry::new(wm.window(2).unwrap().rect, 3, true);
@@ -269,11 +292,14 @@ fn translucent_external_surfaces_stay_opaque_zero_copy_and_are_diagnosed() {
         (surface.window_id, surface.gpu_res_id, surface.dest),
         (2, 0xDEAD_BEEF, g.content())
     );
-    assert_eq!(quad_at(&frame, g.content()).unwrap().background, c(t.gpu_placeholder));
+    assert_eq!(
+        quad_at(&frame, g.content()).unwrap().background,
+        c(t.rgba(ColorRole::GpuPlaceholder))
+    );
     assert!(frame.diagnostics.contains(&GpuiDiagnostic::ExternalSurfaceOpaque(2)));
     assert!(!frame.diagnostics.contains(&GpuiDiagnostic::ExternalSurfaceOpaque(1)));
 
-    let full = GpuiCompositor::with_style(wm.screen(), style(t), caps).build_frame(&wm);
+    let full = GpuiCompositor::with_style(wm.screen(), style(&t), caps).build_frame(&wm);
     assert!(full.diagnostics.is_empty());
 }
 
@@ -284,24 +310,27 @@ fn wallpaper_texture_is_used_only_with_polychrome_support() {
     let tile =
         AtlasTile { kind: AtlasKind::Polychrome, rect: AtlasRect::new(0, 0, 1280, 800), image: 7 };
     let caps = PresenterCapabilities { polychrome: true, ..CAPS_NONE };
-    let mut comp = GpuiCompositor::with_style(wm.screen(), style(t).with_wallpaper(true), caps);
+    let mut comp = GpuiCompositor::with_style(wm.screen(), style(&t).with_wallpaper(true), caps);
 
     let pending = comp.build_frame(&wm);
     assert!(pending.diagnostics.contains(&GpuiDiagnostic::WallpaperUnsupported));
-    assert_eq!(quad_at(&pending, wm.screen()).unwrap().background, c(t.desktop));
+    assert_eq!(
+        quad_at(&pending, wm.screen()).unwrap().background,
+        c(t.rgba(ColorRole::Desktop))
+    );
 
     comp.set_wallpaper_tile(Some(tile));
     let frame = comp.build_frame(&wm);
     let prims = frame.scene.primitives();
     assert!(
-        matches!(&prims[0], ScenePrimitive::Quad(q) if q.bounds == wm.screen() && q.background == c(t.desktop))
+        matches!(&prims[0], ScenePrimitive::Quad(q) if q.bounds == wm.screen() && q.background == c(t.rgba(ColorRole::Desktop)))
     );
     assert!(
         matches!(&prims[1], ScenePrimitive::PolychromeSprite(s) if s.bounds == wm.screen() && s.clip == wm.screen() && s.tile == tile && s.opacity == 1.0)
     );
     assert!(frame.diagnostics.is_empty());
 
-    let plain = GpuiCompositor::with_style(wm.screen(), style(t).with_wallpaper(true), CAPS_NONE);
+    let plain = GpuiCompositor::with_style(wm.screen(), style(&t).with_wallpaper(true), CAPS_NONE);
     let mut plain = plain;
     plain.set_wallpaper_tile(Some(tile));
     let fallback = plain.build_frame(&wm);
@@ -380,7 +409,7 @@ fn translucent_bodies_do_not_show_their_own_shadow() {
     let spec = shadow_spec();
     let comp = GpuiCompositor::with_style(
         wm.screen(),
-        style(theme(Preset::Dark, 3)).with_shadow(Some(spec.clone())).with_opacity(70, 50),
+        style(&theme(Preset::Dark, 3)).with_shadow(Some(spec.clone())).with_opacity(70, 50),
         CAPS_ALL,
     );
     let mut presenter = RecordingPresenter::default();
@@ -420,7 +449,7 @@ fn opaque_bodies_keep_a_single_shadow_on_an_alpha_backend() {
     let spec = shadow_spec();
     let comp = GpuiCompositor::with_style(
         wm.screen(),
-        style(theme(Preset::Dark, 3)).with_shadow(Some(spec.clone())),
+        style(&theme(Preset::Dark, 3)).with_shadow(Some(spec.clone())),
         CAPS_ALL,
     );
     let mut presenter = RecordingPresenter::default();
@@ -483,7 +512,7 @@ fn rounded_theme_emits_rounded_border_body_bevel_and_shadow() {
     // Classic radius 0 keeps the exact four border strips and square content.
     let classic = theme(Preset::Dark, 4);
     let wm2 = manager();
-    let frame2 = GpuiCompositor::with_style(wm2.screen(), style(classic), CAPS_NONE).build_frame(&wm2);
+    let frame2 = GpuiCompositor::with_style(wm2.screen(), style(&classic), CAPS_NONE).build_frame(&wm2);
     let g2 = WindowGeometry::new(wm2.window(wm2.focused().unwrap()).unwrap().rect, 4, true);
     assert_eq!(quad_at(&frame2, g2.content()).unwrap().corner_radii, [0.0; 4]);
     assert_eq!(quads(&frame2).into_iter().filter(|q| q.bounds == g2.border_strips()[0]).count(), 1);

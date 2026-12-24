@@ -2,53 +2,17 @@
 //! per-role wiring from a custom palette, and wire byte orders.
 
 use guitools::pixel::{Image, Rgba as Px};
-use r9_desktop_config::{
-    ColorRole, FontSpec, FontWeight, InputSpec, Palette, ResolvedDesktop, Rgba, ScrollStep,
-};
+use r9_desktop_config::{ColorRole, Palette, ResolvedDesktop, Rgba};
 use r9_draw::color::Color;
-use rio::theme::{Theme, paint_bgra, to_draw_color, to_pixel, upload_rgba};
+use r9_gpui::theme::{Theme, to_draw_color, upload_rgba};
+use rio::theme::{paint_bgra, to_pixel};
 
 fn rgb(r: u8, g: u8, b: u8) -> Rgba {
     Rgba::rgb(r, g, b)
 }
 
 fn resolved(palette: Palette, border_width: u32) -> ResolvedDesktop {
-    ResolvedDesktop {
-        palette,
-        border_width,
-        window_corner_radius: 0,
-        window_bevel: false,
-        menu_corner_radius: 0,
-        menu_item_corner_radius: 0,
-        menu_item_gap: 0,
-        menu_item_inset: 0,
-        menu_item_bevel: false,
-        menu_item_bevel_thickness: 1,
-        scrollbar_track_corner_radius: 0,
-        scrollbar_thumb_corner_radius: 0,
-        shadow: None,
-        opacity_focused: 100,
-        opacity_unfocused: 100,
-        wallpaper: None,
-        font: FontSpec::Builtin {
-            scale: 2,
-            size: 0,
-            line_spacing: 2,
-            padding: 6,
-            weight: FontWeight::Normal,
-            antialias: false,
-        },
-        true_color: true,
-        input: InputSpec {
-            bindings: Vec::new(),
-            chord_window_ms: 0,
-            chord_slop_px: 0,
-            lines_per_step: ScrollStep::Lines(3),
-            invert: false,
-            follows_pointer: false,
-            wheel_enable: true,
-        },
-    }
+    ResolvedDesktop { palette, border_width, ..ResolvedDesktop::default() }
 }
 
 /// Every role distinct in every channel so a crossed wire cannot pass.
@@ -79,22 +43,23 @@ const NATIVE: &[(&str, Rgba)] = &[
 ];
 
 fn classic_role_for(name: &str, t: &Theme) -> Rgba {
-    match name {
-        "COL_DESKTOP" => t.desktop,
-        "COL_FOCUS_BORDER" => t.focus_border,
-        "COL_IDLE_BORDER" => t.idle_border,
-        "COL_WIN_BG" => t.window_bg,
-        "COL_WIN_FG" => t.window_fg,
-        "COL_SCROLL_BG" => t.scroll_bg,
-        "COL_SCROLL_THUMB" => t.scroll_thumb,
-        "COL_SCROLL_RULE" => t.scroll_rule,
-        "COL_MENU_BG" => t.menu_bg,
-        "COL_MENU_BORDER" => t.menu_border,
-        "COL_MENU_HOVER" => t.menu_hover,
-        "COL_MENU_TEXT" => t.menu_text,
-        "COL_SWEEP" => t.sweep,
+    let role = match name {
+        "COL_DESKTOP" => ColorRole::Desktop,
+        "COL_FOCUS_BORDER" => ColorRole::FocusBorder,
+        "COL_IDLE_BORDER" => ColorRole::IdleBorder,
+        "COL_WIN_BG" => ColorRole::WindowBg,
+        "COL_WIN_FG" => ColorRole::WindowFg,
+        "COL_SCROLL_BG" => ColorRole::ScrollBg,
+        "COL_SCROLL_THUMB" => ColorRole::ScrollThumb,
+        "COL_SCROLL_RULE" => ColorRole::ScrollRule,
+        "COL_MENU_BG" => ColorRole::MenuBg,
+        "COL_MENU_BORDER" => ColorRole::MenuBorder,
+        "COL_MENU_HOVER" => ColorRole::MenuHover,
+        "COL_MENU_TEXT" => ColorRole::MenuText,
+        "COL_SWEEP" => ColorRole::Sweep,
         other => panic!("unmapped native constant {other}"),
-    }
+    };
+    t.rgba(role)
 }
 
 #[test]
@@ -143,12 +108,12 @@ fn classic_matches_constants_parsed_from_desktop_source() {
 fn classic_covers_native_literals_outside_col_constants() {
     let t = Theme::classic();
     // Menu hover text is a literal `Rgba::WHITE` and the caret reuses COL_WIN_FG.
-    assert_eq!(t.menu_hover_text, rgb(255, 255, 255));
-    assert_eq!(t.caret, t.window_fg);
+    assert_eq!(t.rgba(ColorRole::MenuHoverText), rgb(255, 255, 255));
+    assert_eq!(t.rgba(ColorRole::Cursor), t.rgba(ColorRole::WindowFg));
     // Cursor arrow bytes: '1' fill [255,255,255,255], '2' outline [0,0,0,255].
-    assert_eq!(upload_rgba(t.pointer_fill), [255, 255, 255, 255]);
-    assert_eq!(upload_rgba(t.pointer_outline), [0, 0, 0, 255]);
-    assert_eq!(t.window_bg_unfocused, t.window_bg);
+    assert_eq!(upload_rgba(t.rgba(ColorRole::PointerFill)), [255, 255, 255, 255]);
+    assert_eq!(upload_rgba(t.rgba(ColorRole::PointerOutline)), [0, 0, 0, 255]);
+    assert_eq!(t.rgba(ColorRole::WindowBgUnfocused), t.rgba(ColorRole::WindowBg));
     assert_eq!(t.border_width, 4);
 }
 
@@ -156,17 +121,17 @@ fn classic_covers_native_literals_outside_col_constants() {
 fn classic_extended_roles_follow_plan_table() {
     let t = Theme::classic();
     let want = [
-        (t.selection_bg, 0x9EEEEE),
-        (t.selection_fg, 0x000000),
-        (t.title_bg, 0xD6D6D6),
-        (t.title_focused, 0x0F766E),
-        (t.title_idle, 0x64748B),
-        (t.gpu_placeholder, 0x2A2A2A),
-        (t.vdbar_bg, 0x1F2938),
-        (t.vdbar_active, 0x2E7D32),
-        (t.vdbar_tab, 0x3B4A5F),
-        (t.vdbar_text, 0xFFFFFF),
-        (t.vdbar_badge, 0x0B1220),
+        (t.rgba(ColorRole::SelectionBg), 0x9EEEEE),
+        (t.rgba(ColorRole::SelectionFg), 0x000000),
+        (t.rgba(ColorRole::TitleBg), 0xD6D6D6),
+        (t.rgba(ColorRole::TitleFocused), 0x0F766E),
+        (t.rgba(ColorRole::TitleIdle), 0x64748B),
+        (t.rgba(ColorRole::GpuPlaceholder), 0x2A2A2A),
+        (t.rgba(ColorRole::VdbarBg), 0x1F2938),
+        (t.rgba(ColorRole::VdbarActive), 0x2E7D32),
+        (t.rgba(ColorRole::VdbarTab), 0x3B4A5F),
+        (t.rgba(ColorRole::VdbarText), 0xFFFFFF),
+        (t.rgba(ColorRole::VdbarBadge), 0x0B1220),
     ];
     for (i, (got, rgb24)) in want.into_iter().enumerate() {
         assert_eq!(got, Rgba::from_rgb24(rgb24), "row {i}");
@@ -181,63 +146,77 @@ fn classic_palette_round_trips_through_from_resolved() {
 }
 
 #[test]
-fn every_role_reaches_its_field_from_a_custom_palette() {
+fn every_role_reaches_its_accessor_from_a_custom_palette() {
     let p = distinct_palette();
     let t = Theme::from_resolved(&resolved(p.clone(), 9));
-    let g = |r| p.get(r);
-    assert_eq!(t.desktop, g(ColorRole::Desktop));
-    assert_eq!(t.window_bg, g(ColorRole::WindowBg));
-    assert_eq!(t.window_bg_unfocused, g(ColorRole::WindowBgUnfocused));
-    assert_eq!(t.window_fg, g(ColorRole::WindowFg));
-    assert_eq!(t.caret, g(ColorRole::Cursor));
-    assert_eq!(t.focus_border, g(ColorRole::FocusBorder));
-    assert_eq!(t.idle_border, g(ColorRole::IdleBorder));
-    assert_eq!(t.scroll_bg, g(ColorRole::ScrollBg));
-    assert_eq!(t.scroll_thumb, g(ColorRole::ScrollThumb));
-    assert_eq!(t.scroll_rule, g(ColorRole::ScrollRule));
-    assert_eq!(t.menu_bg, g(ColorRole::MenuBg));
-    assert_eq!(t.menu_item_bg, g(ColorRole::MenuItemBg));
-    assert_eq!(t.menu_border, g(ColorRole::MenuBorder));
-    assert_eq!(t.menu_hover, g(ColorRole::MenuHover));
-    assert_eq!(t.menu_text, g(ColorRole::MenuText));
-    assert_eq!(t.menu_hover_text, g(ColorRole::MenuHoverText));
-    assert_eq!(t.sweep, g(ColorRole::Sweep));
-    assert_eq!(t.selection_bg, g(ColorRole::SelectionBg));
-    assert_eq!(t.selection_fg, g(ColorRole::SelectionFg));
-    assert_eq!(t.pointer_fill, g(ColorRole::PointerFill));
-    assert_eq!(t.pointer_outline, g(ColorRole::PointerOutline));
-    assert_eq!(t.title_bg, g(ColorRole::TitleBg));
-    assert_eq!(t.title_focused, g(ColorRole::TitleFocused));
-    assert_eq!(t.title_idle, g(ColorRole::TitleIdle));
-    assert_eq!(t.gpu_placeholder, g(ColorRole::GpuPlaceholder));
-    assert_eq!(t.vdbar_bg, g(ColorRole::VdbarBg));
-    assert_eq!(t.vdbar_active, g(ColorRole::VdbarActive));
-    assert_eq!(t.vdbar_tab, g(ColorRole::VdbarTab));
-    assert_eq!(t.vdbar_text, g(ColorRole::VdbarText));
-    assert_eq!(t.vdbar_badge, g(ColorRole::VdbarBadge));
-    assert_eq!(t.border_width, 9);
     for &role in ColorRole::ALL {
-        assert_eq!(t.get(role), p.get(role), "{}", role.key());
+        assert_eq!(t.rgba(role), p.get(role), "{}", role.key());
+        assert_eq!(t.color(role), to_draw_color(p.get(role)), "{}", role.key());
     }
-    assert_eq!(t.palette(), p);
+    assert_eq!(t.palette, p);
+    assert_eq!(t.border_width, 9);
+}
+
+#[test]
+fn classic_geometry_matches_existing_rio_defaults() {
+    let t = Theme::classic();
+    assert_eq!(t.border_width, 4);
+    assert_eq!(t.window_corner_radius, 0);
+    assert!(!t.window_bevel);
+    assert_eq!(t.menu_corner_radius, 0);
+    assert_eq!(t.menu_item_corner_radius, 0);
+    assert_eq!(t.menu_item_gap, 0);
+    assert_eq!(t.menu_item_inset, 0);
+    assert!(!t.menu_item_bevel);
+    assert_eq!(t.menu_item_bevel_thickness, 1);
+    assert_eq!(t.scrollbar_track_corner_radius, 0);
+    assert_eq!(t.scrollbar_thumb_corner_radius, 0);
+    assert_eq!(t, Theme::default());
+}
+
+#[test]
+fn custom_geometry_reaches_shared_theme_fields() {
+    let mut r = resolved(distinct_palette(), 7);
+    r.window_corner_radius = 12;
+    r.window_bevel = true;
+    r.menu_corner_radius = 9;
+    r.menu_item_corner_radius = 5;
+    r.menu_item_gap = 3;
+    r.menu_item_inset = 4;
+    r.menu_item_bevel = true;
+    r.menu_item_bevel_thickness = 2;
+    r.scrollbar_track_corner_radius = 6;
+    r.scrollbar_thumb_corner_radius = 8;
+    let t = Theme::from_resolved(&r);
+    assert_eq!(t.border_width, 7);
+    assert_eq!(t.window_corner_radius, 12);
+    assert!(t.window_bevel);
+    assert_eq!(t.menu_corner_radius, 9);
+    assert_eq!(t.menu_item_corner_radius, 5);
+    assert_eq!(t.menu_item_gap, 3);
+    assert_eq!(t.menu_item_inset, 4);
+    assert!(t.menu_item_bevel);
+    assert_eq!(t.menu_item_bevel_thickness, 2);
+    assert_eq!(t.scrollbar_track_corner_radius, 6);
+    assert_eq!(t.scrollbar_thumb_corner_radius, 8);
 }
 
 #[test]
 fn pointer_is_distinct_from_caret() {
     let t = Theme::from_resolved(&resolved(distinct_palette(), 4));
-    assert_ne!(t.pointer_fill, t.caret);
-    assert_ne!(t.pointer_outline, t.caret);
+    assert_ne!(t.rgba(ColorRole::PointerFill), t.rgba(ColorRole::Cursor));
+    assert_ne!(t.rgba(ColorRole::PointerOutline), t.rgba(ColorRole::Cursor));
 }
 
 #[test]
 fn focus_selectors_pick_the_right_role() {
     let t = Theme::from_resolved(&resolved(distinct_palette(), 4));
-    assert_eq!(t.border(true), t.focus_border);
-    assert_eq!(t.border(false), t.idle_border);
-    assert_eq!(t.window_background(true), t.window_bg);
-    assert_eq!(t.window_background(false), t.window_bg_unfocused);
-    assert_eq!(t.title_label(true), t.title_focused);
-    assert_eq!(t.title_label(false), t.title_idle);
+    assert_eq!(t.border(true), t.rgba(ColorRole::FocusBorder));
+    assert_eq!(t.border(false), t.rgba(ColorRole::IdleBorder));
+    assert_eq!(t.window_background(true), t.rgba(ColorRole::WindowBg));
+    assert_eq!(t.window_background(false), t.rgba(ColorRole::WindowBgUnfocused));
+    assert_eq!(t.title_label(true), t.rgba(ColorRole::TitleFocused));
+    assert_eq!(t.title_label(false), t.rgba(ColorRole::TitleIdle));
 }
 
 #[test]

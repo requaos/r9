@@ -242,7 +242,9 @@ name = "r9-gpui"
 version = "0.1.0"
 dependencies = [
  "notify-r9",
+ "r9-desktop-config",
  "r9-draw",
+ "r9-font",
  "r9-venus",
 ]
 
