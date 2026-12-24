@@ -1,4 +1,15 @@
-//! GGUF fixtures shared by the host tests.
+//! Shared synthetic GGUF fixtures for the r9-infer host tests.
+//!
+//! Everything here is generated in memory from a tiny deterministic
+//! [`TinyLcg`] seed (the default [`TinyLlama`] is two layers, width eight,
+//! vocabulary 32).  These are host-only CPU-oracle fixtures for unit and
+//! integration tests such as the `RknnBackend`/`NpuClient` mock tests in
+//! `tests/npu.rs`: they are not real model weights and prove nothing about
+//! physical NPU or board behavior.  Nothing in this module downloads a model,
+//! reads a file, or emits a large artifact; each fixture is a few kilobytes.
+//!
+//! No test should replace these fixtures with a downloaded GGUF on the host.
+//! Full-model validation uses only the canonical board GGUF on the Orange Pi.
 
 #![allow(dead_code)]
 
@@ -25,6 +36,7 @@ impl TensorSpec {
     }
 }
 
+/// Small in-memory GGUF encoder used to build synthetic host fixtures.
 pub struct GgufBuilder {
     pub version: u32,
     pub alignment: u64,
@@ -311,10 +323,16 @@ pub fn quantize_q4_0(values: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Synthetic tiny Llama GGUF whose 2-D weights use `kind` (for example Q8_0
+/// or Q4_K).  Host-only CPU-oracle fixture for the NPU mock integration
+/// tests; generated entirely in memory with no model downloads.
 pub fn quantized_llama(config: TinyLlama, seed: u64, kind: TensorKind) -> GgufBuilder {
     llama_builder(config, seed, Some(kind))
 }
 
+/// Synthetic tiny Llama GGUF from `config` and `seed`, stored as `kind` when
+/// given or F32 otherwise.  Host-only CPU-oracle fixture shared with the NPU
+/// mock tests; it is deterministic, tiny, and performs no file or network I/O.
 pub fn llama_builder(config: TinyLlama, seed: u64, kind: Option<TensorKind>) -> GgufBuilder {
     let mut builder = GgufBuilder::default()
         .meta("general.architecture", MetaValue::String("llama".into()))
@@ -421,7 +439,8 @@ pub fn llama_builder(config: TinyLlama, seed: u64, kind: Option<TensorKind>) -> 
     builder
 }
 
-/// A syntactically whole tiny Llama GGUF: two layers, width eight.
+/// A syntactically whole synthetic tiny Llama GGUF: two layers, width eight.
+/// Host-only CPU-oracle fixture generated in memory; no model download.
 pub fn simple_llama() -> GgufBuilder {
     let config = TinyLlama::default();
     let mut builder = GgufBuilder::default()
@@ -503,6 +522,9 @@ pub fn simple_llama() -> GgufBuilder {
     builder
 }
 
+/// Dimensions of the host-only synthetic tiny Llama fixture.  Default: two
+/// layers, two query heads, one KV head, width eight, FFN width 16,
+/// vocabulary 32, and a 16-token context.
 #[derive(Clone, Copy)]
 pub struct TinyLlama {
     pub layers: usize,

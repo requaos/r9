@@ -504,6 +504,22 @@ fn unsupported_gguf_tensor_types_are_refused() {
 }
 
 #[test]
+fn synthetic_tiny_llama_fixtures_are_small_and_in_memory() {
+    let config = TinyLlama::default();
+    let plain = llama_builder(config, 7, None).build();
+    let quantized = quantized_llama(config, 7, TensorKind::Q8_0).build();
+    assert_eq!(plain, llama_builder(config, 7, None).build());
+    assert_eq!(quantized, quantized_llama(config, 7, TensorKind::Q8_0).build());
+    assert!(plain.len() < 16 * 1024, "plain fixture is {} bytes", plain.len());
+    assert!(quantized.len() < 16 * 1024, "quantized fixture is {} bytes", quantized.len());
+    let file = GgufFile::parse(&plain).unwrap();
+    let weights = ModelWeights::from_gguf(&file).unwrap();
+    assert_eq!(weights.config.n_layers, config.layers);
+    assert_eq!(weights.config.hidden, config.hidden);
+    assert_eq!(file.get_str("general.architecture"), Some("llama"));
+}
+
+#[test]
 fn typed_arrays_decode_element_by_element() {
     let value = MetaValue::Array(MetaArray {
         elem_type: 10,
