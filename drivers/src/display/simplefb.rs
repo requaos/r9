@@ -1,11 +1,13 @@
 //! Portable simple-framebuffer core for FDT and UEFI GOP scanouts.
 //!
 //! Parses a `simple-framebuffer` FDT node or UEFI GOP mode information into a
-//! [`SimpleFbConfig`], and blits a [`Framebuffer2D`] (Plan 9 `0xRRGGBBAA`
-//! pixels) into a linear framebuffer with pixel-format conversion, stride
-//! padding, clipping and dirty-rectangle support.  The `&mut [u8]` entry points
-//! are the kernel glue's direct path into mapped framebuffer memory; the
-//! [`SimpleFramebuffer`] wrapper owns a host-testable backing buffer.
+//! [`SimpleFbConfig`], and blits a complete [`Framebuffer2D`] (Plan 9
+//! `0xRRGGBBAA` pixels) into a linear framebuffer with pixel-format conversion,
+//! stride padding and source/destination clipping.  Every presentation copies
+//! the full frame; there is no partial dirty-rectangle scanout.  The
+//! `&mut [u8]` entry points are the kernel glue's direct path into mapped
+//! framebuffer memory; the [`SimpleFramebuffer`] wrapper owns a host-testable
+//! backing buffer.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::duplicated_attributes)]
@@ -221,31 +223,18 @@ impl SimpleFbConfig {
         self.format.store(mem, off, rgba)
     }
 
-    /// Clip `dirty` (or the whole frame when `None`) to both the source and
-    /// destination dimensions.
-    pub fn clip_dirty(&self, fb: &Framebuffer2D, dirty: Option<Rect>) -> Option<Rect> {
+    /// Clip the complete frame to both the source and destination dimensions.
+    pub fn clip_area(&self, fb: &Framebuffer2D) -> Option<Rect> {
         let width = i64::from(self.width.min(fb.width()));
         let height = i64::from(self.height.min(fb.height()));
         if width == 0 || height == 0 {
             return None;
         }
-        let (x0, y0, x1, y1) = match dirty {
-            Some(r) => (
-                i64::from(r.min.x).max(0),
-                i64::from(r.min.y).max(0),
-                i64::from(r.max.x).min(width),
-                i64::from(r.max.y).min(height),
-            ),
-            None => (0, 0, width, height),
-        };
-        if x0 >= x1 || y0 >= y1 {
-            return None;
-        }
         let clamp = |v: i64| v.min(i64::from(i32::MAX)) as i32;
-        Some(Rect::from_coords(clamp(x0), clamp(y0), clamp(x1), clamp(y1)))
+        Some(Rect::from_coords(0, 0, clamp(width), clamp(height)))
     }
 
-    pub fn blit(&self, dst: &mut [u8], fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
+    pub fn blit(&self, dst: &mut [u8], fb: &Framebuffer2D) -> Result<()> {
         self.validate()?;
         let required = self.required_size().ok_or("simplefb: framebuffer size overflows")?;
         let required =
@@ -253,7 +242,7 @@ impl SimpleFbConfig {
         if dst.len() < required {
             return Err("simplefb: destination buffer too small");
         }
-        let Some(area) = self.clip_dirty(fb, dirty) else {
+        let Some(area) = self.clip_area(fb) else {
             return Ok(());
         };
         let stride = self.stride as usize;
@@ -275,17 +264,12 @@ impl SimpleFbConfig {
         Ok(())
     }
 
-    pub fn present(&self, dst: &mut [u8], fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
-        self.blit(dst, fb, dirty)
+    pub fn present(&self, dst: &mut [u8], fb: &Framebuffer2D) -> Result<()> {
+        self.blit(dst, fb)
     }
 
-    pub fn scanout_flush(
-        &self,
-        dst: &mut [u8],
-        fb: &Framebuffer2D,
-        dirty: Option<Rect>,
-    ) -> Result<()> {
-        self.present(dst, fb, dirty)
+    pub fn scanout_flush(&self, dst: &mut [u8], fb: &Framebuffer2D) -> Result<()> {
+        self.present(dst, fb)
     }
 
     pub fn from_fdt(dt: &DeviceTree<'_>) -> Result<Self> {
@@ -563,12 +547,12 @@ impl SimpleFramebuffer {
         &self.bytes
     }
 
-    pub fn present(&mut self, fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
-        self.config.blit(&mut self.bytes, fb, dirty)
+    pub fn present(&mut self, fb: &Framebuffer2D) -> Result<()> {
+        self.config.blit(&mut self.bytes, fb)
     }
 
-    pub fn blit(&mut self, fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
-        self.present(fb, dirty)
+    pub fn blit(&mut self, fb: &Framebuffer2D) -> Result<()> {
+        self.present(fb)
     }
 
     pub fn raw_pixel(&self, x: i32, y: i32) -> Option<u32> {
