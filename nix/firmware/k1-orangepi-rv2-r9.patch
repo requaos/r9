@@ -1,0 +1,36 @@
+--- a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts	2026-12-24 08:12:19.111568671 -0500
++++ b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts	2026-12-24 08:12:19.111952256 -0500
+@@ -14,6 +14,33 @@
+ 	model = "OrangePi RV2";
+ 	compatible = "xunlong,orangepi-rv2", "spacemit,k1";
+ 
++	/*
++	 * r9 board contract (PLAN.md A2): explicit RV2 RAM banks and the
++	 * OpenSBI reservation.  The measured vendor FDT capture (A0) must
++	 * confirm these ranges before the first physical boot claim; the
++	 * mainline DTS carries no /memory or /reserved-memory node.
++	 */
++	memory@0 {
++		device_type = "memory";
++		reg = <0x0 0x0 0x0 0x80000000>;
++	};
++
++	memory@100000000 {
++		device_type = "memory";
++		reg = <0x1 0x0 0x1 0x80000000>;
++	};
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		opensbi@0 {
++			reg = <0x0 0x0 0x0 0x200000>;
++			no-map;
++		};
++	};
++
+ 	aliases {
+ 		serial0 = &uart0;
+ 		ethernet0 = &eth0;

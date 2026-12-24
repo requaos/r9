@@ -15,6 +15,7 @@ use fossil::fs::{Fs, FsOptions};
 use venti::blockdev::{BlockDevice, DevError};
 use venti::compress::CompressLevel;
 
+use crate::extents::BoardExtents;
 use crate::storage::FactoryStorage;
 
 pub const SECTOR_SIZE: u64 = 512;
@@ -61,6 +62,114 @@ impl DiskLayout {
 
 const fn align_down(value: u64, align: u64) -> u64 {
     (value / align) * align
+}
+
+const fn align_up(value: u64, align: u64) -> u64 {
+    value.div_ceil(align) * align
+}
+
+/// Board-extent-aware planner: 9fat and r9nvram come from the manifest at
+/// their exact shipped extents; data roles start after the manifest's end.
+/// Unlike the legacy planner this never truncates a requested role: a disk
+/// that cannot hold the manifest plus the requested roles is an error.
+pub fn plan_disk_layout_with_extents(
+    total_bytes: u64,
+    want_venti: bool,
+    want_fossil: bool,
+    extents: &BoardExtents,
+) -> Result<DiskLayout, String> {
+    extents.validate()?;
+    let boot = extents.region("9fat").ok_or("manifest lacks 9fat")?;
+    let nvram = extents.region("r9nvram").ok_or("manifest lacks r9nvram")?;
+    // Leave the trailing 1 MiB for the backup GPT entry array/header.
+    let usable_end = align_down(total_bytes.saturating_sub(MIB), ALIGN_BYTES);
+    let mut parts = vec![
+        PlannedPartition {
+            name: "9fat".to_owned(),
+            start_byte: boot.start,
+            size_bytes: boot.length,
+        },
+        PlannedPartition {
+            name: "r9nvram".to_owned(),
+            start_byte: nvram.start,
+            size_bytes: nvram.length,
+        },
+    ];
+    if boot.end().is_none_or(|end| end > total_bytes) || nvram.end().is_none_or(|end| end > total_bytes) {
+        return Err(format!(
+            "target disk is too small for the board extents (need at least {:#x} bytes)",
+            extents.data_start()?
+        ));
+    }
+    let mut cursor = align_up(extents.data_start()?, ALIGN_BYTES);
+    if cursor > usable_end {
+        return Err(format!(
+            "target disk is too small for the board extents: data starts at {cursor:#x}, usable end {usable_end:#x}"
+        ));
+    }
+    let mut alloc = |name: &str, requested: u64, cursor: &mut u64| -> Result<(), String> {
+        let available = usable_end.saturating_sub(*cursor);
+        if requested == 0 || requested > available || requested % ALIGN_BYTES != 0 {
+            return Err(format!(
+                "target disk is too small for partition '{name}': need {requested} bytes, available {available}"
+            ));
+        }
+        parts.push(PlannedPartition {
+            name: name.to_owned(),
+            start_byte: *cursor,
+            size_bytes: requested,
+        });
+        *cursor += requested;
+        Ok(())
+    };
+    if total_bytes >= 8 * GIB {
+        alloc("swap", 2 * GIB, &mut cursor)?;
+    }
+    let remaining = usable_end.saturating_sub(cursor);
+    let minimum_data = venti::format::MIN_DEVICE_SIZE.div_ceil(ALIGN_BYTES) * ALIGN_BYTES;
+    if want_venti && want_fossil {
+        if remaining < 64 * MIB + minimum_data + ALIGN_BYTES {
+            return Err(format!(
+                "target disk is too small for combined Venti+Fossil layout: {remaining} bytes remaining"
+            ));
+        }
+        let arenas = align_down((remaining * 65) / 100, ALIGN_BYTES);
+        let isect = align_down(((arenas * 6) / 100).max(64 * MIB), ALIGN_BYTES);
+        alloc("isect0", isect, &mut cursor)?;
+        alloc("arenas0", arenas, &mut cursor)?;
+        let fossil = usable_end.saturating_sub(cursor);
+        if fossil < minimum_data {
+            return Err(format!(
+                "target disk is too small for fossil partition: {fossil} bytes remaining"
+            ));
+        }
+        alloc("fossil", fossil, &mut cursor)?;
+    } else if want_venti {
+        let isect = align_down((remaining * 6) / 100, ALIGN_BYTES);
+        if remaining < minimum_data + 4096 * 8 + isect {
+            return Err(format!(
+                "target disk is too small for Venti layout: {remaining} bytes remaining"
+            ));
+        }
+        alloc("isect0", isect, &mut cursor)?;
+        let arenas = usable_end.saturating_sub(cursor);
+        if arenas < minimum_data {
+            return Err(format!(
+                "target disk is too small for arenas partition: {arenas} bytes remaining"
+            ));
+        }
+        alloc("arenas0", arenas, &mut cursor)?;
+    } else if want_fossil {
+        if remaining < minimum_data {
+            return Err(format!(
+                "target disk is too small for fossil partition: {remaining} bytes remaining"
+            ));
+        }
+        alloc("fossil", remaining, &mut cursor)?;
+    }
+    let layout = DiskLayout { total_bytes, sector_size: SECTOR_SIZE, partitions: parts };
+    validate_layout_with_extents(&layout, extents)?;
+    Ok(layout)
 }
 
 /// The same 8 KiB-aligned planner as the installer wizard: 9fat (128 MiB),
@@ -152,6 +261,55 @@ pub fn validate_layout(layout: &DiskLayout) -> Result<(), String> {
         for other in &layout.partitions[index + 1..] {
             if part.start_byte < other.end_byte() && other.start_byte < end {
                 return Err(format!("partitions '{}' and '{}' overlap", part.name, other.name));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks a layout against the board manifest: the manifest's 9fat and
+/// r9nvram allocations must match exactly and no planned partition may
+/// overlap any preserved (firmware, bootfs, recovery) extent.
+pub fn validate_layout_with_extents(
+    layout: &DiskLayout,
+    extents: &BoardExtents,
+) -> Result<(), String> {
+    extents.validate()?;
+    validate_layout(layout)?;
+    let total = layout.total_bytes;
+    if extents.data_start()? > total {
+        return Err(format!(
+            "layout size {total} is smaller than manifest end {:#x}",
+            extents.data_start()?
+        ));
+    }
+    for name in ["9fat", "r9nvram"] {
+        let region = extents.region(name).ok_or_else(|| format!("manifest lacks {name}"))?;
+        let part = layout
+            .partition(name)
+            .ok_or_else(|| format!("disk layout has no {name} partition"))?;
+        if part.start_byte != region.start || part.size_bytes != region.length {
+            return Err(format!(
+                "layout {name} ({:#x}+{:#x}) does not match manifest ({:#x}+{:#x})",
+                part.start_byte, part.size_bytes, region.start, region.length
+            ));
+        }
+    }
+    for region in &extents.regions {
+        for part in &layout.partitions {
+            let same = part.name == region.name
+                && part.start_byte == region.start
+                && part.size_bytes == region.length;
+            if same {
+                continue;
+            }
+            let part_end = part.end_byte();
+            let region_end = region.end().ok_or_else(|| format!("region '{}' overflow", region.name))?;
+            if part.start_byte < region_end && region.start < part_end {
+                return Err(format!(
+                    "partition '{}' overlaps manifest region '{}'",
+                    part.name, region.name
+                ));
             }
         }
     }
@@ -421,6 +579,40 @@ pub fn wipe_disk_except_boot(
     }
     if boot.end_byte() < total {
         storage.zero_device_range(disk, boot.end_byte(), total - boot.end_byte())?;
+    }
+    storage.sync_device(disk)
+}
+
+/// Wipes every byte of `disk` that is not a preserved manifest extent.
+/// Firmware, bootfs, and recovery are preserved byte-for-byte; the mutable
+/// NVRAM/data ranges and any gaps are zeroed before the new table/format.
+pub fn wipe_disk_preserving(
+    storage: &mut dyn FactoryStorage,
+    disk: &str,
+    layout: &DiskLayout,
+    extents: &BoardExtents,
+) -> Result<(), String> {
+    validate_layout_with_extents(layout, extents)?;
+    let total = storage.device_len(disk)?;
+    if total < layout.total_bytes {
+        return Err(format!(
+            "{disk}: device length {total} is smaller than planned layout {}",
+            layout.total_bytes
+        ));
+    }
+    let mut cursor = 0u64;
+    for (start, end) in extents.preserved_ranges() {
+        if start > total {
+            break;
+        }
+        let end = end.min(total);
+        if start > cursor {
+            storage.zero_device_range(disk, cursor, start - cursor)?;
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < total {
+        storage.zero_device_range(disk, cursor, total - cursor)?;
     }
     storage.sync_device(disk)
 }

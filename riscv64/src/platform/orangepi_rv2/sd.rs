@@ -341,6 +341,8 @@ pub fn init(dt: &DeviceTree) {
         }
     };
     let mbr_valid = info.mbr[510] == 0x55 && info.mbr[511] == 0xAA;
+    let mut gpt = vec![0u8; 512 + 32 * 512];
+    let gpt_ok = info.sectors > 34 && host.read_blocks(1, 512, &mut gpt).is_ok();
     {
         let node = LockNode::new();
         *LIVE_SD.lock(&node) = Some(LiveSd {
@@ -363,6 +365,9 @@ pub fn init(dt: &DeviceTree) {
     });
     if mbr_valid {
         port::devsd::register_mbr_partitions(0, &info.mbr);
+    }
+    if gpt_ok {
+        port::devsd::register_gpt_partitions(0, &gpt);
     }
     port::println!(
         "orangepi_rv2: sdhci0 ready @ {:#x} sectors={} sdhc={} width={} mbr={} read_only=yes",

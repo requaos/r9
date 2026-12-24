@@ -19,15 +19,18 @@ use r9_pkgstore::{
     decode_hex32, encode_hex, public_key_from_seed, resolve_generation_packages,
 };
 
+use crate::extents::BoardExtents;
 use crate::generation::{
     GenerationRoot, Manifest, compile_units_with_packages, generation_number,
 };
+use crate::gpt::write_gpt_preserving;
 use crate::nvram::{
     BlockStore, NVRAM_REGION_LEN, VaultError, erase_nvram, read_latest_vault_record,
 };
 use crate::partition::{
-    DiskLayout, format_layout, plan_disk_layout, validate_layout_for_node,
-    wipe_disk_except_boot, write_plan9_partition_table,
+    DiskLayout, format_layout, plan_disk_layout, plan_disk_layout_with_extents,
+    validate_layout_for_node, wipe_disk_except_boot, wipe_disk_preserving,
+    write_plan9_partition_table,
 };
 use crate::storage::{FactoryStorage, HostStorage, ResetStage};
 use crate::supervisor::{StatusReport, validate_argv_bound};
@@ -624,10 +627,14 @@ fn validate_disk_layout_for_stage(
     storage: &mut dyn FactoryStorage,
     disk: &str,
     verified: &VerifiedStage,
+    extents: Option<&BoardExtents>,
 ) -> Result<DiskLayout, String> {
     let total = storage.device_len(disk)?;
     let want_venti = verified.spec.services.venti.enable;
-    let layout = plan_disk_layout(total, want_venti, true);
+    let layout = match extents {
+        Some(extents) => plan_disk_layout_with_extents(total, want_venti, true, extents)?,
+        None => plan_disk_layout(total, want_venti, true),
+    };
     validate_layout_for_node(&layout, want_venti, true)?;
     Ok(layout)
 }
@@ -745,8 +752,18 @@ pub fn run_factory_reset_with(
             ));
         }
     }
+    let extents = if verified.spec.arch == r9_nixcfg::schema::Arch::Riscv64 {
+        Some(BoardExtents::orangepi_rv2()?)
+    } else {
+        None
+    };
     let layout = match &request.disk {
-        Some(disk) => Some(validate_disk_layout_for_stage(storage, disk, &verified)?),
+        Some(disk) => Some(validate_disk_layout_for_stage(
+            storage,
+            disk,
+            &verified,
+            extents.as_ref(),
+        )?),
         None => None,
     };
 
@@ -771,9 +788,18 @@ pub fn run_factory_reset_with(
     storage.checkpoint(ResetStage::NvramErased)?;
 
     if let (Some(disk), Some(layout)) = (&request.disk, &layout) {
-        wipe_disk_except_boot(storage, disk, layout)?;
-        storage.checkpoint(ResetStage::DiskWiped)?;
-        write_plan9_partition_table(storage, disk, layout)?;
+        match &extents {
+            Some(extents) => {
+                wipe_disk_preserving(storage, disk, layout, extents)?;
+                storage.checkpoint(ResetStage::DiskWiped)?;
+                write_gpt_preserving(storage, disk, layout, extents)?;
+            }
+            None => {
+                wipe_disk_except_boot(storage, disk, layout)?;
+                storage.checkpoint(ResetStage::DiskWiped)?;
+                write_plan9_partition_table(storage, disk, layout)?;
+            }
+        }
         storage.checkpoint(ResetStage::PartitionTableWritten)?;
         format_layout(storage, disk, layout)?;
         storage.checkpoint(ResetStage::FilesystemsFormatted)?;

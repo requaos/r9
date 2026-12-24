@@ -4,6 +4,7 @@
   imports = [ ../soc/spacemit-k1.nix ];
 
   hardware.platform = lib.mkDefault "orangepi_rv2";
+  hardware.dtb = lib.mkDefault "/boot/spacemit/k1-orangepi-rv2.dtb";
   hardware.drivers = {
     storage = {
       # NVMe stays disabled for initial RV2 bring-up: enable only after the

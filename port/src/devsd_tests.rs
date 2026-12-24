@@ -1015,6 +1015,42 @@ fn mbr_partitions_register_p1_boot_and_p2_fossil() {
     }
 }
 
+#[test]
+fn gpt_partitions_register_named_firmware_and_data_entries() {
+    let _g = mounted();
+    let mut gpt = vec![0u8; 512 + 32 * 512];
+    gpt[..8].copy_from_slice(b"EFI PART");
+    gpt[12..16].copy_from_slice(&92u32.to_le_bytes());
+    gpt[72..80].copy_from_slice(&2u64.to_le_bytes());
+    gpt[80..84].copy_from_slice(&128u32.to_le_bytes());
+    gpt[84..88].copy_from_slice(&128u32.to_le_bytes());
+    let entries: [(usize, &str, u64, u64); 3] = [
+        (0, "opensbi", 8, 9),
+        (1, "bootfs", 16, 24),
+        (2, "r9nvram", 32, 40),
+    ];
+    for (index, name, first, last) in entries {
+        let at = 512 + index * 128;
+        gpt[at] = 0xaf;
+        gpt[at + 32..at + 40].copy_from_slice(&first.to_le_bytes());
+        gpt[at + 40..at + 48].copy_from_slice(&last.to_le_bytes());
+        for (i, ch) in name.encode_utf16().enumerate() {
+            gpt[at + 56 + i * 2..at + 58 + i * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+    }
+    devsd::register_gpt_partitions(0, &gpt);
+    let listing = unit_listing(0);
+    for name in ["opensbi", "bootfs", "r9nvram"] {
+        assert!(listing.contains(&name.to_string()), "missing {name}");
+    }
+    let mut boot = open_at(b"", &[b"sdF0", b"bootfs"], OWRITE).unwrap();
+    assert_eq!(devsd::write(&mut boot, &[0xCD; 512], 0).unwrap(), 512);
+    assert_eq!(&disk(0)[16 * 512..17 * 512], &[0xCD; 512]);
+    for name in ["opensbi", "bootfs", "r9nvram"] {
+        ctl_write(0, format!("delpart {name}\n").as_bytes()).unwrap();
+    }
+}
+
 // The claim the publication rests on: a unit's waiter list holds its
 // capacity from the bind on, so a registration under the transfer lock
 // only pushes (the heap's rank is below that lock's — nothing under it may

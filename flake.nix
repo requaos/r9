@@ -1005,6 +1005,18 @@ EARLY
           inherit kernel-orangepi-rv2;
           r9-mkpaqfs = r9Mkpaqfs;
           mali-csffw = import ./nix/firmware/mali-csffw.nix { inherit pkgs; };
+          orangepi-rv2-dtb =
+            (import ./nix/firmware/orangepi-rv2.nix {
+              inherit pkgs;
+              lib = nixpkgs.lib;
+              root = ./.;
+            }).rv2Dtb;
+          orangepi-rv2-firmware =
+            (import ./nix/firmware/orangepi-rv2.nix {
+              pkgs = pkgsFor "aarch64-linux";
+              lib = nixpkgs.lib;
+              root = ./.;
+            }).all;
           r9-authdomain-gen = r9AuthdomainGen;
           domctl = import ./nix/r9-domctl.nix {
             inherit pkgs toolchain;

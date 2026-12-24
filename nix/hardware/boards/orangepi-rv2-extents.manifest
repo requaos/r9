@@ -1,0 +1,44 @@
+# Orange Pi RV2 (SpacemiT K1) shipped SD boot/firmware extent manifest.
+#
+# This is the single source of truth for the r9 RV2 SD image layout and for
+# same-SD preservation.  It describes the image r9 packages (not an assumed
+# vendor-card layout); the vendor boot contract capture (PLAN.md A0) must
+# confirm or amend it before a physical boot is claimed.
+#
+# Record syntax:
+#   region <name> <start> <length> <kind> <preserve|mutable> <required|optional> [key=value ...]
+# Numbers are decimal or 0x-prefixed hex bytes.  `align` is required for
+# every non-raw region and checked as start % align == 0 and length % align == 0.
+# `gpt` names the GPT partition entry emitted for the extent.
+#
+# Boot chain: SpacemiT BootROM reads bootinfo at offset 0, loads the vendor
+# FSBL from spl0_offset=0x20000 (backup spl1_offset=0x80000), the FSBL loads
+# the OpenSBI and U-Boot FIT partitions, and U-Boot loads the r9 boot files
+# from the FAT bootfs partition.  The gen-0000 installer recovery image is a
+# separate preserved partition.
+
+schema 1
+board orangepi_rv2
+sector-size 512
+
+region bootinfo      0x000000  0x000050  raw       preserve required align=1
+region fsbl-primary  0x020000  0x040000  firmware  preserve required align=0x20000 gpt=fsbl
+region env           0x060000  0x010000  firmware  preserve required align=0x10000 gpt=env
+region fsbl-backup   0x080000  0x040000  firmware  preserve required align=0x20000 gpt=fsbl_1
+region opensbi       0x100000  0x080000  firmware  preserve required align=0x40000 gpt=opensbi
+region uboot         0x180000  0x200000  firmware  preserve required align=0x40000 gpt=uboot
+region 9fat          0x400000  0x8000000 bootfs    preserve required align=0x100000 gpt=bootfs
+region gen-0000      0x8400000 0x4000000 recovery  preserve required align=0x100000 gpt=gen-0000
+region r9nvram       0xc400000 0x400000  nvram     mutable  required align=0x100000 gpt=r9nvram
+
+# Region end summary (checked by the validators):
+#   bootinfo       0x000050
+#   fsbl-primary   0x060000
+#   env            0x070000
+#   fsbl-backup    0x0c0000
+#   opensbi        0x180000
+#   uboot          0x380000
+#   9fat           0x8400000  (128 MiB FAT: env_k1-x.txt, Image.itb/r9.fit, DTB, firmware copies)
+#   gen-0000       0xc400000  (64 MiB recovery partition)
+#   r9nvram        0xc800000  (4 MiB; planner-owned mutable region)
+# Data partitions start at 0xc800000 (200 MiB).

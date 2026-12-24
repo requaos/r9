@@ -42,6 +42,10 @@ let
 
   fleetLib = import (root + "/nix/lib/eval-r9-fleet.nix") { inherit lib; };
   r9pkgs = import (root + "/nix/pkgs/r9pkgs.nix");
+  rv2Dtb = (import (root + "/nix/firmware/orangepi-rv2.nix") {
+    inherit pkgs lib;
+    root = root;
+  }).rv2Dtb;
 
   # Derivation source: exclude docs/plan/gate/flake files so their changes do
   # not invalidate cached tool/base-tree builds.  Manifests stay included.
@@ -55,10 +59,14 @@ let
           rel = lib.removePrefix ((toString root) + "/") (toString path);
           parts = lib.splitString "/" rel;
           base = lib.head parts;
-        in !(base == "nix" || base == "gates" || base == "docs"
-          || base == ".planning" || base == ".github" || base == ".claude"
-          || rel == "flake.nix" || rel == "flake.lock"
-          || builtins.any (c: c == "target" || c == ".git") parts);
+          manifestRel = "nix/hardware/boards/orangepi-rv2-extents.manifest";
+          manifestAncestor = rel == "nix" || rel == "nix/hardware"
+            || rel == "nix/hardware/boards";
+        in manifestAncestor || rel == manifestRel
+          || !(base == "nix" || base == "gates" || base == "docs"
+            || base == ".planning" || base == ".github" || base == ".claude"
+            || rel == "flake.nix" || rel == "flake.lock"
+            || builtins.any (c: c == "target" || c == ".git") parts);
   };
 
   # ---- architecture naming -------------------------------------------------
@@ -747,6 +755,13 @@ EOF
             stage/sys stage/sys/log stage/tmp stage/mnt stage/mnt/web \
             stage/rc stage/rc/bin stage/${ai.objtype} stage/${ai.objtype}/bin
 
+          ${lib.optionalString (ai.nixArch == "riscv64" && kernelProfile == "orangepi_rv2") ''
+            mkdir -p stage/boot/spacemit
+            cp ${rv2Dtb}/k1-orangepi-rv2.dtb stage/boot/spacemit/k1-orangepi-rv2.dtb
+            chmod 0644 stage/boot/spacemit/k1-orangepi-rv2.dtb
+            cmp ${rv2Dtb}/k1-orangepi-rv2.dtb stage/boot/spacemit/k1-orangepi-rv2.dtb
+          ''}
+
           # Stage the user configuration and its relative .nix imports.
           ${pkgs.python3}/bin/python3 - ${configBundle} <<'PY'
 import json, os, sys
@@ -960,6 +975,7 @@ PY
             "installerMode": ${builtins.toJSON installerMode},
             "installerGeneration": ${if installerEnabled then "\"gen-0000\"" else "null"},
             "baseManifest": ${builtins.toJSON manifestName},
+            "dtb": ${if ai.nixArch == "riscv64" && kernelProfile == "orangepi_rv2" then "\"/boot/spacemit/k1-orangepi-rv2.dtb\"" else "null"},
             "rootImage": "root.img",
             "indexImage": ${if hasIndex then "\"index.img\"" else "null"},
             "indexDevice": ${if indexDevice == null then "null" else builtins.toJSON indexDevice},

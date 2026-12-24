@@ -15,6 +15,7 @@ use r9_pkgstore::{
 use r9_rebuild::bootstrap::{
     EnrollClaim, GenesisInputs, GenesisPaths, PrimarySecret, run_genesis,
 };
+use r9_rebuild::extents::BoardExtents;
 use r9_rebuild::factory::{
     FactoryResetRequest, RESET_STATE_REL, ResetPhase, boot_activation_plan,
     factory_recovery_required,
@@ -23,6 +24,7 @@ use r9_rebuild::factory::{
     report_lines, run_factory_reset_with, verify_stage,
 };
 use r9_rebuild::generation::GenerationRoot;
+use r9_rebuild::gpt::gpt_entries;
 use r9_rebuild::nvram::{
     BlockStore, DeterministicEntropy, FileBlockStore, KdfParams, MemoryBlockStore,
     NVRAM_REGION_LEN, VaultKind, VaultSlot, commit_vault_record, erase_nvram,
@@ -30,7 +32,7 @@ use r9_rebuild::nvram::{
 };
 use r9_rebuild::partition::{
     DiskLayout, PlannedPartition, encode_plan9_table, format_layout, parse_plan9_table,
-    plan_disk_layout,
+    plan_disk_layout, plan_disk_layout_with_extents, validate_layout_with_extents,
 };
 use r9_rebuild::storage::{FaultStorage, HostStorage, MemStorage, ResetStage};
 use r9_rebuild::supervisor::StatusReport;
@@ -896,6 +898,102 @@ fn factory_reset_runs_for_arm64_and_seeds_arm64_layout() {
         b"R9VENTI1"
     );
     let _ = fs::remove_dir_all(&node.dir);
+}
+
+#[test]
+fn rv2_same_sd_apply_preserves_every_manifest_extent_and_writes_gpt() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let dir = temp_dir("rv2-manifest");
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let stage = dir.join("stage");
+    let nvram = dir.join("r9nvram");
+    nvram_file(&nvram);
+    let fixture = build_stage(&stage, "riscv64", &nvram, false);
+    let disk = dir.join("disk.img");
+    let disk_size = 600 * 1024 * 1024u64;
+    let file = fs::OpenOptions::new().create(true).read(true).write(true).open(&disk).unwrap();
+    file.set_len(disk_size).unwrap();
+    drop(file);
+    let extents = BoardExtents::orangepi_rv2().unwrap();
+    let layout = plan_disk_layout_with_extents(disk_size, false, true, &extents).unwrap();
+    assert_eq!(layout.partition("9fat").unwrap().start_byte, 0x400000);
+    assert_eq!(layout.partition("r9nvram").unwrap().start_byte, 0xc400000);
+    assert_eq!(layout.partition("fossil").unwrap().start_byte % 8192, 0);
+
+    let mut expected = BTreeMap::new();
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(&disk).unwrap();
+    for region in extents.preserved() {
+        let bytes: Vec<u8> = (0..region.length)
+            .map(|offset| ((offset as u64).wrapping_mul(31) ^ region.start ^ 0x5a) as u8)
+            .map(|byte: u8| if byte == 0 { 0xa5 } else { byte })
+            .collect();
+        file.seek(SeekFrom::Start(region.start)).unwrap();
+        file.write_all(&bytes).unwrap();
+        expected.insert(region.name.clone(), bytes);
+    }
+    let nvram_part = extents.region("r9nvram").unwrap();
+    file.seek(SeekFrom::Start(nvram_part.start)).unwrap();
+    file.write_all(&[0x5a; 4096]).unwrap();
+    drop(file);
+
+    let req = FactoryResetRequest {
+        stage_dir: stage.clone(),
+        config: Some(fixture.config.clone()),
+        root: root.clone(),
+        disk: Some(disk.to_string_lossy().into_owned()),
+        nvram: Some(nvram.to_string_lossy().into_owned()),
+        pkg_pubkey: Some(pkg_pubkey_hex()),
+        arch: "riscv64".to_owned(),
+        yes: true,
+        reboot: false,
+    };
+    let report = run_factory_reset_with(&mut HostStorage::new(), &req).unwrap();
+    assert!(report.seeded);
+    assert!(report.partitions.iter().any(|name| name == "9fat"));
+    assert!(report.partitions.iter().any(|name| name == "r9nvram"));
+    assert!(report.partitions.iter().any(|name| name == "fossil"));
+
+    let disk_bytes = fs::read(&disk).unwrap();
+    for region in extents.preserved() {
+        let start = region.start as usize;
+        let end = start + region.length as usize;
+        assert_eq!(
+            &disk_bytes[start..end],
+            expected[&region.name].as_slice(),
+            "preserved extent '{}' changed during same-SD apply",
+            region.name
+        );
+    }
+    let nvram_start = nvram_part.start as usize;
+    assert!(
+        disk_bytes[nvram_start..nvram_start + 4096].iter().all(|byte| *byte == 0),
+        "mutable r9nvram range must be wiped"
+    );
+    assert_eq!(&disk_bytes[512..520], b"EFI PART");
+    assert_eq!(disk_bytes[446 + 4], 0xee, "protective MBR entry");
+    let names: Vec<String> =
+        gpt_entries(&layout, &extents).unwrap().into_iter().map(|entry| entry.name).collect();
+    for want in ["fsbl", "opensbi", "uboot", "bootfs", "gen-0000", "r9nvram", "fossil"] {
+        assert!(names.iter().any(|name| name == want), "GPT lacks {want}: {names:?}");
+    }
+    let fossil = layout.partition("fossil").unwrap();
+    assert_eq!(
+        &disk_bytes[fossil.start_byte as usize..fossil.start_byte as usize + 8],
+        b"R9VENTI1"
+    );
+
+    let mut bad = layout.clone();
+    bad.partitions.iter_mut().find(|part| part.name == "9fat").unwrap().start_byte = 8192;
+    assert!(validate_layout_with_extents(&bad, &extents).is_err());
+    let too_small = extents.data_start().unwrap() + 4096;
+    assert!(plan_disk_layout_with_extents(too_small, false, true, &extents).is_err());
+    let mut truncated = fs::File::open(&disk).unwrap();
+    let mut header = [0u8; 16];
+    truncated.seek(SeekFrom::Start(512)).unwrap();
+    truncated.read_exact(&mut header).unwrap();
+    assert_eq!(&header[..8], b"EFI PART");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

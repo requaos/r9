@@ -17,8 +17,10 @@
 pub mod activation;
 pub mod agent;
 pub mod bootstrap;
+pub mod extents;
 pub mod factory;
 pub mod generation;
+pub mod gpt;
 pub mod nvram;
 pub mod partition;
 pub mod storage;

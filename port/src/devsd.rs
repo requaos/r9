@@ -446,6 +446,72 @@ pub fn register_mbr_partitions(unit: usize, mbr: &[u8; 512]) {
     }
 }
 
+/// Parse a GPT primary header (LBA 1) plus its partition entry array and
+/// register every named partition on `unit`.  The RV2 vendor boot chain
+/// names firmware partitions (`opensbi`, `uboot`, `bootfs`), so the SD
+/// unit exposes those same names as `#S/sdF0/<name>` files.
+pub fn register_gpt_partitions(unit: usize, bytes: &[u8]) {
+    if bytes.len() < 512 || &bytes[..8] != b"EFI PART" {
+        return;
+    }
+    let read_u32 = |at: usize| -> Option<u32> {
+        bytes.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    let read_u64 = |at: usize| -> Option<u64> {
+        bytes.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+    };
+    let header_size = read_u32(12).unwrap_or(0);
+    if header_size < 92 || header_size > 512 {
+        return;
+    }
+    let entries_lba = read_u64(72).unwrap_or(0);
+    let entry_count = read_u32(80).unwrap_or(0);
+    let entry_size = read_u32(84).unwrap_or(0);
+    if entries_lba < 2 || entry_count == 0 || entry_count > 256 || entry_size < 128 {
+        return;
+    }
+    let Some(table_start) = (entries_lba - 1)
+        .checked_mul(512)
+        .and_then(|v| usize::try_from(v).ok())
+    else {
+        return;
+    };
+    let table_len = (entry_count as usize).saturating_mul(entry_size as usize);
+    if table_start.checked_add(table_len).is_none_or(|end| end > bytes.len()) {
+        return;
+    }
+    for index in 0..entry_count as usize {
+        let at = table_start + index * entry_size as usize;
+        let entry = &bytes[at..at + entry_size as usize];
+        if entry[..16].iter().all(|b| *b == 0) {
+            continue;
+        }
+        let first = u64::from_le_bytes(entry[32..40].try_into().unwrap());
+        let last = u64::from_le_bytes(entry[40..48].try_into().unwrap());
+        if last < first {
+            continue;
+        }
+        let mut name = Vec::new();
+        for chunk in entry[56..128].chunks_exact(2) {
+            let unit_code = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if unit_code == 0 {
+                break;
+            }
+            if !(0x20..=0x7e).contains(&unit_code) || name.len() >= 64 {
+                name.clear();
+                break;
+            }
+            name.push(unit_code as u8);
+        }
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(end) = last.checked_add(1) {
+            let _ = register_partition(unit, &name, first, end);
+        }
+    }
+}
+
 /// The units' waiter lists, each with its capacity already taken:
 /// [`MAX_WAITERS`] is a process a slot at the most (a registration is one
 /// entry a pid), so a later registration only pushes.
