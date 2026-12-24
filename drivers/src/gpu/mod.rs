@@ -13,9 +13,14 @@ pub mod v3d_selftest;
 
 #[cfg(any(test, feature = "drv-mali"))]
 pub mod mali;
+#[cfg(any(test, feature = "drv-mali"))]
+pub mod mali_mmu;
 
 #[cfg(test)]
 mod v3d_tests;
 
 #[cfg(test)]
 mod mali_tests;
+
+#[cfg(test)]
+mod mali_mmu_tests;
