@@ -10,8 +10,8 @@ hardware configuration, memory/frame-time measurements, and limitations for ever
 |---|---|---|---|
 | P0 production map | V3D → Mali → CPU priority and `RioScenePresenter` test-only status are documented | PASS (host/docs) | 2026-12-24 `91c8dd02` — `docs/rio-gpui-full-scene/PRODUCTION-WIRING.md` |
 | P0 RED oracles | Alternating disjoint VOP2 damage, software removed content/empty scenes, background, ordering, clipping, atlas, double presentation, revision, and pending flips fail as expected | PASS (RED host/packet) | 2026-12-24 `facfc9b3` — 2 VOP2 + 1 PresentQueue + 3 rio + 18 r9-gpui RED failures reproduced; logs `target/gates/rio-gpui-full-scene/p0-{display,rio,gpui}-red.log`; physical gates pending |
-| P1 software frames | Background, clipping, removed content, and complete upload match a from-scratch oracle | Pending | — |
-| P1 VOP2 | Alternating disjoint updates never revert; complete back-buffer copy and vblank/release ordering pass | Pending | — |
+| P1 software frames | Background, clipping, removed content, and complete upload match a from-scratch oracle | PASS (host/packet) | 2026-12-24 `7d486134` — 16/26 full_scene_contracts pass (all software/SharedDisplay/Mali/V3D baseline tests); 131 passed overall, 10 expected P2/P3 RED remain; physical gates pending |
+| P1 VOP2 | Alternating disjoint updates never revert; complete back-buffer copy and vblank/release ordering pass | PASS (host mock + build) | 2026-12-24 `cf506b27` — 830 passed, 1 expected P2 RED; VOP2 12/12; aarch64 orangepi5pro with vop2/rockchip-hdmi features builds; physical scanout pending |
 | P2 production presenter | `Native.present` uses `FullScenePresenter`; no legacy damage presenter or partial scanout remains | Pending | — |
 | P2 full-frame API | `FrameSubmission`/`FlipTarget` are full-frame operations; `present_damage` and per-rectangle `show` are absent from production | Pending | — |
 | P3 ordering | Interleaved primitives remain back-to-front on every backend | Pending | — |
@@ -101,12 +101,26 @@ Test classifications recorded in source comments and `PRODUCTION-WIRING.md`:
 P0 tests are host mocks or device-packet oracles; physical V3D/Mali/Venus/VOP2
 hardware gates remain pending and are not claimed satisfied.
 
+## P1 evidence (2026-12-24)
+
+Commits integrated at `d06aa23b`:
+- `7d486134` r9-gpui: render complete software frames with full-frame upload
+- `cf506b27` display: copy complete VOP2 frames and coalesce pending flips
+
+Results (raw logs `target/gates/rio-gpui-full-scene/p1-{gpui,display,rio}.log`):
+- r9-gpui twice: 131 passed, 10 failed (only P2/P3 RED contracts), 1 ignored.
+- drivers twice: 830 passed, 1 failed (only P2 `p0_red_full_frame_present_target_damage_contract`).
+- rio: all existing tests pass; 3 P0 legacy-presenter RED contracts remain for P2.
+- `cargo xtask build --arch aarch64 --config orangepi5pro` and with
+  `--features board-orangepi5pro,drv-vop2,drv-rockchip-hdmi`: PASS.
+- Physical VOP2/HDMI scanout/vblank/release and physical V3D/Mali/Venus pixels
+  remain pending; host mocks and packet oracles do not satisfy them.
+
 ## Current baseline
 
-- P0 complete; no production implementation phase has landed yet.
-- V3D already performs full-target clears; Mali scene compilation is complete but
-  its production display backend is incomplete.
-- CPU `/dev/draw` is damage-driven, and VOP2 has an alternating-buffer stale-pixel
-  defect reproduced by the P0 oracle.
-- No code, tests, model files, or proprietary artifacts were changed or downloaded
-  outside the P0 test harnesses and documentation.
+- P0/P1 complete; P2 production full-scene presenter is in progress.
+- CPU software frames reconstruct complete backgrounds/clips/ordering and upload
+  entire frames; VOP2 copies the complete frame and coalesces pending flips.
+- rio production still selects the legacy damage presenter until P2 lands; GPUI
+  presentation identity/atlas/Venus ordering/revision remain P3.
+- No model files or proprietary artifacts were changed or downloaded.
