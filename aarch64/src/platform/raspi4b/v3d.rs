@@ -15,8 +15,9 @@ use drivers::v3d::{
     BclJob, ControlListProgress, CsdJob, ProgressWatchdog, ProgressWatchdogAction, RclJob, V3d,
     V3dBlock, V3dDma, V3dRegs, V3D_CLE_CT0CA, V3D_CLE_CT0CS, V3D_CLE_CT0EA, V3D_CLE_CT0RA,
     V3D_CLE_CT1CA, V3D_CLE_CT1CS, V3D_CLE_CT1EA, V3D_CLE_CT1RA, V3D_CTL_L2TCACTL,
-    V3D_INT_CSDDONE, V3D_INT_FLDONE, V3D_INT_FRDONE, V3D_L2TCACTL_FLM_FLUSH, V3D_L2TCACTL_FLM_SHIFT,
-    V3D_L2TCACTL_L2TFLS, V3D_MMU_PT_BYTES, V3D_MMU_PT_ENTRIES, PROGRESS_TIMEOUT_MAX_MULTIPLIER,
+    V3D_INT_CSDDONE, V3D_INT_FLDONE, V3D_INT_FRDONE, V3D_L2TCACTL_FLM_CLEAN,
+    V3D_L2TCACTL_FLM_FLUSH, V3D_L2TCACTL_FLM_SHIFT, V3D_L2TCACTL_L2TFLS, V3D_L2TCACTL_TMUWCF,
+    V3D_MMU_PT_BYTES, V3D_MMU_PT_ENTRIES, PROGRESS_TIMEOUT_MAX_MULTIPLIER,
 };
 use port::attach::SharedId;
 use port::devgpu::{
@@ -621,6 +622,41 @@ fn free_bo(dev: &'static PlatformV3d, bo: Bo) {
     dev.dma.free_buffer(bo.phys);
     let node = LockNode::new();
     VA_SPACE.lock(&node).free(bo.page, bo.pages);
+}
+
+/// Clean the V3D TMU write combiner and L2 cache after a job so the
+/// scanout engine sees the rendered pixels (Linux's
+/// DRM_V3D_SUBMIT_CL_FLUSH_CACHE equivalent).
+fn clean_caches(dev: &'static PlatformV3d) -> Result<()> {
+    let freq = super::timer::raw_counter_freq().max(1);
+    let timeout = (freq / 10).max(1);
+    dev.regs.write32(V3dBlock::Core0, V3D_CTL_L2TCACTL, V3D_L2TCACTL_TMUWCF);
+    let start = super::timer::raw_counter();
+    loop {
+        if dev.regs.read32(V3dBlock::Core0, V3D_CTL_L2TCACTL) & V3D_L2TCACTL_TMUWCF == 0 {
+            break;
+        }
+        if super::timer::raw_counter().wrapping_sub(start) >= timeout {
+            return Err("v3d: TMU write combiner flush timeout");
+        }
+        core::hint::spin_loop();
+    }
+    dev.regs.write32(
+        V3dBlock::Core0,
+        V3D_CTL_L2TCACTL,
+        V3D_L2TCACTL_L2TFLS | (V3D_L2TCACTL_FLM_CLEAN << V3D_L2TCACTL_FLM_SHIFT),
+    );
+    let start = super::timer::raw_counter();
+    loop {
+        if dev.regs.read32(V3dBlock::Core0, V3D_CTL_L2TCACTL) & V3D_L2TCACTL_L2TFLS == 0 {
+            break;
+        }
+        if super::timer::raw_counter().wrapping_sub(start) >= timeout {
+            return Err("v3d: L2 cache clean timeout");
+        }
+        core::hint::spin_loop();
+    }
+    Ok(())
 }
 
 fn wait_core(dev: &'static PlatformV3d, mask: u32, timeout_ms: u64, poll: bool) -> Result<()> {
@@ -1508,9 +1544,11 @@ impl NativeV3dBackend for PlatformNative {
             service_irq(dev);
             if FENCE_DONE.load(Ordering::Acquire) >= fence {
                 clear_waiter(&mut waiter);
+                let cleaned = clean_caches(dev);
                 ACTIVE_FENCE.store(0, Ordering::Release);
                 FENCE_KIND.store(0, Ordering::Release);
                 self.release_overflow();
+                cleaned?;
                 // No blanket BO invalidation: submit cleaned only the BOs the
                 // CPU wrote (write_bos), and the GPU writes the scanout/tile
                 // storage that the CPU does not read. CPU reads of a BO go

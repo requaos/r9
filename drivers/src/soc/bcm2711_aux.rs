@@ -297,6 +297,7 @@ pub const TAG_SET_PHYS_SIZE: u32 = 0x0004_8003;
 pub const TAG_SET_VIRT_SIZE: u32 = 0x0004_8004;
 pub const TAG_SET_DEPTH: u32 = 0x0004_8005;
 pub const TAG_SET_PIXEL_ORDER: u32 = 0x0004_8006;
+pub const TAG_SET_VIRTUAL_OFFSET: u32 = 0x0004_8009;
 
 pub const PIXEL_ORDER_BGR: u32 = 0;
 pub const PIXEL_ORDER_RGB: u32 = 1;
@@ -470,6 +471,7 @@ pub fn build_framebuffer_request_virtual(
     b.push_tag(TAG_SET_VIRT_SIZE, 8, 8, &[virt_width, virt_height])?;
     b.push_tag(TAG_SET_DEPTH, 4, 4, &[depth])?;
     b.push_tag(TAG_SET_PIXEL_ORDER, 4, 4, &[PIXEL_ORDER_RGB])?;
+    b.push_tag(TAG_SET_VIRTUAL_OFFSET, 8, 8, &[0, 0])?;
     b.push_tag(TAG_ALLOCATE_BUFFER, 8, 8, &[FRAMEBUFFER_ALIGNMENT, 0])?;
     b.push_tag(TAG_GET_PITCH, 4, 0, &[0])?;
     b.finish()

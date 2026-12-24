@@ -403,6 +403,10 @@ fn init_framebuffer() {
         println!("raspi4b: fb mailbox request failed");
         return;
     }
+    // Make the initial scanout offset explicit; the kernel may have
+    // requested a double-height virtual buffer, and a stale firmware offset
+    // would leave the display on the boot splash.
+    let _ = mailbox::set_virtual_offset(0, 0);
     let Ok(info) = parse_framebuffer_response(&words[..nwords]) else {
         println!("raspi4b: fb unavailable (headless)");
         return;

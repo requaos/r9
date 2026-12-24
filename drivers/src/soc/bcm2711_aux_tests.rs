@@ -426,10 +426,10 @@ fn pm_reboot_exact_writes_and_rmw() {
 
 #[test]
 fn framebuffer_request_exact_layout() {
-    let mut buf = [0xDEAD_BEEFu32; 34];
+    let mut buf = [0xDEAD_BEEFu32; 39];
     let bytes = build_framebuffer_request(&mut buf, 1024, 768, 32).unwrap();
     let expected = [
-        120,
+        140,
         0, // size, request
         0x0004_8003,
         8,
@@ -449,6 +449,11 @@ fn framebuffer_request_exact_layout() {
         4,
         4,
         1, // SetPixelOrder (RGB)
+        0x0004_8009,
+        8,
+        8,
+        0,
+        0, // SetVirtualOffset
         0x0004_0001,
         8,
         8,
@@ -460,22 +465,22 @@ fn framebuffer_request_exact_layout() {
         0, // GetPitch
         0, // end tag
     ];
-    assert_eq!(bytes, 120);
+    assert_eq!(bytes, 140);
     assert_eq!(bytes, expected.len() * 4);
     assert_eq!(&buf[..expected.len()], &expected);
     assert_eq!(buf[expected.len()], 0xDEAD_BEEF);
     assert_eq!(buf[expected.len() + 1], 0xDEAD_BEEF);
 
-    let mut small = [0u32; 29];
+    let mut small = [0u32; 34];
     assert!(build_framebuffer_request(&mut small, 1024, 768, 32).is_err());
-    let mut ok_buf = [0u32; 30];
+    let mut ok_buf = [0u32; 35];
     assert!(build_framebuffer_request(&mut ok_buf, 0, 768, 32).is_err());
     assert!(build_framebuffer_request(&mut ok_buf, 1024, 0, 32).is_err());
     assert!(build_framebuffer_request(&mut ok_buf, 1024, 768, 0).is_err());
 }
 
-fn framebuffer_response() -> [u32; 30] {
-    let mut buf = [0u32; 30];
+fn framebuffer_response() -> [u32; 35] {
+    let mut buf = [0u32; 35];
     build_framebuffer_request(&mut buf, 1024, 768, 32).unwrap();
     buf[1] = MBOX_RESPONSE_BIT;
     buf[4] = 0x8000_0008;
@@ -483,10 +488,11 @@ fn framebuffer_response() -> [u32; 30] {
     buf[14] = 0x8000_0004;
     buf[18] = 0x8000_0004;
     buf[22] = 0x8000_0008;
-    buf[23] = 0xFC00_0000; // VC bus alias + 0x3C00_0000
-    buf[24] = 0x0080_0000;
-    buf[27] = 0x8000_0004;
-    buf[28] = 4096;
+    buf[27] = 0x8000_0008;
+    buf[28] = 0xFC00_0000; // VC bus alias + 0x3C00_0000
+    buf[29] = 0x0080_0000;
+    buf[32] = 0x8000_0004;
+    buf[33] = 4096;
     buf
 }
 
@@ -506,13 +512,13 @@ fn framebuffer_response_parse_and_alias_strip() {
         }
     );
 
-    buf[23] = 0xD123_4567;
+    buf[28] = 0xD123_4567;
     let info = parse_framebuffer_response(&buf).unwrap();
     assert_eq!(info.phys_addr, 0x1123_4567);
 
     // Trailing capacity beyond total size is ignored.
-    let mut bigger = [0u32; 32];
-    bigger[..30].copy_from_slice(&buf);
+    let mut bigger = [0u32; 40];
+    bigger[..35].copy_from_slice(&buf);
     assert_eq!(parse_framebuffer_response(&bigger).unwrap().phys_addr, 0x1123_4567);
 }
 
@@ -544,15 +550,15 @@ fn framebuffer_response_rejects_failures_truncation_and_missing_tags() {
 
     // Short tag response length.
     let mut b = valid;
-    b[22] = 0x8000_0004;
+    b[27] = 0x8000_0004;
     assert!(parse_framebuffer_response(&b).is_err());
     let mut b = valid;
-    b[27] = 0x8000_0000;
+    b[32] = 0x8000_0000;
     assert!(parse_framebuffer_response(&b).is_err());
 
     // Response length larger than value buffer size.
     let mut b = valid;
-    b[22] = 0x8000_000C;
+    b[27] = 0x8000_000C;
     assert!(parse_framebuffer_response(&b).is_err());
 
     // Slice shorter than total size.
@@ -582,7 +588,7 @@ fn framebuffer_response_rejects_failures_truncation_and_missing_tags() {
 
     // Missing end tag (nonzero trailing word) and truncated tag header.
     let mut b = valid;
-    b[29] = 0x1234_5678;
+    b[34] = 0x1234_5678;
     assert!(parse_framebuffer_response(&b).is_err());
 }
 
