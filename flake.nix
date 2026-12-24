@@ -1018,6 +1018,13 @@ EARLY
               root = ./.;
             }).all;
           r9-authdomain-gen = r9AuthdomainGen;
+          # Host installer for the board-only SmolLM3 Q8_0 GGUF.  The package
+          # carries only the installer and JSON manifest, never the model.
+          r9-install-smollm3 = pkgs.writeShellScriptBin "r9-install-smollm3" ''
+            export R9_MODEL_MANIFEST="${./nix/models/smollm3-q8_0.manifest.json}"
+            export PATH="${pkgs.lib.makeBinPath [ pkgs.bash pkgs.coreutils pkgs.curl pkgs.gnused ]}:''${PATH:-/usr/bin:/bin}"
+            exec ${pkgs.bash}/bin/bash "${./nix/models/install-smollm3.sh}" "$@"
+          '';
           domctl = import ./nix/r9-domctl.nix {
             inherit pkgs toolchain;
             lib = nixpkgs.lib;
@@ -1389,6 +1396,10 @@ EARLY
           mk-rpi4-sdcard = {
             type = "app";
             program = "${self.packages.${system}.mk-rpi4-sdcard}/bin/${self.packages.${system}.mk-rpi4-sdcard.name}";
+          };
+          r9-install-smollm3 = {
+            type = "app";
+            program = "${self.packages.${system}.r9-install-smollm3}/bin/r9-install-smollm3";
           };
         }
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
