@@ -1,0 +1,106 @@
+# rio + GPUI full-scene execution matrix
+
+Execution lead: main integration worktree `/Users/neilskinner/code/r9` (`main`).
+No two worktrees edit the same file; the integration lead lands each workstream's
+commits in dependency order and removes its checkout immediately afterward.
+
+## Worktree and file-ownership matrix
+
+| Workstream | Phase | Worktree / branch | Owned files | Status |
+|---|---|---|---|---|
+| Main integration | all | `/Users/neilskinner/code/r9` (`main`) | `docs/rio-gpui-full-scene/*`, `HowItWorks.md`, `UNSAFE-AUDIT.md`, merges, owner stops, final verification | active planning |
+| rio/CPU | P0/P1/P2/P5 | `/Users/neilskinner/code/r9-wt-rio-full-scene` (`feat/rio-full-scene`) | `sys/src/libstd_r9/examples/rio/src/desktop.rs`, `desktop/v3d_present.rs`, `gpui_compositor.rs`, and rio tests | not created |
+| GPUI/backends | P0/P3/P5 | `/Users/neilskinner/code/r9-wt-gpui-full-scene` (`feat/gpui-full-scene`) | `sys/src/lib/r9-gpui/src/*` and tests | not created |
+| Display/vsync | P0/P1/P4 | `/Users/neilskinner/code/r9-wt-display-full-scene` (`feat/display-full-scene`) | `drivers/src/display/*`, `aarch64/src/platform/orangepi5pro/*`, `port/src/devgpu.rs`, `port/src/devdraw.rs`, related tests | not created |
+
+Create workstreams only when dispatched. Reuse them for dependent phases and
+remove each immediately after integration. Do not create per-task or per-test worktrees.
+
+## Dependency DAG
+
+```text
+P0 baseline/oracles
+  |
+  v
+P1 CPU + VOP2 correctness
+  |
+  v
+P2 production full-scene presenter
+  |
+  v
+P3 scene/atlas/backend correctness
+  |
+  v
+P4 vsync/release/scheduling
+  |
+  v
+P5 explicit layout/prepaint/paint
+  |
+  v
+P6 hardening/performance/docs
+```
+
+P3 may proceed in parallel with P2 after P1, but integration must preserve the
+full-scene contract. P5 waits for P4 so the new frame API does not hide buffer
+or scheduling defects.
+
+## Shared-file integration owners
+
+| File or area | Owner |
+|---|---|
+| `docs/rio-gpui-full-scene/*` | Integration lead |
+| `HowItWorks.md`, `UNSAFE-AUDIT.md` | Integration lead |
+| `rio/src/desktop.rs`, `desktop/v3d_present.rs`, `gpui_compositor.rs` | rio/CPU workstream |
+| `sys/src/lib/r9-gpui/src/*` | GPUI/backends workstream |
+| `drivers/src/display/*` | Display/vsync workstream |
+| `aarch64/src/platform/orangepi5pro/*` | Display/vsync workstream |
+| `port/src/devgpu.rs`, `port/src/devdraw.rs` | Display/vsync workstream; owner approval required before integration |
+
+## Workstream contracts
+
+### rio/CPU
+
+- P0: production wiring map and full-frame oracle scenarios.
+- P1: complete software frame reconstruction and full upload.
+- P2: production `FullScenePresenter`, legacy presenter removal, and damage-only scheduling.
+- P5: explicit layout/prepaint/paint frame API with retained application state.
+
+### GPUI/backends
+
+- P0: ordering, clipping, atlas, revision, and double-presentation RED tests.
+- P3: stable back-to-front batching, shared atlas ownership, real Venus uploads,
+  backend-tagged presentation, software clipping, revision reliability, and atlas lifetime.
+- P5: prepaint text/atlas/clip/hitbox implementation and complete scene emission.
+
+### Display/vsync
+
+- P0: alternating disjoint VOP2 damage and pending-flip RED tests.
+- P1: complete VOP2 back-buffer copy on every flip and pending-flip handling.
+- P4: display-release ownership, active-front protection, bounded queues, and
+  actual vsync integration.
+- Production Mali display backend implementation/publication, or an explicit
+  fail-closed disabled state with no mock-only success claim.
+
+## Disk and worktree budget
+
+- Maximum: three active implementation worktrees plus `main`.
+- Reuse workstreams for dependent phases and remove each immediately after integration.
+- Before removal, require `git status --porcelain` to be empty and confirm all commits
+  remain reachable from a branch. Removal deletes ignored build artifacts as intended.
+- Do not accumulate duplicate test assets or model files. Use small synthetic fixtures
+  for host tests and only necessary physical assets for hardware tests.
+- Keep raw logs under `target/gates/rio-gpui-full-scene/` and prune superseded logs
+  with each phase. Concise results belong in `VERIFICATION.md`.
+- Do not run global Nix garbage collection or prune unrelated workstreams.
+
+## Owner approval log
+
+| Date | Stop | Decision |
+|---|---|---|
+| 2026-12-24 | Full-scene direction and correctness-first ordering | Approved by owner |
+| 2026-12-24 | Three-worktree execution and artifact budget | Approved by owner |
+
+## Current integration status
+
+- Planning documents created; no implementation phase has started.
+- No code, tests, model files, or proprietary artifacts were changed or downloaded.
