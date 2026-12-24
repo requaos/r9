@@ -27,9 +27,9 @@ use r9_gpui::{
 use r9_gpui::MaliWindowFactory;
 
 use super::{
-    AssetSource, ConsoleLayout, ContextMenu, Image, MENU_ITEM_H, Px, SMALL_CHAR_W, SceneRenderer,
-    SceneSnapshot, StyledRow, WindowGeometry, WindowedDesktop, row_style_runs, scale_alpha,
-    style_color_px, subtract, window_cursor,
+    AssetSource, ConsoleLayout, ContextMenu, DragMode, Image, MENU_ITEM_H, Px, SMALL_CHAR_W,
+    SceneRenderer, SceneSnapshot, StyledRow, WindowGeometry, WindowedDesktop, row_style_runs,
+    scale_alpha, style_color_px, subtract, window_cursor,
 };
 use crate::frame_phases::{
     MENU_HITBOX_ID, PhaseCounts, PhaseEntry, PhaseGate, PhaseReport, SWEEP_HITBOX_ID,
@@ -245,6 +245,7 @@ pub(super) enum V3dPresentOutcome {
 pub(super) trait DesktopScenePresenter: ScenePresenter {
     fn atlas_mut(&self) -> RefMut<'_, GlyphAtlas>;
     fn presenter_size(&self) -> (u32, u32);
+    fn atlas_pending(&self) -> (usize, usize);
 }
 
 impl DesktopScenePresenter for V3dPresenter {
@@ -256,6 +257,13 @@ impl DesktopScenePresenter for V3dPresenter {
         let info = self.device_info();
         (info.width, info.height)
     }
+
+    fn atlas_pending(&self) -> (usize, usize) {
+        let atlas = self.shared_atlas();
+        let atlas = atlas.borrow();
+        let bytes = atlas.pending_uploads().iter().map(|upload| upload.bytes.len()).sum();
+        (atlas.pending_len(), bytes)
+    }
 }
 
 impl DesktopScenePresenter for MaliPresenter {
@@ -266,6 +274,13 @@ impl DesktopScenePresenter for MaliPresenter {
     fn presenter_size(&self) -> (u32, u32) {
         let info = self.device_info();
         (info.width, info.height)
+    }
+
+    fn atlas_pending(&self) -> (usize, usize) {
+        let atlas = self.shared_atlas();
+        let atlas = atlas.borrow();
+        let bytes = atlas.pending_uploads().iter().map(|upload| upload.bytes.len()).sum();
+        (atlas.pending_len(), bytes)
     }
 }
 
@@ -355,6 +370,8 @@ pub(super) struct V3dDesktop<P = V3dPresenter> {
     scene_rebuilds: u64,
     pointer_only_frames: u64,
     terminal_emits: u64,
+    peak_pending_uploads: usize,
+    peak_pending_upload_bytes: usize,
     phases: PhaseGate,
 }
 
@@ -493,6 +510,8 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             scene_rebuilds: 0,
             pointer_only_frames: 0,
             terminal_emits: 0,
+            peak_pending_uploads: 0,
+            peak_pending_upload_bytes: 0,
             phases: PhaseGate::new(),
         }
     }
@@ -536,6 +555,9 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         let ticket = self.phases.begin();
         self.phases.layout(ticket).expect("layout phase follows scheduling");
         let prepaint = self.prepaint(renderer, desk, gui, &layout);
+        let (pending_uploads, pending_bytes) = self.presenter.atlas_pending();
+        self.peak_pending_uploads = self.peak_pending_uploads.max(pending_uploads);
+        self.peak_pending_upload_bytes = self.peak_pending_upload_bytes.max(pending_bytes);
         self.phases.prepaint(ticket).expect("prepaint follows layout");
         self.phases.paint(ticket).expect("paint follows prepaint");
         let presented = self.paint(layout, prepaint)?;
@@ -572,6 +594,12 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         let full = self.full;
         self.full = false;
 
+        let pending_gui_refresh = self.gui_cache.iter().any(|(&id, cached)| {
+            cached.needs_refresh
+                && !cached.oversized
+                && snap.windows.iter().any(|w| w.id == id && w.live_gui)
+        });
+
         let (origin, pointer) = match window_cursor(desk, at) {
             Some(found) => found,
             None => (at, renderer.pointer(&desk.style.theme).clone()),
@@ -581,7 +609,7 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             .as_ref()
             .is_none_or(|(old, image)| *old != origin || image.pixels != pointer.pixels);
 
-        if damaged_rects.is_empty() && !moved && !full {
+        if damaged_rects.is_empty() && !moved && !full && !pending_gui_refresh {
             self.snapshot = Some(snap);
             return None;
         }
@@ -590,6 +618,7 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         let pointer_only = !full
             && damaged_rects.is_empty()
             && snapshot_unchanged
+            && !pending_gui_refresh
             && self.base_scene.is_some();
 
         let mut windows = Vec::with_capacity(snap.windows.len());
@@ -694,7 +723,17 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             self.base_scene = None;
         }
 
-        // Prune closed GUI windows from the polychrome cache.
+        // Prune closed GUI windows from the polychrome cache and release their
+        // shared-atlas tiles so exited/removed clients do not linger until LRU.
+        let stale_keys: Vec<GlyphKey> = self
+            .gui_cache
+            .iter()
+            .filter(|(id, _)| !layout.windows.iter().any(|w| w.id == **id && w.live_gui))
+            .flat_map(|(_, cached)| cached.tiles.iter().map(|(_, key, _)| *key))
+            .collect();
+        for key in stale_keys {
+            self.presenter.atlas_mut().remove(&key);
+        }
         self.gui_cache.retain(|&id, _| layout.windows.iter().any(|w| w.id == id && w.live_gui));
 
         // Update any new, resized, or damaged GUI windows in the polychrome atlas.
@@ -709,7 +748,14 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             // resized: translate them on a move and stretch them to the new
             // size during a resize.  The full client readback happens once
             // the geometry stops changing (needs_refresh), not every frame.
-            let reused = if !layout.full {
+            let dragging = matches!(
+                desk.drag,
+                DragMode::Moving { id, .. }
+                    | DragMode::Resizing { id, .. }
+                    | DragMode::SweepResize { id, .. }
+                    if id == w.id
+            );
+            let reused = if !layout.full && dragging {
                 self.gui_cache.get(&w.id).and_then(|cached| {
                     if cached.rect == publish {
                         return None;
@@ -1475,6 +1521,9 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
                 }
             }
             if ok {
+                if let Some(cached) = self.gui_cache.get_mut(&win_id) {
+                    cached.needs_refresh = false;
+                }
                 return false;
             }
         }
@@ -3895,6 +3944,7 @@ mod tests {
         next_id: u32,
         next_fence: u64,
         bos: HashSet<u32>,
+        sizes: HashMap<u32, u32>,
         busy: Vec<(u32, u64)>,
         submits: u32,
         flips: u32,
@@ -3928,13 +3978,16 @@ mod tests {
             st.next_id += 1;
             let id = st.next_id;
             st.bos.insert(id);
+            st.sizes.insert(id, size);
             Ok(r9_gpui::MaliBo { id, size })
         }
 
         fn free_bo(&mut self, bo: &r9_gpui::MaliBo) -> Result<(), PresenterError> {
-            if !self.0.borrow_mut().bos.remove(&bo.id) {
+            let mut st = self.0.borrow_mut();
+            if !st.bos.remove(&bo.id) {
                 return Err(PresenterError::Io(std::io::Error::other("mock: free unknown BO")));
             }
+            st.sizes.remove(&bo.id);
             Ok(())
         }
 
@@ -4341,6 +4394,1216 @@ mod tests {
         assert_eq!(tuned.target_count, 3, "targets clamp to triple buffering");
         assert_eq!(tuned.delay_ms(0), 10);
         assert_eq!(tuned.delay_ms(9), 20);
+    }
+
+    // ---- P6 sustained-load hardening and performance (host mocks) ----
+    // Classification: host mock devices (`MockV3d`/`MockMali`) driving the
+    // production phased `V3dDesktop`/recovery paths with from-scratch scene
+    // oracles. Physical V3D/Mali hardware evidence remains pending.
+
+    use std::time::Instant;
+
+    use r9_desktop_config::{ResolvedDesktop, Rgba as ConfigRgba};
+    use r9_gpui::atlas::{AtlasKind, GlyphKey, SharedGlyphAtlas};
+    use r9_gpui::{MaliPresenterConfig, MaliWaitMode};
+
+    const P6_SCREEN: Rectangle = Rectangle::from_coords(0, 0, 640, 480);
+    const P6_SHRUNK: Rectangle = Rectangle::from_coords(0, 0, 512, 384);
+    const P6_CYCLES: usize = 10;
+    const P6_STEPS: usize = 12;
+    const P6_SAMPLES: usize = P6_CYCLES * P6_STEPS;
+
+    fn p6_resolved(kind: usize) -> ResolvedDesktop {
+        match kind {
+            0 => ResolvedDesktop {
+                shadow: Some(r9_desktop_config::ShadowSpec {
+                    offset_x: 6,
+                    offset_y: 6,
+                    radius: 4,
+                    spread: 2,
+                    color: ConfigRgba { r: 0, g: 0, b: 0, a: 90 },
+                }),
+                opacity_focused: 92,
+                opacity_unfocused: 80,
+                ..ResolvedDesktop::default()
+            },
+            1 => ResolvedDesktop {
+                palette: r9_desktop_config::Palette::preset(r9_desktop_config::Preset::Dark),
+                window_corner_radius: 16,
+                ..ResolvedDesktop::default()
+            },
+            _ => ResolvedDesktop::default(),
+        }
+    }
+
+    fn p6_window_rect(screen: Rectangle, slot: usize, cycle: usize, step: usize) -> Rectangle {
+        let dx = screen.dx();
+        let dy = screen.dy();
+        let jx = ((cycle * 17 + step * 7) % 29) as i32;
+        let jy = ((cycle * 11 + step * 5) % 23) as i32;
+        match slot {
+            0 => Rectangle::from_coords(
+                18 + jx,
+                16 + jy,
+                (dx / 2 + 24).max(18 + jx + 150),
+                dy / 2 + 24,
+            ),
+            _ => Rectangle::from_coords(
+                dx / 4 + jx,
+                dy / 4 + jy,
+                (dx - 30).max(dx / 4 + jx + 150),
+                (dy - 30).max(dy / 4 + jy + 110),
+            ),
+        }
+    }
+
+    fn p6_gui_rect(screen: Rectangle, cycle: usize) -> Rectangle {
+        let dx = screen.dx();
+        let dy = screen.dy();
+        let left = ((dx * 3) / 5).max(240) - 20 + ((cycle * 9) % 25) as i32;
+        let top = 26 + ((cycle * 7) % 29) as i32;
+        Rectangle::from_coords(left.min(dx - 190), top, dx - 16, (top + 180).min(dy - 16))
+    }
+
+    fn p6_patch_gui(gui: &mut MockGui, win: WinId, publish: Rectangle, damage: Rectangle, seed: u8) {
+        let Some((full_rect, mut pixels)) = gui.windows.get(&win).cloned() else { return };
+        assert_eq!(full_rect, publish, "GUI patch rect matches publication");
+        let w = full_rect.dx();
+        for y in damage.min.y..damage.max.y {
+            for x in damage.min.x..damage.max.x {
+                let idx = (((y - full_rect.min.y) * w + (x - full_rect.min.x)) * 4) as usize;
+                pixels[idx] = ((x as u32 * 11 + y as u32 * 7 + u32::from(seed) * 31) & 0xff) as u8;
+                pixels[idx + 1] =
+                    ((x as u32 * 5 + y as u32 * 13 + u32::from(seed) * 17) & 0xff) as u8;
+                pixels[idx + 2] =
+                    ((x as u32 * 3 + y as u32 * 3 + u32::from(seed) * 23) & 0xff) as u8;
+                pixels[idx + 3] = 0xff;
+            }
+        }
+        gui.set_window(win, full_rect, pixels);
+    }
+
+    fn p6_clone_gui(gui: &MockGui) -> MockGui {
+        MockGui { windows: gui.windows.clone(), requests: RefCell::new(Vec::new()) }
+    }
+
+    enum P6Action {
+        None,
+        Invalidate(Rectangle),
+        InvalidateAll,
+        ResizeScreen(Rectangle),
+    }
+
+    struct P6Scenario {
+        desk: WindowedDesktop,
+        renderer: SceneRenderer<FsAssets>,
+        resolved: ResolvedDesktop,
+        gui: MockGui,
+        at: Point,
+        msec: u32,
+        screen: Rectangle,
+        term1: WinId,
+        term2: WinId,
+        gui_win: Option<WinId>,
+        gui_updates: usize,
+        menu_frames: usize,
+        sweep_frames: usize,
+    }
+
+    impl P6Scenario {
+        fn new() -> Self {
+            let screen = P6_SCREEN;
+            let resolved = p6_resolved(0);
+            let PreparedStyle { style, font, .. } = crate::desktop::prepare_style_with(
+                &resolved,
+                &r9_draw::fontfile::StdFontSource,
+                &FsAssets,
+                Some((screen.dx() as u32, screen.dy() as u32)),
+            );
+            let (mut desk, startup) = WindowedDesktop::for_launch(screen, style, &LaunchPlan::default());
+            let term1 = startup.expect("initial window");
+            desk.wm.set_geometry(term1, p6_window_rect(screen, 0, 0, 0));
+            let initial = "term% p6 shared-atlas sustained\nline one two three four\n".repeat(4);
+            desk.apply_shell_output(term1, &initial);
+            let term2 = desk.alloc_term_window(Some(p6_window_rect(screen, 1, 0, 0)));
+            desk.apply_shell_output(term2, "term% second overlapping text body\nrow two\nrow three\n");
+            let gui_win = desk.alloc_term_window(Some(p6_gui_rect(screen, 0)));
+            desk.terms.get_mut(&gui_win).expect("gui term").gui_active = true;
+            let publish =
+                desk.geometry(gui_win).and_then(|g| g.publish()).expect("gui publish");
+            let mut gui = MockGui::new();
+            gui.set_window(gui_win, publish, gui_pixels(publish, 3));
+            let renderer = SceneRenderer::new(FsAssets, font, &desk.style.theme);
+            Self {
+                desk,
+                renderer,
+                resolved,
+                gui,
+                at: Point::new(8, screen.max.y - 8),
+                msec: 1,
+                screen,
+                term1,
+                term2,
+                gui_win: Some(gui_win),
+                gui_updates: 0,
+                menu_frames: 0,
+                sweep_frames: 0,
+            }
+        }
+
+        fn set_style(&mut self, resolved: ResolvedDesktop) {
+            let PreparedStyle { style, font, .. } = crate::desktop::prepare_style_with(
+                &resolved,
+                &r9_draw::fontfile::StdFontSource,
+                &FsAssets,
+                Some((self.screen.dx() as u32, self.screen.dy() as u32)),
+            );
+            self.desk.set_style(style);
+            self.renderer.set_font(font);
+            self.resolved = resolved;
+            self.republish_gui(7);
+        }
+
+        fn republish_gui(&mut self, seed: u8) {
+            let live: Vec<WinId> = self
+                .desk
+                .terms
+                .iter()
+                .filter(|(_, term)| term.gui_active)
+                .map(|(&id, _)| id)
+                .collect();
+            self.gui.windows.retain(|id, _| live.contains(id));
+            for id in live {
+                if let Some(publish) = self.desk.geometry(id).and_then(|g| g.publish()) {
+                    let pixels = gui_pixels(publish, seed.wrapping_add(id as u8));
+                    self.gui.set_window(id, publish, pixels);
+                }
+            }
+        }
+
+        fn resize_screen(&mut self, screen: Rectangle, seed: u8) {
+            self.desk.resize_screen(screen);
+            self.screen = screen;
+            self.at = Point::new(6, screen.max.y - 6);
+            self.republish_gui(seed);
+        }
+
+        fn add_gui_window(&mut self, cycle: usize) -> WinId {
+            let id = self.desk.alloc_term_window(Some(p6_gui_rect(self.screen, cycle)));
+            self.desk.terms.get_mut(&id).expect("new gui").gui_active = true;
+            let publish =
+                self.desk.geometry(id).and_then(|g| g.publish()).expect("new gui publish");
+            self.gui.set_window(id, publish, gui_pixels(publish, 131u8.wrapping_add(cycle as u8)));
+            self.gui_win = Some(id);
+            self.gui_updates += 1;
+            id
+        }
+
+        fn begin_gui_drag_move(&mut self, id: WinId) {
+            let old = self.desk.wm.window(id).expect("gui window").rect;
+            let moved = Rectangle::from_coords(
+                old.min.x + 18,
+                old.min.y + 10,
+                old.max.x + 18,
+                old.max.y + 10,
+            );
+            self.desk.wm.set_geometry(id, moved);
+            let publish =
+                self.desk.geometry(id).and_then(|g| g.publish()).expect("moved publish");
+            let pixels = self.gui.windows.get(&id).expect("gui pixels").1.clone();
+            self.gui.set_window(id, publish, pixels);
+            self.desk.drag = DragMode::Moving {
+                id,
+                offset: Point::new(8, 8),
+                button: r9_draw::input::BUTTON_1,
+            };
+        }
+
+        fn jiggle_window(&mut self, target: WinId, slot: usize, cycle: usize, step: usize) {
+            let mut rect = p6_window_rect(self.screen, slot, cycle, step);
+            if self.desk.wm.window(target).is_some_and(|w| w.rect == rect) {
+                rect = Rectangle::from_coords(
+                    rect.min.x + 6,
+                    rect.min.y + 5,
+                    rect.max.x + 6,
+                    rect.max.y + 5,
+                );
+            }
+            self.desk.wm.set_geometry(target, rect);
+        }
+
+        fn step(&mut self, cycle: usize, step: usize) -> P6Action {
+            match step {
+                0 => {
+                    let target = if cycle % 2 == 0 { self.term1 } else { self.term2 };
+                    let line = format!(
+                        "term% p6 c{cycle}s{step} shared atlas glyphs alpha beta gamma delta {cycle}\n"
+                    );
+                    assert!(self.desk.apply_shell_output(target, &line), "terminal update");
+                    P6Action::None
+                }
+                1 => {
+                    let w = self.screen.dx();
+                    let h = self.screen.dy();
+                    let next = Point::new(
+                        6 + ((cycle as i32 * 43 + step as i32 * 17) % (w - 12).max(1)),
+                        6 + ((cycle as i32 * 29 + step as i32 * 13) % (h - 12).max(1)),
+                    );
+                    self.at = if next == self.at { Point::new(next.x + 1, next.y) } else { next };
+                    P6Action::None
+                }
+                2 => {
+                    let target = if cycle % 2 == 0 { self.term1 } else { self.term2 };
+                    self.desk.wm.focus_and_raise(target);
+                    P6Action::None
+                }
+                3 => {
+                    let live_gui = self.gui_win.filter(|&id| {
+                        self.desk.terms.get(&id).is_some_and(|term| term.gui_active)
+                    });
+                    if let Some(id) = live_gui {
+                        let publish = self
+                            .desk
+                            .geometry(id)
+                            .and_then(|g| g.publish())
+                            .expect("gui publish");
+                        if cycle % 2 == 0 {
+                            let seed = 11u8.wrapping_add(cycle as u8 * 3).wrapping_add(step as u8);
+                            self.gui.set_window(id, publish, gui_pixels(publish, seed));
+                            self.gui_updates += 1;
+                            P6Action::Invalidate(publish)
+                        } else {
+                            let damage = Rectangle::from_coords(
+                                publish.min.x + (publish.dx() / 4).max(1),
+                                publish.min.y + (publish.dy() / 4).max(1),
+                                (publish.min.x + (publish.dx() / 4).max(1) + 40)
+                                    .min(publish.max.x),
+                                (publish.min.y + (publish.dy() / 4).max(1) + 28)
+                                    .min(publish.max.y),
+                            );
+                            assert!(damage.dx() > 0 && damage.dy() > 0, "damage region");
+                            let seed = 37u8.wrapping_add(cycle as u8).wrapping_add(step as u8);
+                            p6_patch_gui(&mut self.gui, id, publish, damage, seed);
+                            self.gui_updates += 1;
+                            P6Action::Invalidate(damage)
+                        }
+                    } else if let Some(id) = self.gui_win {
+                        assert!(self
+                            .desk
+                            .apply_shell_output(id, &format!("term% inactive gui {cycle}\n")));
+                        P6Action::None
+                    } else {
+                        assert!(self
+                            .desk
+                            .apply_shell_output(self.term2, &format!("term% no gui {cycle}\n")));
+                        P6Action::None
+                    }
+                }
+                4 => {
+                    if let Some(id) = self.gui_win {
+                        let old = self.desk.wm.window(id).map(|w| w.rect);
+                        let mut rect = p6_gui_rect(self.screen, cycle + 1);
+                        if old == Some(rect) {
+                            rect = Rectangle::from_coords(
+                                rect.min.x + 8,
+                                rect.min.y + 6,
+                                rect.max.x + 8,
+                                rect.max.y + 6,
+                            );
+                        }
+                        self.desk.wm.set_geometry(id, rect);
+                        let publish = self
+                            .desk
+                            .geometry(id)
+                            .and_then(|g| g.publish())
+                            .expect("resized gui publish");
+                        let seed = 53u8.wrapping_add(cycle as u8);
+                        self.gui.set_window(id, publish, gui_pixels(publish, seed));
+                        self.gui_updates += 1;
+                    } else {
+                        let target = if cycle % 2 == 0 { self.term2 } else { self.term1 };
+                        let slot = if target == self.term2 { 1 } else { 0 };
+                        self.jiggle_window(target, slot, cycle, step);
+                    }
+                    P6Action::None
+                }
+                5 => {
+                    let click = Point::new(self.screen.max.x - 5, self.screen.max.y - 5);
+                    self.at = click;
+                    let (_, dirty) =
+                        self.desk.handle_mouse(r9_draw::input::MouseEvent {
+                            xy: click,
+                            buttons: r9_draw::input::BUTTON_3,
+                            msec: self.msec,
+                            resized: false,
+                        });
+                    self.msec += 1;
+                    assert!(dirty, "menu open dirty");
+                    assert!(self.desk.menu.is_some(), "menu open");
+                    self.menu_frames += 1;
+                    P6Action::None
+                }
+                6 => {
+                    let menu = self.desk.menu.as_ref().expect("menu retained");
+                    let idx = if menu.hovered == Some(1) { 0 } else { 1 };
+                    let item = menu.layout().item_rect(idx);
+                    let hover = Point::new(item.min.x + 4, item.min.y + 4);
+                    self.at = hover;
+                    let (_, dirty) =
+                        self.desk.handle_mouse(r9_draw::input::MouseEvent {
+                            xy: hover,
+                            buttons: r9_draw::input::BUTTON_3,
+                            msec: self.msec,
+                            resized: false,
+                        });
+                    self.msec += 1;
+                    assert!(dirty, "menu hover dirty");
+                    assert!(self.desk.menu.is_some(), "menu retained while hovering");
+                    P6Action::None
+                }
+                7 => {
+                    let (action, dirty) = self.desk.handle_rune('\x1b');
+                    assert_eq!(action, crate::desktop::DesktopAction::None);
+                    assert!(dirty, "menu close dirty");
+                    assert!(self.desk.menu.is_none(), "menu closed");
+                    let _ = self.desk.handle_mouse(r9_draw::input::MouseEvent {
+                        xy: self.at,
+                        buttons: 0,
+                        msec: self.msec,
+                        resized: false,
+                    });
+                    self.msec += 1;
+                    assert_eq!(self.desk.prev_buttons, 0, "menu button released");
+                    P6Action::None
+                }
+                8 => {
+                    let x0 = 12 + ((cycle * 19) % 70) as i32;
+                    let y0 = 12 + ((cycle * 13) % 45) as i32;
+                    let x1 = (x0 + 130).min(self.screen.max.x - 10);
+                    let y1 = (y0 + 95).min(self.screen.max.y - 10);
+                    self.desk.drag = DragMode::SweepNew {
+                        start: Some(Point::new(x0, y0)),
+                        current: Point::new(x1, y1),
+                        button: r9_draw::input::BUTTON_3,
+                    };
+                    assert!(self.desk.sweep_outline().is_some());
+                    self.sweep_frames += 1;
+                    P6Action::None
+                }
+                9 => {
+                    self.desk.drag = DragMode::None;
+                    assert!(self.desk.sweep_outline().is_none());
+                    P6Action::None
+                }
+                10 => match cycle {
+                    0 | 5 | 9 => P6Action::InvalidateAll,
+                    1 => {
+                        self.set_style(p6_resolved(1));
+                        P6Action::None
+                    }
+                    2 => {
+                        if let Some(id) = self.gui_win {
+                            self.desk.terms.get_mut(&id).expect("gui term").gui_active = false;
+                            assert!(self.desk.apply_shell_output(id, "term% gui client exited\n"));
+                        }
+                        P6Action::None
+                    }
+                    3 => {
+                        if let Some(id) = self.gui_win {
+                            assert!(self.desk.remove_window(id));
+                            self.gui.windows.remove(&id);
+                            self.gui_win = None;
+                        }
+                        P6Action::None
+                    }
+                    4 => {
+                        let id = self.desk.alloc_term_window(Some(p6_gui_rect(self.screen, cycle)));
+                        self.desk.terms.get_mut(&id).expect("new gui").gui_active = true;
+                        let publish = self
+                            .desk
+                            .geometry(id)
+                            .and_then(|g| g.publish())
+                            .expect("new gui publish");
+                        self.gui.set_window(id, publish, gui_pixels(publish, 101u8.wrapping_add(cycle as u8)));
+                        self.gui_win = Some(id);
+                        self.gui_updates += 1;
+                        P6Action::None
+                    }
+                    6 => {
+                        self.set_style(p6_resolved(2));
+                        P6Action::None
+                    }
+                    7 => {
+                        if let Some(id) = self.gui_win {
+                            assert!(self.desk.remove_window(id));
+                            self.gui.windows.remove(&id);
+                            self.gui_win = None;
+                        }
+                        P6Action::None
+                    }
+                    8 => {
+                        self.set_style(p6_resolved(0));
+                        P6Action::None
+                    }
+                    _ => unreachable!(),
+                },
+                11 => {
+                    if cycle == 4 {
+                        self.resize_screen(P6_SHRUNK, 31);
+                        P6Action::ResizeScreen(P6_SHRUNK)
+                    } else if cycle == 8 {
+                        self.resize_screen(P6_SCREEN, 47);
+                        P6Action::ResizeScreen(P6_SCREEN)
+                    } else {
+                        let target = if cycle % 2 == 0 { self.term1 } else { self.term2 };
+                        let slot = if target == self.term2 { 1 } else { 0 };
+                        self.jiggle_window(target, slot, cycle, step);
+                        P6Action::None
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn p6_atlas_plane_bytes(atlas: &SharedGlyphAtlas) -> (usize, usize) {
+        let atlas = atlas.borrow();
+        let (mw, mh) = atlas.dimensions(AtlasKind::Monochrome);
+        let (pw, ph) = atlas.dimensions(AtlasKind::Polychrome);
+        (
+            (mw as usize * mh as usize) + (pw as usize * ph as usize * 4),
+            atlas.len(),
+        )
+    }
+
+    fn p6_percentile_us(sorted: &[u64], numerator: usize, denominator: usize) -> f64 {
+        let rank = (sorted.len() * numerator).div_ceil(denominator).clamp(1, sorted.len());
+        sorted[rank - 1] as f64 / 1000.0
+    }
+
+    fn p6_fresh_renderer(scenario: &P6Scenario, w: u32, h: u32) -> SceneRenderer<FsAssets> {
+        let PreparedStyle { font, .. } = crate::desktop::prepare_style_with(
+            &scenario.resolved,
+            &r9_draw::fontfile::StdFontSource,
+            &FsAssets,
+            Some((w, h)),
+        );
+        SceneRenderer::new(FsAssets, font, &scenario.desk.style.theme)
+    }
+
+    fn p6_assert_v3d_scene_matches_fresh(
+        desktop: &V3dDesktop<V3dPresenter>,
+        scenario: &P6Scenario,
+        what: &str,
+    ) -> usize {
+        let (w, h) = (scenario.screen.dx() as u32, scenario.screen.dy() as u32);
+        let atlas = desktop.presenter.shared_atlas();
+        let fresh_state = Rc::new(RefCell::new(MockV3dState::new()));
+        let fresh_shared: Rc<RefCell<Box<dyn V3dDevice>>> =
+            Rc::new(RefCell::new(Box::new(MockV3d(fresh_state))));
+        let fresh_presenter =
+            V3dPresenter::from_shared_with_atlas(fresh_shared, w, h, Rc::clone(&atlas))
+                .expect("fresh V3D presenter");
+        let mut fresh = V3dDesktop::from_presenter(fresh_presenter);
+        fresh.font_metrics = desktop.font_metrics;
+        fresh.font_epoch = desktop.font_epoch;
+        let mut fresh_renderer = p6_fresh_renderer(scenario, w, h);
+        let fresh_gui = p6_clone_gui(&scenario.gui);
+        let fresh_frame = fresh
+            .present(&mut fresh_renderer, &scenario.desk, &fresh_gui, scenario.at)
+            .expect("fresh V3D present")
+            .expect("fresh V3D scheduled");
+        assert_eq!(fresh.phase_counts(), PhaseCounts { layout_phases: 1, prepaint_phases: 1, paint_phases: 1 });
+        assert_eq!(
+            fresh.base_scene.as_ref(),
+            desktop.base_scene.as_ref(),
+            "{what}: V3D base scene differs from from-scratch scene oracle"
+        );
+        let expected = desktop.base_scene.as_ref().map_or(0, Scene::len)
+            + usize::from(desktop.cursor_tile.is_some());
+        assert_eq!(fresh_frame.primitives, expected, "{what}: V3D primitive count oracle");
+        fresh_frame.primitives
+    }
+
+    fn p6_assert_mali_scene_matches_fresh(
+        desktop: &V3dDesktop<MaliPresenter>,
+        scenario: &P6Scenario,
+        what: &str,
+    ) -> usize {
+        let (w, h) = (scenario.screen.dx() as u32, scenario.screen.dy() as u32);
+        let atlas = desktop.presenter.shared_atlas();
+        let fresh_state = Rc::new(RefCell::new(MockMaliState::default()));
+        let fresh_shared: Rc<RefCell<Box<dyn MaliDevice>>> =
+            Rc::new(RefCell::new(Box::new(MockMali(fresh_state))));
+        let fresh_presenter = MaliPresenter::from_shared_with_config_and_atlas(
+            fresh_shared,
+            w,
+            h,
+            MaliPresenterConfig { target_count: 3, wait_mode: MaliWaitMode::Deferred },
+            Rc::clone(&atlas),
+        )
+        .expect("fresh Mali presenter");
+        let mut fresh = V3dDesktop::from_presenter(fresh_presenter);
+        fresh.font_metrics = desktop.font_metrics;
+        fresh.font_epoch = desktop.font_epoch;
+        let mut fresh_renderer = p6_fresh_renderer(scenario, w, h);
+        let fresh_gui = p6_clone_gui(&scenario.gui);
+        let fresh_frame = fresh
+            .present(&mut fresh_renderer, &scenario.desk, &fresh_gui, scenario.at)
+            .expect("fresh Mali present")
+            .expect("fresh Mali scheduled");
+        assert_eq!(fresh.phase_counts(), PhaseCounts { layout_phases: 1, prepaint_phases: 1, paint_phases: 1 });
+        assert_eq!(
+            fresh.base_scene.as_ref(),
+            desktop.base_scene.as_ref(),
+            "{what}: Mali base scene differs from from-scratch scene oracle"
+        );
+        let expected = desktop.base_scene.as_ref().map_or(0, Scene::len)
+            + usize::from(desktop.cursor_tile.is_some());
+        assert_eq!(fresh_frame.primitives, expected, "{what}: Mali primitive count oracle");
+        fresh_frame.primitives
+    }
+
+    #[test]
+    fn p6_v3d_mock_sustained_load_matches_scene_oracle_and_reports_metrics() {
+        let mut scenario = P6Scenario::new();
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let mut recovery = V3dRecovery::from_device(
+            Box::new(MockV3d(state.clone())),
+            P6_SCREEN.dx() as u32,
+            P6_SCREEN.dy() as u32,
+            config(3, &[100, 200, 400], false),
+            0,
+        );
+        assert_eq!(recovery.state(), &V3dState::Hardware);
+
+        let mut times_us = Vec::with_capacity(P6_SAMPLES);
+        let mut scheduled = 0usize;
+        let mut idle_checks = 0usize;
+        let mut oracle_samples = 0usize;
+        let mut resize_frames = 0usize;
+        let mut pointer_only_frames = 0usize;
+        let mut full_refresh_checks = 0usize;
+        let mut discard_checks = 0usize;
+        let mut peak_logical_bytes = 0usize;
+        let mut peak_bo_bytes = 0usize;
+        let mut peak_pending_uploads = 0usize;
+        let mut peak_pending_upload_bytes = 0usize;
+        let mut peak_scene_primitives = 0usize;
+        let mut peak_atlas_tiles = 0usize;
+        let mut now_ms = 0u64;
+
+        for cycle in 0..P6_CYCLES {
+            for step in 0..P6_STEPS {
+                let mut discard_keys: Vec<GlyphKey> = Vec::new();
+                if step == 10 && matches!(cycle, 2 | 3 | 7) {
+                    if let Some(id) = scenario.gui_win {
+                        if let Some(desktop) = recovery.desktop.as_ref() {
+                            if let Some(cached) = desktop.gui_cache.get(&id) {
+                                discard_keys.extend(cached.tiles.iter().map(|(_, key, _)| *key));
+                            }
+                        }
+                    }
+                }
+                let gui_before_step4 = if step == 4 {
+                    scenario.gui_win.filter(|&id| {
+                        scenario.desk.terms.get(&id).is_some_and(|term| term.gui_active)
+                    })
+                } else {
+                    None
+                };
+                let desktop = recovery.desktop.as_ref().expect("v3d desktop");
+                let phase_before = desktop.phase_counts();
+                let hardware_before = recovery.hardware_frames();
+                let scene_rebuilds_before = desktop.scene_rebuilds;
+                let gui_full_before = desktop.gui_full_reads;
+                let action = scenario.step(cycle, step);
+                match action {
+                    P6Action::None => {}
+                    P6Action::Invalidate(rect) => recovery.invalidate(rect),
+                    P6Action::InvalidateAll => recovery.invalidate_all(),
+                    P6Action::ResizeScreen(rect) => {
+                        recovery.resize(rect.dx() as u32, rect.dy() as u32, now_ms);
+                        resize_frames += 1;
+                    }
+                }
+                now_ms += 16;
+                let start = Instant::now();
+                let outcome = recovery
+                    .present(
+                        &mut scenario.renderer,
+                        &scenario.desk,
+                        &scenario.gui,
+                        scenario.at,
+                        now_ms,
+                    )
+                    .expect("v3d sustained present");
+                let elapsed_us = start.elapsed().as_nanos().max(1) as u64;
+                times_us.push(elapsed_us);
+                let what = format!("v3d cycle {cycle} step {step}");
+                assert_eq!(outcome, V3dPresentOutcome::Hardware, "{what}");
+                assert_eq!(
+                    recovery.hardware_frames(),
+                    hardware_before + 1,
+                    "{what}: scheduled frame presented"
+                );
+                let desktop = recovery.desktop.as_ref().expect("v3d desktop");
+                let after_counts = desktop.phase_counts();
+                assert_eq!(
+                    after_counts,
+                    PhaseCounts {
+                        layout_phases: phase_before.layout_phases + 1,
+                        prepaint_phases: phase_before.prepaint_phases + 1,
+                        paint_phases: phase_before.paint_phases + 1,
+                    },
+                    "{what}: scheduled frame runs all phases once"
+                );
+                let hardware_frames = recovery.hardware_frames();
+                assert_eq!(
+                    after_counts,
+                    PhaseCounts {
+                        layout_phases: hardware_frames,
+                        prepaint_phases: hardware_frames,
+                        paint_phases: hardware_frames,
+                    },
+                    "{what}: phase counts equal scheduled frames"
+                );
+                let atlas = desktop.presenter.shared_atlas();
+                assert_eq!(atlas.borrow().pending_len(), 0, "{what}: atlas uploads drained");
+                if !discard_keys.is_empty() {
+                    for key in &discard_keys {
+                        assert!(
+                            !atlas.borrow().contains(key),
+                            "{what}: closed GUI atlas tile not reclaimed"
+                        );
+                    }
+                    discard_checks += 1;
+                }
+                if gui_before_step4.is_some() {
+                    assert!(
+                        desktop.gui_full_reads > gui_full_before,
+                        "{what}: direct GUI geometry change must refresh publication"
+                    );
+                    full_refresh_checks += 1;
+                }
+                if step == 1 {
+                    assert_eq_scene_rebuilds(desktop.scene_rebuilds, scene_rebuilds_before, &what);
+                    pointer_only_frames += 1;
+                }
+                let (atlas_bytes, atlas_tiles) = p6_atlas_plane_bytes(&atlas);
+                peak_atlas_tiles = peak_atlas_tiles.max(atlas_tiles);
+                let (bo_bytes, bo_count) = {
+                    let st = state.borrow();
+                    (st.bos.values().map(Vec::len).sum::<usize>(), st.bos.len())
+                };
+                assert!((7..=8).contains(&bo_count), "{what}: V3D BO count bounded: {bo_count}");
+                peak_bo_bytes = peak_bo_bytes.max(bo_bytes);
+                peak_pending_uploads = peak_pending_uploads.max(desktop.peak_pending_uploads);
+                peak_pending_upload_bytes =
+                    peak_pending_upload_bytes.max(desktop.peak_pending_upload_bytes);
+                let logical = bo_bytes + atlas_bytes + desktop.peak_pending_upload_bytes;
+                peak_logical_bytes = peak_logical_bytes.max(logical);
+                let scene_prims = desktop.base_scene.as_ref().map_or(0, Scene::len)
+                    + usize::from(desktop.cursor_tile.is_some());
+                peak_scene_primitives = peak_scene_primitives.max(scene_prims);
+
+                let sample = scheduled % 5 == 0
+                    || matches!(step, 4 | 5 | 10)
+                    || (step == 11 && matches!(cycle, 4 | 8));
+                if sample {
+                    let fresh_prims = p6_assert_v3d_scene_matches_fresh(desktop, &scenario, &what);
+                    peak_scene_primitives = peak_scene_primitives.max(fresh_prims);
+                    oracle_samples += 1;
+                }
+                scheduled += 1;
+            }
+
+            let desktop = recovery.desktop.as_ref().expect("v3d desktop");
+            let phase_before = desktop.phase_counts();
+            let hardware_before = recovery.hardware_frames();
+            let submits_before = state.borrow().submits;
+            let flips_before = state.borrow().flips;
+            let outcome = recovery
+                .present(
+                    &mut scenario.renderer,
+                    &scenario.desk,
+                    &scenario.gui,
+                    scenario.at,
+                    now_ms,
+                )
+                .expect("v3d idle present");
+            assert_eq!(outcome, V3dPresentOutcome::Hardware);
+            assert_eq!(recovery.hardware_frames(), hardware_before, "idle frame skips hardware");
+            let desktop = recovery.desktop.as_ref().expect("v3d desktop");
+            assert_eq!(desktop.phase_counts(), phase_before, "idle frame runs no phases");
+            assert_eq!(state.borrow().submits, submits_before, "idle frame submits nothing");
+            assert_eq!(state.borrow().flips, flips_before, "idle frame flips nothing");
+            idle_checks += 1;
+        }
+
+        assert_eq!(scheduled, P6_SAMPLES);
+        assert_eq!(idle_checks, P6_CYCLES);
+        assert_eq!(resize_frames, 2);
+        assert_eq!(pointer_only_frames, P6_CYCLES);
+        assert_eq!(full_refresh_checks, 6);
+        assert_eq!(discard_checks, 2);
+        assert!(oracle_samples >= 30, "oracle samples: {oracle_samples}");
+        assert_eq!(scenario.menu_frames, P6_CYCLES);
+        assert_eq!(scenario.sweep_frames, P6_CYCLES);
+        assert!(scenario.gui_updates >= 12, "GUI texture updates: {}", scenario.gui_updates);
+        let desktop = recovery.desktop.as_ref().expect("v3d desktop");
+        assert_eq!(
+            desktop.phase_counts(),
+            PhaseCounts {
+                layout_phases: P6_SAMPLES as u64,
+                prepaint_phases: P6_SAMPLES as u64,
+                paint_phases: P6_SAMPLES as u64,
+            }
+        );
+        assert_eq!(desktop.phase_log().len(), P6_SAMPLES * 3);
+        let diag = recovery.diagnostics();
+        assert_eq!(diag.hardware_frames, P6_SAMPLES as u64);
+        assert_eq!(diag.software_frames, 0);
+        assert_eq!(diag.resets, 0);
+        assert_eq!(state.borrow().submits, P6_SAMPLES as u32);
+        assert!(state.borrow().flips > 0, "V3D flips exercised");
+        let atlas = desktop.presenter.shared_atlas();
+        assert_eq!(atlas.borrow().pending_len(), 0);
+        assert!(atlas.borrow().len() > 0, "shared atlas retains live glyph/tile entries");
+        assert!(peak_pending_uploads > 0, "atlas uploads were queued and drained");
+        assert!(peak_scene_primitives <= 1024, "bounded scene primitives: {peak_scene_primitives}");
+        assert!(peak_pending_uploads <= 256, "bounded pending uploads: {peak_pending_uploads}");
+        assert!(
+            peak_logical_bytes <= 16 * 1024 * 1024,
+            "V3D logical BO/atlas memory bounded: {peak_logical_bytes}"
+        );
+        assert!(peak_atlas_tiles <= 2048, "bounded atlas tile count: {peak_atlas_tiles}");
+
+        let mut sorted = times_us.clone();
+        sorted.sort_unstable();
+        let p50 = p6_percentile_us(&sorted, 50, 100);
+        let p95 = p6_percentile_us(&sorted, 95, 100);
+        let p99 = p6_percentile_us(&sorted, 99, 100);
+        println!(
+            "RIO_P6_METRICS backend=v3d_mock samples={scheduled} p50_us={p50:.1} p95_us={p95:.1} p99_us={p99:.1} peak_logical_bytes={peak_logical_bytes} peak_pending_uploads={peak_pending_uploads} peak_scene_primitives={peak_scene_primitives} peak_pending_upload_bytes={peak_pending_upload_bytes} peak_bo_bytes={peak_bo_bytes} peak_atlas_tiles={peak_atlas_tiles} idle_checks={idle_checks} oracle_samples={oracle_samples} resize_frames={resize_frames} full_refresh_checks={full_refresh_checks} discard_checks={discard_checks}"
+        );
+
+        // Recovery/reset seam: a transient hardware submit failure falls back,
+        // frees presenter BOs, retries at the bounded deadline, and reconstructs
+        // a complete hardware scene at the same logical BO footprint.
+        let bo_count_before = state.borrow().bos.len();
+        let bo_bytes_before: usize = state.borrow().bos.values().map(Vec::len).sum();
+        let action = scenario.step(0, 0);
+        assert!(matches!(action, P6Action::None));
+        state.borrow_mut().fail_submit_remaining = 1;
+        now_ms += 16;
+        let outcome = recovery
+            .present(&mut scenario.renderer, &scenario.desk, &scenario.gui, scenario.at, now_ms)
+            .expect("v3d failing present");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        assert_eq!(state.borrow().reset_calls, 1);
+        assert!(recovery.desktop.is_none(), "failed V3D presenter dropped");
+        assert!(state.borrow().bos.is_empty(), "failed V3D presenter frees its BOs");
+        assert!(recovery.take_software_invalidate(), "software repaint invalidated");
+        recovery.note_software_frame(now_ms);
+        let deadline = recovery.next_deadline().expect("retry deadline");
+        assert_eq!(deadline, now_ms + 100);
+        let outcome = recovery
+            .present(&mut scenario.renderer, &scenario.desk, &scenario.gui, scenario.at, deadline - 1)
+            .expect("v3d pre-deadline software present");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        assert_eq!(state.borrow().reset_calls, 1, "no tight retry loop");
+        let outcome = recovery
+            .present(&mut scenario.renderer, &scenario.desk, &scenario.gui, scenario.at, deadline)
+            .expect("v3d recovery present");
+        assert_eq!(outcome, V3dPresentOutcome::Hardware);
+        assert_eq!(recovery.state(), &V3dState::Hardware);
+        let diag = recovery.diagnostics();
+        assert_eq!(diag.retries, 1);
+        assert_eq!(diag.recoveries, 1);
+        assert_eq!(diag.hardware_frames, P6_SAMPLES as u64 + 1);
+        assert_eq!(diag.software_frames, 1);
+        assert_eq!(state.borrow().bos.len(), bo_count_before, "recovered BO count stable");
+        assert_eq!(
+            state.borrow().bos.values().map(Vec::len).sum::<usize>(),
+            bo_bytes_before,
+            "recovered logical BO bytes stable"
+        );
+        let desktop = recovery.desktop.as_ref().expect("recovered v3d desktop");
+        assert_eq!(
+            desktop.phase_counts(),
+            PhaseCounts { layout_phases: 1, prepaint_phases: 1, paint_phases: 1 }
+        );
+        let recovered_atlas = desktop.presenter.shared_atlas();
+        assert_eq!(recovered_atlas.borrow().pending_len(), 0);
+        p6_assert_v3d_scene_matches_fresh(desktop, &scenario, "v3d recovery frame");
+
+        // Active drag reuses translated GUI tiles, then the settled frame
+        // schedules exactly one full publication refresh and returns to idle.
+        let id = scenario.add_gui_window(5);
+        now_ms = deadline + 16;
+        let outcome = recovery
+            .present(&mut scenario.renderer, &scenario.desk, &scenario.gui, scenario.at, now_ms)
+            .expect("v3d drag setup present");
+        assert_eq!(outcome, V3dPresentOutcome::Hardware);
+        let desktop = recovery.desktop.as_ref().expect("v3d drag desktop");
+        let full_before = desktop.gui_full_reads;
+        scenario.begin_gui_drag_move(id);
+        now_ms += 16;
+        let outcome = recovery
+            .present(&mut scenario.renderer, &scenario.desk, &scenario.gui, scenario.at, now_ms)
+            .expect("v3d drag present");
+        assert_eq!(outcome, V3dPresentOutcome::Hardware);
+        let desktop = recovery.desktop.as_ref().expect("v3d drag desktop");
+        assert_eq!(desktop.gui_full_reads, full_before, "active drag reuses translated tiles");
+        assert!(desktop.gui_cache.get(&id).is_some_and(|cached| cached.needs_refresh));
+        scenario.desk.drag = DragMode::None;
+        now_ms += 16;
+        let outcome = recovery
+            .present(&mut scenario.renderer, &scenario.desk, &scenario.gui, scenario.at, now_ms)
+            .expect("v3d drag release present");
+        assert_eq!(outcome, V3dPresentOutcome::Hardware);
+        let desktop = recovery.desktop.as_ref().expect("v3d drag desktop");
+        assert_eq!(
+            desktop.gui_full_reads,
+            full_before + 1,
+            "settled drag refreshes full GUI publication"
+        );
+        assert!(desktop.gui_cache.get(&id).is_some_and(|cached| !cached.needs_refresh));
+        let phases_before = desktop.phase_counts();
+        let hardware_before = recovery.hardware_frames();
+        now_ms += 16;
+        let outcome = recovery
+            .present(&mut scenario.renderer, &scenario.desk, &scenario.gui, scenario.at, now_ms)
+            .expect("v3d post-drag idle present");
+        assert_eq!(outcome, V3dPresentOutcome::Hardware);
+        assert_eq!(recovery.hardware_frames(), hardware_before);
+        let desktop = recovery.desktop.as_ref().expect("v3d drag desktop");
+        assert_eq!(desktop.phase_counts(), phases_before);
+    }
+
+    fn assert_eq_scene_rebuilds(after: u64, before: u64, what: &str) {
+        assert_eq!(after, before, "{what}: pointer-only move reused cached base scene");
+    }
+
+    #[test]
+    fn p6_mali_mock_sustained_load_matches_scene_oracle_and_reports_metrics() {
+        let mut scenario = P6Scenario::new();
+        let state = Rc::new(RefCell::new(MockMaliState::default()));
+        let mut recovery = MaliRecovery::from_device(
+            Box::new(MockMali(Rc::clone(&state))),
+            P6_SCREEN.dx() as u32,
+            P6_SCREEN.dy() as u32,
+            mali_config(3, &[100, 200, 400], 3),
+            0,
+        );
+        assert_eq!(recovery.state(), &MaliState::Hardware);
+
+        let mut times_us = Vec::with_capacity(P6_SAMPLES);
+        let mut scheduled = 0usize;
+        let mut idle_checks = 0usize;
+        let mut oracle_samples = 0usize;
+        let mut resize_frames = 0usize;
+        let mut pointer_only_frames = 0usize;
+        let mut full_refresh_checks = 0usize;
+        let mut discard_checks = 0usize;
+        let mut peak_logical_bytes = 0usize;
+        let mut peak_bo_bytes = 0usize;
+        let mut peak_pending_uploads = 0usize;
+        let mut peak_pending_upload_bytes = 0usize;
+        let mut peak_scene_primitives = 0usize;
+        let mut peak_atlas_tiles = 0usize;
+        let mut now_ms = 0u64;
+
+        for cycle in 0..P6_CYCLES {
+            for step in 0..P6_STEPS {
+                let mut discard_keys: Vec<GlyphKey> = Vec::new();
+                if step == 10 && matches!(cycle, 2 | 3 | 7) {
+                    if let Some(id) = scenario.gui_win {
+                        if let Some(desktop) = recovery.desktop.as_ref() {
+                            if let Some(cached) = desktop.gui_cache.get(&id) {
+                                discard_keys.extend(cached.tiles.iter().map(|(_, key, _)| *key));
+                            }
+                        }
+                    }
+                }
+                let gui_before_step4 = if step == 4 {
+                    scenario.gui_win.filter(|&id| {
+                        scenario.desk.terms.get(&id).is_some_and(|term| term.gui_active)
+                    })
+                } else {
+                    None
+                };
+                let desktop = recovery.desktop.as_ref().expect("mali desktop");
+                let phase_before = desktop.phase_counts();
+                let hardware_before = recovery.hardware_frames();
+                let scene_rebuilds_before = desktop.scene_rebuilds;
+                let gui_full_before = desktop.gui_full_reads;
+                let action = scenario.step(cycle, step);
+                match action {
+                    P6Action::None => {}
+                    P6Action::Invalidate(rect) => recovery.invalidate(rect),
+                    P6Action::InvalidateAll => recovery.invalidate_all(),
+                    P6Action::ResizeScreen(rect) => {
+                        recovery.resize(rect.dx() as u32, rect.dy() as u32, now_ms);
+                        resize_frames += 1;
+                    }
+                }
+                now_ms += 16;
+                let start = Instant::now();
+                let outcome = recovery
+                    .present(
+                        &mut scenario.renderer,
+                        &scenario.desk,
+                        &scenario.gui,
+                        scenario.at,
+                        now_ms,
+                    )
+                    .expect("mali sustained present");
+                let elapsed_us = start.elapsed().as_nanos().max(1) as u64;
+                times_us.push(elapsed_us);
+                let what = format!("mali cycle {cycle} step {step}");
+                assert_eq!(outcome, V3dPresentOutcome::Hardware, "{what}");
+                assert_eq!(
+                    recovery.hardware_frames(),
+                    hardware_before + 1,
+                    "{what}: scheduled frame presented"
+                );
+                let desktop = recovery.desktop.as_ref().expect("mali desktop");
+                let after_counts = desktop.phase_counts();
+                assert_eq!(
+                    after_counts,
+                    PhaseCounts {
+                        layout_phases: phase_before.layout_phases + 1,
+                        prepaint_phases: phase_before.prepaint_phases + 1,
+                        paint_phases: phase_before.paint_phases + 1,
+                    },
+                    "{what}: scheduled frame runs all phases once"
+                );
+                let hardware_frames = recovery.hardware_frames();
+                assert_eq!(
+                    after_counts,
+                    PhaseCounts {
+                        layout_phases: hardware_frames,
+                        prepaint_phases: hardware_frames,
+                        paint_phases: hardware_frames,
+                    },
+                    "{what}: phase counts equal scheduled frames"
+                );
+                let atlas = desktop.presenter.shared_atlas();
+                assert_eq!(atlas.borrow().pending_len(), 0, "{what}: atlas uploads drained");
+                if !discard_keys.is_empty() {
+                    for key in &discard_keys {
+                        assert!(
+                            !atlas.borrow().contains(key),
+                            "{what}: closed GUI atlas tile not reclaimed"
+                        );
+                    }
+                    discard_checks += 1;
+                }
+                if gui_before_step4.is_some() {
+                    assert!(
+                        desktop.gui_full_reads > gui_full_before,
+                        "{what}: direct GUI geometry change must refresh publication"
+                    );
+                    full_refresh_checks += 1;
+                }
+                if step == 1 {
+                    assert_eq_scene_rebuilds(desktop.scene_rebuilds, scene_rebuilds_before, &what);
+                    pointer_only_frames += 1;
+                }
+                let (atlas_bytes, atlas_tiles) = p6_atlas_plane_bytes(&atlas);
+                peak_atlas_tiles = peak_atlas_tiles.max(atlas_tiles);
+                let (bo_bytes, bo_count) = {
+                    let st = state.borrow();
+                    (
+                        st.sizes.values().map(|&size| size as usize).sum::<usize>(),
+                        st.sizes.len(),
+                    )
+                };
+                assert_eq!(bo_count, 6, "{what}: triple-buffer Mali keeps exactly 6 BOs");
+                peak_bo_bytes = peak_bo_bytes.max(bo_bytes);
+                peak_pending_uploads = peak_pending_uploads.max(desktop.peak_pending_uploads);
+                peak_pending_upload_bytes =
+                    peak_pending_upload_bytes.max(desktop.peak_pending_upload_bytes);
+                let logical = bo_bytes + atlas_bytes + desktop.peak_pending_upload_bytes;
+                peak_logical_bytes = peak_logical_bytes.max(logical);
+                let scene_prims = desktop.base_scene.as_ref().map_or(0, Scene::len)
+                    + usize::from(desktop.cursor_tile.is_some());
+                peak_scene_primitives = peak_scene_primitives.max(scene_prims);
+
+                let sample = scheduled % 5 == 0
+                    || matches!(step, 4 | 5 | 10)
+                    || (step == 11 && matches!(cycle, 4 | 8));
+                if sample {
+                    let fresh_prims = p6_assert_mali_scene_matches_fresh(desktop, &scenario, &what);
+                    peak_scene_primitives = peak_scene_primitives.max(fresh_prims);
+                    oracle_samples += 1;
+                }
+                scheduled += 1;
+            }
+
+            let desktop = recovery.desktop.as_ref().expect("mali desktop");
+            let phase_before = desktop.phase_counts();
+            let hardware_before = recovery.hardware_frames();
+            let submits_before = state.borrow().submits;
+            let flips_before = state.borrow().flips;
+            let outcome = recovery
+                .present(
+                    &mut scenario.renderer,
+                    &scenario.desk,
+                    &scenario.gui,
+                    scenario.at,
+                    now_ms,
+                )
+                .expect("mali idle present");
+            assert_eq!(outcome, V3dPresentOutcome::Hardware);
+            assert_eq!(recovery.hardware_frames(), hardware_before, "idle frame skips hardware");
+            let desktop = recovery.desktop.as_ref().expect("mali desktop");
+            assert_eq!(desktop.phase_counts(), phase_before, "idle frame runs no phases");
+            assert_eq!(state.borrow().submits, submits_before, "idle frame submits nothing");
+            assert_eq!(state.borrow().flips, flips_before, "idle frame flips nothing");
+            idle_checks += 1;
+        }
+
+        assert_eq!(scheduled, P6_SAMPLES);
+        assert_eq!(idle_checks, P6_CYCLES);
+        assert_eq!(resize_frames, 2);
+        assert_eq!(pointer_only_frames, P6_CYCLES);
+        assert_eq!(full_refresh_checks, 6);
+        assert_eq!(discard_checks, 2);
+        assert!(oracle_samples >= 30, "oracle samples: {oracle_samples}");
+        assert_eq!(scenario.menu_frames, P6_CYCLES);
+        assert_eq!(scenario.sweep_frames, P6_CYCLES);
+        assert!(scenario.gui_updates >= 12, "GUI texture updates: {}", scenario.gui_updates);
+        let desktop = recovery.desktop.as_ref().expect("mali desktop");
+        assert_eq!(
+            desktop.phase_counts(),
+            PhaseCounts {
+                layout_phases: P6_SAMPLES as u64,
+                prepaint_phases: P6_SAMPLES as u64,
+                paint_phases: P6_SAMPLES as u64,
+            }
+        );
+        assert_eq!(desktop.phase_log().len(), P6_SAMPLES * 3);
+        let diag = recovery.diagnostics();
+        assert_eq!(diag.hardware_frames, P6_SAMPLES as u64);
+        assert_eq!(diag.software_frames, 0);
+        assert_eq!(diag.resets, 0);
+        assert_eq!(state.borrow().submits, P6_SAMPLES as u32);
+        assert_eq!(state.borrow().flips, P6_SAMPLES as u32);
+        assert!(diag.presenter.bo_frees >= 6, "resizes free old target BOs");
+        assert_eq!(diag.presenter.target_reallocations, 2);
+        let atlas = desktop.presenter.shared_atlas();
+        assert_eq!(atlas.borrow().pending_len(), 0);
+        assert!(atlas.borrow().len() > 0, "shared atlas retains live glyph/tile entries");
+        assert!(peak_pending_uploads > 0, "atlas uploads were queued and drained");
+        assert!(peak_scene_primitives <= 1024, "bounded scene primitives: {peak_scene_primitives}");
+        assert!(peak_pending_uploads <= 256, "bounded pending uploads: {peak_pending_uploads}");
+        assert!(
+            peak_logical_bytes <= 16 * 1024 * 1024,
+            "Mali logical BO/atlas memory bounded: {peak_logical_bytes}"
+        );
+        assert!(peak_atlas_tiles <= 2048, "bounded atlas tile count: {peak_atlas_tiles}");
+
+        let mut sorted = times_us.clone();
+        sorted.sort_unstable();
+        let p50 = p6_percentile_us(&sorted, 50, 100);
+        let p95 = p6_percentile_us(&sorted, 95, 100);
+        let p99 = p6_percentile_us(&sorted, 99, 100);
+        println!(
+            "RIO_P6_METRICS backend=mali_mock samples={scheduled} p50_us={p50:.1} p95_us={p95:.1} p99_us={p99:.1} peak_logical_bytes={peak_logical_bytes} peak_pending_uploads={peak_pending_uploads} peak_scene_primitives={peak_scene_primitives} peak_pending_upload_bytes={peak_pending_upload_bytes} peak_bo_bytes={peak_bo_bytes} peak_atlas_tiles={peak_atlas_tiles} idle_checks={idle_checks} oracle_samples={oracle_samples} resize_frames={resize_frames} full_refresh_checks={full_refresh_checks} discard_checks={discard_checks}"
+        );
+
+        let bo_count_before = state.borrow().sizes.len();
+        let bo_bytes_before: usize = state.borrow().sizes.values().map(|&size| size as usize).sum();
+        let action = scenario.step(0, 0);
+        assert!(matches!(action, P6Action::None));
+        state.borrow_mut().fail_submit_remaining = 1;
+        now_ms += 16;
+        let outcome = recovery
+            .present(&mut scenario.renderer, &scenario.desk, &scenario.gui, scenario.at, now_ms)
+            .expect("mali failing present");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        assert_eq!(state.borrow().reset_calls, 1);
+        assert!(recovery.desktop.is_none(), "failed Mali presenter dropped");
+        assert!(state.borrow().bos.is_empty(), "failed Mali presenter frees its BOs");
+        assert!(recovery.take_software_invalidate(), "software repaint invalidated");
+        recovery.note_software_frame(now_ms);
+        let deadline = recovery.next_deadline().expect("retry deadline");
+        assert_eq!(deadline, now_ms + 100);
+        let outcome = recovery
+            .present(&mut scenario.renderer, &scenario.desk, &scenario.gui, scenario.at, deadline - 1)
+            .expect("mali pre-deadline software present");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        assert_eq!(state.borrow().reset_calls, 1, "no tight retry loop");
+        let outcome = recovery
+            .present(&mut scenario.renderer, &scenario.desk, &scenario.gui, scenario.at, deadline)
+            .expect("mali recovery present");
+        assert_eq!(outcome, V3dPresentOutcome::Hardware);
+        assert_eq!(recovery.state(), &MaliState::Hardware);
+        let diag = recovery.diagnostics();
+        assert_eq!(diag.retries, 1);
+        assert_eq!(diag.recoveries, 1);
+        assert_eq!(diag.hardware_frames, P6_SAMPLES as u64 + 1);
+        assert_eq!(diag.software_frames, 1);
+        assert_eq!(state.borrow().sizes.len(), bo_count_before, "recovered BO count stable");
+        assert_eq!(
+            state.borrow().sizes.values().map(|&size| size as usize).sum::<usize>(),
+            bo_bytes_before,
+            "recovered logical BO bytes stable"
+        );
+        let desktop = recovery.desktop.as_ref().expect("recovered mali desktop");
+        assert_eq!(
+            desktop.phase_counts(),
+            PhaseCounts { layout_phases: 1, prepaint_phases: 1, paint_phases: 1 }
+        );
+        let recovered_atlas = desktop.presenter.shared_atlas();
+        assert_eq!(recovered_atlas.borrow().pending_len(), 0);
+        p6_assert_mali_scene_matches_fresh(desktop, &scenario, "mali recovery frame");
+
+        // Active drag reuses translated GUI tiles, then the settled frame
+        // schedules exactly one full publication refresh and returns to idle.
+        let id = scenario.add_gui_window(5);
+        now_ms = deadline + 16;
+        let outcome = recovery
+            .present(&mut scenario.renderer, &scenario.desk, &scenario.gui, scenario.at, now_ms)
+            .expect("mali drag setup present");
+        assert_eq!(outcome, V3dPresentOutcome::Hardware);
+        let desktop = recovery.desktop.as_ref().expect("mali drag desktop");
+        let full_before = desktop.gui_full_reads;
+        scenario.begin_gui_drag_move(id);
+        now_ms += 16;
+        let outcome = recovery
+            .present(&mut scenario.renderer, &scenario.desk, &scenario.gui, scenario.at, now_ms)
+            .expect("mali drag present");
+        assert_eq!(outcome, V3dPresentOutcome::Hardware);
+        let desktop = recovery.desktop.as_ref().expect("mali drag desktop");
+        assert_eq!(desktop.gui_full_reads, full_before, "active drag reuses translated tiles");
+        assert!(desktop.gui_cache.get(&id).is_some_and(|cached| cached.needs_refresh));
+        scenario.desk.drag = DragMode::None;
+        now_ms += 16;
+        let outcome = recovery
+            .present(&mut scenario.renderer, &scenario.desk, &scenario.gui, scenario.at, now_ms)
+            .expect("mali drag release present");
+        assert_eq!(outcome, V3dPresentOutcome::Hardware);
+        let desktop = recovery.desktop.as_ref().expect("mali drag desktop");
+        assert_eq!(
+            desktop.gui_full_reads,
+            full_before + 1,
+            "settled drag refreshes full GUI publication"
+        );
+        assert!(desktop.gui_cache.get(&id).is_some_and(|cached| !cached.needs_refresh));
+        let phases_before = desktop.phase_counts();
+        let hardware_before = recovery.hardware_frames();
+        now_ms += 16;
+        let outcome = recovery
+            .present(&mut scenario.renderer, &scenario.desk, &scenario.gui, scenario.at, now_ms)
+            .expect("mali post-drag idle present");
+        assert_eq!(outcome, V3dPresentOutcome::Hardware);
+        assert_eq!(recovery.hardware_frames(), hardware_before);
+        let desktop = recovery.desktop.as_ref().expect("mali drag desktop");
+        assert_eq!(desktop.phase_counts(), phases_before);
     }
 
 }
