@@ -73,6 +73,8 @@ pub use soc::rk3588_soc;
 pub use soc::rk3588_aux;
 #[cfg(any(test, feature = "drv-rk3588-thermal-fan"))]
 pub use soc::rk3588_thermal_fan;
+#[cfg(any(test, feature = "drv-vop2", feature = "drv-rockchip-hdmi"))]
+pub use soc::rk3588_display_clk;
 #[cfg(any(test, feature = "drv-k1-soc"))]
 pub use soc::k1_soc;
 #[cfg(any(test, feature = "drv-k1-aux"))]
