@@ -4058,6 +4058,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                         }
                     })();
                     if reload_requested {
+                        eprintln!("rio: config reload requested via wctl");
                         match native.watcher.reload() {
                             ReloadStep::Load(request) => {
                                 spawn_prepare(request, &native.tx, native.display.screen_rect())
@@ -4090,7 +4091,15 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
         if let Some(probe) = native.watcher.poll_probe(now) {
             let _ = native.probe_tx.send(probe);
         }
-        if let Some(activation) = native.watcher.try_activate(input.is_neutral(), desktop.modal_active()) {
+        if let Some(activation) =
+            native.watcher.try_activate(input.is_neutral(), desktop.modal_active())
+        {
+            if activation.retry_assets || activation.style_changed {
+                eprintln!(
+                    "rio: config activated (retry_assets={} style_changed={})",
+                    activation.retry_assets, activation.style_changed
+                );
+            }
             let notes = apply_activation(
                 &mut desktop,
                 &mut renderer,

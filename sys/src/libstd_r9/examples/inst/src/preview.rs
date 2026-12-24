@@ -59,6 +59,7 @@ pub fn write_preview_config(
             build_preview_bytes(&source, settings)?
         }
     };
+    ensure_preview_parent(preview_path)?;
     fs::write(preview_path, bytes)
         .map_err(|error| format!("write {}: {error}", preview_path.display()))
 }
@@ -69,6 +70,17 @@ pub fn restore_preview_config(preview_path: &Path, source_path: &Path) -> Result
         .map_err(|error| format!("read {}: {error}", source_path.display()))?;
     r9_desktop_config::decode(&source)
         .map_err(|error| format!("decode {}: {error}", source_path.display()))?;
+    ensure_preview_parent(preview_path)?;
     fs::write(preview_path, source)
         .map_err(|error| format!("write {}: {error}", preview_path.display()))
+}
+
+/// Ensure the preview's directory exists before writing (the gen-0000
+/// session seeds `/tmp`, but a minimal root may not have it yet).
+fn ensure_preview_parent(preview_path: &Path) -> Result<(), String> {
+    let Some(parent) = preview_path.parent() else { return Ok(()) };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))
 }

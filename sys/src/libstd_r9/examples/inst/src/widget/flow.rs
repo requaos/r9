@@ -1784,12 +1784,36 @@ impl FlowState {
     ) -> Result<(), String> {
         let controls = self.desktop_controls();
         let Some(control) = controls.get(cursor) else { return Ok(()) };
-        if control.kind == DesktopControlKind::Int {
-            let value = control.value.parse::<i64>().unwrap_or(0).saturating_add(delta);
-            let path = control.path.clone();
-            self.apply_desktop_value(core, &path, &value.to_string())?;
+        let path = control.path.clone();
+        match control.kind {
+            DesktopControlKind::Int => {
+                let value = control.value.parse::<i64>().unwrap_or(0).saturating_add(delta);
+                self.apply_desktop_value(core, &path, &value.to_string())?;
+            }
+            DesktopControlKind::Enum(values) if delta != 0 && !values.is_empty() => {
+                let len = values.len() as i64;
+                let index =
+                    values.iter().position(|value| *value == control.value).unwrap_or(0) as i64;
+                let next = (index + delta).rem_euclid(len) as usize;
+                self.apply_desktop_value(core, &path, values[next])?;
+            }
+            _ => {}
         }
         Ok(())
+    }
+
+    /// Set a desktop control back to a literal value by row (used to undo the
+    /// first click of a double-click before entering text edit mode).
+    pub fn set_desktop_control_value(
+        &mut self,
+        core: &mut WizardCore,
+        cursor: usize,
+        value: &str,
+    ) -> Result<(), String> {
+        let controls = self.desktop_controls();
+        let Some(control) = controls.get(cursor) else { return Ok(()) };
+        let path = control.path.clone();
+        self.apply_desktop_value(core, &path, value)
     }
 
     fn apply_desktop_value(

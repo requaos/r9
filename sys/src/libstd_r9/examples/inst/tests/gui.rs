@@ -91,6 +91,24 @@ fn click_target(view: &mut InstGui<'_>, target: HitTarget) -> GuiAction {
     view.handle_click(x, y)
 }
 
+fn mouse_down_target(
+    view: &mut InstGui<'_>,
+    target: &HitTarget,
+    button: MouseButton,
+    click_count: usize,
+) -> GuiAction {
+    let rect = view.hit_rect(target).unwrap_or_else(|| panic!("missing target {target:?}"));
+    let x = (rect.min.x + rect.max.x) / 2;
+    let y = (rect.min.y + rect.max.y) / 2;
+    view.handle_mouse_down(&MouseDownEvent {
+        button,
+        position: r9_gpui::Point::new(r9_gpui::px(x as f32), r9_gpui::px(y as f32)),
+        modifiers: Modifiers::default(),
+        click_count,
+        first_mouse: false,
+    })
+}
+
 fn navigate(view: &mut InstGui<'_>, page: Page) {
     click_target(view, HitTarget::Step(page.index()));
     assert_eq!(view.page(), page);
@@ -613,6 +631,175 @@ fn gui_desktop_and_rio_edits_write_preview_and_reset_or_quit_restores_gen0() {
     assert_eq!(fs::read(&preview).unwrap(), fixture);
     assert!(view.take_preview_reload());
     assert_eq!(fs::read(&source).unwrap(), fixture);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn desktop_list_expands_and_keeps_rio_list_on_screen() {
+    let mut core = new_core("desktop-list-expand");
+    let mut view = InstGui::new(&mut core, 1180, 760);
+    navigate(&mut view, Page::Desktop);
+    let count = view.state().desktop_controls().len();
+    assert!(count > 30, "expected a long schema list, got {count}");
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Desktop, 0)).is_some());
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Desktop, 12)).is_some());
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Desktop, 30)).is_none());
+    let desktop =
+        view.hit_rect(&HitTarget::Control(Control::List(ListId::Desktop))).expect("desktop list");
+    let rio = view.hit_rect(&HitTarget::Control(Control::List(ListId::Rio))).expect("rio list");
+    assert!(desktop.max.y <= rio.min.y, "desktop list overlaps rio list: {desktop:?} {rio:?}");
+    assert!(rio.dy() > 0);
+    let thumb = view
+        .hit_rect(&HitTarget::ListScrollbarThumb(ListId::Desktop))
+        .expect("desktop list scrollbar thumb");
+    assert!(thumb.max.y - thumb.min.y >= 24);
+
+    // The schema list scales with the window instead of staying at seven rows.
+    view.resize(900, 520);
+    let short = view
+        .hit_rect(&HitTarget::Control(Control::List(ListId::Desktop)))
+        .expect("desktop list after resize");
+    assert!(short.dy() < desktop.dy(), "desktop list should scale with window height");
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Desktop, 0)).is_some());
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Desktop, 18)).is_none());
+    let rio_short = view
+        .hit_rect(&HitTarget::Control(Control::List(ListId::Rio)))
+        .expect("rio list after resize");
+    assert!(
+        short.max.y <= rio_short.min.y,
+        "desktop list overlaps rio list: {short:?} {rio_short:?}"
+    );
+}
+
+#[test]
+fn desktop_mouse_click_right_click_double_click_edit_and_outside_click() {
+    let dir = stage("desktop-mouse");
+    fs::create_dir_all(&dir).unwrap();
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(5)
+        .unwrap()
+        .join("sys/src/lib/r9-desktop-config/fixtures/gen-0000-installer.cfg");
+    let fixture = fs::read(fixture_path).unwrap();
+    let source = dir.join("gen-0000.cfg");
+    let preview = dir.join("r9-inst-preview.cfg");
+    fs::write(&source, &fixture).unwrap();
+
+    let mut core = new_core("desktop-mouse");
+    let mut view = InstGui::new(&mut core, 1180, 1100);
+    view.configure_preview(&preview, &source);
+    assert!(view.write_preview());
+    assert!(view.take_preview_reload());
+
+    navigate(&mut view, Page::Desktop);
+    view.focus_control(&Control::List(ListId::Desktop));
+    let controls = view.state().desktop_controls();
+    let preset = controls.iter().position(|control| control.path == "theme.preset").unwrap();
+    let border = controls.iter().position(|control| control.path == "theme.borderWidth").unwrap();
+    let focus_color =
+        controls.iter().position(|control| control.path == "theme.colors.focusBorder").unwrap();
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Desktop, border)).is_some());
+
+    // Single left click cycles an enum and previews the new theme immediately.
+    let action = mouse_down_target(
+        &mut view,
+        &HitTarget::ListRow(ListId::Desktop, preset),
+        MouseButton::Left,
+        1,
+    );
+    assert_eq!(action, GuiAction::Changed);
+    assert_eq!(view.core().desktop.settings.theme.preset, Preset::Dark);
+    assert!(view.take_preview_reload());
+    let preview_doc = r9_desktop_config::decode(&fs::read(&preview).unwrap()).unwrap();
+    assert_eq!(preview_doc.settings.theme.preset, Preset::Dark);
+    assert_ne!(view.theme(), InstTheme::classic());
+
+    // Right click cycles the enum backward.
+    let _ = mouse_down_target(
+        &mut view,
+        &HitTarget::ListRow(ListId::Desktop, preset),
+        MouseButton::Right,
+        1,
+    );
+    assert_eq!(view.core().desktop.settings.theme.preset, Preset::Plan9Classic);
+    assert!(view.take_preview_reload());
+
+    // Right click decrements a numbered value; single left click increments it.
+    let _ = mouse_down_target(
+        &mut view,
+        &HitTarget::ListRow(ListId::Desktop, border),
+        MouseButton::Right,
+        1,
+    );
+    assert_eq!(view.core().desktop.settings.theme.border_width, 3);
+    let _ = mouse_down_target(
+        &mut view,
+        &HitTarget::ListRow(ListId::Desktop, border),
+        MouseButton::Left,
+        1,
+    );
+    assert_eq!(view.core().desktop.settings.theme.border_width, 4);
+
+    // A real double-click's first click steps 4 -> 5; the second click restores
+    // 4 and opens text editing with the caret visible at the end.
+    let _ = mouse_down_target(
+        &mut view,
+        &HitTarget::ListRow(ListId::Desktop, border),
+        MouseButton::Left,
+        1,
+    );
+    assert_eq!(view.core().desktop.settings.theme.border_width, 5);
+    let _ = mouse_down_target(
+        &mut view,
+        &HitTarget::ListRow(ListId::Desktop, border),
+        MouseButton::Left,
+        2,
+    );
+    assert_eq!(view.core().desktop.settings.theme.border_width, 4);
+    assert!(
+        view.state().desktop_edit.as_ref().is_some_and(|edit| edit.path == "theme.borderWidth")
+    );
+    view.build_scene();
+    assert!(
+        view.painted_text().contains("theme borderWidth = 4_"),
+        "edited row should paint the caret: {}",
+        view.painted_text()
+    );
+
+    // Typing updates live; clicking anywhere else commits and stops editing
+    // while still dispatching the clicked control (Next goes to Review).
+    let _ = view.handle_key(&key("backspace"));
+    let _ = view.handle_key(&text_key("7"));
+    assert_eq!(view.core().desktop.settings.theme.border_width, 7);
+    assert!(view.take_preview_reload());
+    let action = mouse_down_target(
+        &mut view,
+        &HitTarget::Control(Control::Button(ButtonId::Next)),
+        MouseButton::Left,
+        1,
+    );
+    assert_eq!(action, GuiAction::Changed);
+    assert!(view.state().desktop_edit.is_none());
+    assert_eq!(view.core().desktop.settings.theme.border_width, 7);
+    assert_eq!(view.page(), Page::Services);
+
+    // Double-clicking a string row opens editing too; Enter commits and stops.
+    navigate(&mut view, Page::Desktop);
+    view.focus_control(&Control::List(ListId::Desktop));
+    let _ = mouse_down_target(
+        &mut view,
+        &HitTarget::ListRow(ListId::Desktop, focus_color),
+        MouseButton::Left,
+        2,
+    );
+    assert!(
+        view.state()
+            .desktop_edit
+            .as_ref()
+            .is_some_and(|edit| edit.path == "theme.colors.focusBorder")
+    );
+    let _ = view.handle_key(&key("enter"));
+    assert!(view.state().desktop_edit.is_none());
     let _ = fs::remove_dir_all(&dir);
 }
 

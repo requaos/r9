@@ -251,6 +251,8 @@ pub struct InstGui<'a> {
     preview_path: Option<PathBuf>,
     preview_source: PathBuf,
     preview_reload: bool,
+    /// The row and value before the first click of a possible double-click.
+    desktop_click_origin: Option<(usize, String)>,
 }
 
 impl<'a> InstGui<'a> {
@@ -303,6 +305,7 @@ impl<'a> InstGui<'a> {
             preview_path: None,
             preview_source: PathBuf::from(preview::DEFAULT_SOURCE_PATH),
             preview_reload: false,
+            desktop_click_origin: None,
         };
         view.refresh_view();
         view.ensure_focus_visible();
@@ -371,7 +374,10 @@ impl<'a> InstGui<'a> {
                 self.preview_reload = true;
                 true
             }
-            Err(_) => false,
+            Err(error) => {
+                self.status = Some(format!("live preview unavailable: {error}"));
+                false
+            }
         }
     }
 
@@ -384,7 +390,10 @@ impl<'a> InstGui<'a> {
                 self.preview_reload = true;
                 true
             }
-            Err(_) => false,
+            Err(error) => {
+                self.status = Some(format!("live preview unavailable: {error}"));
+                false
+            }
         }
     }
 
@@ -820,7 +829,29 @@ impl<'a> InstGui<'a> {
         match list {
             ListId::Nics => 4,
             ListId::Wifi => 4,
-            ListId::Desktop => 7,
+            ListId::Desktop => {
+                // The Desktop page stacks the schema list above the fixed-height
+                // Rio behavior list and its changed-leaves strip; expand the
+                // schema list into the rest of the content viewport.
+                let theme = self.sync_theme();
+                let content_h = (self.height - self.header_h() - self.footer_h() - 18).max(0);
+                let fixed: i32 = self
+                    .page_controls()
+                    .into_iter()
+                    .filter(|control| !matches!(control, Control::List(_)))
+                    .map(|control| self.control_height(&control) + 4)
+                    .sum();
+                let rio_rows = 4i32;
+                let rio_h = self.list_header_h()
+                    + rio_rows * self.row_h()
+                    + (rio_rows.saturating_sub(1)) * theme.item_gap
+                    + 6;
+                let strip_h = (self.cell_h() + 4).max(18);
+                let avail =
+                    content_h - fixed - (rio_h + 4) - self.list_header_h() - 6 - strip_h - 4;
+                let pitch = (self.row_h() + theme.item_gap).max(1);
+                ((avail / pitch).max(1) as usize).min(64)
+            }
             ListId::Rio => 4,
             ListId::StorageDisks => 3,
             ListId::Services | ListId::Packages => {
@@ -983,7 +1014,9 @@ impl<'a> InstGui<'a> {
             }
             ListId::Packages => "r9pkgs packages & source trees (provenance + required-by)",
             ListId::AutoStart => "auto-start programs (selecting adds required package)",
-            ListId::Desktop => "services.desktop schema controls (Space toggles/cycles/edits)",
+            ListId::Desktop => {
+                "services.desktop schema controls (click/right-click/double-click; Space)"
+            }
             ListId::Rio => "rio desktop behavior",
             ListId::StorageDisks => "target storage & partitions",
         }
@@ -1448,6 +1481,7 @@ impl<'a> InstGui<'a> {
         self.desktop_cursor = 0;
         self.list_scroll.clear();
         self.list_scroll_drag = None;
+        self.desktop_click_origin = None;
         if page != Page::Welcome {
             self.core.step = page.to_core_step();
         }
@@ -2658,14 +2692,15 @@ impl<'a> InstGui<'a> {
                     controls.get(*row).is_some_and(|control| control.path == edit.path)
                 });
             if editing && let Some(edit) = &self.state.desktop_edit {
+                let value = desktop_edit_display_text(&edit.text, self.field_cursor);
                 let display = format!(
-                    "{} = {}_ [editing services.desktop.{}]",
+                    "{} = {} [editing services.desktop.{}]",
                     self.state
                         .desktop_controls()
                         .get(*row)
                         .map(|control| control.label.clone())
                         .unwrap_or_default(),
-                    edit.text,
+                    value,
                     edit.path
                 );
                 w.list_row(*rect, &display, "", true, true, None);
@@ -3268,6 +3303,10 @@ impl<'a> InstGui<'a> {
     /// Click at window-local coordinates.
     pub fn handle_click(&mut self, x: i32, y: i32) -> GuiAction {
         let target = self.hit_test(x, y);
+        self.dispatch_click(target, x, y)
+    }
+
+    fn dispatch_click(&mut self, target: Option<HitTarget>, x: i32, y: i32) -> GuiAction {
         match target {
             Some(HitTarget::Step(index)) => {
                 let page = Page::ALL[index.min(Page::ALL.len() - 1)];
@@ -3331,6 +3370,98 @@ impl<'a> InstGui<'a> {
             }
             None => GuiAction::None,
         }
+    }
+
+    /// The schema row currently being edited, if any.
+    fn desktop_edit_row(&self) -> Option<usize> {
+        let edit = self.state.desktop_edit.as_ref()?;
+        self.state.desktop_controls().iter().position(|control| control.path == edit.path)
+    }
+
+    /// Commit a desktop text edit and leave edit mode (blur on outside click).
+    fn finish_desktop_edit_on_blur(&mut self) -> GuiAction {
+        if self.state.desktop_edit.is_none() {
+            return GuiAction::None;
+        }
+        let before = self.core.desktop.settings.clone();
+        match self.state.commit_desktop_edit(self.core) {
+            Ok(()) => {
+                self.refresh_view();
+                self.status = Some("desktop setting updated".to_owned());
+                self.preview_after_settings_change(before);
+            }
+            Err(error) => {
+                // Keep the last valid value, but stop editing as the operator
+                // clicked away from the field.
+                self.state.cancel_desktop_edit();
+                self.refresh_view();
+                self.status = Some(format!("services.desktop: {error}"));
+            }
+        }
+        GuiAction::Changed
+    }
+
+    /// Focus the schema list and place the keyboard caret at the end of `row`'s
+    /// value.  If the row was stepped by the first click of a double-click, undo
+    /// that step so editing starts from the value the operator clicked.
+    fn desktop_double_click(&mut self, row: usize) -> GuiAction {
+        let controls = self.state.desktop_controls();
+        let Some(control) = controls.get(row) else { return GuiAction::None };
+        let path = control.path.clone();
+        if let Some(focus) = self.controls_index(&Control::List(ListId::Desktop)) {
+            self.focus = focus;
+        }
+        self.cursor = row;
+        self.desktop_cursor = row;
+        self.ensure_list_cursor_visible(ListId::Desktop);
+        if self.state.desktop_edit.is_none() {
+            if let Some((origin_row, origin_value)) = self.desktop_click_origin.take()
+                && origin_row == row
+            {
+                let before = self.core.desktop.settings.clone();
+                if self.state.set_desktop_control_value(self.core, row, &origin_value).is_ok() {
+                    self.preview_after_settings_change(before);
+                }
+            }
+            self.state.begin_desktop_edit(&path);
+            self.refresh_view();
+        }
+        self.desktop_click_origin = None;
+        self.field_cursor =
+            self.state.desktop_edit.as_ref().map(|edit| edit.text.chars().count()).unwrap_or(0);
+        self.status = Some(format!("editing services.desktop.{path}"));
+        GuiAction::Changed
+    }
+
+    /// Right-click on a schema row: step numbered values down (or cycle an enum
+    /// backward); other rows are unchanged.
+    fn desktop_right_click(&mut self, target: Option<HitTarget>) -> GuiAction {
+        let Some(HitTarget::ListRow(ListId::Desktop, row)) = target else {
+            return GuiAction::None;
+        };
+        let controls = self.state.desktop_controls();
+        let Some(control) = controls.get(row) else { return GuiAction::None };
+        let path = control.path.clone();
+        if let Some(focus) = self.controls_index(&Control::List(ListId::Desktop)) {
+            self.focus = focus;
+        }
+        self.cursor = row;
+        self.desktop_cursor = row;
+        self.ensure_list_cursor_visible(ListId::Desktop);
+        let before = self.core.desktop.settings.clone();
+        match self.state.adjust_desktop_control(self.core, row, -1) {
+            Ok(()) => {
+                if self.core.desktop.settings != before {
+                    self.status = Some(format!("desktop setting updated: {path} -1"));
+                    self.preview_after_settings_change(before);
+                } else {
+                    self.status = Some(format!("services.desktop.{path} is not a numbered value"));
+                }
+            }
+            Err(error) => self.status = Some(format!("services.desktop: {error}")),
+        }
+        self.refresh_view();
+        GuiAction::Changed
     }
 
     fn editor_canvas_coords(&self, x: i32, y: i32) -> Option<(i64, i64)> {
@@ -3440,12 +3571,11 @@ impl<'a> InstGui<'a> {
     }
 
     pub fn handle_mouse_down(&mut self, event: &MouseDownEvent) -> GuiAction {
-        if event.button != MouseButton::Left {
-            return GuiAction::None;
-        }
         let x = event.position.x.0.round() as i32;
         let y = event.position.y.0.round() as i32;
-        if let Some(HitTarget::EditorCanvas) = self.hit_test(x, y) {
+        if event.button == MouseButton::Left
+            && let Some(HitTarget::EditorCanvas) = self.hit_test(x, y)
+        {
             if let Some((cx, cy)) = self.editor_canvas_coords(x, y) {
                 self.editor_drag = true;
                 let result = {
@@ -3461,7 +3591,69 @@ impl<'a> InstGui<'a> {
             }
             return GuiAction::None;
         }
-        self.handle_click(x, y)
+        let target = self.hit_test(x, y);
+        let editing = self.page() == Page::Desktop && self.state.desktop_edit.is_some();
+        let editing_row = if editing { self.desktop_edit_row() } else { None };
+        let same_edit_row = editing
+            && matches!(
+                target,
+                Some(HitTarget::ListRow(ListId::Desktop, row)) if Some(row) == editing_row
+            );
+        let desktop_row = match target {
+            Some(HitTarget::ListRow(ListId::Desktop, row)) => Some(row),
+            _ => None,
+        };
+        let mut blur_action = GuiAction::None;
+        if editing && !(event.button == MouseButton::Left && same_edit_row) {
+            blur_action = self.finish_desktop_edit_on_blur();
+        }
+        let click_action = match event.button {
+            MouseButton::Left => {
+                if let Some(row) = desktop_row {
+                    if event.click_count >= 2 {
+                        self.desktop_double_click(row)
+                    } else {
+                        let before_value = self
+                            .state
+                            .desktop_controls()
+                            .get(row)
+                            .map(|control| control.value.clone());
+                        let action = self.dispatch_click(target, x, y);
+                        if self.state.desktop_edit.is_none() {
+                            let after_value = self
+                                .state
+                                .desktop_controls()
+                                .get(row)
+                                .map(|control| control.value.clone());
+                            self.desktop_click_origin = if before_value != after_value {
+                                before_value.map(|value| (row, value))
+                            } else {
+                                None
+                            };
+                        }
+                        action
+                    }
+                } else {
+                    self.desktop_click_origin = None;
+                    self.dispatch_click(target, x, y)
+                }
+            }
+            MouseButton::Right => {
+                self.desktop_click_origin = None;
+                if same_edit_row {
+                    // The blur above committed the field; stop editing without
+                    // also stepping the value on the same right-click.
+                    GuiAction::None
+                } else {
+                    self.desktop_right_click(target)
+                }
+            }
+            _ => {
+                self.desktop_click_origin = None;
+                GuiAction::None
+            }
+        };
+        if click_action != GuiAction::None { click_action } else { blur_action }
     }
 
     pub fn handle_mouse_move(&mut self, event: &MouseMoveEvent) -> GuiAction {
@@ -3676,6 +3868,24 @@ fn decode_hex_32(text: &str) -> [u8; 32] {
         if pair.len() == 2 {
             out[index] = (pair[0] << 4) | pair[1];
         }
+    }
+    out
+}
+
+/// Draw the desktop-edit caret at `cursor` (between characters) so the
+/// keyboard cursor is visible in the edited row.
+fn desktop_edit_display_text(text: &str, cursor: usize) -> String {
+    let mut out = String::with_capacity(text.len() + 1);
+    let chars: Vec<char> = text.chars().collect();
+    let at = cursor.min(chars.len());
+    for (index, ch) in chars.into_iter().enumerate() {
+        if index == at {
+            out.push('_');
+        }
+        out.push(ch);
+    }
+    if at == text.chars().count() {
+        out.push('_');
     }
     out
 }
