@@ -14,7 +14,7 @@ use r9_desktop_config::{Palette, Preset, ResolvedDesktop, Rgba, ShadowSpec, deco
 use r9_draw::fontfile::StdFontSource;
 use r9_draw::geom::{Point, Rectangle};
 use r9_draw::input::MouseEvent;
-use r9_gpui::{Scene, SoftwareSurface as GpuiSurface, WindowRenderPath};
+use r9_gpui::{FrameScheduler, Scene, SoftwareSurface as GpuiSurface, WindowRenderPath};
 use rio::desktop::{
     FullScenePresenter, GuiMode, SceneRenderer, SoftSurface, SurfaceOp, WindowedDesktop,
     prepare_style,
@@ -500,6 +500,92 @@ fn p0_red_contract_idle_frame_does_zero_upload_show_or_flip() {
 
     rig.present(FAR);
     assert_idle_frame(&rig.surface.log, "idle frame");
+}
+
+// ---- P4 scheduling gate contract (host mock; physical-hardware gate pending) ----
+// Production `Native::present` is gated by `r9_gpui::FrameScheduler`: state
+// changes request a frame, idle loops skip backend presentation entirely, and
+// burst requests coalesce into the bounded depth-one pending slot.
+
+#[test]
+fn p4_frame_scheduler_gates_full_scene_presentation_and_coalesces_bursts() {
+    let (mut rig, startup) = ContractRig::new();
+    let mut scheduler = FrameScheduler::new();
+
+    // Idle loop: begin_frame returns no ticket and presentation never runs.
+    rig.surface.log.clear();
+    for _ in 0..5 {
+        assert_eq!(scheduler.begin_frame(), None);
+    }
+    assert_idle_frame(&rig.surface.log, "idle scheduler loop");
+    let stats = scheduler.stats();
+    assert_eq!(stats.idle, 5);
+    assert_eq!(stats.requested, 0);
+    assert_eq!(scheduler.pending_depth(), 0);
+
+    // A state change requests one complete frame and completes as presented.
+    scheduler.request();
+    let first = scheduler.begin_frame().expect("requested frame");
+    assert_eq!(first.sequence, 1);
+    assert_eq!(scheduler.pending_depth(), 0);
+    assert_eq!(scheduler.in_flight_depth(), 1);
+    rig.present(FAR);
+    assert_scheduled_full_scene(&rig.surface.log, CONTRACT_SCREEN, "scheduled frame");
+    assert!(scheduler.complete(true));
+    assert_eq!(scheduler.in_flight_depth(), 0);
+    assert_eq!(scheduler.stats().presented, 1);
+    assert_eq!(scheduler.stats().dropped, 0);
+    rig.surface.log.clear();
+
+    // A burst of state changes coalesces into the bounded pending slot and
+    // drives exactly one complete frame.
+    rig.desk.apply_shell_output(startup, "term% burst\n");
+    for _ in 0..1000 {
+        scheduler.request();
+    }
+    assert_eq!(scheduler.pending_depth(), 1, "pending frame depth is bounded to one");
+    let stats = scheduler.stats();
+    assert_eq!(stats.requested, 1001);
+    assert_eq!(stats.coalesced, 999);
+    let burst = scheduler.begin_frame().expect("coalesced frame");
+    assert_eq!(burst.sequence, 2);
+    rig.present(FAR);
+    assert_scheduled_full_scene(&rig.surface.log, CONTRACT_SCREEN, "coalesced burst frame");
+    assert!(scheduler.complete(true));
+
+    // A request whose scene state turns out unchanged emits no surface ops and
+    // completes as dropped rather than presented.
+    rig.surface.log.clear();
+    scheduler.request();
+    let noop = scheduler.begin_frame().expect("scheduled no-op frame");
+    assert_eq!(noop.sequence, 3);
+    rig.present(FAR);
+    assert_idle_frame(&rig.surface.log, "scheduled frame with no visible change");
+    assert!(scheduler.complete(false));
+    assert_eq!(scheduler.stats().presented, 2);
+    assert_eq!(scheduler.stats().dropped, 1);
+
+    // Requests while a frame is in flight coalesce into one bounded follow-up;
+    // an error/drop completes the in-flight ticket without presentation.
+    scheduler.request();
+    let in_flight = scheduler.begin_frame().expect("in-flight frame");
+    assert_eq!(in_flight.sequence, 4);
+    for _ in 0..50 {
+        scheduler.request();
+    }
+    assert_eq!(scheduler.pending_depth(), 1);
+    assert!(scheduler.complete(false));
+    assert_eq!(scheduler.stats().dropped, 2);
+    let follow = scheduler.begin_frame().expect("coalesced follow-up frame");
+    assert_eq!(follow.sequence, 5);
+    assert!(scheduler.complete(true));
+    assert_eq!(scheduler.pending_depth(), 0);
+    assert_eq!(scheduler.in_flight_depth(), 0);
+    rig.surface.log.clear();
+    for _ in 0..3 {
+        assert_eq!(scheduler.begin_frame(), None);
+    }
+    assert_idle_frame(&rig.surface.log, "idle after scheduler drain");
 }
 
 // ---- P2 production wiring and semantics contract (host mock; physical-hardware gate pending) ----

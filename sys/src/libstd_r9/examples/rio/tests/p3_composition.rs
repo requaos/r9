@@ -366,6 +366,10 @@ struct MockMaliState {
     fail_alloc: bool,
     fail_submit: bool,
     fail_info: bool,
+    fail_display_release: bool,
+    display_release_waits: Vec<u64>,
+    display_releases: Vec<u64>,
+    events: Vec<String>,
 }
 
 struct MockMaliDevice {
@@ -423,17 +427,34 @@ impl MaliDevice for MockMaliDevice {
         let fence = st.next_fence;
         st.busy.push((submit.target.id, fence));
         st.submits += 1;
+        st.events.push(format!("submit fence={fence} target={}", submit.target.id));
         Ok(fence)
     }
 
     fn wait_fence(&mut self, fence: u64) -> Result<(), PresenterError> {
         let mut st = self.state.borrow_mut();
         st.busy.retain(|(_, pending)| *pending > fence);
+        st.events.push(format!("wait_fence fence={fence}"));
         Ok(())
     }
 
-    fn flip(&mut self, _slot: u32, _fence: u64) -> Result<(), PresenterError> {
-        self.state.borrow_mut().flips += 1;
+    fn flip(&mut self, slot: u32, fence: u64) -> Result<(), PresenterError> {
+        let mut st = self.state.borrow_mut();
+        st.flips += 1;
+        st.events.push(format!("flip fence={fence} slot={slot}"));
+        Ok(())
+    }
+
+    fn wait_display_release(&mut self, fence: u64) -> Result<(), PresenterError> {
+        let mut st = self.state.borrow_mut();
+        st.display_release_waits.push(fence);
+        st.events.push(format!("wait_display_release fence={fence}"));
+        if st.fail_display_release {
+            return Err(PresenterError::Io(std::io::Error::other(
+                "mock display release failure",
+            )));
+        }
+        st.display_releases.push(fence);
         Ok(())
     }
 }
@@ -629,6 +650,107 @@ fn rio_mali_presenter_resize_failure_falls_back_and_repaints_full() {
         .render(&model.compose().scene)
         .expect("resized software oracle");
     assert_eq!(surface.snapshot(), want.snapshot());
+}
+
+#[test]
+fn rio_mali_presenter_waits_display_release_and_fails_closed_without_overwriting_front() {
+    // Successful target reuse waits display release before the next submit.
+    {
+        let state = Rc::new(RefCell::new(MockMaliState::default()));
+        let device = MockMaliDevice { state: Rc::clone(&state) };
+        let shared = Rc::new(RefCell::new(Box::new(device) as Box<dyn MaliDevice>));
+        let surface = Rc::new(TestSurface::new(320, 240));
+        let mut presenter = RioScenePresenter::with_mali(
+            MaliWindowFactory::new(shared),
+            surface.clone() as Rc<dyn SoftwareSurface>,
+            320,
+            240,
+        );
+        let mut tracker = CompositionTracker::with_default_policy(SCREEN);
+        let mut model = simple_model(SCREEN, Color::RED);
+        presenter.render_model(&model, &mut tracker).expect("first frame").expect("presented");
+        let mut win = model.layers[1].clone();
+        win.revision = 2;
+        win.primitives = vec![ScenePrimitive::Quad(Quad::new(
+            Rectangle::from_coords(60, 60, 200, 160),
+            Color::GREEN,
+        ))];
+        win.bounds = Rectangle::from_coords(60, 60, 200, 160);
+        win.clip = win.bounds;
+        model.layers[1] = win;
+        presenter.render_model(&model, &mut tracker).expect("second frame").expect("presented");
+        let st = state.borrow();
+        assert_eq!(st.submits, 2);
+        assert_eq!(st.flips, 2);
+        assert_eq!(st.display_release_waits, vec![1]);
+        assert_eq!(st.display_releases, vec![1]);
+        let release_at = st
+            .events
+            .iter()
+            .position(|event| event.contains("wait_display_release fence=1"))
+            .expect("display release wait recorded");
+        let reuse_at = st
+            .events
+            .iter()
+            .position(|event| event.contains("submit fence=2"))
+            .expect("second submit recorded");
+        assert!(release_at < reuse_at, "release must precede target reuse: {:?}", st.events);
+        assert_eq!(presenter.stats().mali_frames, 2);
+    }
+
+    // Unavailable display release falls back to software and repaints the full
+    // scene without resubmitting or flipping over the active front target.
+    {
+        let state =
+            Rc::new(RefCell::new(MockMaliState { fail_display_release: true, ..Default::default() }));
+        let device = MockMaliDevice { state: Rc::clone(&state) };
+        let shared = Rc::new(RefCell::new(Box::new(device) as Box<dyn MaliDevice>));
+        let surface = Rc::new(TestSurface::new(320, 240));
+        let mut presenter = RioScenePresenter::with_mali(
+            MaliWindowFactory::new(shared),
+            surface.clone() as Rc<dyn SoftwareSurface>,
+            320,
+            240,
+        );
+        let mut tracker = CompositionTracker::with_default_policy(SCREEN);
+        let mut model = simple_model(SCREEN, Color::RED);
+        let first =
+            presenter.render_model(&model, &mut tracker).expect("mali frame").expect("presented");
+        assert!(!first.software);
+        let mut win = model.layers[1].clone();
+        win.revision = 2;
+        win.primitives = vec![ScenePrimitive::Quad(Quad::new(
+            Rectangle::from_coords(60, 60, 200, 160),
+            Color::GREEN,
+        ))];
+        win.bounds = Rectangle::from_coords(60, 60, 200, 160);
+        win.clip = win.bounds;
+        model.layers[1] = win;
+        let frame =
+            presenter.render_model(&model, &mut tracker).expect("recovered").expect("presented");
+        assert!(frame.software, "unavailable release falls back to software");
+        match presenter.state() {
+            RioPresenterState::SoftwareFallback { reason } => {
+                assert!(reason.contains("mock display release failure"), "{reason}");
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+        let stats = presenter.stats();
+        assert_eq!(stats.mali_frames, 1);
+        assert_eq!(stats.software_frames, 1);
+        assert_eq!(stats.fallbacks, 1);
+        assert_eq!(stats.full_repaints, 1);
+        let st = state.borrow();
+        assert_eq!(st.submits, 1, "active front target is not resubmitted");
+        assert_eq!(st.flips, 1, "no flip overwrites the unreleased front");
+        assert_eq!(
+            st.display_release_waits,
+            vec![1, 1],
+            "reclaim wait plus fail-closed presenter drop wait"
+        );
+        assert!(st.display_releases.is_empty());
+        assert_eq!(surface.snapshot(), render_full(&model.compose().scene, 320, 240));
+    }
 }
 
 #[test]

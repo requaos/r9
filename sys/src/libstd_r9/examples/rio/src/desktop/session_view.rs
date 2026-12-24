@@ -69,6 +69,8 @@ impl Seat {
         })
     }
 
+    /// Sync the session view controls. Returns true when the view state
+    /// changed or invalidated the scene and a complete frame should be requested.
     pub(super) fn sync(
         &mut self,
         display: &mut Display<FsDrawTransport>,
@@ -77,8 +79,9 @@ impl Seat {
         desktop: &mut WindowedDesktop,
         batch: &mut Vec<InputEvent>,
         at: u64,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let n = self.ctl.read(&mut self.buf)?;
+        let mut changed = false;
         let data = std::str::from_utf8(&self.buf[..n]).map_err(io::Error::other)?;
         let mut lines = data.lines();
         let invalid = || io::Error::other("invalid session event");
@@ -103,6 +106,7 @@ impl Seat {
             }
             presenter.invalidate_all();
             self.generation = generation;
+            changed = true;
             eprintln!("rio: session generation={generation} mode={mode}");
         }
         if self.target.is_none() && name != "-" {
@@ -112,6 +116,7 @@ impl Seat {
             self.target = Some(image);
             self.announce = true;
             presenter.invalidate_all();
+            changed = true;
         }
         if !self.local {
             batch
@@ -131,6 +136,7 @@ impl Seat {
                             view.ready = true;
                             self.focus = Some(sid.to_string());
                             self.changed = true;
+                            changed = true;
                             eprintln!(
                                 "rio: linked {mode} generation={generation} {}x{}",
                                 view.rect.dx(),
@@ -165,6 +171,7 @@ impl Seat {
                         View { generation, image, rect, full, name, ready: false },
                     );
                     presenter.invalidate_all();
+                    changed = true;
                 }
                 ["key", code] => {
                     if let Some(key) = code.parse().ok().and_then(char::from_u32) {
@@ -193,9 +200,10 @@ impl Seat {
         self.views.retain(|sid, v| present.contains(&(sid.as_str(), v.generation)));
         if self.views.len() != was {
             presenter.invalidate_all();
+            changed = true;
             eprintln!("rio: original view restored");
         }
-        Ok(())
+        Ok(changed)
     }
 
     pub(super) fn forward(&mut self, event: &InputEvent) -> io::Result<bool> {
