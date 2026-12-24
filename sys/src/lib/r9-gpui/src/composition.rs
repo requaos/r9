@@ -1,11 +1,17 @@
-//! P3 rio composition model: stacking, occlusion culling, sweep/cursor
-//! overlays, damage coalescing, swapchain ownership and software cursor
-//! compositing.
+//! rio composition model: stacking, occlusion culling, sweep/cursor overlays,
+//! damage coalescing, swapchain ownership, bounded frame scheduling and
+//! software cursor compositing.
 //!
 //! The model is renderer-agnostic: [`CompositionModel::compose`] emits an
 //! ordinary [`Scene`] for any [`ScenePresenter`](crate::presenter::ScenePresenter),
 //! while [`CompositionTracker`] turns model changes and explicit invalidations
-//! into bounded, coalesced damage rectangles. No hardware access is required.
+//! into bounded, coalesced damage rectangles. Damage is scheduling and
+//! diagnostic input only; it never selects partial painting or partial scanout.
+//! [`FrameScheduler`] bounds frame requests to depth one and separates them
+//! from presentation completion. Backend GPU fences, vblank atomic flips and
+//! display-release fences govern presentation; a fixed polling interval such
+//! as rio's `FRAME_MS = 16` is only a damage poll cadence, never a vsync
+//! guarantee. No hardware access is required.
 
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -1266,6 +1272,46 @@ impl FrameSwapchain {
         None
     }
 
+    /// Slot index the next [`acquire`](Self::acquire) examines first. Callers
+    /// use this to wait for the display release of the oldest owned slot when
+    /// every slot is busy instead of growing an unbounded queue.
+    pub fn next_slot(&self) -> u32 {
+        self.next as u32
+    }
+
+    /// Retire an in-flight slot that will not be presented once its GPU fence
+    /// has been waited (for example when presentation is disabled).
+    pub fn complete_unpresented(
+        &mut self,
+        slot: u32,
+        fence: SwapchainFence,
+    ) -> Result<(), SwapchainError> {
+        if fence == 0 {
+            return Err(SwapchainError::InvalidFence);
+        }
+        let entry = self.slot_mut(slot)?;
+        match entry.state {
+            SwapchainSlotState::InFlight { fence: pending } if pending == fence => {
+                entry.state = SwapchainSlotState::Free;
+                Ok(())
+            }
+            SwapchainSlotState::InFlight { .. } => Err(SwapchainError::StaleFence),
+            _ => Err(SwapchainError::InvalidTransition),
+        }
+    }
+
+    /// Return an acquired slot to `Free` when a frame fails before submit.
+    pub fn abort_acquired(&mut self, slot: u32) -> Result<(), SwapchainError> {
+        let entry = self.slot_mut(slot)?;
+        match entry.state {
+            SwapchainSlotState::Acquired => {
+                entry.state = SwapchainSlotState::Free;
+                Ok(())
+            }
+            _ => Err(SwapchainError::InvalidTransition),
+        }
+    }
+
     fn slot_mut(&mut self, slot: u32) -> Result<&mut SwapchainSlot, SwapchainError> {
         self.slots.get_mut(slot as usize).ok_or(SwapchainError::InvalidSlot)
     }
@@ -1336,5 +1382,128 @@ impl FrameSwapchain {
         }
         self.releases += released as u64;
         released
+    }
+}
+
+/// Counting snapshot for a [`FrameScheduler`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct FrameSchedulerStats {
+    /// Calls to [`FrameScheduler::request`].
+    pub requested: u64,
+    /// Requests folded into an already pending frame (bounded depth one).
+    pub coalesced: u64,
+    /// In-flight frames completed with `presented = true`.
+    pub presented: u64,
+    /// In-flight frames completed without presentation, or cancelled pending frames.
+    pub dropped: u64,
+    /// `begin_frame` calls with no pending request.
+    pub idle: u64,
+}
+
+/// Work handed to the renderer by [`FrameScheduler::begin_frame`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct FrameTicket {
+    pub sequence: u64,
+}
+
+/// Bounded state-change frame scheduler.
+///
+/// State changes call [`request`](Self::request); repeated changes coalesce
+/// into a single pending frame (depth one) with no unbounded queue.
+/// [`begin_frame`](Self::begin_frame) yields a [`FrameTicket`] only when a
+/// frame was requested; idle calls return `None`. At most one frame is in
+/// flight, while requests arriving during that frame coalesce into at most one
+/// pending follow-up frame. [`complete`](Self::complete) releases the
+/// in-flight frame as presented or dropped.
+///
+/// This separates scheduling from presentation timing: backend GPU fences,
+/// vblank atomic flips and display-release fences govern when a rendered frame
+/// is presented and released. A polling interval such as rio's
+/// `FRAME_MS = 16` only throttles damage polling; it is not vsync.
+#[derive(Clone, Debug, Default)]
+pub struct FrameScheduler {
+    pending: bool,
+    in_flight: bool,
+    sequence: u64,
+    stats: FrameSchedulerStats,
+}
+
+impl FrameScheduler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Request a frame for a state change. A request while a frame is already
+    /// pending is coalesced into that single pending slot.
+    pub fn request(&mut self) {
+        self.stats.requested += 1;
+        if self.pending {
+            self.stats.coalesced += 1;
+        } else {
+            self.pending = true;
+        }
+    }
+
+    /// Begin the pending frame. Returns `None` while a frame is already in
+    /// flight or when no state change requested work; the latter counts idle.
+    pub fn begin_frame(&mut self) -> Option<FrameTicket> {
+        if self.in_flight {
+            return None;
+        }
+        if !self.pending {
+            self.stats.idle += 1;
+            return None;
+        }
+        self.pending = false;
+        self.in_flight = true;
+        self.sequence = self.sequence.wrapping_add(1);
+        Some(FrameTicket { sequence: self.sequence })
+    }
+
+    /// Complete the in-flight frame. `presented` true counts a presentation;
+    /// false counts a dropped frame. Returns false when no frame is in flight.
+    pub fn complete(&mut self, presented: bool) -> bool {
+        if !self.in_flight {
+            return false;
+        }
+        self.in_flight = false;
+        if presented {
+            self.stats.presented += 1;
+        } else {
+            self.stats.dropped += 1;
+        }
+        true
+    }
+
+    /// Discard a pending, not-yet-begun frame and count it as dropped.
+    pub fn cancel_pending(&mut self) -> bool {
+        if !self.pending {
+            return false;
+        }
+        self.pending = false;
+        self.stats.dropped += 1;
+        true
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    /// Pending request queue depth (always 0 or 1).
+    pub fn pending_depth(&self) -> usize {
+        usize::from(self.pending)
+    }
+
+    /// In-flight frame depth (always 0 or 1).
+    pub fn in_flight_depth(&self) -> usize {
+        usize::from(self.in_flight)
+    }
+
+    pub fn stats(&self) -> FrameSchedulerStats {
+        self.stats
     }
 }

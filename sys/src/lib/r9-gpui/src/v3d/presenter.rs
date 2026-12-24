@@ -182,6 +182,12 @@ pub struct V3dSubmit {
 }
 
 /// The live scanout geometry exported by the native device.
+///
+/// `back_gpu_va == None` describes single-buffered scanout where only the
+/// active front buffer exists. The presenter fails closed for that geometry so
+/// rendering never overwrites the scanned-out front buffer; `R9Window`/rio
+/// fall back to software. Presentation timing is governed by GPU fences and
+/// the backend flip/vblank contract, not by a fixed poll interval.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct V3dDeviceInfo {
     pub width: u32,
@@ -863,6 +869,11 @@ impl V3dPresenter {
         if info.width == 0 || info.height == 0 || info.pitch < info.width * 4 {
             return Err(frame_error("v3d: invalid scanout geometry"));
         }
+        if info.back_gpu_va.is_none() {
+            return Err(frame_error(
+                "v3d: single-buffer scanout unsupported; refusing to overwrite the active front buffer",
+            ));
+        }
         let width = width.max(1).min(info.width);
         let height = height.max(1).min(info.height);
         let atlas_dim = atlas_dim_for(info.width, info.height);
@@ -1218,6 +1229,11 @@ impl V3dPresenter {
         if info.width == 0 || info.height == 0 || info.pitch < info.width * 4 {
             return Err(frame_error("v3d: invalid scanout geometry"));
         }
+        if info.back_gpu_va.is_none() {
+            return Err(frame_error(
+                "v3d: single-buffer scanout unsupported; refusing to overwrite the active front buffer",
+            ));
+        }
         self.info = info;
         self.set_size(width, height);
         Ok(())
@@ -1232,6 +1248,11 @@ impl V3dPresenter {
     }
 
     fn render_inner(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
+        if self.info.back_gpu_va.is_none() {
+            return Err(frame_error(
+                "v3d: single-buffer scanout unsupported; refusing to overwrite the active front buffer",
+            ));
+        }
         // Synchronous frame ordering: a prior frame normally waited before
         // returning; if that wait failed, finish it before uploading shared
         // atlas pixels or overwriting any per-frame BOs.

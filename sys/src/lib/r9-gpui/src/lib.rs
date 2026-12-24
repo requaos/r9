@@ -40,9 +40,9 @@ pub use atlas::{
 pub use composition::{
     ComposedFrame, CompositionLayer, CompositionModel, CompositionStats, CompositionTracker,
     CompositionTrackerStats, CursorImage, CursorPlacement, DamageAccumulator, DamagePolicy,
-    DamageStats, FrameSwapchain, SoftwareCursor, SwapchainError, SwapchainFence, SwapchainSlot,
-    SwapchainSlotState, SweepOverlay, compose_model, composite_cursor_rgba, merge_damage_rects,
-    sweep_strips,
+    DamageStats, FrameScheduler, FrameSchedulerStats, FrameSwapchain, FrameTicket, SoftwareCursor,
+    SwapchainError, SwapchainFence, SwapchainSlot, SwapchainSlotState, SweepOverlay, compose_model,
+    composite_cursor_rgba, merge_damage_rects, sweep_strips,
 };
 pub use display::{DisplayId, PlatformDisplay, R9Display};
 pub use event::{
@@ -64,7 +64,7 @@ pub use mali::pipeline::{
 };
 pub use mali::presenter::{
     MaliBo, MaliDevice, MaliDeviceInfo, MaliPresenter, MaliPresenterConfig, MaliPresenterStats,
-    MaliStats, MaliSubmit, MaliWaitMode, MaliWindowFactory, mali_available,
+    MaliStats, MaliSubmit, MaliTargetOwnership, MaliWaitMode, MaliWindowFactory, mali_available,
 };
 pub use platform::{ClipboardItem, GpuStatus, Platform, R9Platform, WindowOptions};
 pub use presenter::{

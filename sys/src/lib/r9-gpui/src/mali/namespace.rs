@@ -9,10 +9,14 @@
 //!
 //! Production Mali display remains fail-closed: opening requires a readable
 //! `display/mode` line plus a present node, and construction requires a bound
-//! render context. Because no production `MaliDisplayBackend` is published
-//! yet, the live namespace rejects `display/mode`, so [`NamespaceMaliDevice::open`]
-//! and the window factory return unavailable instead of pretending to present.
-//! Mock I/O in tests is protocol-contract evidence only, never hardware proof.
+//! render context. The `#G/mali` protocol exposes no display-release fence, so
+//! [`MaliDevice::wait_display_release`] fails closed with an explicit error:
+//! GPU completion fences alone cannot prove scanout release. Because no
+//! production `MaliDisplayBackend` with release fences is published yet, the
+//! live namespace rejects `display/mode`, so [`NamespaceMaliDevice::open`] and
+//! the window factory return unavailable instead of pretending to present,
+//! and Mali presentation remains disabled until that backend exists. Mock I/O
+//! in tests is protocol-contract evidence only, never hardware proof.
 
 use std::collections::HashMap;
 use std::io;
@@ -612,6 +616,13 @@ impl<I: MaliNamespaceIo> MaliDevice for NamespaceMaliDevice<I> {
         self.io
             .write_present(format!("present {slot} {fence}\n").as_bytes())
             .map_err(PresenterError::Io)
+    }
+
+    /// `#G/mali` has no display-release fence query. Fail closed until a
+    /// production `MaliDisplayBackend` publishes one; never fake release from
+    /// a GPU completion fence.
+    fn wait_display_release(&mut self, _fence: u64) -> Result<(), PresenterError> {
+        Err(ProtocolError::new("mali: display release fences unavailable").into())
     }
 
     fn stats(&mut self) -> Result<MaliStats, PresenterError> {

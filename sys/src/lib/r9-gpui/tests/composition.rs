@@ -8,8 +8,8 @@ use r9_draw::{Color, Point, Rectangle};
 use r9_gpui::atlas::{AtlasKind, AtlasRect, AtlasTile, GlyphAtlas, GlyphKey};
 use r9_gpui::composition::{
     CompositionLayer, CompositionModel, CompositionTracker, CursorImage, DamagePolicy,
-    FrameSwapchain, SoftwareCursor, SwapchainError, SwapchainSlotState, SweepOverlay,
-    composite_cursor_rgba, merge_damage_rects,
+    FrameScheduler, FrameSwapchain, SoftwareCursor, SwapchainError, SwapchainSlotState,
+    SweepOverlay, composite_cursor_rgba, merge_damage_rects,
 };
 use r9_gpui::scene::{MonochromeSprite, PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow};
 use r9_gpui::{
@@ -400,18 +400,22 @@ enum MaliEvent {
     WriteBo(u32),
     Submit(u64),
     Wait(u64),
+    WaitDisplayRelease(u64),
     Flip(u32, u64),
+    FreeBo(u32),
 }
 
 #[derive(Default)]
 struct RecordingState {
     fail_submit: bool,
     fail_reset: bool,
+    fail_display_release: bool,
     next_id: u32,
     next_fence: u64,
     bos: HashSet<u32>,
     busy: Vec<(u32, u64)>,
     waited: Vec<u64>,
+    display_waited: Vec<u64>,
     submits: Vec<MaliSubmit>,
     flips: Vec<(u32, u64)>,
     resets: u32,
@@ -432,7 +436,9 @@ impl r9_gpui::MaliDevice for RecordingMali {
     }
 
     fn free_bo(&mut self, bo: &r9_gpui::MaliBo) -> Result<(), PresenterError> {
-        assert!(self.state.borrow_mut().bos.remove(&bo.id), "double free or unknown BO");
+        let mut st = self.state.borrow_mut();
+        assert!(st.bos.remove(&bo.id), "double free or unknown BO");
+        st.events.push(MaliEvent::FreeBo(bo.id));
         Ok(())
     }
 
@@ -478,6 +484,18 @@ impl r9_gpui::MaliDevice for RecordingMali {
         st.waited.push(fence);
         st.events.push(MaliEvent::Wait(fence));
         st.busy.retain(|(_, pending)| *pending > fence);
+        Ok(())
+    }
+
+    fn wait_display_release(&mut self, fence: u64) -> Result<(), PresenterError> {
+        let mut st = self.state.borrow_mut();
+        st.display_waited.push(fence);
+        st.events.push(MaliEvent::WaitDisplayRelease(fence));
+        if st.fail_display_release {
+            return Err(PresenterError::Io(std::io::Error::other(
+                "mali: display release fences unavailable",
+            )));
+        }
         Ok(())
     }
 
@@ -528,12 +546,47 @@ fn mali_presenter_triple_buffer_waits_fence_before_reusing_target() {
     assert_eq!(targets[1], targets[2] - 1);
     let st = state.borrow();
     assert_eq!(st.waited, vec![1, 2, 3]);
+    assert_eq!(st.display_waited, vec![1, 2, 3]);
     assert_eq!(st.submits.len(), 6);
     assert_eq!(st.flips.len(), 6);
     assert_eq!(presenter.target_resources(), targets[..3].to_vec());
+    let wait_pos = st
+        .events
+        .iter()
+        .position(|event| *event == MaliEvent::Wait(1))
+        .expect("GPU fence wait before reuse");
+    let release_pos = st
+        .events
+        .iter()
+        .position(|event| *event == MaliEvent::WaitDisplayRelease(1))
+        .expect("display release wait before reuse");
+    let submit_pos = st
+        .events
+        .iter()
+        .position(|event| *event == MaliEvent::Submit(4))
+        .expect("reused target submit");
+    assert!(
+        wait_pos < release_pos && release_pos < submit_pos,
+        "reusing a presented slot must wait GPU fence then display release before submit: {:?}",
+        st.events
+    );
+    drop(st);
+
+    let ownership = presenter.target_ownership();
+    assert_eq!(ownership.len(), 3);
+    for (index, entry) in ownership.iter().enumerate() {
+        let fence = index as u64 + 4;
+        assert_eq!(entry.state, SwapchainSlotState::Presented { fence });
+        assert_eq!(entry.pending_fence, Some(fence));
+        assert_eq!(entry.display_fence, Some(fence));
+        assert_eq!(entry.uses, 2);
+    }
+    let swap = presenter.swapchain();
+    assert_eq!(swap.presentations(), 6);
+    assert_eq!(swap.releases(), 3);
+    assert_eq!(swap.stalls(), 3, "each reuse awaits release instead of queuing");
 
     // Every render paints and flips the complete target exactly once.
-    drop(st);
     let frame = presenter.render(&scene).expect("full frame");
     assert_eq!(frame.presentation, Presentation::MaliSlot { slot: targets[0], fence: 7 });
     assert_eq!((frame.width, frame.height), (320, 240));
@@ -541,11 +594,13 @@ fn mali_presenter_triple_buffer_waits_fence_before_reusing_target() {
     assert_eq!(st.submits.len(), 7);
     assert_eq!(st.flips.len(), 7);
     assert_eq!(st.waited, vec![1, 2, 3, 4]);
+    assert_eq!(st.display_waited, vec![1, 2, 3, 4]);
     drop(st);
     let stats = presenter.stats();
     assert_eq!(stats.render_calls, 7);
     assert_eq!(stats.frames_rendered, 7);
     assert_eq!(stats.flips, 7);
+    assert_eq!(stats.display_releases_waited, 4);
 }
 
 #[test]
@@ -819,10 +874,39 @@ fn mali_presenter_resize_waits_and_releases_all_triple_buffer_targets() {
     presenter.render(&scene).expect("frame 0");
     presenter.render(&scene).expect("frame 1");
     assert!(state.borrow().waited.is_empty());
+    let old_targets = presenter.target_resources();
     presenter.resize(160, 120).expect("resize");
     {
         let st = state.borrow();
         assert_eq!(st.waited, vec![1, 2], "pending fences waited before freeing old targets");
+        assert_eq!(
+            st.display_waited,
+            vec![1, 2],
+            "display release awaited for every presented target before resize free"
+        );
+        let first_free = st
+            .events
+            .iter()
+            .position(|event| matches!(event, MaliEvent::FreeBo(_)))
+            .expect("old target free");
+        for target in &old_targets {
+            let free_pos = st
+                .events
+                .iter()
+                .position(|event| *event == MaliEvent::FreeBo(*target))
+                .expect("old target BO freed");
+            assert!(first_free <= free_pos);
+        }
+        let last_release = st
+            .events
+            .iter()
+            .rposition(|event| matches!(event, MaliEvent::WaitDisplayRelease(_)))
+            .expect("display release waits");
+        assert!(
+            last_release < first_free,
+            "all displayed targets awaited before any old BO is freed: {:?}",
+            st.events
+        );
     }
     assert_eq!(presenter.device_info().width, 320);
     let frame = presenter.render(&scene).expect("frame after resize");
@@ -860,6 +944,79 @@ fn swapchain_never_reuses_a_buffer_before_fence_release() {
     assert_eq!(swap.state(again), Some(SwapchainSlotState::Presented { fence: 2 }));
     swap.release(again, 2).expect("release 2");
     assert_eq!(swap.state(again), Some(SwapchainSlotState::Free));
+
+    // Unpresented frames retire only at their matching GPU fence; abandoned
+    // acquisitions return to Free.
+    let slot = swap.acquire().expect("slot for unpresented frame");
+    swap.submit(slot, 3).expect("submit 3");
+    assert!(matches!(swap.complete_unpresented(slot, 2), Err(SwapchainError::StaleFence)));
+    swap.complete_unpresented(slot, 3).expect("complete unpresented");
+    assert_eq!(swap.state(slot), Some(SwapchainSlotState::Free));
+    let slot = swap.acquire().expect("slot for aborted frame");
+    swap.abort_acquired(slot).expect("abort acquisition");
+    assert_eq!(swap.state(slot), Some(SwapchainSlotState::Free));
+}
+
+#[test]
+fn mali_deferred_unavailable_display_release_fails_closed() {
+    let state = Rc::new(RefCell::new(RecordingState::default()));
+    let device = RecordingMali { state: Rc::clone(&state) };
+    let mut presenter = MaliPresenter::new_with_config(
+        Box::new(device),
+        320,
+        240,
+        MaliPresenterConfig { target_count: 3, wait_mode: MaliWaitMode::Deferred },
+    )
+    .expect("triple-buffered presenter");
+    let scene = Scene::new(SCREEN);
+    let targets = presenter.target_resources();
+    for _ in 0..3 {
+        presenter.render(&scene).expect("frame");
+    }
+    assert!(state.borrow().display_waited.is_empty(), "no reuse while slots are free");
+
+    state.borrow_mut().fail_display_release = true;
+    let err = presenter.render(&scene).expect_err("reuse requires display release");
+    assert!(err.to_string().contains("mali: display release fences unavailable"), "{err}");
+    {
+        let st = state.borrow();
+        assert_eq!(st.waited, vec![1], "GPU fence waited before requesting display release");
+        assert_eq!(st.display_waited, vec![1]);
+        assert_eq!(st.submits.len(), 3, "no submit over display-owned target");
+        assert_eq!(st.flips.len(), 3, "no flip over display-owned target");
+        assert!(st.bos.contains(&targets[0]));
+    }
+    let ownership = presenter.target_ownership();
+    assert_eq!(ownership[0].state, SwapchainSlotState::Presented { fence: 1 });
+    assert_eq!(ownership[0].display_fence, Some(1));
+    assert_eq!(ownership[0].pending_fence, None);
+    assert_eq!(ownership[0].uses, 1);
+    let stats = presenter.stats();
+    assert_eq!(stats.frames_rendered, 3);
+    assert_eq!(stats.render_failures, 1);
+    assert_eq!(stats.display_releases_waited, 0);
+    assert_eq!(stats.display_release_failures, 1);
+    assert_eq!(presenter.swapchain().releases(), 0);
+
+    let before_bos = state.borrow().bos.clone();
+    let err = presenter.resize(160, 120).expect_err("resize must not free displayed targets");
+    assert!(err.to_string().contains("mali: display release fences unavailable"), "{err}");
+    {
+        let st = state.borrow();
+        assert_eq!(st.bos, before_bos, "no BO freed or allocated while release unavailable");
+        assert!(st.events.iter().all(|event| !matches!(event, MaliEvent::FreeBo(_))));
+    }
+    assert_eq!(presenter.device_info().width, 320);
+    assert_eq!(presenter.target_resources(), targets);
+
+    // Once release is available, the oldest presented slot is reused.
+    state.borrow_mut().fail_display_release = false;
+    let frame = presenter.render(&scene).expect("release recovered");
+    assert_eq!(frame.presentation, Presentation::MaliSlot { slot: targets[0], fence: 4 });
+    let ownership = presenter.target_ownership();
+    assert_eq!(ownership[0].state, SwapchainSlotState::Presented { fence: 4 });
+    assert_eq!(ownership[0].display_fence, Some(4));
+    assert_eq!(ownership[0].uses, 2);
 }
 
 #[test]
@@ -1086,4 +1243,89 @@ fn sustained_textured_composition_is_bounded_and_matches_fresh_composes() {
     assert_eq!(stats.damaged_frames, damaged_frames as u64);
     assert_eq!(swap.stalls(), 0, "three buffers sustain the pipeline without stalls");
     assert!(swap.presentations() >= damaged_frames as u64);
+}
+
+#[test]
+fn frame_scheduler_coalesces_bursty_requests_and_skips_idle_frames() {
+    let mut scheduler = FrameScheduler::new();
+    assert_eq!(scheduler.pending_depth(), 0);
+    assert_eq!(scheduler.in_flight_depth(), 0);
+    assert_eq!(scheduler.begin_frame(), None);
+    assert_eq!(scheduler.begin_frame(), None);
+    let stats = scheduler.stats();
+    assert_eq!(stats.idle, 2);
+    assert_eq!(stats.requested, 0);
+    assert_eq!(stats.coalesced, 0);
+
+    for _ in 0..1000 {
+        scheduler.request();
+    }
+    assert!(scheduler.has_pending());
+    assert_eq!(scheduler.pending_depth(), 1, "request queue is bounded to one pending frame");
+    let stats = scheduler.stats();
+    assert_eq!(stats.requested, 1000);
+    assert_eq!(stats.coalesced, 999);
+
+    let first = scheduler.begin_frame().expect("requested frame");
+    assert_eq!(first.sequence, 1);
+    assert!(!scheduler.has_pending());
+    assert_eq!(scheduler.pending_depth(), 0);
+    assert!(scheduler.is_in_flight());
+    assert_eq!(scheduler.in_flight_depth(), 1);
+    assert_eq!(scheduler.begin_frame(), None, "one in-flight frame at a time");
+    assert_eq!(scheduler.stats().idle, 2, "busy begin_frame is not an idle skip");
+
+    // A burst while in flight coalesces into one pending follow-up frame.
+    for _ in 0..50 {
+        scheduler.request();
+    }
+    assert_eq!(scheduler.pending_depth(), 1);
+    assert_eq!(scheduler.stats().coalesced, 999 + 49);
+    assert!(scheduler.complete(true));
+    assert!(!scheduler.is_in_flight());
+    assert_eq!(scheduler.stats().presented, 1);
+    let second = scheduler.begin_frame().expect("coalesced follow-up");
+    assert_eq!(second.sequence, 2);
+    assert!(scheduler.complete(true));
+
+    assert_eq!(scheduler.begin_frame(), None);
+    let stats = scheduler.stats();
+    assert_eq!(stats.requested, 1050);
+    assert_eq!(stats.coalesced, 1048);
+    assert_eq!(stats.presented, 2);
+    assert_eq!(stats.dropped, 0);
+    assert_eq!(stats.idle, 3);
+    assert_eq!(scheduler.pending_depth(), 0);
+    assert_eq!(scheduler.in_flight_depth(), 0);
+}
+
+#[test]
+fn frame_scheduler_counts_dropped_and_cancelled_frames() {
+    let mut scheduler = FrameScheduler::new();
+    assert!(!scheduler.complete(true), "nothing in flight");
+    assert!(!scheduler.cancel_pending(), "nothing pending");
+
+    scheduler.request();
+    assert!(scheduler.cancel_pending());
+    assert_eq!(scheduler.pending_depth(), 0);
+    assert_eq!(scheduler.begin_frame(), None);
+    assert_eq!(scheduler.stats().dropped, 1);
+
+    scheduler.request();
+    let ticket = scheduler.begin_frame().expect("frame");
+    assert_eq!(ticket.sequence, 1);
+    scheduler.request();
+    assert!(scheduler.complete(false));
+    assert_eq!(scheduler.stats().dropped, 2);
+    assert_eq!(scheduler.stats().presented, 0);
+    assert!(scheduler.has_pending());
+
+    let follow = scheduler.begin_frame().expect("pending follow-up");
+    assert_eq!(follow.sequence, 2);
+    assert!(scheduler.complete(true));
+    assert_eq!(scheduler.stats().presented, 1);
+    assert!(!scheduler.complete(true));
+    assert_eq!(scheduler.stats().presented, 1);
+    assert_eq!(scheduler.stats().dropped, 2);
+    assert_eq!(scheduler.stats().idle, 1);
 }
