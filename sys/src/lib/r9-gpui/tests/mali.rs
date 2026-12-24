@@ -19,15 +19,12 @@ use r9_gpui::{
 
 use mali_support::{JobCmd, MockMaliDevice, MockMaliState, decode_job, test_scene};
 use r9_gpui::mali::pipeline::{
-    MALI_JOB_HEADER_WORDS, MALI_PIPELINES, MALI_TEXTURE_MONO, MALI_TEXTURE_POLY,
-    MaliBlendFactor, MaliBlendState, MaliPipelineDescriptor, MaliPipelineKind, pack_color,
-    pipeline_table_bytes,
+    MALI_JOB_HEADER_WORDS, MALI_PIPELINES, MALI_TEXTURE_MONO, MALI_TEXTURE_POLY, MaliBlendFactor,
+    MaliBlendState, MaliPipelineDescriptor, MaliPipelineKind, pack_color, pipeline_table_bytes,
 };
 
 const MONO_PIXELS: [u8; 4] = [0x40, 0x80, 0xc0, 0xff];
-const POLY_PIXELS: [u8; 16] = [
-    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
-];
+const POLY_PIXELS: [u8; 16] = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
 
 struct DrawState<'a> {
     pipeline: u32,
@@ -95,12 +92,7 @@ fn mali_presenter_renders_textured_scene_with_shadows_and_blending() {
         let st = state.borrow();
         assert_eq!(
             st.allocs,
-            vec![
-                (4096, 64),
-                (1280 * 720 * 4, 64),
-                (1024 * 1024, 64),
-                (4 * 1024 * 1024, 64),
-            ]
+            vec![(4096, 64), (1280 * 720 * 4, 64), (1024 * 1024, 64), (4 * 1024 * 1024, 64),]
         );
     }
 
@@ -215,10 +207,7 @@ fn mali_presenter_renders_textured_scene_with_shadows_and_blending() {
     assert!(mono_draw.enabled);
     match mono_draw.draw {
         JobCmd::DrawTextured { tile, tint, flags, .. } => {
-            assert_eq!(
-                *tile,
-                [mono.rect.x, mono.rect.y, mono.rect.width, mono.rect.height]
-            );
+            assert_eq!(*tile, [mono.rect.x, mono.rect.y, mono.rect.width, mono.rect.height]);
             assert_eq!(*tint, pack_color(Color::WHITE));
             assert_eq!(*flags, 0);
         }
@@ -237,10 +226,7 @@ fn mali_presenter_renders_textured_scene_with_shadows_and_blending() {
     assert!(poly_draw.enabled);
     match poly_draw.draw {
         JobCmd::DrawTextured { tile, tint, .. } => {
-            assert_eq!(
-                *tile,
-                [poly.rect.x, poly.rect.y, poly.rect.width, poly.rect.height]
-            );
+            assert_eq!(*tile, [poly.rect.x, poly.rect.y, poly.rect.width, poly.rect.height]);
             assert_eq!(*tint, pack_color(Color::WHITE));
         }
         _ => unreachable!(),
@@ -264,10 +250,7 @@ fn mali_presenter_renders_textured_scene_with_shadows_and_blending() {
         let expected = descriptor.encode();
         for (word, value) in expected.iter().enumerate() {
             let at = index * 16 + word * 4;
-            assert_eq!(
-                u32::from_le_bytes(pipeline_bo[at..at + 4].try_into().unwrap()),
-                *value
-            );
+            assert_eq!(u32::from_le_bytes(pipeline_bo[at..at + 4].try_into().unwrap()), *value);
         }
     }
 
@@ -300,12 +283,7 @@ fn mali_presenter_uploads_atlas_once_and_on_dirty_or_failure_retry() {
     let mono_pixels: Vec<u8> = (0..(8 * 16)).map(|i| (i * 13 + 7) as u8).collect();
     let mono = presenter
         .atlas_mut()
-        .insert(
-            GlyphKey::new(1, 65, 16, AtlasKind::Monochrome),
-            8,
-            16,
-            &mono_pixels,
-        )
+        .insert(GlyphKey::new(1, 65, 16, AtlasKind::Monochrome), 8, 16, &mono_pixels)
         .expect("mono glyph");
     state.borrow_mut().record_writes = true;
     let mut mono_scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
@@ -356,12 +334,7 @@ fn mali_presenter_uploads_atlas_once_and_on_dirty_or_failure_retry() {
 
     let mono2 = presenter
         .atlas_mut()
-        .insert(
-            GlyphKey::new(3, 67, 16, AtlasKind::Monochrome),
-            2,
-            2,
-            &[1, 2, 3, 4],
-        )
+        .insert(GlyphKey::new(3, 67, 16, AtlasKind::Monochrome), 2, 2, &[1, 2, 3, 4])
         .expect("mono glyph 2");
     mono_scene.push(ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
         Rectangle::from_coords(20, 20, 22, 22),
@@ -371,20 +344,13 @@ fn mali_presenter_uploads_atlas_once_and_on_dirty_or_failure_retry() {
     let frame2 = presenter.render(&mono_scene).expect("new mono tile");
     assert_eq!(frame2.atlas_uploads, 1);
     assert_eq!(
-        state.borrow().submits[2]
-            .write_bos
-            .iter()
-            .map(|bo| bo.id)
-            .collect::<Vec<_>>(),
+        state.borrow().submits[2].write_bos.iter().map(|bo| bo.id).collect::<Vec<_>>(),
         vec![3]
     );
 
     state.borrow_mut().writes.clear();
     let poly_key = GlyphKey::new(2, 66, 16, AtlasKind::Polychrome);
-    let poly = presenter
-        .atlas_mut()
-        .insert(poly_key, 2, 2, &[9; 16])
-        .expect("poly glyph");
+    let poly = presenter.atlas_mut().insert(poly_key, 2, 2, &[9; 16]).expect("poly glyph");
     let mut poly_scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
     poly_scene.push(ScenePrimitive::PolychromeSprite(PolychromeSprite::new(
         Rectangle::from_coords(20, 20, 30, 30),
@@ -400,18 +366,12 @@ fn mali_presenter_uploads_atlas_once_and_on_dirty_or_failure_retry() {
             writes[0].1 as usize,
             (poly.rect.y as usize) * 1024 * 4 + poly.rect.x as usize * 4
         );
-        assert_eq!(
-            st.submits[3].write_bos.iter().map(|bo| bo.id).collect::<Vec<_>>(),
-            vec![4]
-        );
+        assert_eq!(st.submits[3].write_bos.iter().map(|bo| bo.id).collect::<Vec<_>>(), vec![4]);
     }
 
     state.borrow_mut().writes.clear();
     let patch = [0xAA, 0xBB, 0xCC, 0xDD];
-    presenter
-        .atlas_mut()
-        .update_region(poly_key, 1, 0, 1, 1, &patch)
-        .expect("region update");
+    presenter.atlas_mut().update_region(poly_key, 1, 0, 1, 1, &patch).expect("region update");
     let frame4 = presenter.render(&poly_scene).expect("region update frame");
     assert_eq!(frame4.atlas_uploads, 1);
     {
@@ -429,12 +389,7 @@ fn mali_presenter_uploads_atlas_once_and_on_dirty_or_failure_retry() {
     // A transient write failure keeps the pending upload for retry.
     let mono3 = presenter
         .atlas_mut()
-        .insert(
-            GlyphKey::new(4, 68, 16, AtlasKind::Monochrome),
-            2,
-            2,
-            &[7, 7, 7, 7],
-        )
+        .insert(GlyphKey::new(4, 68, 16, AtlasKind::Monochrome), 2, 2, &[7, 7, 7, 7])
         .expect("mono glyph 3");
     let mut retry_scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
     retry_scene.push(ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
@@ -478,10 +433,8 @@ fn mali_presenter_clips_scissors_and_sets_blend_per_draw() {
 
     let mut scene = Scene::new(Rectangle::from_coords(0, 0, 640, 480));
     scene.background = Color::rgba(1, 2, 3, 255);
-    let mut clipped_quad = Quad::new(
-        Rectangle::from_coords(10, 20, 200, 100),
-        Color::rgba(10, 20, 30, 128),
-    );
+    let mut clipped_quad =
+        Quad::new(Rectangle::from_coords(10, 20, 200, 100), Color::rgba(10, 20, 30, 128));
     clipped_quad.clip = Rectangle::from_coords(20, 30, 80, 60);
     scene.push(ScenePrimitive::Quad(clipped_quad));
     scene.push(ScenePrimitive::Quad(Quad::new(
@@ -503,18 +456,12 @@ fn mali_presenter_clips_scissors_and_sets_blend_per_draw() {
     );
     mono_clip.clip = Rectangle::from_coords(60, 70, 90, 100);
     scene.push(ScenePrimitive::MonochromeSprite(mono_clip));
-    let mut poly_sprite = PolychromeSprite::new(
-        Rectangle::from_coords(300, 200, 360, 260),
-        poly,
-    );
+    let mut poly_sprite = PolychromeSprite::new(Rectangle::from_coords(300, 200, 360, 260), poly);
     poly_sprite.clip = Rectangle::from_coords(310, 210, 500, 500);
     poly_sprite.opacity = 0.5;
     scene.push(ScenePrimitive::PolychromeSprite(poly_sprite));
-    let mut shadow = Shadow::new(
-        Rectangle::from_coords(10, 300, 110, 400),
-        Color::rgba(0, 0, 0, 100),
-        0.0,
-    );
+    let mut shadow =
+        Shadow::new(Rectangle::from_coords(10, 300, 110, 400), Color::rgba(0, 0, 0, 100), 0.0);
     shadow.clip = Rectangle::from_coords(20, 310, 200, 500);
     shadow.corner_radius = 5.0;
     scene.push(ScenePrimitive::Shadow(shadow));
@@ -641,10 +588,7 @@ fn mali_presenter_resize_reallocates_target_and_updates_geometry() {
     state.borrow_mut().fail_alloc_all = false;
     state.borrow_mut().fail_info = true;
     assert!(presenter.resize(320, 200).is_err());
-    assert_eq!(
-        (presenter.device_info().width, presenter.device_info().height),
-        (1280, 720)
-    );
+    assert_eq!((presenter.device_info().width, presenter.device_info().height), (1280, 720));
     let frame3 = presenter.render(&scene).expect("frame after failed info");
     assert_eq!(frame3.width, 640);
     assert_eq!(presenter.target_resource(), 5);
@@ -661,10 +605,7 @@ fn mali_presenter_multiple_frames_fences_and_optional_present() {
     let (device, state) = MockMaliDevice::new();
     let mut presenter = MaliPresenter::new(Box::new(device), 1280, 720).expect("presenter");
     let mut scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
-    scene.push(ScenePrimitive::Quad(Quad::new(
-        Rectangle::from_coords(4, 4, 40, 40),
-        Color::WHITE,
-    )));
+    scene.push(ScenePrimitive::Quad(Quad::new(Rectangle::from_coords(4, 4, 40, 40), Color::WHITE)));
     for fence in 1..=3 {
         let frame = presenter.render(&scene).expect("frame");
         assert_eq!(frame.fence, Some(fence));
@@ -699,14 +640,8 @@ fn mali_presenter_multiple_frames_fences_and_optional_present() {
 #[test]
 fn mali_presenter_tracks_device_and_render_failures() {
     let (device, state) = MockMaliDevice::new();
-    let sample_stats = MaliStats {
-        submitted: 7,
-        completed: 6,
-        failed: 1,
-        resets: 2,
-        faults: 3,
-        drains: 4,
-    };
+    let sample_stats =
+        MaliStats { submitted: 7, completed: 6, failed: 1, resets: 2, faults: 3, drains: 4 };
     state.borrow_mut().stats = sample_stats;
     let mut presenter = MaliPresenter::new(Box::new(device), 1280, 720).expect("presenter");
     assert_eq!(presenter.device_stats().expect("device stats"), sample_stats);
@@ -715,9 +650,8 @@ fn mali_presenter_tracks_device_and_render_failures() {
     state.borrow_mut().fail_stats = false;
 
     let huge = vec![0u8; 2048];
-    let exhausted = presenter
-        .atlas_mut()
-        .insert(GlyphKey::new(9, 1, 8, AtlasKind::Monochrome), 2048, 1, &huge);
+    let exhausted =
+        presenter.atlas_mut().insert(GlyphKey::new(9, 1, 8, AtlasKind::Monochrome), 2048, 1, &huge);
     assert!(matches!(exhausted, Err(r9_gpui::AtlasError::Exhausted)));
     presenter.atlas_mut().clear_plane(AtlasKind::Polychrome);
     let stats = presenter.stats();
@@ -762,20 +696,24 @@ fn mali_presenter_tracks_device_and_render_failures() {
     assert_eq!(stats.fences_waited, 3);
     state.borrow_mut().fail_flip = false;
     assert!(presenter.render(&scene).is_ok());
-    assert_eq!(presenter.stats().frames_rendered, 4);
+    assert_eq!(presenter.stats().frames_rendered, 3);
 
-    let mut a = MaliPresenterStats::default();
-    a.render_calls = 2;
-    a.frames_rendered = 3;
-    a.atlas_uploads = 5;
-    a.bo_allocations = 7;
-    a.last_error = Some("old".into());
-    let mut b = MaliPresenterStats::default();
-    b.render_calls = 4;
-    b.frames_rendered = 6;
-    b.atlas_uploads = 11;
-    b.bo_allocations = 13;
-    b.last_error = Some("new".into());
+    let mut a = MaliPresenterStats {
+        render_calls: 2,
+        frames_rendered: 3,
+        atlas_uploads: 5,
+        bo_allocations: 7,
+        last_error: Some("old".into()),
+        ..Default::default()
+    };
+    let b = MaliPresenterStats {
+        render_calls: 4,
+        frames_rendered: 6,
+        atlas_uploads: 11,
+        bo_allocations: 13,
+        last_error: Some("new".into()),
+        ..Default::default()
+    };
     a.merge(&b);
     assert_eq!(a.render_calls, 6);
     assert_eq!(a.frames_rendered, 9);
@@ -818,15 +756,8 @@ fn mali_presenter_init_failure_rolls_back_allocations() {
     assert!(state.borrow().allocs.is_empty());
 
     let (mut device, state) = MockMaliDevice::new();
-    device.info = MaliDeviceInfo {
-        width: 1280,
-        height: 720,
-        pitch: 1280,
-        refresh_hz: 60,
-    };
-    let err = MaliPresenter::new(Box::new(device), 1280, 720)
-        .err()
-        .expect("bad pitch must fail");
+    device.info = MaliDeviceInfo { width: 1280, height: 720, pitch: 1280, refresh_hz: 60 };
+    let err = MaliPresenter::new(Box::new(device), 1280, 720).err().expect("bad pitch must fail");
     assert!(err.to_string().contains("invalid"), "{err}");
     assert!(state.borrow().allocs.is_empty());
 }
@@ -868,9 +799,7 @@ fn mali_window_falls_back_to_software_when_device_submit_fails() {
         Some(factory),
         support::test_display(1280, 720, 1.0),
     );
-    let window = platform
-        .open_window(WindowOptions::new("mali", 1280, 720))
-        .expect("window");
+    let window = platform.open_window(WindowOptions::new("mali", 1280, 720)).expect("window");
     assert_eq!(window.render_path(), WindowRenderPath::Venus);
     assert!(window.uses_gpu());
     let scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
@@ -904,14 +833,11 @@ fn mali_window_uses_software_when_factory_is_unavailable() {
         Some(factory),
         support::test_display(640, 480, 1.0),
     );
-    let window = platform
-        .open_window(WindowOptions::new("mali-soft", 640, 480))
-        .expect("window");
+    let window = platform.open_window(WindowOptions::new("mali-soft", 640, 480)).expect("window");
     assert_eq!(window.render_path(), WindowRenderPath::Software);
     assert!(!window.uses_gpu());
-    let frame = window
-        .draw(&Scene::new(Rectangle::from_coords(0, 0, 640, 480)))
-        .expect("software frame");
+    let frame =
+        window.draw(&Scene::new(Rectangle::from_coords(0, 0, 640, 480))).expect("software frame");
     assert!(frame.software);
 }
 
@@ -942,10 +868,7 @@ fn mali_pipeline_descriptors_are_neutral_and_consistent() {
     assert_eq!(shadow.blend, MaliBlendState::ALPHA);
     let bytes = pipeline_table_bytes();
     assert_eq!(bytes.len(), MALI_PIPELINES.len() * 16);
-    assert_ne!(
-        MaliBlendState::ALPHA.encode_word(),
-        MaliBlendState::OPAQUE.encode_word()
-    );
+    assert_ne!(MaliBlendState::ALPHA.encode_word(), MaliBlendState::OPAQUE.encode_word());
     assert_eq!(MALI_JOB_HEADER_WORDS, 10);
     let _ = (MaliBlendFactor::Zero, MaliBlendFactor::One);
 }

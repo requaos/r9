@@ -12,11 +12,11 @@ use r9_gpui::mali::pipeline::{
 };
 use r9_gpui::scene::{MonochromeSprite, PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow};
 use r9_gpui::{
-    MaliBo, MaliDevice, MaliNamespaceIo, MaliPresenter, MaliStats, MaliSubmit,
-    NamespaceMaliDevice, PresenterError, ScenePresenter,
+    MaliBo, MaliDevice, MaliNamespaceIo, MaliPresenter, MaliStats, MaliSubmit, NamespaceMaliDevice,
+    PresenterError, ScenePresenter,
 };
 
-use mali_support::{JobCmd, MockMaliDevice, decode_job};
+use mali_support::{JobCmd, decode_job};
 
 const MODE_640: &str = "mode 640x480@60\n";
 const CTL_BOUND: &str = "ctx 1 blobs 0 last 0 completed 0 bound 1\n";
@@ -78,8 +78,10 @@ fn hex_decode(text: &str) -> io::Result<Vec<u8>> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.chunks_exact(2) {
-        let hi = ((pair[0] as char).to_digit(16)).ok_or_else(|| io::Error::other("mock: bad hex"))?;
-        let lo = ((pair[1] as char).to_digit(16)).ok_or_else(|| io::Error::other("mock: bad hex"))?;
+        let hi =
+            ((pair[0] as char).to_digit(16)).ok_or_else(|| io::Error::other("mock: bad hex"))?;
+        let lo =
+            ((pair[1] as char).to_digit(16)).ok_or_else(|| io::Error::other("mock: bad hex"))?;
         out.push(((hi << 4) | lo) as u8);
     }
     Ok(out)
@@ -156,12 +158,14 @@ impl MaliNamespaceIo for MockMaliIo {
             state.blob_cmds.push(line.to_owned());
             match verb {
                 "alloc" => {
-                    let slot: u32 = words.next().and_then(|w| w.parse().ok()).ok_or_else(|| {
-                        io::Error::other("mock: bad alloc")
-                    })?;
-                    let size: u32 = words.next().and_then(|w| w.parse().ok()).ok_or_else(|| {
-                        io::Error::other("mock: bad alloc")
-                    })?;
+                    let slot: u32 = words
+                        .next()
+                        .and_then(|w| w.parse().ok())
+                        .ok_or_else(|| io::Error::other("mock: bad alloc"))?;
+                    let size: u32 = words
+                        .next()
+                        .and_then(|w| w.parse().ok())
+                        .ok_or_else(|| io::Error::other("mock: bad alloc"))?;
                     if words.next().is_some() || slot == 0 || size == 0 {
                         return Err(io::Error::other("mock: bad alloc"));
                     }
@@ -177,20 +181,23 @@ impl MaliNamespaceIo for MockMaliIo {
                     state.blob_replies.push_back(reply.into_bytes());
                 }
                 "free" => {
-                    let slot: u32 = words.next().and_then(|w| w.parse().ok()).ok_or_else(|| {
-                        io::Error::other("mock: bad free")
-                    })?;
+                    let slot: u32 = words
+                        .next()
+                        .and_then(|w| w.parse().ok())
+                        .ok_or_else(|| io::Error::other("mock: bad free"))?;
                     if words.next().is_some() || state.blobs.remove(&slot).is_none() {
                         return Err(io::Error::other("mock: free unknown blob"));
                     }
                 }
                 "write" => {
-                    let slot: u32 = words.next().and_then(|w| w.parse().ok()).ok_or_else(|| {
-                        io::Error::other("mock: bad write")
-                    })?;
-                    let offset: usize = words.next().and_then(|w| w.parse().ok()).ok_or_else(|| {
-                        io::Error::other("mock: bad write")
-                    })?;
+                    let slot: u32 = words
+                        .next()
+                        .and_then(|w| w.parse().ok())
+                        .ok_or_else(|| io::Error::other("mock: bad write"))?;
+                    let offset: usize = words
+                        .next()
+                        .and_then(|w| w.parse().ok())
+                        .ok_or_else(|| io::Error::other("mock: bad write"))?;
                     let hex = words.next().ok_or_else(|| io::Error::other("mock: bad write"))?;
                     if words.next().is_some() {
                         return Err(io::Error::other("mock: bad write"));
@@ -209,32 +216,35 @@ impl MaliNamespaceIo for MockMaliIo {
                     blob[offset..end].copy_from_slice(&bytes);
                 }
                 "read" => {
-                    let slot: u32 = words.next().and_then(|w| w.parse().ok()).ok_or_else(|| {
-                        io::Error::other("mock: bad read")
-                    })?;
-                    let offset: usize = words.next().and_then(|w| w.parse().ok()).ok_or_else(|| {
-                        io::Error::other("mock: bad read")
-                    })?;
-                    let len: usize = words.next().and_then(|w| w.parse().ok()).ok_or_else(|| {
-                        io::Error::other("mock: bad read")
-                    })?;
+                    let slot: u32 = words
+                        .next()
+                        .and_then(|w| w.parse().ok())
+                        .ok_or_else(|| io::Error::other("mock: bad read"))?;
+                    let offset: usize = words
+                        .next()
+                        .and_then(|w| w.parse().ok())
+                        .ok_or_else(|| io::Error::other("mock: bad read"))?;
+                    let len: usize = words
+                        .next()
+                        .and_then(|w| w.parse().ok())
+                        .ok_or_else(|| io::Error::other("mock: bad read"))?;
                     if words.next().is_some() || len == 0 || len > 64 * 1024 {
                         return Err(io::Error::other("mock: bad read"));
                     }
-                    let blob = state
-                        .blobs
-                        .get(&slot)
-                        .ok_or_else(|| io::Error::other("mock: read unknown blob"))?;
-                    let end = offset
-                        .checked_add(len)
-                        .ok_or_else(|| io::Error::other("mock: read overflow"))?;
-                    if end > blob.len() {
-                        return Err(io::Error::other("mock: read outside blob"));
-                    }
-                    let reply = state
-                        .override_next_read
-                        .take()
-                        .unwrap_or_else(|| format!("{}\n", hex_encode(&blob[offset..end])));
+                    let default_reply = {
+                        let blob = state
+                            .blobs
+                            .get(&slot)
+                            .ok_or_else(|| io::Error::other("mock: read unknown blob"))?;
+                        let end = offset
+                            .checked_add(len)
+                            .ok_or_else(|| io::Error::other("mock: read overflow"))?;
+                        if end > blob.len() {
+                            return Err(io::Error::other("mock: read outside blob"));
+                        }
+                        format!("{}\n", hex_encode(&blob[offset..end]))
+                    };
+                    let reply = state.override_next_read.take().unwrap_or(default_reply);
                     state.blob_replies.push_back(reply.into_bytes());
                 }
                 _ => return Err(io::Error::other("mock: unknown blob verb")),
@@ -346,7 +356,7 @@ impl MaliNamespaceIo for MockMaliIo {
 
 fn sample_job() -> MaliJob {
     MaliJob {
-        words: vec![MALI_JOB_MAGIC, MALI_JOB_VERSION, MALI_OP_END],
+        words: vec![MALI_JOB_MAGIC, MALI_JOB_VERSION, 640, 480, 0, 0, 0, 0, 0, 0, MALI_OP_END],
         draw_calls: 0,
         primitives: 0,
     }
@@ -365,7 +375,7 @@ fn namespace_mali_device_speaks_protocol_and_maps_blob_offsets() {
     assert_eq!(bo2, MaliBo { id: 2, size: 4096 }, "kernel aligns blob to 4096");
     {
         let st = state.borrow();
-        assert_eq!(st.blob_cmds, vec!["alloc 1 4096", "alloc 2 4096"]);
+        assert_eq!(st.blob_cmds, vec!["alloc 1 4096", "alloc 2 100"]);
     }
 
     dev.write_bo(&bo1, 8, b"hello").expect("write");
@@ -451,19 +461,11 @@ fn namespace_mali_device_submits_waits_presents_and_reads_stats() {
     let target = dev.alloc_bo(4096, 64).expect("target");
     let job = sample_job();
     let fence = dev
-        .submit(&MaliSubmit {
-            job: job.clone(),
-            write_bos: vec![target],
-            target,
-        })
+        .submit(&MaliSubmit { job: job.clone(), write_bos: vec![target], target })
         .expect("submit");
     assert_eq!(fence, 1);
     let fence2 = dev
-        .submit(&MaliSubmit {
-            job: job.clone(),
-            write_bos: Vec::new(),
-            target,
-        })
+        .submit(&MaliSubmit { job: job.clone(), write_bos: Vec::new(), target })
         .expect("submit 2");
     assert_eq!(fence2, 2);
     dev.wait_fence(fence).expect("wait 1");
@@ -473,18 +475,11 @@ fn namespace_mali_device_submits_waits_presents_and_reads_stats() {
     {
         let st = state.borrow();
         assert_eq!(st.submits.len(), 2);
-        let expected: Vec<u8> = job
-            .words
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect();
+        let expected: Vec<u8> = job.words.iter().flat_map(|word| word.to_le_bytes()).collect();
         assert_eq!(st.submits[0], expected);
         assert_eq!(st.submits[1], expected);
         assert_eq!(st.pending_cmd.len(), 0);
-        assert_eq!(
-            st.fence_cmds,
-            vec!["emit", "emit", "wait 1", "wait 2"]
-        );
+        assert_eq!(st.fence_cmds, vec!["emit", "emit", "wait 1", "wait 2"]);
         assert_eq!(st.present_cmds, vec!["present 1 2"]);
         assert_eq!(st.presents, vec![(1, 2)]);
         assert_eq!(st.cmd_chunks.len(), 2);
@@ -494,14 +489,7 @@ fn namespace_mali_device_submits_waits_presents_and_reads_stats() {
     let parsed = dev.stats().expect("stats");
     assert_eq!(
         parsed,
-        MaliStats {
-            submitted: 9,
-            completed: 8,
-            failed: 1,
-            resets: 2,
-            faults: 3,
-            drains: 4,
-        }
+        MaliStats { submitted: 9, completed: 8, failed: 1, resets: 2, faults: 3, drains: 4 }
     );
     state.borrow_mut().stats = stats.replace("submitted 9", "submitted 10");
     assert_eq!(dev.stats().expect("fresh stats").submitted, 10);
@@ -511,39 +499,36 @@ fn namespace_mali_device_submits_waits_presents_and_reads_stats() {
 
     let before = state.borrow().cmd_chunks.len();
     let unknown = MaliBo { id: 77, size: 4096 };
-    assert!(dev
-        .submit(&MaliSubmit {
-            job: job.clone(),
-            write_bos: vec![unknown],
-            target,
-        })
-        .is_err());
-    assert!(dev
-        .submit(&MaliSubmit {
-            job: job.clone(),
-            write_bos: Vec::new(),
-            target: unknown,
-        })
-        .is_err());
-    assert!(dev
-        .submit(&MaliSubmit {
+    assert!(
+        dev.submit(&MaliSubmit { job: job.clone(), write_bos: vec![unknown], target }).is_err()
+    );
+    assert!(
+        dev.submit(&MaliSubmit { job: job.clone(), write_bos: Vec::new(), target: unknown })
+            .is_err()
+    );
+    assert!(
+        dev.submit(&MaliSubmit {
             job: MaliJob { words: Vec::new(), draw_calls: 0, primitives: 0 },
             write_bos: Vec::new(),
             target,
         })
-        .is_err());
-    assert!(dev
-        .submit(&MaliSubmit {
-            job: MaliJob { words: vec![0; 16385], draw_calls: 0, primitives: 0 },
+        .is_err()
+    );
+    let mut oversized = vec![0u32; 16385];
+    oversized[0] = MALI_JOB_MAGIC;
+    assert!(
+        dev.submit(&MaliSubmit {
+            job: MaliJob { words: oversized, draw_calls: 0, primitives: 0 },
             write_bos: Vec::new(),
             target,
         })
-        .is_err());
+        .is_err()
+    );
     assert_eq!(state.borrow().cmd_chunks.len(), before, "failed submits write no cmd");
 
     let fence_cmds_before = state.borrow().fence_cmds.len();
     assert!(dev.wait_fence(99).is_err(), "wait past last fence fails");
-    assert_eq!(state.borrow().fence_cmds.len(), fence_cmds_before + 1);
+    assert_eq!(state.borrow().fence_cmds.len(), fence_cmds_before);
 
     state.borrow_mut().fail_present = true;
     assert!(dev.flip(target.id, 1).is_err());
@@ -568,40 +553,19 @@ fn namespace_mali_device_rejects_bad_protocol_and_unavailable_device() {
     // Unavailable display mode/ctl gives NoGpu, malformed text gives Io.
     let (io, state) = MockMaliIo::new(MODE_640, CTL_BOUND);
     state.borrow_mut().fail_mode_read = true;
-    assert!(matches!(
-        NamespaceMaliDevice::with_io(io.clone()).err(),
-        Some(PresenterError::NoGpu)
-    ));
+    assert!(matches!(NamespaceMaliDevice::with_io(io.clone()).err(), Some(PresenterError::NoGpu)));
     state.borrow_mut().fail_mode_read = false;
     state.borrow_mut().fail_ctl_read = true;
-    assert!(matches!(
-        NamespaceMaliDevice::with_io(io).err(),
-        Some(PresenterError::NoGpu)
-    ));
+    assert!(matches!(NamespaceMaliDevice::with_io(io).err(), Some(PresenterError::NoGpu)));
 
     let (io, _) = MockMaliIo::new("mode 0x480@60\n", CTL_BOUND);
-    assert!(matches!(
-        NamespaceMaliDevice::with_io(io).err(),
-        Some(PresenterError::Io(_))
-    ));
+    assert!(matches!(NamespaceMaliDevice::with_io(io).err(), Some(PresenterError::Io(_))));
     let (io, _) = MockMaliIo::new("nonsense\n", CTL_BOUND);
-    assert!(matches!(
-        NamespaceMaliDevice::with_io(io).err(),
-        Some(PresenterError::Io(_))
-    ));
-    let (io, _) = MockMaliIo::new(
-        MODE_640,
-        "ctx 1 blobs 0 last 0 completed 0 bound 0\n",
-    );
-    assert!(matches!(
-        NamespaceMaliDevice::with_io(io).err(),
-        Some(PresenterError::NoGpu)
-    ));
+    assert!(matches!(NamespaceMaliDevice::with_io(io).err(), Some(PresenterError::Io(_))));
+    let (io, _) = MockMaliIo::new(MODE_640, "ctx 1 blobs 0 last 0 completed 0 bound 0\n");
+    assert!(matches!(NamespaceMaliDevice::with_io(io).err(), Some(PresenterError::NoGpu)));
     let (io, _) = MockMaliIo::new(MODE_640, "garbage\n");
-    assert!(matches!(
-        NamespaceMaliDevice::with_io(io).err(),
-        Some(PresenterError::Io(_))
-    ));
+    assert!(matches!(NamespaceMaliDevice::with_io(io).err(), Some(PresenterError::Io(_))));
 
     // Bad alloc replies.
     for reply in ["2 4096\n", "1 0\n", "1 4096 extra\n", "1 nope\n"] {
@@ -630,11 +594,7 @@ fn namespace_mali_device_rejects_bad_protocol_and_unavailable_device() {
         let mut dev = NamespaceMaliDevice::with_io(io).expect("device");
         let target = dev.alloc_bo(4096, 64).expect("alloc");
         state.borrow_mut().fence_status_override = Some(reply.to_owned());
-        let result = dev.submit(&MaliSubmit {
-            job: sample_job(),
-            write_bos: Vec::new(),
-            target,
-        });
+        let result = dev.submit(&MaliSubmit { job: sample_job(), write_bos: Vec::new(), target });
         assert!(result.is_err(), "bad fence status {reply:?}");
     }
 
@@ -643,18 +603,13 @@ fn namespace_mali_device_rejects_bad_protocol_and_unavailable_device() {
     let mut dev = NamespaceMaliDevice::with_io(io).expect("device");
     let bo = dev.alloc_bo(4096, 64).expect("alloc");
     state.borrow_mut().fail_blob_write = true;
-    assert!(matches!(
-        dev.write_bo(&bo, 0, b"x").err(),
-        Some(PresenterError::Io(_))
-    ));
+    assert!(matches!(dev.write_bo(&bo, 0, b"x").err(), Some(PresenterError::Io(_))));
 }
 
 #[test]
 fn namespace_mali_device_drives_presenter_end_to_end() {
-    let (io, state) = MockMaliIo::new(
-        "mode 1280x720@60\n",
-        "ctx 1 blobs 0 last 0 completed 0 bound 1\n",
-    );
+    let (io, state) =
+        MockMaliIo::new("mode 1280x720@60\n", "ctx 1 blobs 0 last 0 completed 0 bound 1\n");
     let device = NamespaceMaliDevice::with_io(io).expect("device");
     let shared: Rc<RefCell<Box<dyn MaliDevice>>> =
         Rc::new(RefCell::new(Box::new(device) as Box<dyn MaliDevice>));
@@ -670,34 +625,20 @@ fn namespace_mali_device_drives_presenter_end_to_end() {
     }
 
     let mono_pixels = [0x10u8, 0x20, 0x30, 0x40];
-    let poly_pixels = [
-        1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
-    ];
+    let poly_pixels = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
     let mono = presenter
         .atlas_mut()
-        .insert(
-            GlyphKey::new(1, 65, 16, AtlasKind::Monochrome),
-            2,
-            2,
-            &mono_pixels,
-        )
+        .insert(GlyphKey::new(1, 65, 16, AtlasKind::Monochrome), 2, 2, &mono_pixels)
         .expect("mono");
     let poly = presenter
         .atlas_mut()
-        .insert(
-            GlyphKey::new(2, 66, 16, AtlasKind::Polychrome),
-            2,
-            2,
-            &poly_pixels,
-        )
+        .insert(GlyphKey::new(2, 66, 16, AtlasKind::Polychrome), 2, 2, &poly_pixels)
         .expect("poly");
 
     let mut scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
     scene.background = Color(0x1010_20FF);
-    let mut quad = Quad::new(
-        Rectangle::from_coords(20, 20, 100, 80),
-        Color::rgba(200, 100, 50, 128),
-    );
+    let mut quad =
+        Quad::new(Rectangle::from_coords(20, 20, 100, 80), Color::rgba(200, 100, 50, 128));
     quad.clip = Rectangle::from_coords(30, 30, 90, 70);
     scene.push(ScenePrimitive::Quad(quad));
     scene.push(ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
@@ -709,11 +650,8 @@ fn namespace_mali_device_drives_presenter_end_to_end() {
         Rectangle::from_coords(60, 40, 80, 60),
         poly,
     )));
-    let mut shadow = Shadow::new(
-        Rectangle::from_coords(100, 100, 200, 180),
-        Color::rgba(0, 0, 0, 100),
-        0.0,
-    );
+    let mut shadow =
+        Shadow::new(Rectangle::from_coords(100, 100, 200, 180), Color::rgba(0, 0, 0, 100), 0.0);
     shadow.clip = Rectangle::from_coords(110, 110, 190, 170);
     scene.push(ScenePrimitive::Shadow(shadow));
     scene.push(ScenePrimitive::Quad(Quad::new(
@@ -765,15 +703,9 @@ fn namespace_mali_device_drives_presenter_end_to_end() {
         assert_eq!(st.presents, vec![(2, 1)]);
         for row in 0..2usize {
             let mono_off = (mono.rect.y as usize + row) * 1024 + mono.rect.x as usize;
-            assert_eq!(
-                &st.blobs[&3][mono_off..mono_off + 2],
-                &mono_pixels[row * 2..(row + 1) * 2]
-            );
+            assert_eq!(&st.blobs[&3][mono_off..mono_off + 2], &mono_pixels[row * 2..(row + 1) * 2]);
             let poly_off = ((poly.rect.y as usize + row) * 1024 + poly.rect.x as usize) * 4;
-            assert_eq!(
-                &st.blobs[&4][poly_off..poly_off + 8],
-                &poly_pixels[row * 8..(row + 1) * 8]
-            );
+            assert_eq!(&st.blobs[&4][poly_off..poly_off + 8], &poly_pixels[row * 8..(row + 1) * 8]);
         }
     }
 

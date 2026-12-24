@@ -13,9 +13,7 @@ use r9_gpui::mali::pipeline::{
 use r9_gpui::scene::{
     MonochromeSprite, PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow, Underline,
 };
-use r9_gpui::{
-    MaliBo, MaliDevice, MaliDeviceInfo, MaliStats, MaliSubmit, PresenterError,
-};
+use r9_gpui::{MaliBo, MaliDevice, MaliDeviceInfo, MaliStats, MaliSubmit, PresenterError};
 
 #[derive(Default)]
 pub struct MockMaliState {
@@ -49,12 +47,7 @@ pub struct MockMaliDevice {
 impl MockMaliDevice {
     pub fn new() -> (Self, Rc<RefCell<MockMaliState>>) {
         let state = Rc::new(RefCell::new(MockMaliState::default()));
-        let info = MaliDeviceInfo {
-            width: 1280,
-            height: 720,
-            pitch: 5120,
-            refresh_hz: 60,
-        };
+        let info = MaliDeviceInfo { width: 1280, height: 720, pitch: 5120, refresh_hz: 60 };
         (Self { state: Rc::clone(&state), info }, state)
     }
 }
@@ -70,9 +63,7 @@ impl MaliDevice for MockMaliDevice {
     fn alloc_bo(&mut self, size: u32, align: u32) -> Result<MaliBo, PresenterError> {
         let mut state = self.state.borrow_mut();
         state.allocs.push((size, align));
-        if state.fail_alloc_all
-            || state.fail_alloc_at_least.is_some_and(|min| size >= min)
-        {
+        if state.fail_alloc_all || state.fail_alloc_at_least.is_some_and(|min| size >= min) {
             return Err(PresenterError::Io(std::io::Error::other("mock alloc failure")));
         }
         state.next_id += 1;
@@ -218,7 +209,7 @@ pub enum JobCmd {
 
 pub fn decode_job(job: &MaliJob) -> (JobHeader, Vec<JobCmd>) {
     let words = &job.words;
-    assert!(words.len() >= MALI_JOB_HEADER_WORDS + 1, "short job: {words:?}");
+    assert!(words.len() > MALI_JOB_HEADER_WORDS, "short job: {words:?}");
     let header = JobHeader {
         magic: words[0],
         version: words[1],
@@ -299,7 +290,7 @@ pub fn decode_job(job: &MaliJob) -> (JobHeader, Vec<JobCmd>) {
             other => panic!("unknown job opcode {other} at word {i}: {words:?}"),
         }
     }
-    cmds
+    (header, cmds)
 }
 
 pub fn test_scene(mono: r9_gpui::AtlasTile, poly: r9_gpui::AtlasTile) -> Scene {
@@ -335,5 +326,3 @@ pub fn test_scene(mono: r9_gpui::AtlasTile, poly: r9_gpui::AtlasTile) -> Scene {
     )));
     scene
 }
-
-

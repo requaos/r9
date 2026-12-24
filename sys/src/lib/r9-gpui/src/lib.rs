@@ -17,6 +17,7 @@ pub mod event;
 pub mod geometry;
 pub mod gpu;
 pub mod keymap;
+pub mod mali;
 pub mod platform;
 pub mod presenter;
 pub mod scene;
@@ -41,6 +42,19 @@ pub use event::{
 pub use geometry::{Bounds, Pixels, Point, Size, px};
 pub use gpu::{VenusScenePresenter, VenusWindowFactory};
 pub use keymap::{KeyDownEvent, KeyUpEvent, Keystroke, Modifiers};
+pub use mali::namespace::{MaliNamespaceIo, NamespaceMaliDevice};
+pub use mali::pipeline::{
+    MALI_JOB_HEADER_WORDS, MALI_JOB_MAGIC, MALI_JOB_VERSION, MALI_OP_DRAW_SOLID,
+    MALI_OP_DRAW_TEXTURED, MALI_OP_END, MALI_OP_SET_BLEND, MALI_OP_SET_PIPELINE,
+    MALI_OP_SET_SCISSOR, MALI_PIPELINE_TABLE_MAGIC, MALI_PIPELINES, MALI_TEXTURE_MONO,
+    MALI_TEXTURE_POLY, MaliBlendFactor, MaliBlendState, MaliFrameSlots, MaliJob,
+    MaliPipelineDescriptor, MaliPipelineKind, MaliTextureFormat, compile_scene, pack_color,
+    pipeline_table_bytes,
+};
+pub use mali::presenter::{
+    MaliBo, MaliDevice, MaliDeviceInfo, MaliPresenter, MaliPresenterStats, MaliStats, MaliSubmit,
+    MaliWindowFactory, mali_available,
+};
 pub use platform::{ClipboardItem, GpuStatus, Platform, R9Platform, WindowOptions};
 pub use presenter::{GpuWindowFactory, PresentedFrame, PresenterError, ScenePresenter};
 pub use scene::{
