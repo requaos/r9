@@ -10,7 +10,7 @@ Design: `docs/r9-declarative-desktop-plan.md` §2, §3.2, §5. Do not add a comp
 |---|---|---|---|
 | Raw option values | `RawDesktopSettings` (+ `Default` = design defaults) | r9-nixcfg typed projection | `validate` |
 | Validated, raw spellings kept | `DesktopSettings` | `validate` / `codec::decode` | canonical JSON, emitter, `codec::encode` |
-| Runtime-resolved | `ResolvedDesktop` | `resolve` | rio only |
+| Runtime-resolved | `ResolvedDesktop` | `resolve` | rio and shared `r9-gpui` consumers (`Theme`, `ThemeWatcher`, `UiFont`/`TextPainter`) |
 | Whole file | `DesktopFile { launch: LaunchMeta, settings }` | r9-rebuild / rio | — |
 
 Raw spellings (`"fill"`, `"#18252d"`, binding strings, `"page"`) survive through

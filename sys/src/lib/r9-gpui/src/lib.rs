@@ -24,6 +24,8 @@ pub mod presenter;
 pub mod scene;
 pub mod software;
 pub mod sync;
+pub mod text;
+pub mod theme;
 pub mod v3d;
 pub mod window;
 pub mod wsys;

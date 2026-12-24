@@ -13,3 +13,5 @@ license = "MIT OR Apache-2.0"
 r9-draw = { path = "../r9-draw" }
 r9-venus = { path = "../r9-venus" }
 notify-r9 = { path = "../notify-r9" }
+r9-desktop-config = { path = "../r9-desktop-config", features = ["shell-ext"] }
+r9-font = { path = "../r9-font" }
