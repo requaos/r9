@@ -36,8 +36,8 @@ use r9_draw::input::{
     BUTTON_1, BUTTON_2, BUTTON_3, Keyboardctl, MOUSEX_PATH, MouseEvent, Mousectl, PointerSample,
     PointerSource, ResetCause,
 };
-use r9_gpui::FrameScheduler;
 use r9_gpui::theme::{CLASSIC_BORDER_WIDTH, Theme, bevel_highlight, bevel_shadow};
+use r9_gpui::{FrameScheduler, Hitbox, LayoutHitbox};
 
 use crate::config::{
     CfgRoot, ConfigWatcher, PointerProbe, PointerReading, Prepared, ReloadRequest,
@@ -47,6 +47,10 @@ use crate::console_layout::{ConsoleLayout, VisualRow, WrappedText};
 use crate::effects::{
     Backdrop, Bevel, BodyLayer, BodySource, Canvas, Compositor, Layer, px, scale_alpha,
     window_extent_rounded,
+};
+use crate::frame_phases::{
+    MENU_HITBOX_ID, PhaseCounts, PhaseEntry, PhaseGate, PhaseReport, SWEEP_HITBOX_ID,
+    resolve_hitboxes,
 };
 use crate::geometry::{
     MENU_BORDER, MENU_WIDTH, MenuLayout, WindowGeometry, WindowHit, rounded_cover_rects,
@@ -3164,14 +3168,77 @@ fn merge_damage(rects: Vec<Rectangle>, screen: Rectangle) -> Vec<Rectangle> {
     out
 }
 
+/// Layout geometry for one window in a CPU software frame.
+#[allow(dead_code)]
+struct SoftwareWindowLayout {
+    id: WinId,
+    outer: Rectangle,
+    inner: Rectangle,
+    inner_radius: i32,
+    focused: bool,
+    live_gui: bool,
+    publish: Option<Rectangle>,
+    opacity: u8,
+}
+
+/// One GUI publication hole in the complete software frame plan.
+struct SoftwareGuiHole {
+    id: WinId,
+    /// Index in the window stack immediately after this window's layer.
+    after: usize,
+    publish: Rectangle,
+    shape: Rectangle,
+    radius: i32,
+    opacity: u8,
+}
+
+/// Layout phase output for [`FullScenePresenter`]: complete screen/window
+/// geometry, stacking, GUI publication holes, cursor placement, and hitboxes.
+/// Scheduling snapshot/damage decisions happen before a frame is admitted; an
+/// idle desktop produces no layout, plan, phase, or surface operation.
+#[allow(dead_code)]
+struct SoftwareLayout {
+    screen: Rectangle,
+    snapshot: SceneSnapshot,
+    scene_due: bool,
+    windows: Vec<SoftwareWindowLayout>,
+    window_ids: Vec<WinId>,
+    holes: Vec<SoftwareGuiHole>,
+    menu: Option<Rectangle>,
+    sweep: Option<Rectangle>,
+    pointer_origin: Point,
+    pointer: Image,
+    hitboxes: Vec<LayoutHitbox>,
+}
+
+/// One paint step in the complete software frame plan, in Z order.
+enum SoftwareFrameStep {
+    Gui { win: WinId, rect: Rectangle, opacity: u8, shape: Rectangle, radius: i32 },
+    Overlay(usize),
+}
+
+/// Prepaint phase output: complete reconstructed base/overlay images, ordered
+/// GUI/overlay presentation steps, resolved hitboxes, and pointer placement.
+#[allow(dead_code)]
+struct SoftwareFramePlan {
+    screen: Rectangle,
+    scene_due: bool,
+    hitboxes: Vec<Hitbox>,
+    steps: Vec<SoftwareFrameStep>,
+    overlays: Vec<Image>,
+    pointer_origin: Point,
+    pointer: Image,
+}
+
 /// Production full-scene presenter.
 ///
 /// Snapshot changes and explicit invalidations only decide whether a frame is
-/// due.  Every scheduled frame reconstructs the complete scene, uploads the
-/// complete screen base once, draws each live GUI publication at its complete
-/// publish rect, presents any complete overlay layer above GUI windows, flips
-/// the complete screen once and draws the pointer on top.  Idle frames emit no
-/// surface operations.
+/// due. Every scheduled frame runs the explicit Layout -> Prepaint -> Paint
+/// phases: Layout computes complete geometry/stacking/clips/hitboxes; Prepaint
+/// reconstructs the complete base and overlay images plus ordered GUI/pointer
+/// plan; Paint emits one full-screen base upload, the complete GUI publish
+/// draws and overlay blends, one full-screen show/flip, the pointer, and the
+/// flush. Idle frames run no phases and emit no surface operations.
 pub struct FullScenePresenter {
     mode: GuiMode,
     base: Image,
@@ -3183,6 +3250,7 @@ pub struct FullScenePresenter {
     /// Where the pointer was drawn, and what.
     cursor: Option<(Point, Image)>,
     counters: PerfCounters,
+    phases: PhaseGate,
 }
 
 impl FullScenePresenter {
@@ -3196,6 +3264,7 @@ impl FullScenePresenter {
             snapshot: None,
             cursor: None,
             counters: PerfCounters::default(),
+            phases: PhaseGate::new(),
         }
     }
 
@@ -3235,6 +3304,31 @@ impl FullScenePresenter {
         desk: &WindowedDesktop,
         at: Point,
     ) -> io::Result<()> {
+        let Some(layout) = self.layout(surface, renderer, desk, at) else { return Ok(()) };
+        let ticket = self.phases.begin();
+        self.phases.layout(ticket).expect("layout phase follows scheduling");
+        let plan = self.prepaint(renderer, desk, &layout);
+        self.phases.prepaint(ticket).expect("prepaint follows layout");
+        self.phases.paint(ticket).expect("paint follows prepaint");
+        self.paint(surface, layout, plan)
+    }
+
+    /// `/dev/screen`: the composed frame (rio's scene, without the pointer) as an
+    /// uncompressed image(6) file in `x8r8g8b8`, Harvey's `Qscreen` layout.
+    pub fn screen_image(&self) -> Vec<u8> {
+        screen_image_bytes(&self.base)
+    }
+
+    /// Layout phase: decide whether a frame is due (scheduling snapshot/damage)
+    /// and, for a scheduled frame, build complete geometry/stacking/clips,
+    /// GUI publication holes, cursor placement, and interactive hitboxes.
+    fn layout<S: AssetSource>(
+        &mut self,
+        surface: &dyn Surface,
+        renderer: &mut SceneRenderer<S>,
+        desk: &WindowedDesktop,
+        at: Point,
+    ) -> Option<SoftwareLayout> {
         let screen = desk.wm.screen();
         let (w, h) = screen_size(screen);
         if self.base.width != w || self.base.height != h {
@@ -3249,9 +3343,8 @@ impl FullScenePresenter {
         };
         let explicit = !self.damage.is_empty();
         self.damage.clear();
-        let scene_due = self.full
-            || explicit
-            || changed.as_ref().is_none_or(|rects| !rects.is_empty());
+        let scene_due =
+            self.full || explicit || changed.as_ref().is_none_or(|rects| !rects.is_empty());
         self.full = false;
         let (origin, pointer) = match window_cursor(desk, at) {
             Some(found) => found,
@@ -3263,105 +3356,216 @@ impl FullScenePresenter {
             .is_none_or(|(old, image)| *old != origin || image.pixels != pointer.pixels);
         if !scene_due && !moved {
             self.snapshot = Some(snap);
-            return Ok(());
+            return None;
         }
-        if scene_due {
-            self.counters.frames += 1;
-        } else {
-            self.counters.cursor_moves += 1;
-        }
-        self.paint_full(surface, renderer, desk, &snap, screen)?;
-        surface.show(screen)?;
-        surface.pointer(origin, &pointer)?;
-        self.cursor = Some((origin, pointer));
-        self.snapshot = Some(snap);
-        surface.flush()
-    }
-
-    /// `/dev/screen`: the composed frame (rio's scene, without the pointer) as an
-    /// uncompressed image(6) file in `x8r8g8b8`, Harvey's `Qscreen` layout.
-    pub fn screen_image(&self) -> Vec<u8> {
-        screen_image_bytes(&self.base)
-    }
-
-    fn upload_full(
-        &mut self,
-        surface: &mut dyn Surface,
-        which: bool,
-        screen: Rectangle,
-        blend: bool,
-    ) -> io::Result<()> {
-        self.counters.full_uploads += 1;
-        self.counters.upload_pixels += area(screen);
-        surface.upload(if which { &self.layer } else { &self.base }, screen, blend)
-    }
-
-    /// Reconstruct and upload one complete frame: base slice below the first
-    /// live GUI window, every GUI image at its complete publish rect, complete
-    /// full-screen layers for windows and overlays above it.
-    fn paint_full<S: AssetSource>(
-        &mut self,
-        surface: &mut dyn Surface,
-        renderer: &mut SceneRenderer<S>,
-        desk: &WindowedDesktop,
-        snap: &SceneSnapshot,
-        screen: Rectangle,
-    ) -> io::Result<()> {
-        let ids: Vec<WinId> = snap.windows.iter().map(|w| w.id).collect();
-        let holes: Vec<(WinId, Rectangle)> = snap
+        let windows: Vec<SoftwareWindowLayout> = snap
             .windows
             .iter()
-            .filter(|w| w.live_gui)
-            .filter_map(|w| Some((w.id, desk.geometry(w.id)?.publish()?)))
+            .filter_map(|w| {
+                let geom = desk.geometry(w.id)?;
+                let opacity = match self.mode {
+                    GuiMode::Composite => desk.style.opacity(w.focused),
+                    GuiMode::Legacy => 100,
+                };
+                Some(SoftwareWindowLayout {
+                    id: w.id,
+                    outer: geom.outer(),
+                    inner: geom.inner(),
+                    inner_radius: geom.inner_radius(),
+                    focused: w.focused,
+                    live_gui: w.live_gui,
+                    publish: geom.publish(),
+                    opacity,
+                })
+            })
             .collect();
-        let cut = |id: WinId| ids.iter().position(|&w| w == id).map_or(ids.len(), |i| i + 1);
-        let first = holes.first().map_or(ids.len(), |&(id, _)| cut(id));
+        let window_ids: Vec<WinId> = windows.iter().map(|w| w.id).collect();
+        let cut = |id: WinId| {
+            window_ids.iter().position(|&w| w == id).map_or(window_ids.len(), |i| i + 1)
+        };
+        let holes: Vec<SoftwareGuiHole> = windows
+            .iter()
+            .filter(|w| w.live_gui)
+            .filter_map(|w| {
+                let publish = w.publish?;
+                Some(SoftwareGuiHole {
+                    id: w.id,
+                    after: cut(w.id),
+                    publish,
+                    shape: w.inner,
+                    radius: w.inner_radius,
+                    opacity: w.opacity,
+                })
+            })
+            .collect();
+        let menu = snap.menu.as_ref().map(ContextMenu::rect);
+        let sweep = snap.sweep;
+        let mut hitboxes: Vec<LayoutHitbox> = windows
+            .iter()
+            .map(|w| LayoutHitbox::new(w.id, w.outer).with_clip(screen))
+            .collect();
+        if let Some(menu) = menu {
+            hitboxes.push(LayoutHitbox::new(MENU_HITBOX_ID, menu).with_clip(screen));
+        }
+        if let Some(sweep) = sweep {
+            hitboxes.push(LayoutHitbox::new(SWEEP_HITBOX_ID, sweep).with_clip(screen));
+        }
+        Some(SoftwareLayout {
+            screen,
+            snapshot: snap,
+            scene_due,
+            windows,
+            window_ids,
+            holes,
+            menu,
+            sweep,
+            pointer_origin: origin,
+            pointer,
+            hitboxes,
+        })
+    }
+
+    /// Prepaint phase: reconstruct the complete base/overlay images, ordered
+    /// GUI/overlay presentation steps, resolved hitboxes, pointer, and clips.
+    fn prepaint<S: AssetSource>(
+        &mut self,
+        renderer: &mut SceneRenderer<S>,
+        desk: &WindowedDesktop,
+        layout: &SoftwareLayout,
+    ) -> SoftwareFramePlan {
+        let screen = layout.screen;
+        let ids = &layout.window_ids;
+        let hole_pairs: Vec<(WinId, Rectangle)> =
+            layout.holes.iter().map(|hole| (hole.id, hole.publish)).collect();
+        let first = layout.holes.first().map_or(ids.len(), |hole| hole.after);
         let slice = Slice {
             windows: &ids[..first],
             backdrop: true,
-            overlays: holes.is_empty(),
-            holes: &holes,
+            overlays: layout.holes.is_empty(),
+            holes: &hole_pairs,
         };
         renderer.paint_range(&mut self.base, desk, screen, slice);
-        self.upload_full(surface, false, screen, false)?;
-        for (k, &(id, publish)) in holes.iter().enumerate() {
-            let focused = snap.windows.iter().any(|w| w.id == id && w.focused);
-            let opacity = match self.mode {
-                GuiMode::Composite => desk.style.opacity(focused),
-                GuiMode::Legacy => 100,
-            };
-            if opacity > 0 {
-                self.counters.gui_draws += 1;
-                let (shape, radius) = desk
-                    .geometry(id)
-                    .map_or((publish, 0), |geom| (geom.inner(), geom.inner_radius()));
-                surface.gui_clipped(id, publish, opacity, shape, radius)?;
+        let mut steps = Vec::new();
+        let mut overlays = Vec::new();
+        for (k, hole) in layout.holes.iter().enumerate() {
+            if hole.opacity > 0 {
+                steps.push(SoftwareFrameStep::Gui {
+                    win: hole.id,
+                    rect: hole.publish,
+                    opacity: hole.opacity,
+                    shape: hole.shape,
+                    radius: hole.radius,
+                });
             }
-            let end = holes.get(k + 1).map_or(ids.len(), |&(next, _)| cut(next));
+            let end = layout.holes.get(k + 1).map_or(ids.len(), |next| next.after);
             let slice = Slice {
-                windows: &ids[cut(id)..end],
+                windows: &ids[hole.after..end],
                 backdrop: false,
-                overlays: k + 1 == holes.len(),
-                holes: &holes,
+                overlays: k + 1 == layout.holes.len(),
+                holes: &hole_pairs,
             };
             if slice.windows.is_empty() && !slice.overlays {
                 continue;
             }
             clear_rect(&mut self.layer, screen);
             renderer.paint_range(&mut self.layer, desk, screen, slice);
-            if self.layer.pixels.iter().any(|p| p.a != 0) {
-                self.upload_full(surface, true, screen, true)?;
+            if self.layer.pixels.iter().any(|pixel| pixel.a != 0) {
+                let index = overlays.len();
+                overlays.push(self.layer.clone());
+                steps.push(SoftwareFrameStep::Overlay(index));
             }
         }
-        Ok(())
+        let hitboxes = resolve_hitboxes(&layout.hitboxes, screen, 0);
+        SoftwareFramePlan {
+            screen,
+            scene_due: layout.scene_due,
+            hitboxes,
+            steps,
+            overlays,
+            pointer_origin: layout.pointer_origin,
+            pointer: layout.pointer.clone(),
+        }
+    }
+
+    /// Paint phase: execute the complete frame plan with one full-screen base
+    /// upload, complete GUI publish draws, complete overlay blends, one
+    /// full-screen show/flip, the pointer, and the flush.
+    fn paint(
+        &mut self,
+        surface: &mut dyn Surface,
+        layout: SoftwareLayout,
+        plan: SoftwareFramePlan,
+    ) -> io::Result<()> {
+        let screen = plan.screen;
+        if plan.scene_due {
+            self.counters.frames += 1;
+        } else {
+            self.counters.cursor_moves += 1;
+        }
+        self.counters.full_uploads += 1;
+        self.counters.upload_pixels += area(screen);
+        surface.upload(&self.base, screen, false)?;
+        for step in &plan.steps {
+            match step {
+                SoftwareFrameStep::Gui { win, rect, opacity, shape, radius } => {
+                    self.counters.gui_draws += 1;
+                    surface.gui_clipped(*win, *rect, *opacity, *shape, *radius)?;
+                }
+                SoftwareFrameStep::Overlay(index) => {
+                    self.counters.full_uploads += 1;
+                    self.counters.upload_pixels += area(screen);
+                    surface.upload(&plan.overlays[*index], screen, true)?;
+                }
+            }
+        }
+        surface.show(screen)?;
+        surface.pointer(plan.pointer_origin, &plan.pointer)?;
+        self.cursor = Some((plan.pointer_origin, plan.pointer));
+        self.snapshot = Some(layout.snapshot);
+        surface.flush()
+    }
+
+    /// Observable phase counters for tests and diagnostics.
+    pub fn phase_counts(&self) -> PhaseCounts {
+        self.phases.counts()
+    }
+
+    /// Bounded observed phase sequence log.
+    pub fn phase_log(&self) -> &[PhaseEntry] {
+        self.phases.log()
+    }
+
+    /// Layout output fields used by phase tests.
+    #[cfg(test)]
+    fn layout_summary(&self, layout: &SoftwareLayout) -> (Rectangle, usize, usize, usize, Option<Rectangle>, Option<Rectangle>) {
+        (
+            layout.screen,
+            layout.windows.len(),
+            layout.holes.len(),
+            layout.hitboxes.len(),
+            layout.menu,
+            layout.sweep,
+        )
+    }
+}
+
+impl PhaseReport for FullScenePresenter {
+    fn phase_counts(&self) -> PhaseCounts {
+        self.phases.counts()
+    }
+
+    fn phase_log(&self) -> Vec<PhaseEntry> {
+        self.phases.log().to_vec()
     }
 }
 
 /// Legacy damage-driven reference presenter; not used by production.
 ///
-/// Kept only as explicitly labeled reference code: it paints software slices
-/// and named GUI images in Z order onto a retained frame, shows each damaged
-/// rect and then draws the pointer. Production uses [`FullScenePresenter`].
+/// Kept only as explicitly labeled reference code for comparison tests: it
+/// paints software slices and named GUI images in Z order onto a retained
+/// frame, shows each damaged rect and then draws the pointer. It is not part
+/// of the production Layout -> Prepaint -> Paint gate; production uses
+/// [`FullScenePresenter`].
 pub struct LegacyPresenter {
     mode: GuiMode,
     base: Image,
@@ -4470,6 +4674,12 @@ impl Native {
     /// frame was begun (so callers can paint session views), false on an idle
     /// skip. The ticket completes as presented only when a complete frame was
     /// actually rendered/presented, and as dropped on error or no-op.
+    ///
+    /// Production drives only each backend's phased present entry point:
+    /// V3D/Mali through `V3dRecovery`/`MaliRecovery` -> `V3dDesktop::present`
+    /// (Layout -> Prepaint -> Paint), and CPU fallback through
+    /// `FullScenePresenter::present` (the same three phases). No caller renders
+    /// a scene directly here; `LegacyPresenter` remains reference-only.
     fn present<S: AssetSource>(
         &mut self,
         device: &mut DeviceSurface,
@@ -5828,6 +6038,57 @@ mod tests {
         );
         assert!(desk.wm.vdesk.has_slot(3));
         assert!(!desk.wm.vdesk.has_slot(4));
+    }
+
+    #[test]
+    fn p5_software_layout_and_prepaint_expose_geometry_holes_and_hitboxes() {
+        let screen = Rectangle::from_coords(0, 0, 640, 480);
+        let prepared = prepare_style(&ResolvedDesktop::default(), &StdFontSource);
+        let (mut desk, shell) = WindowedDesktop::with_style(screen, prepared.style);
+        desk.wm.set_geometry(shell, Rectangle::from_coords(40, 40, 360, 300));
+        let gui = desk.alloc_term_window(Some(Rectangle::from_coords(120, 110, 440, 360)));
+        desk.terms.get_mut(&gui).unwrap().gui_active = true;
+        desk.apply_shell_output(shell, "term% phases\n");
+        desk.handle_mouse(mouse_at(600, 430, BUTTON_3));
+        assert!(desk.menu.is_some());
+        let menu = desk.menu.as_ref().unwrap().rect();
+        let mut renderer = SceneRenderer::new(FsAssets, prepared.font, &desk.style.theme);
+        let mut surface = SoftSurface::new(screen);
+        let publish = desk.geometry(gui).and_then(|g| g.publish()).unwrap();
+        surface.set_gui(gui, publish, Image::filled(publish.dx() as u32, publish.dy() as u32, Px::WHITE));
+        let mut presenter = FullScenePresenter::new(GuiMode::Composite);
+
+        let layout = presenter
+            .layout(&surface, &mut renderer, &desk, Point::new(10, 10))
+            .expect("scheduled layout");
+        let summary = presenter.layout_summary(&layout);
+        assert_eq!(summary.0, screen);
+        assert_eq!(summary.1, layout.windows.len());
+        assert_eq!(summary.2, 1, "one live GUI hole");
+        assert!(summary.3 >= 3, "shell, gui, menu hitboxes");
+        assert_eq!(summary.4, Some(menu), "menu geometry retained in Layout");
+        assert_eq!(summary.5, None);
+        let shell_layout = layout.windows.iter().find(|w| w.id == shell).unwrap();
+        assert_eq!(shell_layout.outer, desk.wm.window(shell).unwrap().rect);
+        assert_eq!(shell_layout.focused, desk.wm.focused() == Some(shell));
+        let hole = &layout.holes[0];
+        assert_eq!((hole.id, hole.publish), (gui, publish));
+        assert_eq!(hole.shape, desk.geometry(gui).unwrap().inner());
+        assert_eq!(hole.radius, desk.geometry(gui).unwrap().inner_radius());
+
+        let plan = presenter.prepaint(&mut renderer, &desk, &layout);
+        assert_eq!(plan.screen, screen);
+        assert!(plan.scene_due);
+        assert_eq!(plan.pointer_origin, Point::new(10, 10));
+        assert!(plan.hitboxes.iter().any(|h| h.id == shell));
+        assert!(plan.hitboxes.iter().any(|h| h.id == gui));
+        assert!(plan.hitboxes.iter().any(|h| h.id == MENU_HITBOX_ID));
+        assert!(plan.hitboxes.iter().all(|h| screen.contains_rect(h.effective_clip)));
+        assert!(plan.steps.iter().any(|step| matches!(step, SoftwareFrameStep::Gui { win, .. } if *win == gui)));
+
+        presenter.paint(&mut surface, layout, plan).expect("complete plan paint");
+        assert!(matches!(surface.log.first(), Some(SurfaceOp::Upload { rect, blend: false }) if *rect == screen));
+        assert!(matches!(surface.log.last(), Some(SurfaceOp::Pointer(at)) if *at == Point::new(10, 10)));
     }
 
     #[test]

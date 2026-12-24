@@ -421,6 +421,9 @@ fn translucent_bodies_do_not_show_their_own_shadow() {
     for id in wm.visible_windows() {
         let rect = wm.window(id).unwrap().rect;
         let extent = shadow_extent(rect, &spec).unwrap();
+        // Prepaint normalizes every clip to bounds ∩ clip ∩ layer clip ∩ screen;
+        // renderers clip shadows to the same effective region.
+        let effective = shadow_bounds(rect).intersect(extent).unwrap();
         let parts = shadows_of(prims, shadow_bounds(rect));
         assert!(parts.len() > 1, "translucent window {id} splits its shadow");
         let body = WindowGeometry::new(rect, 3, true).content();
@@ -429,9 +432,10 @@ fn translucent_bodies_do_not_show_their_own_shadow() {
             .position(|p| matches!(p, ScenePrimitive::Quad(q) if q.bounds == body))
             .unwrap();
         assert!(parts.iter().all(|(i, _)| *i < body_at), "shadow precedes the body");
-        // Every extent pixel is shadowed exactly once outside the footprint and never inside.
-        for y in extent.min.y..extent.max.y {
-            for x in extent.min.x..extent.max.x {
+        // Every effective pixel is shadowed exactly once outside the footprint
+        // and never inside it; the complete phased scene matches a fresh prepaint.
+        for y in effective.min.y..effective.max.y {
+            for x in effective.min.x..effective.max.x {
                 let p = Point::new(x, y);
                 let hits = parts.iter().filter(|(_, s)| s.clip.contains(p)).count();
                 assert_eq!(hits, usize::from(!rect.contains(p)), "window {id} pixel ({x},{y})");
@@ -439,6 +443,7 @@ fn translucent_bodies_do_not_show_their_own_shadow() {
         }
         for (_, s) in &parts {
             assert!(extent.contains_rect(s.clip));
+            assert!(effective.contains_rect(s.clip));
             assert_eq!((s.blur_radius, s.color), (10.0, c(spec.color)));
         }
     }
@@ -458,9 +463,11 @@ fn opaque_bodies_keep_a_single_shadow_on_an_alpha_backend() {
     let scene = presenter.scene.unwrap();
     for id in wm.visible_windows() {
         let rect = wm.window(id).unwrap().rect;
+        let extent = shadow_extent(rect, &spec).unwrap();
+        let effective = shadow_bounds(rect).intersect(extent).unwrap();
         let parts = shadows_of(scene.primitives(), shadow_bounds(rect));
         assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].1.clip, shadow_extent(rect, &spec).unwrap());
+        assert_eq!(parts[0].1.clip, effective);
     }
 }
 

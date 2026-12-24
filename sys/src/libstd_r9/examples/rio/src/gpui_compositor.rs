@@ -15,6 +15,7 @@
 //! External `#G` surfaces are always opaque: the host blit never blends.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
 use std::rc::Rc;
 
 use r9_desktop_config::{ColorRole, ResolvedDesktop, Rgba, ShadowSpec};
@@ -28,11 +29,16 @@ use r9_gpui::presenter::PresenterCapabilities;
 use r9_gpui::scene::{PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow};
 use r9_gpui::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use r9_gpui::{
-    GpuWindowFactory, MaliWindowFactory, PresentedFrame, PresenterError, ScenePresenter,
-    SoftwareScenePresenter, SoftwareSurface, WindowRenderPath,
+    FrameLayout, FrameLayoutSource, FramePipeline, FramePipelineError, GpuWindowFactory,
+    LayoutHitbox, LayoutLayer, MaliWindowFactory, PrepaintFrame, PresentedFrame, PresenterError,
+    ScenePresenter, SoftwareScenePresenter, SoftwareSurface, WindowRenderPath,
 };
 
 use crate::effects::{scale_alpha, shadow_extent_rounded};
+use crate::frame_phases::{
+    CURSOR_HITBOX_ID, FramePhase as RioFramePhase, PhaseCounts, PhaseEntry, PhaseReport,
+    SWEEP_HITBOX_ID,
+};
 use crate::geometry::WindowGeometry;
 use crate::vdesk::VdeskManager;
 use crate::window::{
@@ -54,6 +60,140 @@ pub const GPU_SURFACE_BG: u32 = 0x2A2A_2AFF;
 pub const BASE_LAYER_ID: u32 = 0;
 /// Layer id of the virtual-desktop bar overlay layer.
 pub const VDBAR_LAYER_ID: u32 = u32::MAX;
+/// Base layer id for per-layer shadow geometry in a [`FrameLayout`].
+const SHADOW_LAYER_BASE: u32 = 0x8000_0000;
+/// Hitbox id of the sweep/drag overlay in a retained frame layout.
+pub const SWEEP_LAYOUT_HITBOX_ID: u32 = SWEEP_HITBOX_ID;
+/// Hitbox id of the cursor overlay in a retained frame layout.
+pub const CURSOR_LAYOUT_HITBOX_ID: u32 = CURSOR_HITBOX_ID;
+
+/// Convert retained composition state into complete Layout geometry, stacking,
+/// per-layer clips, overlays, and interactive hitboxes. This is the retained
+/// model -> `FrameLayout` conversion used by the GPUI Layout phase; Prepaint
+/// computes effective clips/hitboxes and the complete Scene from it.
+pub fn composition_layout(model: &CompositionModel) -> FrameLayout {
+    let screen = model.screen.canonical();
+    let mut layout = FrameLayout::new(screen).with_background(model.background);
+    for (index, layer) in model.layers.iter().enumerate() {
+        let bounds = layer.bounds.canonical();
+        let clip = layer.clip.canonical();
+        if !layer.shadows.is_empty() {
+            let mut extent = Rectangle::default();
+            for shadow in &layer.shadows {
+                let shadow_extent =
+                    shadow.bounds.canonical().union(shadow.clip.canonical());
+                extent = if extent.is_empty() { shadow_extent } else { extent.union(shadow_extent) };
+            }
+            if let Some(visible) = extent.intersect(screen).filter(|rect| !rect.is_empty()) {
+                let mut shadow_layer =
+                    LayoutLayer::new(SHADOW_LAYER_BASE.wrapping_add(index as u32), visible)
+                        .with_clip(screen)
+                        .with_opacity(1.0)
+                        .with_opaque(false)
+                        .with_revision(layer.revision);
+                for shadow in &layer.shadows {
+                    shadow_layer.push_primitive(ScenePrimitive::Shadow(shadow.clone()));
+                }
+                layout.push_layer(shadow_layer);
+            }
+        }
+        let mut out = LayoutLayer::new(layer.id, bounds)
+            .with_clip(clip)
+            .with_opacity(1.0)
+            .with_opaque(layer.opaque)
+            .with_revision(layer.revision);
+        for primitive in &layer.primitives {
+            out.push_primitive(primitive.clone());
+        }
+        out.push_hitbox(LayoutHitbox::new(layer.id, bounds).with_clip(clip));
+        layout.push_layer(out);
+    }
+    if let Some(sweep) = &model.sweep {
+        layout = layout.with_sweep(sweep.clone());
+        if let Some(visible) =
+            sweep.rect.canonical().intersect(screen).filter(|rect| !rect.is_empty())
+        {
+            let mut overlay = LayoutLayer::new(SWEEP_HITBOX_ID, visible)
+                .with_clip(screen)
+                .with_opaque(false);
+            overlay.push_hitbox(LayoutHitbox::new(SWEEP_HITBOX_ID, sweep.rect.canonical()));
+            layout.push_layer(overlay);
+        }
+    }
+    if let Some(cursor) = &model.cursor {
+        layout = layout.with_cursor(cursor.clone());
+        if let Some(overlay) = model.cursor_overlay {
+            layout = layout.with_cursor_overlay(overlay);
+        }
+        if let Some(placement) = cursor.placement(screen, model.cursor_overlay)
+            && let Some(visible) =
+                placement.bounds.canonical().intersect(screen).filter(|rect| !rect.is_empty())
+        {
+            let mut overlay = LayoutLayer::new(CURSOR_HITBOX_ID, visible)
+                .with_clip(screen)
+                .with_opaque(false);
+            overlay.push_hitbox(LayoutHitbox::new(CURSOR_HITBOX_ID, placement.bounds));
+            layout.push_layer(overlay);
+        }
+    }
+    layout
+}
+
+/// Convert an already-complete [`Scene`] into a one-layer frame layout for the
+/// explicit phase path (used by direct scene presentation entry points).
+pub fn scene_layout(scene: &Scene) -> FrameLayout {
+    let screen = scene.bounds.canonical();
+    let mut layout = FrameLayout::new(screen).with_background(scene.background);
+    if !scene.is_empty() {
+        let mut layer = LayoutLayer::new(0, screen).with_clip(screen).with_revision(0);
+        for primitive in scene.primitives() {
+            layer.push_primitive(primitive.clone());
+        }
+        layout.push_layer(layer);
+    }
+    layout
+}
+
+/// Retained [`FrameLayoutSource`] over a [`CompositionModel`].
+pub struct CompositionLayoutSource<'a> {
+    model: &'a CompositionModel,
+}
+
+impl<'a> CompositionLayoutSource<'a> {
+    pub fn new(model: &'a CompositionModel) -> Self {
+        Self { model }
+    }
+}
+
+impl FrameLayoutSource for CompositionLayoutSource<'_> {
+    fn layout_frame(&self, _screen: Rectangle) -> FrameLayout {
+        composition_layout(self.model)
+    }
+}
+
+/// Retained [`FrameLayoutSource`] over a complete [`Scene`].
+pub struct SceneLayoutSource<'a> {
+    scene: &'a Scene,
+}
+
+impl<'a> SceneLayoutSource<'a> {
+    pub fn new(scene: &'a Scene) -> Self {
+        Self { scene }
+    }
+}
+
+impl FrameLayoutSource for SceneLayoutSource<'_> {
+    fn layout_frame(&self, _screen: Rectangle) -> FrameLayout {
+        scene_layout(self.scene)
+    }
+}
+
+fn pipeline_error(err: FramePipelineError) -> PresenterError {
+    match err {
+        FramePipelineError::Presenter(err) => err,
+        other => PresenterError::Io(io::Error::other(other.to_string())),
+    }
+}
 
 /// One externally rendered `#G` surface composited above the scene.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -117,6 +257,15 @@ pub struct GpuiLayeredFrame {
     pub frame: GpuiFrame,
     pub composed: ComposedFrame,
     pub model: CompositionModel,
+}
+
+/// One complete frame that passed through the explicit Layout -> Prepaint ->
+/// Paint pipeline.
+#[derive(Clone, Debug)]
+pub struct GpuiPhasedFrame {
+    pub frame: GpuiFrame,
+    pub prepaint: PrepaintFrame,
+    pub presented: PresentedFrame,
 }
 
 /// A configured effect the frame left out or kept opaque.
@@ -545,6 +694,37 @@ impl GpuiCompositor {
         GpuiLayeredFrame { frame, composed, model }
     }
 
+    /// Build the complete retained Layout input (geometry, stacking, clips,
+    /// overlays, and interactive hitboxes) for `wm` plus optional overlays.
+    pub fn build_layout(&self, wm: &WindowManager, overlay: &GpuiOverlay) -> FrameLayout {
+        let built = self.build_built(wm, self.caps);
+        let model = self.model_from_built(wm, &built, overlay);
+        composition_layout(&model)
+    }
+
+    /// Run one scheduled frame through Layout -> Prepaint -> Paint. The
+    /// pipeline decides whether a frame is due; idle calls return `Ok(None)`
+    /// without running layout, prepaint, paint, or presenter render.
+    pub fn render_pipeline(
+        &self,
+        wm: &WindowManager,
+        overlay: &GpuiOverlay,
+        pipeline: &mut FramePipeline,
+        presenter: &mut dyn ScenePresenter,
+    ) -> Result<Option<GpuiPhasedFrame>, PresenterError> {
+        let Some(ticket) = pipeline.begin_frame() else { return Ok(None) };
+        let caps = self.caps.intersect(presenter.capabilities());
+        let built = self.build_built(wm, caps);
+        let model = self.model_from_built(wm, &built, overlay);
+        let layout = composition_layout(&model);
+        pipeline.layout(ticket, layout).map_err(pipeline_error)?;
+        let prepaint = pipeline.prepaint(ticket, None).map_err(pipeline_error)?;
+        let presented = pipeline.paint(ticket, &prepaint, presenter).map_err(pipeline_error)?;
+        let mut frame = built.frame;
+        frame.scene = prepaint.scene().clone();
+        Ok(Some(GpuiPhasedFrame { frame, prepaint, presented }))
+    }
+
     fn push_legacy_windows(&self, out: &mut FrameBuilder, wm: &WindowManager) {
         for id in wm.visible_windows() {
             let Some(window) = wm.window(id) else { continue };
@@ -777,22 +957,25 @@ impl GpuiCompositor {
         }
     }
 
-    /// Render a frame, gated by the presenter's capabilities, and clear the
-    /// windows' damage bits on success.
+    /// Render one complete frame through Layout -> Prepaint -> Paint, gated by
+    /// the presenter's capabilities, and clear the windows' damage bits on
+    /// success. This is the only compatible `compose` path; it never calls
+    /// `ScenePresenter::render` outside Paint.
     pub fn compose(
         &self,
         wm: &mut WindowManager,
         presenter: &mut dyn ScenePresenter,
     ) -> Result<(PresentedFrame, GpuiFrame), PresenterError> {
         presenter.resize(self.screen.dx().max(1) as u32, self.screen.dy().max(1) as u32)?;
-        let frame = self
-            .build_built(wm, self.caps.intersect(presenter.capabilities()))
-            .frame;
-        let presented = presenter.render(&frame.scene)?;
+        let mut pipeline = FramePipeline::new();
+        pipeline.request_frame();
+        let phased = self
+            .render_pipeline(wm, &GpuiOverlay::default(), &mut pipeline, presenter)?
+            .ok_or_else(|| PresenterError::Io(io::Error::other("requested frame was not begun")))?;
         for window in wm.windows_mut() {
             window.dirty = false;
         }
-        Ok((presented, frame))
+        Ok((phased.presented, phased.frame))
     }
 }
 
@@ -828,10 +1011,80 @@ pub struct RioPresenterStats {
     pub full_repaints: u64,
 }
 
+/// Paint-phase adapter around the selected presenter. Only the Paint phase
+/// calls this; it implements GPU-to-software fallback and success accounting
+/// for exactly one complete-scene render per phase invocation.
+struct RioPaintTarget<'a> {
+    surface: &'a Rc<dyn SoftwareSurface>,
+    presenter: &'a mut Box<dyn ScenePresenter>,
+    width: u32,
+    height: u32,
+    state: &'a mut RioPresenterState,
+    stats: &'a mut RioPresenterStats,
+    full_repaint_pending: &'a mut bool,
+}
+
+impl RioPaintTarget<'_> {
+    fn note_success(&mut self, was_gpu: bool) {
+        self.stats.frames += 1;
+        if was_gpu {
+            self.stats.mali_frames += 1;
+        } else {
+            self.stats.software_frames += 1;
+        }
+        if *self.full_repaint_pending {
+            self.stats.full_repaints += 1;
+            *self.full_repaint_pending = false;
+        }
+    }
+}
+
+impl ScenePresenter for RioPaintTarget<'_> {
+    fn resize(&mut self, width: u32, height: u32) -> Result<(), PresenterError> {
+        self.presenter.resize(width, height)
+    }
+
+    fn render(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
+        let was_gpu = self.presenter.uses_gpu();
+        match self.presenter.render(scene) {
+            Ok(frame) => {
+                self.note_success(was_gpu);
+                Ok(frame)
+            }
+            Err(err) if was_gpu => {
+                self.stats.fallbacks += 1;
+                *self.presenter = Box::new(SoftwareScenePresenter::new(
+                    Rc::clone(self.surface),
+                    self.width,
+                    self.height,
+                ));
+                *self.state = RioPresenterState::SoftwareFallback {
+                    reason: format!("render failed: {err}"),
+                };
+                *self.full_repaint_pending = true;
+                let frame = self.presenter.render(scene)?;
+                self.note_success(false);
+                Ok(frame)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn uses_gpu(&self) -> bool {
+        self.presenter.uses_gpu()
+    }
+
+    fn capabilities(&self) -> PresenterCapabilities {
+        self.presenter.capabilities()
+    }
+}
+
 /// Presents composed rio scenes through Mali when available and falls back to
 /// a CPU-rendered presenter on init, resize, render or reset failure. Every
-/// presented frame renders the complete composed scene; damage is only a
-/// scheduling gate and fallback/resize always force a full repaint.
+/// scheduled frame runs Layout -> Prepaint -> Paint through an r9-gpui
+/// `FramePipeline`; scheduling trackers only decide whether a frame is due.
+/// Idle frames run no phase and never call the presenter. Fallback and resize
+/// force a complete repaint on the next scheduled frame.
 pub struct RioScenePresenter {
     surface: Rc<dyn SoftwareSurface>,
     presenter: Box<dyn ScenePresenter>,
@@ -840,6 +1093,7 @@ pub struct RioScenePresenter {
     state: RioPresenterState,
     stats: RioPresenterStats,
     full_repaint_pending: bool,
+    pipeline: FramePipeline,
 }
 
 impl RioScenePresenter {
@@ -885,7 +1139,16 @@ impl RioScenePresenter {
             }
         };
         let full_repaint_pending = !matches!(state, RioPresenterState::Mali);
-        Self { surface, presenter, width, height, state, stats, full_repaint_pending }
+        Self {
+            surface,
+            presenter,
+            width,
+            height,
+            state,
+            stats,
+            full_repaint_pending,
+            pipeline: FramePipeline::new(),
+        }
     }
 
     /// Construct with the Mali window factory and software fallback.
@@ -919,6 +1182,42 @@ impl RioScenePresenter {
         } else {
             WindowRenderPath::Software
         }
+    }
+
+    /// Pipeline phase counters for tests and diagnostics.
+    pub fn pipeline_stats(&self) -> r9_gpui::FramePipelineStats {
+        self.pipeline.stats()
+    }
+
+    /// Pipeline phase log for order verification.
+    pub fn pipeline_phase_log(&self) -> &[r9_gpui::PhaseLogEntry] {
+        self.pipeline.phase_log()
+    }
+
+    /// Shared phase counters mapped from the r9-gpui pipeline.
+    pub fn phase_counts(&self) -> PhaseCounts {
+        let stats = self.pipeline.stats();
+        PhaseCounts {
+            layout_phases: stats.layout_phases,
+            prepaint_phases: stats.prepaint_phases,
+            paint_phases: stats.paint_phases,
+        }
+    }
+
+    /// Shared phase log mapped from the r9-gpui pipeline.
+    pub fn phase_log(&self) -> Vec<PhaseEntry> {
+        self.pipeline
+            .phase_log()
+            .iter()
+            .map(|entry| PhaseEntry {
+                sequence: entry.sequence,
+                phase: match entry.phase {
+                    r9_gpui::FramePhase::Layout => RioFramePhase::Layout,
+                    r9_gpui::FramePhase::Prepaint => RioFramePhase::Prepaint,
+                    r9_gpui::FramePhase::Paint => RioFramePhase::Paint,
+                },
+            })
+            .collect()
     }
 
     /// Switch to the CPU presenter, forcing a complete repaint on the next frame.
@@ -957,39 +1256,53 @@ impl RioScenePresenter {
         }
     }
 
+    /// Present one complete scene through Layout -> Prepaint -> Paint. Direct
+    /// callers get an unconditional scheduled frame; production model/damage
+    /// paths still gate scheduling before calling this.
     pub fn render(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
-        let was_gpu = self.presenter.uses_gpu();
-        match self.presenter.render(scene) {
-            Ok(frame) => {
-                self.note_success(was_gpu);
-                Ok(frame)
-            }
-            Err(err) if was_gpu => {
-                self.fallback(format!("render failed: {err}"));
-                let frame = self.presenter.render(scene)?;
-                self.note_success(false);
-                Ok(frame)
-            }
-            Err(err) => Err(err),
-        }
+        self.pipeline.request_frame();
+        let source = SceneLayoutSource::new(scene);
+        self.run_phases(&source, scene.bounds)?.ok_or_else(|| {
+            PresenterError::Io(io::Error::other("frame pipeline did not admit explicit render"))
+        })
     }
 
-    fn note_success(&mut self, was_gpu: bool) {
-        self.stats.frames += 1;
-        if was_gpu {
-            self.stats.mali_frames += 1;
-        } else {
-            self.stats.software_frames += 1;
-        }
-        if self.full_repaint_pending {
-            self.stats.full_repaints += 1;
-            self.full_repaint_pending = false;
-        }
+    fn run_phases(
+        &mut self,
+        source: &dyn FrameLayoutSource,
+        screen: Rectangle,
+    ) -> Result<Option<PresentedFrame>, PresenterError> {
+        let Self {
+            surface,
+            presenter,
+            width,
+            height,
+            state,
+            stats,
+            full_repaint_pending,
+            pipeline,
+        } = self;
+        let Some(ticket) = pipeline.begin_frame() else { return Ok(None) };
+        let layout = source.layout_frame(screen);
+        pipeline.layout(ticket, layout).map_err(pipeline_error)?;
+        let frame = pipeline.prepaint(ticket, None).map_err(pipeline_error)?;
+        let mut target = RioPaintTarget {
+            surface,
+            presenter,
+            width: *width,
+            height: *height,
+            state,
+            stats,
+            full_repaint_pending,
+        };
+        let presented = pipeline.paint(ticket, &frame, &mut target).map_err(pipeline_error)?;
+        Ok(Some(presented))
     }
 
     /// Scheduling gate only: `damage` decides whether a frame is due; it is
     /// never used to paint or upload part of the scene. Any scheduled frame
-    /// renders and presents the complete scene, and idle frames return `None`.
+    /// runs Layout -> Prepaint -> Paint over the complete scene, and idle
+    /// frames return `None` without running a phase or presenter render.
     /// Fallback and resize force a full repaint on the next scheduled frame.
     pub fn render_damaged(
         &mut self,
@@ -1003,8 +1316,10 @@ impl RioScenePresenter {
     }
 
     /// Update a composition tracker and present only dirty frames. Tracker
-    /// damage is a scheduling gate; every presented frame is the complete
-    /// composed scene. Fallback and resize force a full repaint.
+    /// damage is a scheduling gate; every scheduled frame converts the
+    /// retained model to Layout, runs Prepaint, and renders the complete scene
+    /// through Paint. Idle frames run no phase and never render. Fallback and
+    /// resize force a full repaint.
     pub fn render_model(
         &mut self,
         model: &CompositionModel,
@@ -1014,8 +1329,19 @@ impl RioScenePresenter {
         if damage.is_empty() && !self.full_repaint_pending {
             return Ok(None);
         }
-        let composed = model.compose();
-        self.render(&composed.scene).map(Some)
+        self.pipeline.request_frame();
+        let source = CompositionLayoutSource::new(model);
+        self.run_phases(&source, model.screen)
+    }
+}
+
+impl PhaseReport for RioScenePresenter {
+    fn phase_counts(&self) -> PhaseCounts {
+        RioScenePresenter::phase_counts(self)
+    }
+
+    fn phase_log(&self) -> Vec<PhaseEntry> {
+        RioScenePresenter::phase_log(self)
     }
 }
 
