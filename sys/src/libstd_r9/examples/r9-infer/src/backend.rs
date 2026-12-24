@@ -26,6 +26,8 @@ pub enum BackendKernel {
     NeonSdot,
     /// RVV 1.0 loads plus SpacemiT IME `smt.vmadot` INT8 GEMV.
     RvvImeInt8,
+    /// Compute-only NPU path backed by resident stage models and tensors.
+    RknnRocket,
 }
 
 const fn vmadot_encoding(vd: u8, vs1: u8, vs2: u8, int4: bool) -> u32 {
@@ -450,8 +452,12 @@ pub type NativeBackend = RvvImeBackend;
 #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
 pub type NativeBackend = CpuBackend;
 
-/// Construct the native backend, with scalar fallback on other targets.
+/// Construct the native backend.  A live compute-only NPU transport is
+/// selected when present; every other host keeps the native CPU path.
 pub fn native_backend() -> Box<dyn ComputeBackend> {
+    if let Some(backend) = crate::rknn::live_backend() {
+        return backend;
+    }
     Box::new(NativeBackend::default())
 }
 

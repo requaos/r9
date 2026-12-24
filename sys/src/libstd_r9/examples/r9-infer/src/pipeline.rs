@@ -483,6 +483,9 @@ impl PipelineStage {
     ) -> Result<PipelineStage, InferError> {
         range.validate(model.config.n_layers)?;
         let kv = KvCache::new(model.config, range.len())?;
+        let mut backend = backend;
+        let view = model.stage_view(range)?;
+        backend.prepare_stage(&view)?;
         Ok(PipelineStage { model, range, backend, kv })
     }
 

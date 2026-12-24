@@ -17,7 +17,9 @@ pub use crate::backend::{
 use crate::gguf::{
     GgufError, GgufFile, QuantizedActivation, QuantizedMatrix, matvec_quantized_scalar,
 };
+use crate::npu::NpuError;
 use crate::pipeline::StageRange;
+pub use crate::rknn::{RknnBackend, RknnFallback, RknnStats};
 
 /// Every refusal the inference engine reports.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,6 +32,8 @@ pub enum InferError {
     Backend(String),
     /// The Venus transport refused a dispatch.
     Venus(VenusError),
+    /// The compute-only NPU transport refused an operation.
+    Npu(NpuError),
     /// A pipeline stage or activation frame is inconsistent.
     Pipeline(String),
     /// The token stream ended in a place the engine cannot continue from.
@@ -45,6 +49,7 @@ impl fmt::Display for InferError {
             InferError::Config(why) => write!(f, "infer: config: {why}"),
             InferError::Backend(why) => write!(f, "infer: backend: {why}"),
             InferError::Venus(error) => write!(f, "infer: venus: {error}"),
+            InferError::Npu(error) => write!(f, "infer: {error}"),
             InferError::Pipeline(why) => write!(f, "infer: pipeline: {why}"),
             InferError::Sequence(why) => write!(f, "infer: sequence: {why}"),
             InferError::Io(why) => write!(f, "infer: io: {why}"),
@@ -63,6 +68,12 @@ impl From<GgufError> for InferError {
 impl From<VenusError> for InferError {
     fn from(error: VenusError) -> InferError {
         InferError::Venus(error)
+    }
+}
+
+impl From<NpuError> for InferError {
+    fn from(error: NpuError) -> InferError {
+        InferError::Npu(error)
     }
 }
 
@@ -428,6 +439,26 @@ pub struct StageWeights<'a> {
 }
 
 impl StageWeights<'_> {
+    pub(crate) fn layer_slices(&self) -> &[LayerWeights] {
+        self.layers
+    }
+
+    pub(crate) fn quantized_layer_slices(&self) -> Option<&[QuantizedLayerWeights]> {
+        self.quantized_layers
+    }
+
+    pub(crate) fn output_norm_slice(&self) -> Option<&[f32]> {
+        self.output_norm
+    }
+
+    pub(crate) fn output_slice(&self) -> Option<&[f32]> {
+        self.output
+    }
+
+    pub(crate) fn quantized_output_matrix(&self) -> Option<&QuantizedMatrix> {
+        self.quantized_output
+    }
+
     /// Whether this stage holds any quantized projection.
     pub fn has_quantized(&self) -> bool {
         self.quantized_token_embd.is_some()
@@ -767,6 +798,12 @@ impl KvCache {
 pub trait ComputeBackend {
     /// A backend's name.
     fn name(&self) -> &'static str;
+
+    /// Stage model weights and descriptors for residency.  Backends without
+    /// persistent residency keep the default no-op.
+    fn prepare_stage(&mut self, _stage: &StageWeights<'_>) -> Result<(), InferError> {
+        Ok(())
+    }
 
     /// `out = x * rsqrt(mean(x^2) + eps) * weight`.
     fn rms_norm(&mut self, x: &[f32], weight: &[f32], eps: f32) -> Result<Vec<f32>, InferError>;
