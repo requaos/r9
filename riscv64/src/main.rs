@@ -474,8 +474,8 @@ fn cons_current() -> u64 {
     proc::current_pid().unwrap_or(0)
 }
 
-fn cons_drain(_buf: &mut [u8]) -> usize {
-    0
+fn cons_drain(buf: &mut [u8]) -> usize {
+    crate::platform::devcons::cons_read(buf)
 }
 
 fn cons_block() {

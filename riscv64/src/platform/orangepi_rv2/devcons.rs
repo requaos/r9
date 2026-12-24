@@ -92,6 +92,55 @@ pub fn rx_bytes() -> u64 {
     RX_BYTES.load(Ordering::Relaxed)
 }
 
+const RX_CAP: usize = 256;
+static RX_BUF: SyncUnsafeCell<[u8; RX_CAP]> = SyncUnsafeCell::new([0; RX_CAP]);
+static RX_HEAD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static RX_TAIL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn rx_push(byte: u8) {
+    let head = RX_HEAD.load(Ordering::Relaxed);
+    let tail = RX_TAIL.load(Ordering::Acquire);
+    if head.wrapping_sub(tail) >= RX_CAP {
+        return;
+    }
+    // SAFETY: single-producer (IRQ) / single-consumer ring; the slot at
+    // head is written before head is published with Release.
+    unsafe { (*RX_BUF.get())[head % RX_CAP] = byte };
+    RX_HEAD.store(head.wrapping_add(1), Ordering::Release);
+}
+
+/// Drain received bytes for port::devcons::read.
+pub fn cons_read(buf: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    while n < buf.len() {
+        let tail = RX_TAIL.load(Ordering::Relaxed);
+        let head = RX_HEAD.load(Ordering::Acquire);
+        if tail == head {
+            break;
+        }
+        // SAFETY: the consumer owns the slot at tail until it publishes tail.
+        let byte = unsafe { (*RX_BUF.get())[tail % RX_CAP] };
+        RX_TAIL.store(tail.wrapping_add(1), Ordering::Release);
+        buf[n] = byte;
+        n += 1;
+    }
+    if n < buf.len() {
+        let base = UART_BASE.load(Ordering::Acquire);
+        if base != 0 {
+            let io = Rv2UartIo::new(base);
+            for _ in 0..64 {
+                if n >= buf.len() || io.read_reg(REG_LSR) & 1 == 0 {
+                    break;
+                }
+                buf[n] = io.read_reg(0) as u8;
+                n += 1;
+                RX_BYTES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    n
+}
+
 pub fn handle_rx_irq() {
     let base = UART_BASE.load(Ordering::Acquire);
     if base == 0 {
@@ -101,7 +150,7 @@ pub fn handle_rx_irq() {
     let uart = Uart16550::new(&io, uart_config());
     uart.handle_irq(|byte| {
         RX_BYTES.fetch_add(1, Ordering::Relaxed);
-        let _ = uart.putb(byte);
+        rx_push(byte);
     });
 }
 
