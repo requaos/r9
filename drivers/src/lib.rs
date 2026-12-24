@@ -92,7 +92,7 @@ pub use display::edid;
 #[cfg(any(test, feature = "drv-vop2"))]
 pub use display::vop2;
 #[cfg(any(test, feature = "drv-vop2", feature = "drv-mali"))]
-pub use display::dmabuf;
+pub use display::{dmabuf, present};
 #[cfg(any(test, feature = "drv-rockchip-hdmi"))]
 pub use display::rockchip_hdmi;
 #[cfg(any(test, feature = "drv-rockchip-dp"))]
