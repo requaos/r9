@@ -19,6 +19,7 @@ use rio::desktop::{
     FullScenePresenter, GuiMode, SceneRenderer, SoftSurface, SurfaceOp, WindowedDesktop,
     prepare_style,
 };
+use rio::frame_phases::{FramePhase, PhaseCounts, PhaseEntry};
 use rio::gpui_compositor::{RioPresenterState, RioScenePresenter};
 use rio::wallpaper::FsAssets;
 use rio::windev::{CURSOR_BYTES, WinCursor};
@@ -634,4 +635,67 @@ fn p0_wiring_identity_rio_scene_presenter_is_test_only_software_fallback() {
     assert!(first.software);
     assert_eq!(presenter.stats().full_repaints, 1);
     assert!(presenter.render_damaged(&scene, &[]).expect("idle").is_none());
+}
+
+// ---- P5 explicit Layout -> Prepaint -> Paint phases (host mock) ----
+
+#[test]
+fn p5_full_scene_presenter_runs_explicit_phases_and_skips_idle() {
+    let (mut rig, startup) = ContractRig::new();
+    assert_eq!(rig.presenter.phase_counts(), PhaseCounts::default());
+    assert!(rig.presenter.phase_log().is_empty());
+
+    rig.present(FAR);
+    let first = rig.presenter.phase_counts();
+    assert_eq!(first, PhaseCounts { layout_phases: 1, prepaint_phases: 1, paint_phases: 1 });
+    assert_eq!(
+        rig.presenter.phase_log(),
+        &[
+            PhaseEntry { sequence: 1, phase: FramePhase::Layout },
+            PhaseEntry { sequence: 1, phase: FramePhase::Prepaint },
+            PhaseEntry { sequence: 1, phase: FramePhase::Paint },
+        ]
+    );
+
+    // Idle frame: no phase, no layout/prepaint/paint work, no surface ops.
+    rig.surface.log.clear();
+    rig.present(FAR);
+    assert_idle_frame(&rig.surface.log, "P5 idle frame");
+    assert_eq!(rig.presenter.phase_counts(), first);
+    assert_eq!(rig.presenter.phase_log().len(), 3);
+
+    // Content change: all three phases run again in order for one complete frame.
+    rig.desk.apply_shell_output(startup, "term% p5 phases\n");
+    rig.surface.log.clear();
+    rig.present(FAR);
+    assert_scheduled_full_scene(&rig.surface.log, CONTRACT_SCREEN, "P5 content frame");
+    assert_eq!(
+        rig.presenter.phase_counts(),
+        PhaseCounts { layout_phases: 2, prepaint_phases: 2, paint_phases: 2 }
+    );
+    assert_eq!(
+        &rig.presenter.phase_log()[3..],
+        &[
+            PhaseEntry { sequence: 2, phase: FramePhase::Layout },
+            PhaseEntry { sequence: 2, phase: FramePhase::Prepaint },
+            PhaseEntry { sequence: 2, phase: FramePhase::Paint },
+        ]
+    );
+
+    // Pointer-only move still runs Layout -> Prepaint -> Paint and full Paint.
+    rig.surface.log.clear();
+    rig.present(Point::new(12, 12));
+    assert_scheduled_full_scene(&rig.surface.log, CONTRACT_SCREEN, "P5 pointer-only frame");
+    assert_eq!(
+        rig.presenter.phase_counts(),
+        PhaseCounts { layout_phases: 3, prepaint_phases: 3, paint_phases: 3 }
+    );
+    assert_eq!(
+        &rig.presenter.phase_log()[6..],
+        &[
+            PhaseEntry { sequence: 3, phase: FramePhase::Layout },
+            PhaseEntry { sequence: 3, phase: FramePhase::Prepaint },
+            PhaseEntry { sequence: 3, phase: FramePhase::Paint },
+        ]
+    );
 }

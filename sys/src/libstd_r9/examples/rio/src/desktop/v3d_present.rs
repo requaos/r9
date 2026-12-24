@@ -1,10 +1,12 @@
 //! Native V3D 4.2 hardware desktop presenter for `rio` over `#G/v3d`.
 //!
-//! Translates the live [`WindowedDesktop`] (backdrop, drop shadows, borders,
-//! terminal text via `ShellFont`, live `/dev/draw` GUI sub-windows, overlays
-//! and pointer cursor) into an [`r9_gpui::Scene`] and presents it through
-//! [`V3dPresenter`].  Falls back cleanly to `/dev/draw` if `#G/v3d` is absent
-//! or returns an error.
+//! Translates the live [`WindowedDesktop`] into complete frames through the
+//! explicit phase pipeline: `layout` computes complete geometry/stacking/
+//! clips/hitboxes, `prepaint` updates GUI/shared-atlas caches and emits the
+//! complete [`r9_gpui::Scene`] (base scene plus pointer), and `paint` is the
+//! only phase that renders/submits/flips the complete target through
+//! [`V3dPresenter`] or [`MaliPresenter`]. Falls back cleanly to `/dev/draw` if
+//! `#G/v3d` is absent or returns an error.
 
 use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, HashMap};
@@ -17,17 +19,21 @@ use r9_gpui::atlas::{AtlasError, AtlasKind, AtlasTile, GlyphKey};
 use r9_gpui::scene::{MonochromeSprite, PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow};
 use r9_gpui::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use r9_gpui::{
-    GlyphAtlas, MaliDevice, MaliPresenter, MaliPresenterConfig, MaliPresenterStats, MaliWaitMode,
-    PresentedFrame, PresenterError, ScenePresenter, V3dDevice, V3dDeviceInfo, V3dPresenter,
-    V3dPresenterStats, V3dStats,
+    GlyphAtlas, Hitbox, LayoutHitbox, MaliDevice, MaliPresenter, MaliPresenterConfig,
+    MaliPresenterStats, MaliWaitMode, PresentedFrame, PresenterError, ScenePresenter, V3dDevice,
+    V3dDeviceInfo, V3dPresenter, V3dPresenterStats, V3dStats,
 };
 #[cfg(target_os = "r9")]
 use r9_gpui::MaliWindowFactory;
 
 use super::{
-    AssetSource, ConsoleLayout, Image, MENU_ITEM_H, Px, SMALL_CHAR_W, SceneRenderer,
+    AssetSource, ConsoleLayout, ContextMenu, Image, MENU_ITEM_H, Px, SMALL_CHAR_W, SceneRenderer,
     SceneSnapshot, StyledRow, WindowGeometry, WindowedDesktop, row_style_runs, scale_alpha,
     style_color_px, subtract, window_cursor,
+};
+use crate::frame_phases::{
+    MENU_HITBOX_ID, PhaseCounts, PhaseEntry, PhaseGate, PhaseReport, SWEEP_HITBOX_ID,
+    resolve_hitboxes,
 };
 use crate::effects::shadow_extent_rounded;
 use crate::geometry::{effective_radius, rect_inside_rounded};
@@ -199,6 +205,10 @@ pub struct V3dDesktopDiagnostics {
     pub scene_rebuilds: u64,
     pub pointer_only_frames: u64,
     pub terminal_emits: u64,
+    pub layout_phases: u64,
+    pub prepaint_phases: u64,
+    pub paint_phases: u64,
+    pub phase_log: Vec<PhaseEntry>,
 }
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -261,6 +271,68 @@ impl DesktopScenePresenter for MaliPresenter {
 
 pub(super) type MaliDesktop = V3dDesktop<MaliPresenter>;
 
+/// Complete layout geometry for one rendered V3D/Mali desktop frame.
+#[allow(dead_code)]
+struct DesktopWindowLayout {
+    id: WinId,
+    geom: WindowGeometry,
+    outer: Rectangle,
+    inner: Rectangle,
+    publish: Option<Rectangle>,
+    outer_clip: Rectangle,
+    inner_clip: Rectangle,
+    focused: bool,
+    live_gui: bool,
+    opacity: u8,
+}
+
+/// One live GUI publication hole in back-to-front window order.
+#[allow(dead_code)]
+struct DesktopGuiHole {
+    id: WinId,
+    publish: Rectangle,
+    shape: Rectangle,
+    radius: i32,
+    opacity: u8,
+}
+
+/// Cursor placement produced by Layout.
+#[allow(dead_code)]
+struct DesktopPointerLayout {
+    origin: Point,
+    image: Image,
+    moved: bool,
+}
+
+/// Layout phase output for [`V3dDesktop`]: retained desktop geometry and
+/// stacking, outer/inner/publish rects and clips, GUI holes, cursor placement,
+/// sweep/menu geometry, and interactive hitbox declarations. Scheduling
+/// snapshot/damage/idle decisions gate whether a frame reaches this phase.
+#[allow(dead_code)]
+struct DesktopLayout {
+    screen: Rectangle,
+    snapshot: SceneSnapshot,
+    full: bool,
+    damaged_rects: Vec<Rectangle>,
+    windows: Vec<DesktopWindowLayout>,
+    gui_holes: Vec<DesktopGuiHole>,
+    sweep: Option<Rectangle>,
+    menu: Option<ContextMenu>,
+    pointer: DesktopPointerLayout,
+    pointer_only: bool,
+    hitboxes: Vec<LayoutHitbox>,
+}
+
+/// Prepaint phase output: GUI atlas/cache updates and the complete final
+/// back-to-front scene (base scene plus pointer), resolved hitboxes, and
+/// whether the pointer-only base-scene cache was reused.
+#[allow(dead_code)]
+struct DesktopPrepaint {
+    scene: Scene,
+    hitboxes: Vec<Hitbox>,
+    pointer_only: bool,
+}
+
 pub(super) struct V3dDesktop<P = V3dPresenter> {
     presenter: P,
     snapshot: Option<SceneSnapshot>,
@@ -283,6 +355,7 @@ pub(super) struct V3dDesktop<P = V3dPresenter> {
     scene_rebuilds: u64,
     pointer_only_frames: u64,
     terminal_emits: u64,
+    phases: PhaseGate,
 }
 
 impl V3dDesktop<V3dPresenter> {
@@ -332,7 +405,29 @@ impl V3dDesktop<V3dPresenter> {
             scene_rebuilds: self.scene_rebuilds,
             pointer_only_frames: self.pointer_only_frames,
             terminal_emits: self.terminal_emits,
+            layout_phases: self.phase_counts().layout_phases,
+            prepaint_phases: self.phase_counts().prepaint_phases,
+            paint_phases: self.phase_counts().paint_phases,
+            phase_log: self.phase_log().to_vec(),
         }
+    }
+
+    fn phase_counts(&self) -> PhaseCounts {
+        self.phases.counts()
+    }
+
+    fn phase_log(&self) -> &[PhaseEntry] {
+        self.phases.log()
+    }
+}
+
+impl<P: DesktopScenePresenter> PhaseReport for V3dDesktop<P> {
+    fn phase_counts(&self) -> PhaseCounts {
+        self.phases.counts()
+    }
+
+    fn phase_log(&self) -> Vec<PhaseEntry> {
+        self.phases.log().to_vec()
     }
 }
 
@@ -398,6 +493,7 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             scene_rebuilds: 0,
             pointer_only_frames: 0,
             terminal_emits: 0,
+            phases: PhaseGate::new(),
         }
     }
 
@@ -426,6 +522,9 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         self.last_size.unwrap_or_else(|| self.presenter.presenter_size())
     }
 
+    /// Production entry point: schedule a frame, then run the explicit
+    /// Layout -> Prepaint -> Paint phases. Idle frames return `Ok(None)` before
+    /// any phase runs; every scheduled frame runs all three in order.
     pub(super) fn present<S: AssetSource>(
         &mut self,
         renderer: &mut SceneRenderer<S>,
@@ -433,6 +532,25 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         gui: &dyn GuiPixels,
         at: Point,
     ) -> Result<Option<PresentedFrame>, PresenterError> {
+        let Some(layout) = self.layout(renderer, desk, gui, at) else { return Ok(None) };
+        let ticket = self.phases.begin();
+        self.phases.layout(ticket).expect("layout phase follows scheduling");
+        let prepaint = self.prepaint(renderer, desk, gui, &layout);
+        self.phases.prepaint(ticket).expect("prepaint follows layout");
+        self.phases.paint(ticket).expect("paint follows prepaint");
+        let presented = self.paint(layout, prepaint)?;
+        Ok(Some(presented))
+    }
+
+    /// Layout phase (plus scheduling gate): snapshot/damage/idle decisions and
+    /// complete geometry/stacking/clips/hitboxes. Returns `None` for idle.
+    fn layout<S: AssetSource>(
+        &mut self,
+        renderer: &mut SceneRenderer<S>,
+        desk: &WindowedDesktop,
+        gui: &dyn GuiPixels,
+        at: Point,
+    ) -> Option<DesktopLayout> {
         let screen = desk.wm.screen();
         let snap = SceneSnapshot::of(desk, renderer.backdrop_serial(), &|id| gui.has(id));
         let damaged_rects: Vec<Rectangle> = match &self.snapshot {
@@ -465,7 +583,7 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
 
         if damaged_rects.is_empty() && !moved && !full {
             self.snapshot = Some(snap);
-            return Ok(None);
+            return None;
         }
 
         let snapshot_unchanged = self.snapshot.as_ref() == Some(&snap);
@@ -473,22 +591,94 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             && damaged_rects.is_empty()
             && snapshot_unchanged
             && self.base_scene.is_some();
-        if pointer_only {
+
+        let mut windows = Vec::with_capacity(snap.windows.len());
+        let mut hitboxes = Vec::new();
+        for w in &snap.windows {
+            let Some(geom) = desk.geometry(w.id) else { continue };
+            let outer = geom.outer();
+            let inner = geom.inner();
+            let publish = geom.publish();
+            let outer_clip = outer.intersect(screen).unwrap_or_default();
+            let inner_clip = inner.intersect(screen).unwrap_or_default();
+            windows.push(DesktopWindowLayout {
+                id: w.id,
+                geom,
+                outer,
+                inner,
+                publish,
+                outer_clip,
+                inner_clip,
+                focused: w.focused,
+                live_gui: w.live_gui,
+                opacity: desk.style.opacity(w.focused),
+            });
+            hitboxes.push(LayoutHitbox::new(w.id, outer).with_clip(screen));
+        }
+        let gui_holes: Vec<DesktopGuiHole> = windows
+            .iter()
+            .filter(|w| w.live_gui)
+            .filter_map(|w| {
+                let publish = w.publish?;
+                Some(DesktopGuiHole {
+                    id: w.id,
+                    publish,
+                    shape: w.geom.inner(),
+                    radius: w.geom.inner_radius(),
+                    opacity: w.opacity,
+                })
+            })
+            .collect();
+        let sweep = snap.sweep;
+        let menu = snap.menu.clone();
+        if let Some(menu) = &menu {
+            hitboxes.push(LayoutHitbox::new(MENU_HITBOX_ID, menu.rect()).with_clip(screen));
+        }
+        if let Some(rect) = sweep {
+            hitboxes.push(LayoutHitbox::new(SWEEP_HITBOX_ID, rect).with_clip(screen));
+        }
+        Some(DesktopLayout {
+            screen,
+            snapshot: snap,
+            full,
+            damaged_rects,
+            windows,
+            gui_holes,
+            sweep,
+            menu,
+            pointer: DesktopPointerLayout { origin, image: pointer, moved },
+            pointer_only,
+            hitboxes,
+        })
+    }
+
+    /// Prepaint phase: atlas/GUI cache updates, text and cursor emission, clip
+    /// resolution, and complete final Scene construction (base scene + pointer).
+    fn prepaint<S: AssetSource>(
+        &mut self,
+        renderer: &mut SceneRenderer<S>,
+        desk: &WindowedDesktop,
+        gui: &dyn GuiPixels,
+        layout: &DesktopLayout,
+    ) -> DesktopPrepaint {
+        let screen = layout.screen;
+        let pointer = &layout.pointer.image;
+        if layout.pointer_only {
             let resets_before = self.poly_resets;
-            let cursor_tile = self.ensure_cursor_tile(&pointer);
+            let cursor_tile = self.ensure_cursor_tile(pointer);
             if self.poly_resets == resets_before
                 && let Some(base) = self.base_scene.as_ref()
             {
                 let mut scene = base.clone();
-                self.append_pointer(&mut scene, screen, origin, &pointer, cursor_tile);
-                // Pointer-only updates still render and flip the complete target.
-                let presented = self.presenter.render(&scene)?;
-                self.frames += 1;
-                self.pointer_only_frames += 1;
-                self.last_size = Some((presented.width, presented.height));
-                self.cursor = Some((origin, pointer));
-                self.snapshot = Some(snap);
-                return Ok(Some(presented));
+                self.append_pointer(
+                    &mut scene,
+                    screen,
+                    layout.pointer.origin,
+                    pointer,
+                    cursor_tile,
+                );
+                let hitboxes = resolve_hitboxes(&layout.hitboxes, screen, 0);
+                return DesktopPrepaint { scene, hitboxes, pointer_only: true };
             }
             self.base_scene = None;
         }
@@ -505,13 +695,13 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         }
 
         // Prune closed GUI windows from the polychrome cache.
-        self.gui_cache.retain(|&id, _| snap.windows.iter().any(|w| w.id == id && w.live_gui));
+        self.gui_cache.retain(|&id, _| layout.windows.iter().any(|w| w.id == id && w.live_gui));
 
         // Update any new, resized, or damaged GUI windows in the polychrome atlas.
         // Full frames/resizes read and upload the whole publish rect; steady
         // windows read only damaged subrects and queue sub-tile atlas updates.
-        for w in snap.windows.iter().filter(|w| w.live_gui) {
-            let Some(publish) = desk.geometry(w.id).and_then(|g| g.publish()) else { continue };
+        for w in layout.windows.iter().filter(|w| w.live_gui) {
+            let Some(publish) = w.publish else { continue };
             let cached = self.gui_cache.get(&w.id);
             let cache_matches = cached.is_some_and(|c| c.rect == publish);
             let needs_refresh = cached.is_some_and(|c| c.needs_refresh);
@@ -519,7 +709,7 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             // resized: translate them on a move and stretch them to the new
             // size during a resize.  The full client readback happens once
             // the geometry stops changing (needs_refresh), not every frame.
-            let reused = if !full {
+            let reused = if !layout.full {
                 self.gui_cache.get(&w.id).and_then(|cached| {
                     if cached.rect == publish {
                         return None;
@@ -571,7 +761,7 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             if cache_matches && cached.is_some_and(|c| c.oversized) && !needs_refresh {
                 continue;
             }
-            if full || !cache_matches || needs_refresh {
+            if layout.full || !cache_matches || needs_refresh {
                 if self.gui_window_oversized(publish) {
                     self.gui_cache.insert(
                         w.id,
@@ -585,16 +775,15 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
                     self.gui_oversized_fallbacks += 1;
                     continue;
                 }
-                let protect = self.gui_protected_keys(&snap, Some(w.id));
-                let (shape, radius) = desk
-                    .geometry(w.id)
-                    .map_or((publish, 0), |g| (g.inner(), g.inner_radius()));
+                let protect = self.gui_protected_keys(&layout.snapshot, Some(w.id));
+                let (shape, radius) = (w.geom.inner(), w.geom.inner_radius());
                 if let Some(rgba) = self.read_gui_full(w.id, publish, gui) {
                     self.upload_gui_window(w.id, publish, &rgba, &protect, shape, radius);
                 }
                 continue;
             }
-            let hits: Vec<Rectangle> = damaged_rects
+            let hits: Vec<Rectangle> = layout
+                .damaged_rects
                 .iter()
                 .filter_map(|d| d.intersect(publish))
                 .filter(|r| !r.is_empty())
@@ -603,11 +792,9 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
                 continue;
             }
             let hits = merge_gui_damage(hits);
-            let (shape, radius) = desk
-                .geometry(w.id)
-                .map_or((publish, 0), |g| (g.inner(), g.inner_radius()));
+            let (shape, radius) = (w.geom.inner(), w.geom.inner_radius());
             if hits.iter().any(|hit| *hit == publish) {
-                let protect = self.gui_protected_keys(&snap, Some(w.id));
+                let protect = self.gui_protected_keys(&layout.snapshot, Some(w.id));
                 if let Some(rgba) = self.read_gui_full(w.id, publish, gui) {
                     self.upload_gui_window(w.id, publish, &rgba, &protect, shape, radius);
                 }
@@ -617,18 +804,18 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         }
 
         // Update pointer cursor tile in the polychrome atlas if its pixels changed.
-        let cursor_tile = self.ensure_cursor_tile(&pointer);
+        let cursor_tile = self.ensure_cursor_tile(pointer);
 
-        // Build the complete V3D scene.
+        // Build the complete V3D scene from the laid-out geometry and stacking.
         let theme = &desk.style.theme;
         let mut scene = Scene::new(screen);
         scene.background =
             to_draw_color(r9_desktop_config::Rgba { a: 0xFF, ..theme.rgba(ColorRole::Desktop) });
 
-        for w in &snap.windows {
-            let Some(geom) = desk.geometry(w.id) else { continue };
+        for w in &layout.windows {
+            let geom = w.geom;
             let focused = w.focused;
-            let opacity = desk.style.opacity(focused);
+            let opacity = w.opacity;
 
             let outer_radius = geom.outer_radius();
             let inner_radius = geom.inner_radius();
@@ -678,7 +865,7 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             };
 
             if w.live_gui {
-                if let Some(publish) = geom.publish() {
+                if let Some(publish) = w.publish {
                     for margin in subtract(geom.inner(), publish) {
                         if !margin.is_empty() {
                             scene.push(ScenePrimitive::Quad(Quad::new(margin, bg_color)));
@@ -713,12 +900,12 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         }
 
         // Sweep / drag outline overlay.
-        if let Some(rect) = desk.sweep_frame() {
+        if let Some(rect) = layout.sweep {
             emit_frame_outline(&mut scene, rect, 2, to_draw_color(theme.rgba(ColorRole::Sweep)));
         }
 
         // Context menu overlay.
-        if let Some(menu) = &desk.menu {
+        if let Some(menu) = &layout.menu {
             let mut font = renderer.font_mut();
             let shadow = desk.style.resolved.shadow.as_ref();
             self.emit_menu(&mut scene, theme, menu, shadow, &mut font);
@@ -727,16 +914,28 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         self.base_scene = Some(scene.clone());
         self.scene_rebuilds += 1;
 
-        // Pointer cursor on top.
-        self.append_pointer(&mut scene, screen, origin, &pointer, cursor_tile);
+        // Pointer cursor on top; the complete scene is returned by Prepaint.
+        self.append_pointer(&mut scene, screen, layout.pointer.origin, pointer, cursor_tile);
+        let hitboxes = resolve_hitboxes(&layout.hitboxes, screen, 0);
+        DesktopPrepaint { scene, hitboxes, pointer_only: false }
+    }
 
-        // Damage only scheduled this frame; always render the complete target.
-        let presented = self.presenter.render(&scene)?;
+    /// Paint phase: render/submit/present the complete scene and flip the target.
+    /// This is the only production V3D/Mali path that calls the presenter.
+    fn paint(
+        &mut self,
+        layout: DesktopLayout,
+        prepaint: DesktopPrepaint,
+    ) -> Result<PresentedFrame, PresenterError> {
+        let presented = self.presenter.render(&prepaint.scene)?;
         self.frames += 1;
+        if prepaint.pointer_only {
+            self.pointer_only_frames += 1;
+        }
         self.last_size = Some((presented.width, presented.height));
-        self.cursor = Some((origin, pointer));
-        self.snapshot = Some(snap);
-        Ok(Some(presented))
+        self.cursor = Some((layout.pointer.origin, layout.pointer.image));
+        self.snapshot = Some(layout.snapshot);
+        Ok(presented)
     }
 
     fn append_pointer(
@@ -2557,6 +2756,7 @@ mod tests {
 
     use super::*;
     use crate::desktop::{FsAssets, LaunchPlan, PreparedStyle, WindowedDesktop};
+    use crate::frame_phases::FramePhase;
 
     struct MockV3dState {
         next_id: u32,
@@ -2758,6 +2958,114 @@ mod tests {
             backoff_ms: backoff_ms.to_vec(),
             selftest,
         }
+    }
+
+    #[test]
+    fn v3d_desktop_runs_layout_prepaint_paint_in_order_and_idle_runs_none() {
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let mut v3d = V3dDesktop::from_device(Box::new(MockV3d(state.clone())), 800, 600).unwrap();
+        let (mut renderer, desk, gui) = test_env();
+        let first = v3d
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40))
+            .unwrap()
+            .expect("scheduled first frame");
+        assert!(first.primitives > 0);
+        let d0 = v3d.diagnostics();
+        assert_eq!((d0.layout_phases, d0.prepaint_phases, d0.paint_phases), (1, 1, 1));
+        assert_eq!(
+            v3d.phase_counts(),
+            PhaseCounts { layout_phases: 1, prepaint_phases: 1, paint_phases: 1 }
+        );
+        assert_eq!(
+            v3d.phase_log(),
+            &[
+                PhaseEntry { sequence: 1, phase: FramePhase::Layout },
+                PhaseEntry { sequence: 1, phase: FramePhase::Prepaint },
+                PhaseEntry { sequence: 1, phase: FramePhase::Paint },
+            ]
+        );
+        assert_eq!(d0.phase_log, v3d.phase_log());
+
+        // Idle: no phases, no presenter render, no submit.
+        let idle = v3d.present(&mut renderer, &desk, &gui, Point::new(40, 40)).unwrap();
+        assert!(idle.is_none());
+        assert_eq!(state.borrow().submits, 1);
+        let d1 = v3d.diagnostics();
+        assert_eq!((d1.layout_phases, d1.prepaint_phases, d1.paint_phases), (1, 1, 1));
+        assert_eq!(d1.phase_log, d0.phase_log);
+        assert_eq!(d1.presenter.frames_rendered, 1);
+
+        // Pointer-only move: still emits the complete scene and runs all three
+        // phases, including Paint with a full presenter render/flip.
+        let moved = v3d.present(&mut renderer, &desk, &gui, Point::new(320, 210)).unwrap();
+        assert!(moved.is_some());
+        assert_eq!(state.borrow().submits, 2);
+        let d2 = v3d.diagnostics();
+        assert_eq!((d2.layout_phases, d2.prepaint_phases, d2.paint_phases), (2, 2, 2));
+        assert_eq!(d2.pointer_only_frames, 1);
+        assert_eq!(d2.presenter.frames_rendered, 2);
+        assert_eq!(
+            &d2.phase_log[3..],
+            &[
+                PhaseEntry { sequence: 2, phase: FramePhase::Layout },
+                PhaseEntry { sequence: 2, phase: FramePhase::Prepaint },
+                PhaseEntry { sequence: 2, phase: FramePhase::Paint },
+            ]
+        );
+    }
+
+    #[test]
+    fn v3d_desktop_layout_and_prepaint_expose_geometry_holes_and_hitboxes() {
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let mut v3d = V3dDesktop::from_device(Box::new(MockV3d(state)), 800, 600).unwrap();
+        let (mut renderer, mut desk, mut gui) = test_env();
+        let gui_id = desk.alloc_term_window(Some(Rectangle::from_coords(100, 90, 420, 300)));
+        desk.terms.get_mut(&gui_id).unwrap().gui_active = true;
+        let publish = desk.geometry(gui_id).and_then(|g| g.publish()).unwrap();
+        gui.set_window(gui_id, publish, gui_pixels(publish, 3));
+        desk.handle_mouse(r9_draw::input::MouseEvent {
+            xy: Point::new(700, 520),
+            buttons: r9_draw::input::BUTTON_3,
+            msec: 1,
+            resized: false,
+        });
+
+        let layout = v3d
+            .layout(&mut renderer, &desk, &gui, Point::new(40, 40))
+            .expect("scheduled layout");
+        assert_eq!(layout.screen, desk.wm.screen());
+        assert!(!layout.windows.is_empty());
+        let window = layout.windows.iter().find(|w| w.id == gui_id).expect("gui window layout");
+        let geom = desk.geometry(gui_id).unwrap();
+        assert_eq!(window.outer, geom.outer());
+        assert_eq!(window.inner, geom.inner());
+        assert_eq!(window.publish, Some(publish));
+        assert_eq!(window.outer_clip, geom.outer().intersect(layout.screen).unwrap());
+        assert_eq!(window.inner_clip, geom.inner().intersect(layout.screen).unwrap());
+        assert!(window.live_gui);
+        assert_eq!(layout.gui_holes.len(), 1);
+        let hole = &layout.gui_holes[0];
+        assert_eq!(hole.id, gui_id);
+        assert_eq!(hole.publish, publish);
+        assert_eq!(hole.shape, geom.inner());
+        assert_eq!(hole.radius, geom.inner_radius());
+        assert_eq!(hole.opacity, desk.style.opacity(window.focused));
+        assert!(layout.menu.is_some(), "menu geometry retained by Layout");
+        assert!(layout.hitboxes.iter().any(|h| h.id == gui_id));
+        assert!(layout.hitboxes.iter().any(|h| h.id == MENU_HITBOX_ID));
+        assert!(layout.pointer.moved);
+
+        let prepaint = v3d.prepaint(&mut renderer, &desk, &gui, &layout);
+        assert_eq!(prepaint.scene.bounds, layout.screen);
+        assert!(!prepaint.scene.is_empty());
+        assert!(!prepaint.pointer_only);
+        assert!(prepaint.hitboxes.iter().any(|h| h.id == gui_id));
+        assert!(prepaint.hitboxes.iter().any(|h| h.id == MENU_HITBOX_ID));
+        assert!(prepaint.hitboxes.iter().all(|h| layout.screen.contains_rect(h.effective_clip)));
+
+        let presented = v3d.paint(layout, prepaint).expect("paint");
+        assert!(presented.primitives > 0);
+        assert!(v3d.size() == (800, 600));
     }
 
     #[test]
@@ -3737,8 +4045,12 @@ mod tests {
         assert_eq!(d.hardware_frames, 1);
         assert_eq!(d.software_frames, 0);
         assert_eq!(d.presenter.frames_rendered, 1);
+        let desktop = mali.desktop.as_ref().expect("mali desktop");
+        let d0 = desktop.phase_counts();
+        assert_eq!((d0.layout_phases, d0.prepaint_phases, d0.paint_phases), (1, 1, 1));
+        let log0 = desktop.phase_log().to_vec();
 
-        // Idle frame: same scene and cursor -> no GPU submit or flip.
+        // Idle frame: same scene and cursor -> no GPU submit or flip and no phase.
         let idle = mali
             .present(&mut renderer, &desk, &gui, Point::new(40, 40), 5)
             .expect("idle");
@@ -3746,8 +4058,12 @@ mod tests {
         assert_eq!(state.borrow().submits, 1);
         assert_eq!(state.borrow().flips, 1);
         assert_eq!(mali.diagnostics().hardware_frames, 1);
+        let desktop = mali.desktop.as_ref().expect("mali desktop");
+        let d1 = desktop.phase_counts();
+        assert_eq!((d1.layout_phases, d1.prepaint_phases, d1.paint_phases), (1, 1, 1));
+        assert_eq!(desktop.phase_log(), log0.as_slice());
 
-        // Cursor move renders another hardware frame.
+        // Cursor move renders another hardware frame through all phases.
         let moved = mali
             .present(&mut renderer, &desk, &gui, Point::new(70, 60), 10)
             .expect("moved");
@@ -3755,6 +4071,17 @@ mod tests {
         assert_eq!(state.borrow().submits, 2);
         assert_eq!(state.borrow().flips, 2);
         assert_eq!(mali.diagnostics().hardware_frames, 2);
+        let desktop = mali.desktop.as_ref().expect("mali desktop");
+        let d2 = desktop.phase_counts();
+        assert_eq!((d2.layout_phases, d2.prepaint_phases, d2.paint_phases), (2, 2, 2));
+        assert_eq!(
+            &desktop.phase_log()[3..],
+            &[
+                PhaseEntry { sequence: 2, phase: FramePhase::Layout },
+                PhaseEntry { sequence: 2, phase: FramePhase::Prepaint },
+                PhaseEntry { sequence: 2, phase: FramePhase::Paint },
+            ]
+        );
         assert!(!state.borrow().bos.is_empty());
     }
 

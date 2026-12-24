@@ -10,6 +10,7 @@ pub mod config;
 pub mod console_layout;
 pub mod desktop;
 pub mod effects;
+pub mod frame_phases;
 pub mod geometry;
 pub mod gpui_compositor;
 pub mod mousequeue;
