@@ -863,6 +863,7 @@ pub fn maybe_preempt(frame: &mut TrapFrame) -> bool {
 
 pub fn block_current() {
     let Some(cur) = current_ptr() else { return };
+    // SAFETY: cur is the stable Box-resident current proc.
     let pid = unsafe { (*cur).pid };
     {
         let node = LockNode::new();
@@ -884,6 +885,7 @@ pub fn block_current() {
 
 pub fn sleep_current(until: u64) {
     let Some(cur) = current_ptr() else { return };
+    // SAFETY: cur is the stable Box-resident current proc.
     let pid = unsafe { (*cur).pid };
     {
         let node = LockNode::new();
@@ -935,6 +937,7 @@ pub fn service_timers(now: u64) {
 
 pub fn preempt_current() {
     if let Some(cur) = current_ptr() {
+        // SAFETY: cur is the stable Box-resident current proc.
         let pid = unsafe { (*cur).pid };
         {
             let node = LockNode::new();
@@ -950,6 +953,8 @@ pub fn preempt_current() {
         if frame.is_null() {
             switch_out(cur, None);
         } else {
+            // SAFETY: CURRENT_FRAME is the live trap frame on this proc's
+            // own kernel stack while the syscall is executing.
             switch_out(cur, Some(unsafe { &mut *frame }));
         }
     }
@@ -1161,6 +1166,7 @@ fn quote_status(msg: &str) -> alloc::string::String {
 
 pub fn sys_await(frame: &mut TrapFrame) -> i64 {
     let Some(cur) = current_ptr() else { return -1 };
+    // SAFETY: cur is the stable Box-resident current proc.
     let pid = unsafe { (*cur).pid };
     let buf = frame.a0();
     let buflen = frame.a1() & 0xffff_ffff;
@@ -1287,6 +1293,8 @@ pub fn sys_rfork(frame: &mut TrapFrame) -> i64 {
         None
     };
     // Save parent FPU state before copying.
+    // SAFETY: cur is the stable Box-resident current proc; the syscall runs
+    // with IRQs masked on the current hart.
     unsafe {
         let p = &mut *cur;
         fpu::save_proc(&mut p.fp, &mut p.rvv, frame.sstatus, p.vector_active);
@@ -1309,6 +1317,7 @@ pub fn sys_rfork(frame: &mut TrapFrame) -> i64 {
         parent_no_legacy,
         parent_pri,
     ) = unsafe {
+        // SAFETY: as above; only reads the current proc fields.
         let p = &*cur;
         (
             p.pid,
@@ -1331,11 +1340,13 @@ pub fn sys_rfork(frame: &mut TrapFrame) -> i64 {
     // SAFETY: cur names the stable Box-resident current Proc, read under
     // the syscall's IRQ-masked context.
     let child_space = if plan.share_memory {
+        // SAFETY: cur names the stable Box-resident current Proc.
         match unsafe { (*cur).space.clone_space_shared(true) } {
             Ok(s) => s,
             Err(_) => return -1,
         }
     } else {
+        // SAFETY: as above.
         match unsafe { (*cur).space.clone_space() } {
             Ok(s) => s,
             Err(_) => return -1,

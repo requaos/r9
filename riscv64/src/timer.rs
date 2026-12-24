@@ -96,9 +96,6 @@ fn write_stimecmp(v: u64) {
 #[cfg(not(all(not(test), target_arch = "riscv64")))]
 fn write_stimecmp(_v: u64) {}
 
-#[cfg(all(not(test), not(target_arch = "riscv64")))]
-fn write_stimecmp(_v: u64) {}
-
 pub fn arm_next(delta: u64) {
     let next = read_time().saturating_add(delta);
     match mode() {
