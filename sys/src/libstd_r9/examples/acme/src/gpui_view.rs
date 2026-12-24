@@ -8,10 +8,12 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use r9_desktop_config::ColorRole;
 use r9_draw::frame::FrameLine;
 use r9_draw::input::{MouseEvent, SCROLL_DOWN, SCROLL_UP};
 use r9_draw::{Color, Point, Rectangle};
 use r9_gpui::scene::{Quad, Scene, ScenePrimitive};
+use r9_gpui::theme::Theme;
 use r9_gpui::{
     Chord, ChordEvent, MouseButton, Pixels, PlatformEvent, Point as GpuiPoint, PresentedFrame,
     PresenterError, R9Window, ScenePresenter, ScrollDelta, ScrollWheelEvent,
@@ -23,30 +25,54 @@ use crate::fs::AcmeFs;
 use crate::layout::{BORDER, SCROLL_WID, TextId, WinId};
 use crate::look::Action;
 
-/// `tagcols[BACK]`: `allocimagemix(DPalebluegreen, DWhite)`.
-pub const TAG_BACK: Color = Color(0xEAFF_FFFF);
-/// `tagcols[HIGH]`: `DPalegreygreen`.
-pub const TAG_HIGH: Color = Color(0x9EEE_EEFF);
-/// `tagcols[BORD]`: `DPurpleblue`.
-pub const TAG_BORD: Color = Color(0x8888_CCFF);
-/// `textcols[BACK]`: `allocimagemix(DPaleyellow, DWhite)`.
-pub const BODY_BACK: Color = Color(0xFFFF_EAFF);
-/// `textcols[HIGH]`: `DDarkyellow`.
-pub const BODY_HIGH: Color = Color(0xEEEE_9EFF);
-/// `textcols[BORD]`: `DYellowgreen`.
-pub const BODY_BORD: Color = Color(0x9999_4CFF);
-/// `TEXT` and `HTEXT`.
-pub const TEXT: Color = Color::BLACK;
-/// The dirty window's button centre: `DMedblue`.
-pub const MOD_BUTTON: Color = Color(0x0000_99FF);
-/// The column button: `DPurpleblue`.
-pub const COL_BUTTON: Color = Color(0x8888_CCFF);
-/// The lines between rows, columns and windows.
-pub const BORDER_COLOR: Color = Color::BLACK;
-/// A column's background below its windows.
-pub const COLUMN_BACK: Color = Color::WHITE;
 /// libframe's `FRTICKW`.
 pub const FRTICKW: i32 = 3;
+
+/// acme's scene palette derived from the shared desktop [`Theme`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AcmeColors {
+    /// `tagcols[BACK]` ← `MenuBg`.
+    pub tag_back: Color,
+    /// `tagcols[HIGH]` ← `SelectionBg`.
+    pub tag_high: Color,
+    /// `tagcols[BORD]` ← `IdleBorder`.
+    pub tag_bord: Color,
+    /// `textcols[BACK]` ← `WindowBg`.
+    pub body_back: Color,
+    /// `textcols[HIGH]` ← `SelectionBg`.
+    pub body_high: Color,
+    /// `textcols[BORD]` ← `FocusBorder`.
+    pub body_bord: Color,
+    /// Text glyphs, caret tick and tag text ← `WindowFg`.
+    pub text: Color,
+    /// The dirty window's button centre ← `TitleFocused`.
+    pub mod_button: Color,
+    /// The column button ← `TitleBg`.
+    pub col_button: Color,
+    /// The lines between rows, columns and windows ← `IdleBorder`.
+    pub border: Color,
+    /// A column's background below its windows ← `WindowBgUnfocused`.
+    pub column_back: Color,
+}
+
+impl AcmeColors {
+    /// Map the shared theme roles onto acme's Harvey palette.
+    pub fn from_theme(theme: &Theme) -> Self {
+        Self {
+            tag_back: theme.color(ColorRole::MenuBg),
+            tag_high: theme.color(ColorRole::SelectionBg),
+            tag_bord: theme.color(ColorRole::IdleBorder),
+            body_back: theme.color(ColorRole::WindowBg),
+            body_high: theme.color(ColorRole::SelectionBg),
+            body_bord: theme.color(ColorRole::FocusBorder),
+            text: theme.color(ColorRole::WindowFg),
+            mod_button: theme.color(ColorRole::TitleFocused),
+            col_button: theme.color(ColorRole::TitleBg),
+            border: theme.color(ColorRole::IdleBorder),
+            column_back: theme.color(ColorRole::WindowBgUnfocused),
+        }
+    }
+}
 
 /// What a chord did to the acme model.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -91,6 +117,7 @@ pub enum AcmeInputOutcome {
 pub struct AcmeGpuiView {
     screen: Rectangle,
     font: Rc<AcmeFont>,
+    theme: Theme,
     drag: Cell<Option<(TextId, usize)>>,
 }
 
@@ -146,14 +173,24 @@ fn x_of(line: &FrameLine, q: usize, left: i32, cell_w: i32) -> i32 {
 }
 
 impl AcmeGpuiView {
-    /// A view over `screen` with the builtin face.
+    /// A view over `screen` with the builtin face and the classic theme.
     pub fn new(screen: Rectangle) -> Self {
-        Self::with_font(screen, Rc::new(AcmeFont::builtin()))
+        Self::with_theme_font(screen, Rc::new(AcmeFont::builtin()), Theme::classic())
     }
 
-    /// A view over `screen` drawing with `font`.
+    /// A view over `screen` drawing with `font` and the classic theme.
     pub fn with_font(screen: Rectangle, font: Rc<AcmeFont>) -> Self {
-        Self { screen: screen.canonical(), font, drag: Cell::new(None) }
+        Self::with_theme_font(screen, font, Theme::classic())
+    }
+
+    /// A view over `screen` with the builtin face and `theme`.
+    pub fn with_theme(screen: Rectangle, theme: Theme) -> Self {
+        Self::with_theme_font(screen, Rc::new(AcmeFont::builtin()), theme)
+    }
+
+    /// A view over `screen` drawing with `font` and `theme`.
+    pub fn with_theme_font(screen: Rectangle, font: Rc<AcmeFont>, theme: Theme) -> Self {
+        Self { screen: screen.canonical(), font, theme, drag: Cell::new(None) }
     }
 
     /// The current screen rectangle.
@@ -169,26 +206,47 @@ impl AcmeGpuiView {
         self.font.clone()
     }
 
+    /// The active shared theme.
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// Replace the active shared theme.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
+    /// Replace the drawing face.
+    pub fn set_font(&mut self, font: Rc<AcmeFont>) {
+        self.font = font;
+    }
+
+    /// The scene palette for the active theme.
+    pub fn colors(&self) -> AcmeColors {
+        AcmeColors::from_theme(&self.theme)
+    }
+
     /// Build the scene from the acme layout and documents.
     pub fn build_scene(&self, fs: &AcmeFs) -> Scene {
         let mut scene = Scene::new(self.screen);
         let screen = self.screen;
         let layout = &fs.layout;
+        let colors = self.colors();
         let (_, line_h) = layout.metrics();
-        fill(&mut scene, screen, screen, BORDER_COLOR);
-        fill(&mut scene, layout.row_tag_rect(), screen, TAG_BACK);
-        self.push_text(&mut scene, fs, TextId::RowTag, TAG_HIGH);
+        fill(&mut scene, screen, screen, colors.border);
+        fill(&mut scene, layout.row_tag_rect(), screen, colors.tag_back);
+        self.push_text(&mut scene, fs, TextId::RowTag, colors.tag_high, &colors);
         for column in layout.columns() {
-            fill(&mut scene, column.rect, screen, COLUMN_BACK);
-            fill(&mut scene, column.tag_rect, screen, TAG_BACK);
+            fill(&mut scene, column.rect, screen, colors.column_back);
+            fill(&mut scene, column.tag_rect, screen, colors.tag_back);
             let button = Rectangle::from_coords(
                 column.tag_rect.min.x,
                 column.tag_rect.min.y,
                 column.tag_rect.min.x + SCROLL_WID,
                 column.tag_rect.max.y,
             );
-            fill(&mut scene, button, column.tag_rect, COL_BUTTON);
-            self.push_text(&mut scene, fs, TextId::ColTag(column.id), TAG_HIGH);
+            fill(&mut scene, button, column.tag_rect, colors.col_button);
+            self.push_text(&mut scene, fs, TextId::ColTag(column.id), colors.tag_high, &colors);
             for pane in &column.panes {
                 let Some(doc) = fs.docs.get(&pane.id) else { continue };
                 let border = Rectangle::from_coords(
@@ -197,20 +255,20 @@ impl AcmeGpuiView {
                     pane.rect.max.x,
                     pane.rect.min.y,
                 );
-                fill(&mut scene, border, column.rect, BORDER_COLOR);
-                fill(&mut scene, pane.tag_rect, screen, TAG_BACK);
+                fill(&mut scene, border, column.rect, colors.border);
+                fill(&mut scene, pane.tag_rect, screen, colors.tag_back);
                 let rule = Rectangle::from_coords(
                     pane.rect.min.x,
                     pane.tag_rect.max.y,
                     pane.rect.max.x,
                     pane.body_all.min.y,
                 );
-                fill(&mut scene, rule, pane.rect, TAG_BORD);
-                self.push_text(&mut scene, fs, TextId::Tag(pane.id), TAG_HIGH);
-                self.push_button(&mut scene, pane.tag_rect.min, pane.rect, line_h, doc);
-                fill(&mut scene, pane.body_all, screen, BODY_BACK);
-                self.push_scrollbar(&mut scene, fs, pane.id);
-                self.push_text(&mut scene, fs, TextId::Body(pane.id), BODY_HIGH);
+                fill(&mut scene, rule, pane.rect, colors.tag_bord);
+                self.push_text(&mut scene, fs, TextId::Tag(pane.id), colors.tag_high, &colors);
+                self.push_button(&mut scene, pane.tag_rect.min, pane.rect, line_h, doc, &colors);
+                fill(&mut scene, pane.body_all, screen, colors.body_back);
+                self.push_scrollbar(&mut scene, fs, pane.id, &colors);
+                self.push_text(&mut scene, fs, TextId::Body(pane.id), colors.body_high, &colors);
             }
         }
         scene
@@ -223,23 +281,24 @@ impl AcmeGpuiView {
         clip: Rectangle,
         line_h: i32,
         doc: &crate::fs::Document,
+        colors: &AcmeColors,
     ) {
         let all = Rectangle::new(at, at.add(Point::new(SCROLL_WID + 2, line_h + 1)));
         let Some(all) = all.intersect(clip) else { return };
-        scene.push(ScenePrimitive::Quad(Quad::new(all, TAG_BACK)));
+        scene.push(ScenePrimitive::Quad(Quad::new(all, colors.tag_back)));
         let framed = Rectangle::from_coords(all.min.x, all.min.y, all.max.x - 2, all.max.y);
         scene.push(ScenePrimitive::Quad(
-            Quad::new(framed, TAG_BACK).with_border(TAG_BORD, [2.0; 4]),
+            Quad::new(framed, colors.tag_back).with_border(colors.tag_bord, [2.0; 4]),
         ));
         let scratch = doc.path.ends_with('/') || doc.path.ends_with("+Errors");
         if doc.dirty && !scratch {
-            fill(scene, framed.inset(2), framed, MOD_BUTTON);
+            fill(scene, framed.inset(2), framed, colors.mod_button);
         }
     }
 
     // Harvey `textscrdraw`: the bar in BORD, the visible part in BACK with a
     // BORD line at its right.
-    fn push_scrollbar(&self, scene: &mut Scene, fs: &AcmeFs, id: WinId) {
+    fn push_scrollbar(&self, scene: &mut Scene, fs: &AcmeFs, id: WinId, colors: &AcmeColors) {
         let Some(pane) = fs.layout.pane(id) else { return };
         let bar = pane.scroll_rect;
         if bar.is_empty() {
@@ -247,11 +306,11 @@ impl AcmeGpuiView {
         }
         let (org, end) = self.visible_range(fs, id);
         let total = fs.docs.get(&id).map_or(0, |doc| doc.body.len_chars());
-        fill(scene, bar, bar, BODY_BORD);
+        fill(scene, bar, bar, colors.body_bord);
         let thumb = scrpos(bar, org, end, total);
-        fill(scene, thumb, bar, BODY_BACK);
+        fill(scene, thumb, bar, colors.body_back);
         let edge = Rectangle::from_coords(thumb.max.x - 1, thumb.min.y, thumb.max.x, thumb.max.y);
-        fill(scene, edge, bar, BODY_BORD);
+        fill(scene, edge, bar, colors.body_bord);
     }
 
     /// The runes a body shows: its origin and one past its last visible rune.
@@ -266,7 +325,14 @@ impl AcmeGpuiView {
         (org, end.max(org))
     }
 
-    fn push_text(&self, scene: &mut Scene, fs: &AcmeFs, t: TextId, high: Color) {
+    fn push_text(
+        &self,
+        scene: &mut Scene,
+        fs: &AcmeFs,
+        t: TextId,
+        high: Color,
+        colors: &AcmeColors,
+    ) {
         let layout = &fs.layout;
         let (Some(rect), Some(frame)) = (layout.text_rect(t), layout.frame(t)) else { return };
         if rect.is_empty() {
@@ -289,7 +355,7 @@ impl AcmeGpuiView {
                 };
                 fill(scene, Rectangle::from_coords(x0, y, x1, y + line_h), rect, high);
             }
-            self.push_line(scene, line, rect, y);
+            self.push_line(scene, line, rect, y, colors.text);
         }
         if sel.is_empty()
             && let Some(p) = layout.pt_of_char(t, sel.q0)
@@ -303,21 +369,26 @@ impl AcmeGpuiView {
                 scene,
                 Rectangle::from_coords(x + mid, p.y, x + mid + 1, p.y + line_h),
                 tick,
-                TEXT,
+                colors.text,
             );
-            fill(scene, Rectangle::from_coords(x, p.y, x + FRTICKW, p.y + FRTICKW), tick, TEXT);
+            fill(
+                scene,
+                Rectangle::from_coords(x, p.y, x + FRTICKW, p.y + FRTICKW),
+                tick,
+                colors.text,
+            );
             let bottom = p.y + line_h;
             fill(
                 scene,
                 Rectangle::from_coords(x, bottom - FRTICKW, x + FRTICKW, bottom),
                 tick,
-                TEXT,
+                colors.text,
             );
         }
     }
 
     // One line's glyphs as merged horizontal runs per pixel row.
-    fn push_line(&self, scene: &mut Scene, line: &FrameLine, rect: Rectangle, y: i32) {
+    fn push_line(&self, scene: &mut Scene, line: &FrameLine, rect: Rectangle, y: i32, text: Color) {
         let height = self.font.height().max(1) as usize;
         let cell_w = self.font.width();
         let mut rows: Vec<Vec<(i32, i32)>> = vec![Vec::new(); height];
@@ -344,7 +415,7 @@ impl AcmeGpuiView {
         for (dy, runs) in rows.into_iter().enumerate() {
             let yy = y + dy as i32;
             for (x0, x1) in runs {
-                fill(scene, Rectangle::from_coords(x0, yy, x1, yy + 1), rect, TEXT);
+                fill(scene, Rectangle::from_coords(x0, yy, x1, yy + 1), rect, text);
             }
         }
     }

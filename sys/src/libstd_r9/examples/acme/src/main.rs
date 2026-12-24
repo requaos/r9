@@ -40,6 +40,7 @@ mod gui {
     use acme::{AcmeFont, AcmeFs, WinId, exec, srv};
     use r9_draw::input::Keyboardctl;
     use r9_draw::{Display, FsDrawTransport, Rectangle};
+    use r9_gpui::theme::{DEFAULT_POLL_INTERVAL, Theme, ThemeWatcher};
     use r9_gpui::{FsWsysBackend, R9Display, R9Window};
 
     type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -122,7 +123,8 @@ mod gui {
                 _ => files.push(arg),
             }
         }
-        let (font, warning) = AcmeFont::open(font_path);
+        let theme = Theme::load_active();
+        let (font, warning) = AcmeFont::for_theme(&theme, font_path);
         if let Some(warning) = warning {
             eprintln!("acme: {warning}");
         }
@@ -167,6 +169,7 @@ mod gui {
         let server_tx = server_rx.try_clone()?;
         srv::spawn_server(fs.clone(), server_rx, server_tx, Box::new(move || server_notify()))?;
 
+        let theme_tx = tx.clone();
         spawn_reader(
             "mouse",
             tx.clone(),
@@ -174,6 +177,12 @@ mod gui {
             |mouse| mouse.read().map(Input::Mouse),
         )?;
         spawn_reader("keyboard", tx, Keyboardctl::open, |keys| keys.read_rune().map(Input::Key))?;
+        // Follow the active desktop config on a background thread so the
+        // blocking receive below wakes on theme/font changes.
+        let _watcher =
+            ThemeWatcher::active().spawn_background(DEFAULT_POLL_INTERVAL, move |theme| {
+                let _ = theme_tx.send(Input::Theme(theme));
+            });
 
         let win_id = std::fs::read_to_string("/dev/winid")
             .ok()
@@ -188,7 +197,8 @@ mod gui {
             fs: fs.clone(),
             notify,
         };
-        let mut app = App::with_font(fs, host, rect, Rc::new(font));
+        let mut app = App::with_theme_font(fs, host, rect, Rc::new(font), theme);
+        app.set_explicit_font(font_path.is_some());
         draw(&app);
         while let Ok(first) = rx.recv() {
             let mut redraw = false;

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use r9_draw::display::DrawTransport;
 use r9_draw::input::{InputTransport, MouseEvent, Mousectl};
 use r9_draw::{Color, Display, Rectangle};
+use r9_gpui::theme::Theme;
 use r9_gpui::{PresentedFrame, PresenterError, R9Window, SoftwareSurface, px};
 
 use crate::font::AcmeFont;
@@ -31,12 +32,14 @@ where
 }
 
 /// One event for the main loop.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Input {
     Mouse(MouseEvent),
     Key(char),
     /// The 9P server changed the model.
     Changed,
+    /// The active desktop theme changed.
+    Theme(Theme),
 }
 
 /// What the main loop does next.
@@ -63,6 +66,8 @@ pub struct App<H: Host> {
     view: AcmeGpuiView,
     window: R9Window,
     host: H,
+    /// `-f font` was given: theme font changes leave the face alone.
+    explicit_font: bool,
 }
 
 fn local(rect: Rectangle) -> Rectangle {
@@ -71,17 +76,23 @@ fn local(rect: Rectangle) -> Rectangle {
 
 impl<H: Host> App<H> {
     /// Lay acme out over the window at screen rectangle `rect`, with the
-    /// builtin face.
+    /// builtin face and the classic theme.
     pub fn new(fs: Arc<Mutex<AcmeFs>>, host: H, rect: Rectangle) -> Self {
         Self::with_font(fs, host, rect, Rc::new(AcmeFont::builtin()))
     }
 
-    /// Lay acme out drawing with `font`.
-    pub fn with_font(
+    /// Lay acme out drawing with `font` and the classic theme.
+    pub fn with_font(fs: Arc<Mutex<AcmeFs>>, host: H, rect: Rectangle, font: Rc<AcmeFont>) -> Self {
+        Self::with_theme_font(fs, host, rect, font, Theme::classic())
+    }
+
+    /// Lay acme out drawing with `font` and the shared `theme`.
+    pub fn with_theme_font(
         fs: Arc<Mutex<AcmeFs>>,
         mut host: H,
         rect: Rectangle,
         font: Rc<AcmeFont>,
+        theme: Theme,
     ) -> Self {
         let window = host.window(rect);
         window.set_line_height(px(font.height() as f32));
@@ -90,8 +101,51 @@ impl<H: Host> App<H> {
             model.layout.set_metrics(font.width(), font.height());
             model.layout.set_screen(local(rect));
         }
-        let view = AcmeGpuiView::with_font(local(rect), font);
-        Self { fs, view, window, host }
+        let view = AcmeGpuiView::with_theme_font(local(rect), font, theme);
+        Self { fs, view, window, host, explicit_font: false }
+    }
+
+    /// Mark whether `-f` pinned the drawing face; a pinned face survives
+    /// theme font changes.
+    pub fn set_explicit_font(&mut self, explicit: bool) {
+        self.explicit_font = explicit;
+    }
+
+    /// The active shared theme.
+    pub fn theme(&self) -> &Theme {
+        self.view.theme()
+    }
+
+    /// The active drawing face.
+    pub fn font(&self) -> &AcmeFont {
+        self.view.font()
+    }
+
+    /// The scene view.
+    pub fn view(&self) -> &AcmeGpuiView {
+        &self.view
+    }
+
+    /// Apply a changed theme: update the view, rebuild the Plan 9 face when
+    /// the font spec changed and no `-f` override is pinned, update layout
+    /// metrics and request a redraw.
+    pub fn apply_theme(&mut self, theme: Theme) -> Step {
+        if self.view.theme() == &theme {
+            return Step::Idle;
+        }
+        let font_changed = self.view.theme().font != theme.font;
+        if font_changed && !self.explicit_font {
+            let (font, warning) = AcmeFont::for_theme(&theme, None);
+            if let Some(warning) = warning {
+                eprintln!("acme: {warning}");
+            }
+            let font = Rc::new(font);
+            self.view.set_font(font.clone());
+            self.window.set_line_height(px(font.height() as f32));
+            lock(&self.fs).layout.set_metrics(font.width(), font.height());
+        }
+        self.view.set_theme(theme);
+        Step::Redraw
     }
 
     // Commands and `Exit` that arrived through `event` writes.
@@ -117,6 +171,7 @@ impl<H: Host> App<H> {
     pub fn dispatch(&mut self, input: Input) -> io::Result<Step> {
         match input {
             Input::Changed => Ok(self.drain_requests()),
+            Input::Theme(theme) => Ok(self.apply_theme(theme)),
             Input::Key(rune) => {
                 let typed = self.view.type_rune(&mut lock(&self.fs), rune);
                 Ok(if typed.is_some() { Step::Redraw } else { Step::Idle })
@@ -124,9 +179,10 @@ impl<H: Host> App<H> {
             Input::Mouse(event) if event.resized => {
                 let rect = self.host.reattach()?;
                 let font = self.view.font_rc();
+                let theme = self.view.theme().clone();
                 self.window = self.host.window(rect);
                 self.window.set_line_height(px(font.height() as f32));
-                self.view = AcmeGpuiView::with_font(local(rect), font);
+                self.view = AcmeGpuiView::with_theme_font(local(rect), font, theme);
                 lock(&self.fs).layout.set_screen(local(rect));
                 Ok(Step::Redraw)
             }

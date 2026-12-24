@@ -25,7 +25,7 @@ pub mod text;
 pub use addr::{RuneRange, TextBuf, eval_address};
 pub use font::AcmeFont;
 pub use fs::{AcmeAux, AcmeFile, AcmeFs, AcmeNode, Document, format_event_line, parse_event_line};
-pub use gpui_view::{AcmeChordOutcome, AcmeGpuiView, AcmeInputOutcome};
+pub use gpui_view::{AcmeChordOutcome, AcmeColors, AcmeGpuiView, AcmeInputOutcome};
 pub use layout::{
     AcmeLayout, ColId, ColumnLayout, LINE_HEIGHT, MIN_COL_W, MIN_PANE_H, PaneLayout, TAG_HEIGHT,
     TextId, WinId,

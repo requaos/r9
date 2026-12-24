@@ -6,14 +6,43 @@ use std::path::Path;
 use std::rc::Rc;
 
 use acme::font::AcmeFont;
-use acme::gpui_view::{
-    AcmeGpuiView, AcmeInputOutcome, BODY_BACK, BODY_BORD, BODY_HIGH, COL_BUTTON, MOD_BUTTON,
-    TAG_BACK, TAG_BORD, TEXT, scrpos,
-};
+use acme::gpui_view::{AcmeGpuiView, AcmeInputOutcome, scrpos};
 use acme::{AcmeFs, RuneRange, TextId};
+use r9_desktop_config::ColorRole;
 use r9_draw::fontfile::StdFontSource;
 use r9_draw::{Color, Point, Rectangle};
-use r9_gpui::{SoftwareScenePresenter, SoftwareSurface, px};
+use r9_gpui::SoftwareScenePresenter;
+use r9_gpui::theme::Theme;
+use r9_gpui::{SoftwareSurface, px};
+
+fn classic(role: ColorRole) -> Color {
+    Theme::classic().color(role)
+}
+
+fn body_back() -> Color {
+    classic(ColorRole::WindowBg)
+}
+fn body_bord() -> Color {
+    classic(ColorRole::FocusBorder)
+}
+fn body_high() -> Color {
+    classic(ColorRole::SelectionBg)
+}
+fn col_button() -> Color {
+    classic(ColorRole::TitleBg)
+}
+fn mod_button() -> Color {
+    classic(ColorRole::TitleFocused)
+}
+fn tag_back() -> Color {
+    classic(ColorRole::MenuBg)
+}
+fn tag_bord() -> Color {
+    classic(ColorRole::IdleBorder)
+}
+fn text() -> Color {
+    classic(ColorRole::WindowFg)
+}
 
 const W: i32 = 900;
 const H: i32 = 600;
@@ -74,7 +103,7 @@ fn assert_cell(raster: &Raster, font: &AcmeFont, origin: Point, ch: char, back: 
         for x in 0..font.width() {
             let inked = runs.iter().any(|r| r.y == y && r.x0 <= x && x < r.x1);
             let got = raster.at(origin.add(Point::new(x, y)));
-            let want = if inked { TEXT } else { back };
+            let want = if inked { text() } else { back };
             assert_eq!(got, want, "{ch:?} at {origin:?} + ({x}, {y})");
         }
     }
@@ -92,14 +121,14 @@ fn body_text_appears_in_its_cells() {
     let raster = render(&fs, &view);
     let body = TextId::Body(id);
     for (col, ch) in "hello world".chars().enumerate() {
-        assert_cell(&raster, view.font(), cell(&fs, body, col as i32, 0), ch, BODY_BACK);
+        assert_cell(&raster, view.font(), cell(&fs, body, col as i32, 0), ch, body_back());
     }
-    assert_cell(&raster, view.font(), cell(&fs, body, 0, 1), 'a', BODY_BACK);
-    assert_cell(&raster, view.font(), cell(&fs, body, 1, 1), 'b', BODY_BACK);
+    assert_cell(&raster, view.font(), cell(&fs, body, 0, 1), 'a', body_back());
+    assert_cell(&raster, view.font(), cell(&fs, body, 1, 1), 'b', body_back());
     // A tab advances to the next 8-cell stop.
-    assert_cell(&raster, view.font(), cell(&fs, body, 8, 1), 'c', BODY_BACK);
+    assert_cell(&raster, view.font(), cell(&fs, body, 8, 1), 'c', body_back());
     for col in 2..8 {
-        assert_cell(&raster, view.font(), cell(&fs, body, col, 1), ' ', BODY_BACK);
+        assert_cell(&raster, view.font(), cell(&fs, body, col, 1), ' ', body_back());
     }
 }
 
@@ -110,23 +139,29 @@ fn row_column_and_window_tags_show_their_text() {
     let raster = render(&fs, &view);
     let font = view.font();
     for (col, ch) in "Newcol Kill".chars().enumerate() {
-        assert_cell(&raster, font, cell(&fs, TextId::RowTag, col as i32, 0), ch, TAG_BACK);
+        assert_cell(&raster, font, cell(&fs, TextId::RowTag, col as i32, 0), ch, tag_back());
     }
     let column = fs.layout.columns()[0].id;
     for (col, ch) in "New Cut".chars().enumerate() {
-        assert_cell(&raster, font, cell(&fs, TextId::ColTag(column), col as i32, 0), ch, TAG_BACK);
+        assert_cell(
+            &raster,
+            font,
+            cell(&fs, TextId::ColTag(column), col as i32, 0),
+            ch,
+            tag_back(),
+        );
     }
     for (col, ch) in " Del Snarf".chars().enumerate() {
-        assert_cell(&raster, font, cell(&fs, TextId::Tag(id), col as i32, 0), ch, TAG_BACK);
+        assert_cell(&raster, font, cell(&fs, TextId::Tag(id), col as i32, 0), ch, tag_back());
     }
     let tag = fs.layout.pane(id).unwrap().tag_rect;
     let col_tag = fs.layout.columns()[0].tag_rect;
-    assert_eq!(raster.at(col_tag.min.add(Point::new(5, 5))), COL_BUTTON);
+    assert_eq!(raster.at(col_tag.min.add(Point::new(5, 5))), col_button());
     // The window button: a BORD frame two pixels wide.
-    assert_eq!(raster.at(tag.min), TAG_BORD);
-    assert_eq!(raster.at(tag.min.add(Point::new(5, 5))), TAG_BACK);
+    assert_eq!(raster.at(tag.min), tag_bord());
+    assert_eq!(raster.at(tag.min.add(Point::new(5, 5))), tag_back());
     // The rule between tag and body.
-    assert_eq!(raster.at(Point::new(tag.max.x - 3, tag.max.y)), TAG_BORD);
+    assert_eq!(raster.at(Point::new(tag.max.x - 3, tag.max.y)), tag_bord());
 }
 
 #[test]
@@ -150,9 +185,9 @@ fn a_dirty_window_shows_the_modified_button() {
     let view = AcmeGpuiView::new(fs.layout.screen());
     let tag = fs.layout.pane(id).unwrap().tag_rect;
     let inside = tag.min.add(Point::new(5, 5));
-    assert_eq!(render(&fs, &view).at(inside), TAG_BACK);
+    assert_eq!(render(&fs, &view).at(inside), tag_back());
     fs.type_rune(TextId::Body(id), 'y');
-    assert_eq!(render(&fs, &view).at(inside), MOD_BUTTON);
+    assert_eq!(render(&fs, &view).at(inside), mod_button());
 }
 
 #[test]
@@ -175,8 +210,8 @@ fn long_lines_wrap_at_the_body_edge() {
     };
     assert_eq!(fs.layout.pt_of_char(body, 10), Some(cell(&fs, body, 0, 1)));
     assert_eq!(fs.layout.pt_of_char(body, 25), Some(cell(&fs, body, 5, 2)));
-    assert_cell(&raster, view.font(), cell(&fs, body, 0, 1), 'k', BODY_BACK);
-    assert_cell(&raster, view.font(), cell(&fs, body, 5, 2), 'z', BODY_BACK);
+    assert_cell(&raster, view.font(), cell(&fs, body, 0, 1), 'k', body_back());
+    assert_cell(&raster, view.font(), cell(&fs, body, 5, 2), 'z', body_back());
 }
 
 #[test]
@@ -200,15 +235,15 @@ fn the_scroll_thumb_covers_the_visible_runes() {
     let thumb = scrpos(bar, 50 * 9, (50 + rows) * 9, 200 * 9);
     assert!(thumb.min.y > bar.min.y && thumb.max.y < bar.max.y);
     let raster = render(&fs, &view);
-    assert_eq!(raster.at(Point::new(bar.min.x + 3, thumb.min.y)), BODY_BACK);
-    assert_eq!(raster.at(Point::new(bar.min.x + 3, thumb.max.y - 1)), BODY_BACK);
-    assert_eq!(raster.at(Point::new(thumb.max.x - 1, thumb.min.y + 1)), BODY_BORD);
-    assert_eq!(raster.at(Point::new(bar.min.x + 3, thumb.min.y - 1)), BODY_BORD);
-    assert_eq!(raster.at(Point::new(bar.min.x + 3, thumb.max.y)), BODY_BORD);
+    assert_eq!(raster.at(Point::new(bar.min.x + 3, thumb.min.y)), body_back());
+    assert_eq!(raster.at(Point::new(bar.min.x + 3, thumb.max.y - 1)), body_back());
+    assert_eq!(raster.at(Point::new(thumb.max.x - 1, thumb.min.y + 1)), body_bord());
+    assert_eq!(raster.at(Point::new(bar.min.x + 3, thumb.min.y - 1)), body_bord());
+    assert_eq!(raster.at(Point::new(bar.min.x + 3, thumb.max.y)), body_bord());
     // The first visible line is line 50.
     let body = TextId::Body(id);
     for (col, ch) in "line 050".chars().enumerate() {
-        assert_cell(&raster, view.font(), cell(&fs, body, col as i32, 0), ch, BODY_BACK);
+        assert_cell(&raster, view.font(), cell(&fs, body, col as i32, 0), ch, body_back());
     }
 }
 
@@ -221,14 +256,14 @@ fn the_selection_is_highlighted_per_rune_and_to_the_edge_after_a_newline() {
     let raster = render(&fs, &view);
     let font = view.font();
     for (col, ch) in "world".chars().enumerate() {
-        assert_cell(&raster, font, cell(&fs, body, 6 + col as i32, 0), ch, BODY_HIGH);
+        assert_cell(&raster, font, cell(&fs, body, 6 + col as i32, 0), ch, body_high());
     }
-    assert_cell(&raster, font, cell(&fs, body, 5, 0), ' ', BODY_BACK);
+    assert_cell(&raster, font, cell(&fs, body, 5, 0), ' ', body_back());
     let rect = fs.layout.text_rect(body).unwrap();
-    assert_eq!(raster.at(Point::new(rect.max.x - 1, rect.min.y + 1)), BODY_HIGH);
-    assert_cell(&raster, font, cell(&fs, body, 0, 1), 's', BODY_HIGH);
-    assert_cell(&raster, font, cell(&fs, body, 1, 1), 'e', BODY_HIGH);
-    assert_cell(&raster, font, cell(&fs, body, 2, 1), 'c', BODY_BACK);
+    assert_eq!(raster.at(Point::new(rect.max.x - 1, rect.min.y + 1)), body_high());
+    assert_cell(&raster, font, cell(&fs, body, 0, 1), 's', body_high());
+    assert_cell(&raster, font, cell(&fs, body, 1, 1), 'e', body_high());
+    assert_cell(&raster, font, cell(&fs, body, 2, 1), 'c', body_back());
 }
 
 #[test]
@@ -241,13 +276,13 @@ fn an_empty_selection_draws_libframes_tick() {
     let (_, lh) = fs.layout.metrics();
     let at = cell(&fs, body, 3, 0);
     for y in 0..lh {
-        assert_eq!(raster.at(at.add(Point::new(0, y))), TEXT, "stem row {y}");
+        assert_eq!(raster.at(at.add(Point::new(0, y))), text(), "stem row {y}");
     }
     for dx in -1..2 {
-        assert_eq!(raster.at(at.add(Point::new(dx, 0))), TEXT);
-        assert_eq!(raster.at(at.add(Point::new(dx, lh - 1))), TEXT);
+        assert_eq!(raster.at(at.add(Point::new(dx, 0))), text());
+        assert_eq!(raster.at(at.add(Point::new(dx, lh - 1))), text());
     }
-    assert_eq!(raster.at(at.add(Point::new(-1, lh / 2))), BODY_BACK);
+    assert_eq!(raster.at(at.add(Point::new(-1, lh / 2))), body_back());
 }
 
 #[test]
@@ -328,7 +363,7 @@ fn a_plan9_font_sets_the_cell_and_draws_its_glyphs() {
     let view = AcmeGpuiView::with_font(fs.layout.screen(), font.clone());
     let raster = render(&fs, &view);
     for (col, ch) in "Acme".chars().enumerate() {
-        assert_cell(&raster, &font, cell(&fs, TextId::Body(id), col as i32, 0), ch, BODY_BACK);
+        assert_cell(&raster, &font, cell(&fs, TextId::Body(id), col as i32, 0), ch, body_back());
     }
 }
 

@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
+use r9_desktop_config::FontSpec;
 use r9_draw::fontfile::{FontAssetSource, FontError, FontFace, FontLoadOptions, StdFontSource};
+use r9_gpui::theme::Theme;
 
 /// Harvey acme's fixed font, then fixed faces shipped in `/lib/font`.
 pub const DEFAULT_FONTS: [&str; 3] = [
@@ -95,6 +97,29 @@ impl AcmeFont {
             }
         }
         (Self::builtin(), warning)
+    }
+
+    /// The face for `theme`: an explicit `-f` override wins; a `Plan9` theme
+    /// font loads its `.font` path; other sources retain the default/builtin
+    /// face chosen by [`Self::open`].
+    pub fn for_theme(theme: &Theme, explicit: Option<&str>) -> (Self, Option<String>) {
+        if explicit.is_some() {
+            return Self::open(explicit);
+        }
+        match &theme.font {
+            FontSpec::Plan9 { path, .. } => Self::load_or_default(path),
+            FontSpec::Builtin { .. } | FontSpec::Ttf { .. } => Self::open(None),
+        }
+    }
+
+    fn load_or_default(path: &str) -> (Self, Option<String>) {
+        match Self::load(path, &StdFontSource) {
+            Ok(font) => (font, None),
+            Err(err) => {
+                let (font, _) = Self::open(None);
+                (font, Some(format!("font {path}: {err}; using default")))
+            }
+        }
     }
 
     pub fn name(&self) -> String {

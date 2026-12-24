@@ -3,12 +3,12 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use acme::gpui_view::{
-    AcmeChordOutcome, AcmeGpuiView, BODY_BACK, BODY_BORD, BODY_HIGH, TAG_BACK, TEXT,
-};
+use acme::gpui_view::{AcmeChordOutcome, AcmeColors, AcmeGpuiView};
 use acme::{AcmeFs, RuneRange, TextId};
+use r9_desktop_config::{ColorRole, DesktopSettings, Preset};
 use r9_draw::{Color, Rectangle};
-use r9_gpui::scene::ScenePrimitive;
+use r9_gpui::scene::{Scene, ScenePrimitive};
+use r9_gpui::theme::Theme;
 use r9_gpui::{Chord, ChordEvent, Point, SoftwareScenePresenter, SoftwareSurface, px};
 
 fn filesystem() -> (AcmeFs, u32) {
@@ -27,24 +27,75 @@ fn body_cell(fs: &AcmeFs, id: u32, col: i32, row: i32) -> r9_draw::Point {
     fs.layout.pane(id).unwrap().body_rect.min.add(r9_draw::Point::new(col * cw + 2, row * lh + 4))
 }
 
+fn count_color(scene: &Scene, color: Color) -> usize {
+    scene
+        .primitives()
+        .iter()
+        .filter(|p| matches!(p, ScenePrimitive::Quad(q) if q.background == color))
+        .count()
+}
+
+fn preset_theme(preset: Preset) -> Theme {
+    let mut settings = DesktopSettings::default();
+    settings.theme.preset = preset;
+    Theme::from_desktop(&settings)
+}
+
 #[test]
 fn scene_draws_backgrounds_scrollbar_selection_and_glyphs() {
     let (mut fs, id) = filesystem();
     fs.docs.get_mut(&id).unwrap().sel = RuneRange::new(0, 5);
     let view = AcmeGpuiView::new(fs.layout.screen());
+    let theme = Theme::classic();
+    let colors = AcmeColors::from_theme(&theme);
     let scene = view.build_scene(&fs);
-    let count = |color: Color| {
-        scene
-            .primitives()
-            .iter()
-            .filter(|p| matches!(p, ScenePrimitive::Quad(q) if q.background == color))
-            .count()
-    };
-    assert_eq!(count(BODY_HIGH), 1);
-    assert!(count(BODY_BORD) >= 2, "scroll bar and thumb edge");
-    assert!(count(BODY_BACK) >= 2, "body and thumb");
-    assert!(count(TAG_BACK) >= 3);
-    assert!(count(TEXT) > 40, "glyph runs");
+    assert!(count_color(&scene, colors.body_high) >= 1, "selection highlight");
+    assert!(count_color(&scene, colors.body_bord) >= 2, "scroll bar and thumb edge");
+    assert!(count_color(&scene, colors.body_back) >= 2, "body and thumb");
+    assert!(count_color(&scene, colors.tag_back) >= 3);
+    assert!(count_color(&scene, colors.text) > 40, "glyph runs");
+}
+
+#[test]
+fn acme_colors_map_shared_theme_roles() {
+    let theme = Theme::classic();
+    let colors = AcmeColors::from_theme(&theme);
+    assert_eq!(colors.tag_back, theme.color(ColorRole::MenuBg));
+    assert_eq!(colors.tag_high, theme.color(ColorRole::SelectionBg));
+    assert_eq!(colors.tag_bord, theme.color(ColorRole::IdleBorder));
+    assert_eq!(colors.body_back, theme.color(ColorRole::WindowBg));
+    assert_eq!(colors.body_high, theme.color(ColorRole::SelectionBg));
+    assert_eq!(colors.body_bord, theme.color(ColorRole::FocusBorder));
+    assert_eq!(colors.text, theme.color(ColorRole::WindowFg));
+    assert_eq!(colors.mod_button, theme.color(ColorRole::TitleFocused));
+    assert_eq!(colors.col_button, theme.color(ColorRole::TitleBg));
+    assert_eq!(colors.border, theme.color(ColorRole::IdleBorder));
+    assert_eq!(colors.column_back, theme.color(ColorRole::WindowBgUnfocused));
+}
+
+#[test]
+fn scene_colors_follow_dark_and_light_themes() {
+    let classic = AcmeColors::from_theme(&Theme::classic());
+    for preset in [Preset::Dark, Preset::Light] {
+        let theme = preset_theme(preset);
+        let colors = AcmeColors::from_theme(&theme);
+        assert_eq!(colors.body_back, theme.color(ColorRole::WindowBg));
+        assert_eq!(colors.body_high, theme.color(ColorRole::SelectionBg));
+        assert_eq!(colors.text, theme.color(ColorRole::WindowFg));
+        if preset == Preset::Dark {
+            assert_ne!(colors.body_back, classic.body_back, "dark body differs from classic");
+        }
+
+        let (mut fs, id) = filesystem();
+        fs.docs.get_mut(&id).unwrap().sel = RuneRange::new(0, 5);
+        let view = AcmeGpuiView::with_theme(fs.layout.screen(), theme);
+        let scene = view.build_scene(&fs);
+        assert!(count_color(&scene, colors.body_high) >= 1);
+        assert!(count_color(&scene, colors.body_bord) >= 2);
+        assert!(count_color(&scene, colors.body_back) >= 2);
+        assert!(count_color(&scene, colors.tag_back) >= 3);
+        assert!(count_color(&scene, colors.text) > 40);
+    }
 }
 
 #[test]
