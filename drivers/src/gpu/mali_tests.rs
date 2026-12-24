@@ -48,7 +48,7 @@ fn build_csf_firmware() -> Vec<u8> {
     // IFACE entry: code section at VA 0.
     let entry_start = body.len();
     let payload_len = 20 + b"code".len();
-    let entry_size = 4 + payload_len;
+    let entry_size = (4 + payload_len).div_ceil(4) * 4;
     push_le32(&mut body, CSF_FW_BINARY_ENTRY_TYPE_IFACE | ((entry_size as u32) << 8));
     push_le32(&mut body, CSF_FW_BINARY_IFACE_ENTRY_RD | CSF_FW_BINARY_IFACE_ENTRY_EX);
     push_le32(&mut body, 0);
@@ -56,7 +56,7 @@ fn build_csf_firmware() -> Vec<u8> {
     push_le32(&mut body, code_offset);
     push_le32(&mut body, code_offset + code_len);
     body.extend_from_slice(b"code");
-    body.resize(body.len().div_ceil(4) * 4, 0);
+    body.resize(entry_start + entry_size, 0);
     assert_eq!(body.len() - entry_start, entry_size);
 
     // IFACE entry: shared interface region at 0x0400_0000.
@@ -66,7 +66,7 @@ fn build_csf_firmware() -> Vec<u8> {
     let shared_data_offset = 0x2000u32;
     let entry_start = body.len();
     let payload_len = 20 + b"shared".len();
-    let entry_size = 4 + payload_len;
+    let entry_size = (4 + payload_len).div_ceil(4) * 4;
     push_le32(&mut body, CSF_FW_BINARY_ENTRY_TYPE_IFACE | ((entry_size as u32) << 8));
     push_le32(
         &mut body,
@@ -80,11 +80,12 @@ fn build_csf_firmware() -> Vec<u8> {
     push_le32(&mut body, shared_data_offset);
     push_le32(&mut body, shared_data_offset + shared_data_len);
     body.extend_from_slice(b"shared");
-    body.resize(body.len().div_ceil(4) * 4, 0);
+    body.resize(entry_start + entry_size, 0);
     assert_eq!(body.len() - entry_start, entry_size);
 
     let total_used = header.len() + body.len();
     assert!(total_used <= buf.len());
+    header[16..20].copy_from_slice(&(total_used as u32).to_le_bytes());
     buf[..header.len()].copy_from_slice(&header);
     buf[header.len()..header.len() + body.len()].copy_from_slice(&body);
     buf[code_offset as usize..code_offset as usize + 4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
@@ -183,29 +184,36 @@ fn firmware_format_errors_fail_cleanly() {
     assert_eq!(parse_csf_firmware(&bad_major).unwrap_err(), ERR_FW_HEADER_VERSION);
 
     let mut bad_va = build_csf_firmware();
-    // first entry starts at 24: ehdr(4), flags(4), va_start(4) at offset 32
-    bad_va[32..36].copy_from_slice(&0x100u32.to_le_bytes());
+    // first entry starts after the 20-byte header: ehdr(4), flags(4), va_start(4)
+    let va_off = CSF_FW_HEADER_SIZE + 8;
+    bad_va[va_off..va_off + 4].copy_from_slice(&0x100u32.to_le_bytes());
     assert_eq!(parse_csf_firmware(&bad_va).unwrap_err(), ERR_FW_ALIGN);
 
     let mut bad_type = build_csf_firmware();
     let ehdr = CSF_FW_BINARY_ENTRY_TYPE_IFACE | ((4u32 + 20 + 4) << 8);
     let _ = ehdr;
     // clobber the first entry type to unsupported non-optional type 0x42 while keeping sizes
-    let first_ehdr = u32::from_le_bytes(bad_type[24..28].try_into().unwrap());
+    let first_ehdr = u32::from_le_bytes(
+        bad_type[CSF_FW_HEADER_SIZE..CSF_FW_HEADER_SIZE + 4].try_into().unwrap(),
+    );
     let new_ehdr = (first_ehdr & !0xff) | 0x42;
-    bad_type[24..28].copy_from_slice(&new_ehdr.to_le_bytes());
+    bad_type[CSF_FW_HEADER_SIZE..CSF_FW_HEADER_SIZE + 4].copy_from_slice(&new_ehdr.to_le_bytes());
     assert_eq!(parse_csf_firmware(&bad_type).unwrap_err(), ERR_FW_ENTRY_TYPE);
 
     let mut no_shared = build_csf_firmware();
     // Find second entry and remove its shared flag.
-    let first_size = (u32::from_le_bytes(no_shared[24..28].try_into().unwrap()) >> 8) & 0xff;
-    let second = 24 + first_size as usize;
+    let first_size =
+        (u32::from_le_bytes(no_shared[CSF_FW_HEADER_SIZE..CSF_FW_HEADER_SIZE + 4].try_into().unwrap())
+            >> 8)
+            & 0xff;
+    let second = CSF_FW_HEADER_SIZE + first_size as usize;
     let flags = u32::from_le_bytes(no_shared[second + 4..second + 8].try_into().unwrap());
     no_shared[second + 4..second + 8]
         .copy_from_slice(&(flags & !CSF_FW_BINARY_IFACE_ENTRY_SHARED).to_le_bytes());
     assert_eq!(parse_csf_firmware(&no_shared).unwrap_err(), ERR_FW_SHARED);
 
     let mut bad_shared = build_csf_firmware();
-    bad_shared[24..28].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    bad_shared[CSF_FW_HEADER_SIZE..CSF_FW_HEADER_SIZE + 4]
+        .copy_from_slice(&0xffff_ffffu32.to_le_bytes());
     assert_eq!(parse_csf_firmware(&bad_shared).unwrap_err(), ERR_FW_CORRUPT);
 }
