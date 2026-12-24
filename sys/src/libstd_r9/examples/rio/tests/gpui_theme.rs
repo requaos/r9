@@ -10,7 +10,8 @@ use r9_gpui::presenter::PresenterCapabilities;
 use r9_gpui::scene::{Quad, Scene, ScenePrimitive, Shadow};
 use r9_gpui::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use r9_gpui::{
-    PresentedFrame, PresenterError, ScenePresenter, SoftwareScenePresenter, SoftwareSurface,
+    PresentedFrame, Presentation, PresenterError, ScenePresenter, SoftwareScenePresenter,
+    SoftwareSurface,
 };
 use rio::effects::{scale_alpha, shadow_extent};
 use rio::geometry::WindowGeometry;
@@ -370,7 +371,7 @@ impl ScenePresenter for RecordingPresenter {
     fn render(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
         self.scene = Some(scene.clone());
         Ok(PresentedFrame {
-            gpu_res_id: None,
+            presentation: Presentation::SoftwareFrame { width: 1280, height: 800 },
             width: 1280,
             height: 800,
             fence: None,
