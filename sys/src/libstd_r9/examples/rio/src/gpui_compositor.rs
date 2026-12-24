@@ -511,7 +511,7 @@ impl GpuiCompositor {
             let color = overlay.sweep_color.unwrap_or_else(|| {
                 self.style
                     .as_ref()
-                    .map(|style| to_draw_color(style.theme.sweep))
+                    .map(|style| to_draw_color(style.theme.rgba(ColorRole::Sweep)))
                     .unwrap_or(Color::WHITE)
             });
             model.sweep = Some(SweepOverlay::new(rect, overlay.sweep_thickness.max(1), color));
