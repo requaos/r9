@@ -12,6 +12,7 @@
 #![allow(unexpected_cfgs)]
 
 pub mod atlas;
+pub mod composition;
 pub mod display;
 pub mod event;
 pub mod geometry;
@@ -33,6 +34,13 @@ pub use notify_r9 as notify;
 pub use atlas::{
     AtlasError, AtlasKind, AtlasRect, AtlasStats, AtlasTile, AtlasUpload, GlyphAtlas, GlyphKey,
 };
+pub use composition::{
+    ComposedFrame, CompositionLayer, CompositionModel, CompositionStats, CompositionTracker,
+    CompositionTrackerStats, CursorImage, CursorPlacement, DamageAccumulator, DamagePolicy,
+    DamageStats, FrameSwapchain, SoftwareCursor, SwapchainError, SwapchainFence, SwapchainSlot,
+    SwapchainSlotState, SweepOverlay, compose_model, composite_cursor_rgba, merge_damage_rects,
+    sweep_strips,
+};
 pub use display::{DisplayId, PlatformDisplay, R9Display};
 pub use event::{
     Chord, ChordEvent, ChordTracker, ClickDetector, EventLoop, MouseButton, MouseDownEvent,
@@ -52,8 +60,8 @@ pub use mali::pipeline::{
     pipeline_table_bytes,
 };
 pub use mali::presenter::{
-    MaliBo, MaliDevice, MaliDeviceInfo, MaliPresenter, MaliPresenterStats, MaliStats, MaliSubmit,
-    MaliWindowFactory, mali_available,
+    MaliBo, MaliDevice, MaliDeviceInfo, MaliPresenter, MaliPresenterConfig, MaliPresenterStats,
+    MaliStats, MaliSubmit, MaliWaitMode, MaliWindowFactory, mali_available,
 };
 pub use platform::{ClipboardItem, GpuStatus, Platform, R9Platform, WindowOptions};
 pub use presenter::{GpuWindowFactory, PresentedFrame, PresenterError, ScenePresenter};

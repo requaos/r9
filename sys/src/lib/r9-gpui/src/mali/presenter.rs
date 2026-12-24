@@ -4,6 +4,8 @@ use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
 
+use r9_draw::Rectangle;
+
 use crate::atlas::{AtlasKind, AtlasUpload, GlyphAtlas};
 use crate::presenter::{
     GpuWindowFactory, PresentedFrame, PresenterCapabilities, PresenterError, ScenePresenter,
@@ -70,6 +72,7 @@ pub struct MaliPresenterStats {
     pub atlas_clears: u64,
     pub atlas_mono_clears: u64,
     pub atlas_poly_clears: u64,
+    pub damage_rects: u64,
     pub last_error: Option<String>,
 }
 
@@ -96,9 +99,32 @@ impl MaliPresenterStats {
         self.atlas_clears += other.atlas_clears;
         self.atlas_mono_clears += other.atlas_mono_clears;
         self.atlas_poly_clears += other.atlas_poly_clears;
+        self.damage_rects += other.damage_rects;
         if other.last_error.is_some() {
             self.last_error = other.last_error.clone();
         }
+    }
+}
+
+/// Whether the presenter waits for a frame fence before flipping (the
+/// default single-buffer contract) or defers the wait until the target
+/// buffer is reused so multiple targets can pipeline.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MaliWaitMode {
+    WaitBeforeFlip,
+    Deferred,
+}
+
+/// Optional multi-buffer configuration for the Mali presenter.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct MaliPresenterConfig {
+    pub target_count: u8,
+    pub wait_mode: MaliWaitMode,
+}
+
+impl Default for MaliPresenterConfig {
+    fn default() -> Self {
+        Self { target_count: 1, wait_mode: MaliWaitMode::WaitBeforeFlip }
     }
 }
 
@@ -123,6 +149,16 @@ pub trait MaliDevice {
     fn submit(&mut self, submit: &MaliSubmit) -> Result<u64, PresenterError>;
     fn wait_fence(&mut self, fence: u64) -> Result<(), PresenterError>;
     fn flip(&mut self, slot: u32, fence: u64) -> Result<(), PresenterError>;
+
+    /// Report a dirty scanout rectangle to the display backend.
+    fn present_damage(&mut self, _rect: Rectangle) -> Result<(), PresenterError> {
+        Ok(())
+    }
+
+    /// Reset the render context after a GPU fault (P3 recovery seam).
+    fn reset(&mut self) -> Result<(), PresenterError> {
+        Err(io_error("mali: reset unsupported"))
+    }
 
     /// Read the kernel context statistics snapshot.
     fn stats(&mut self) -> Result<MaliStats, PresenterError> {
@@ -171,6 +207,13 @@ fn alloc_cleanup(
     }
 }
 
+/// One render target BO and its pending completion fence.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct MaliTarget {
+    bo: MaliBo,
+    pending_fence: Option<u64>,
+}
+
 /// A native Mali renderer implementing [`ScenePresenter`].
 pub struct MaliPresenter {
     device: Rc<RefCell<Box<dyn MaliDevice>>>,
@@ -179,7 +222,9 @@ pub struct MaliPresenter {
     height: u32,
     atlas: GlyphAtlas,
     pipeline_bo: MaliBo,
-    target_bo: MaliBo,
+    targets: Vec<MaliTarget>,
+    current_target: usize,
+    wait_mode: MaliWaitMode,
     mono_bo: MaliBo,
     poly_bo: MaliBo,
     present: bool,
@@ -199,21 +244,49 @@ impl MaliPresenter {
         Self::from_shared(Rc::new(RefCell::new(device)), width, height)
     }
 
+    pub fn new_with_config(
+        device: Box<dyn MaliDevice>,
+        width: u32,
+        height: u32,
+        config: MaliPresenterConfig,
+    ) -> Result<Self, PresenterError> {
+        Self::from_shared_with_config(Rc::new(RefCell::new(device)), width, height, config)
+    }
+
     pub fn from_shared(
         device: Rc<RefCell<Box<dyn MaliDevice>>>,
         width: u32,
         height: u32,
     ) -> Result<Self, PresenterError> {
+        Self::from_shared_with_config(device, width, height, MaliPresenterConfig::default())
+    }
+
+    pub fn from_shared_with_config(
+        device: Rc<RefCell<Box<dyn MaliDevice>>>,
+        width: u32,
+        height: u32,
+        config: MaliPresenterConfig,
+    ) -> Result<Self, PresenterError> {
+        let target_count = usize::from(config.target_count);
+        if !(1..=3).contains(&target_count) {
+            return Err(frame_error("mali: target count must be between 1 and 3"));
+        }
+        if config.wait_mode == MaliWaitMode::WaitBeforeFlip && target_count != 1 {
+            return Err(frame_error("mali: deferred wait is required for multiple targets"));
+        }
         let info = device.borrow_mut().info()?;
         if info.width == 0 || info.height == 0 || info.pitch < info.width.saturating_mul(4) {
             return Err(frame_error("mali: invalid scanout geometry"));
         }
         let width = width.max(1).min(info.width);
         let height = height.max(1).min(info.height);
-        let mut allocated = Vec::with_capacity(4);
+        let mut allocated = Vec::with_capacity(target_count + 3);
         let pipeline_bo = alloc_cleanup(&device, &mut allocated, PIPELINE_BO_SIZE, BO_ALIGN)?;
-        let target_bo =
-            alloc_cleanup(&device, &mut allocated, target_size(width, height), BO_ALIGN)?;
+        let mut targets = Vec::with_capacity(target_count);
+        for _ in 0..target_count {
+            let bo = alloc_cleanup(&device, &mut allocated, target_size(width, height), BO_ALIGN)?;
+            targets.push(MaliTarget { bo, pending_fence: None });
+        }
         let mono_bo = alloc_cleanup(&device, &mut allocated, ATLAS_MONO_BYTES, BO_ALIGN)?;
         let poly_bo = alloc_cleanup(&device, &mut allocated, ATLAS_POLY_BYTES, BO_ALIGN)?;
         let stats = MaliPresenterStats {
@@ -228,7 +301,9 @@ impl MaliPresenter {
             height,
             atlas: GlyphAtlas::with_size(1, 2, ATLAS_DIM, ATLAS_DIM),
             pipeline_bo,
-            target_bo,
+            targets,
+            current_target: 0,
+            wait_mode: config.wait_mode,
             mono_bo,
             poly_bo,
             present: true,
@@ -255,7 +330,11 @@ impl MaliPresenter {
     }
 
     pub fn target_resource(&self) -> u32 {
-        self.target_bo.id
+        self.targets[self.current_target].bo.id
+    }
+
+    pub fn target_resources(&self) -> Vec<u32> {
+        self.targets.iter().map(|target| target.bo.id).collect()
     }
 
     pub fn set_present(&mut self, present: bool) {
@@ -343,22 +422,62 @@ impl MaliPresenter {
             self.info = info;
             return Ok(());
         }
-        let new_target =
-            self.device.borrow_mut().alloc_bo(target_size(new_width, new_height), BO_ALIGN)?;
-        self.stats.bo_allocations += 1;
-        self.stats.target_reallocations += 1;
-        let old = self.target_bo;
-        self.target_bo = new_target;
+        let count = self.targets.len();
+        let mut allocated = Vec::with_capacity(count);
+        let mut new_targets = Vec::with_capacity(count);
+        for _ in 0..count {
+            let bo = match alloc_cleanup(
+                &self.device,
+                &mut allocated,
+                target_size(new_width, new_height),
+                BO_ALIGN,
+            ) {
+                Ok(bo) => bo,
+                Err(err) => {
+                    if let Ok(mut device) = self.device.try_borrow_mut() {
+                        for bo in allocated.drain(..).rev() {
+                            let _ = device.free_bo(&bo);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            new_targets.push(MaliTarget { bo, pending_fence: None });
+        }
+        self.stats.bo_allocations += allocated.len() as u64;
+        let old_targets = std::mem::replace(&mut self.targets, new_targets);
+        self.current_target = 0;
         self.width = new_width;
         self.height = new_height;
         self.info = info;
-        if self.device.borrow_mut().free_bo(&old).is_ok() {
-            self.stats.bo_frees += 1;
+        self.stats.target_reallocations += 1;
+        let mut waits = 0u64;
+        for target in &old_targets {
+            if let Some(fence) = target.pending_fence
+                && self.device.borrow_mut().wait_fence(fence).is_ok()
+            {
+                waits += 1;
+            }
         }
+        self.stats.fences_waited += waits;
+        let mut freed = 0u64;
+        {
+            let mut device = self.device.borrow_mut();
+            for target in &old_targets {
+                if device.free_bo(&target.bo).is_ok() {
+                    freed += 1;
+                }
+            }
+        }
+        self.stats.bo_frees += freed;
         Ok(())
     }
 
-    fn render_inner(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
+    fn render_inner(
+        &mut self,
+        scene: &Scene,
+        damage: Option<&[Rectangle]>,
+    ) -> Result<PresentedFrame, PresenterError> {
         let mut uploads = std::mem::take(&mut self.pending_uploads);
         uploads.extend(self.atlas.take_uploads());
         let mut applied = 0usize;
@@ -384,6 +503,19 @@ impl MaliPresenter {
             }
         }
 
+        let target_index = self.current_target;
+        let target = self.targets[target_index];
+        if let Some(fence) = target.pending_fence {
+            if let Err(err) = self.device.borrow_mut().wait_fence(fence) {
+                if self.wait_mode == MaliWaitMode::WaitBeforeFlip {
+                    self.targets[target_index].pending_fence = None;
+                }
+                return Err(err);
+            }
+            self.stats.fences_waited += 1;
+            self.targets[target_index].pending_fence = None;
+        }
+
         let job = compile_scene(
             scene,
             self.width,
@@ -392,7 +524,7 @@ impl MaliPresenter {
                 pipeline_table: self.pipeline_bo.id,
                 mono_atlas: self.mono_bo.id,
                 poly_atlas: self.poly_bo.id,
-                target: self.target_bo.id,
+                target: target.bo.id,
             },
         );
         let draw_calls = job.draw_calls;
@@ -406,24 +538,46 @@ impl MaliPresenter {
         if self.poly_dirty {
             write_bos.push(self.poly_bo);
         }
-        let submit = MaliSubmit { job, write_bos, target: self.target_bo };
+        let submit = MaliSubmit { job, write_bos, target: target.bo };
+        let screen = Rectangle::from_coords(0, 0, self.width as i32, self.height as i32);
+        let damage_rects: Vec<Rectangle> = damage
+            .map(|rects| {
+                rects
+                    .iter()
+                    .filter_map(|rect| rect.canonical().intersect(screen))
+                    .filter(|rect| !rect.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         let fence = {
             let mut device = self.device.borrow_mut();
             let fence = device.submit(&submit)?;
             self.stats.gpu_submits += 1;
-            device.wait_fence(fence)?;
-            self.stats.fences_waited += 1;
+            self.targets[target_index].pending_fence = Some(fence);
+            if self.wait_mode == MaliWaitMode::WaitBeforeFlip {
+                if let Err(err) = device.wait_fence(fence) {
+                    self.targets[target_index].pending_fence = None;
+                    return Err(err);
+                }
+                self.stats.fences_waited += 1;
+                self.targets[target_index].pending_fence = None;
+            }
             if self.present {
-                device.flip(self.target_bo.id, fence)?;
+                for rect in &damage_rects {
+                    device.present_damage(*rect)?;
+                    self.stats.damage_rects += 1;
+                }
+                device.flip(target.bo.id, fence)?;
                 self.stats.flips += 1;
             }
             fence
         };
+        self.current_target = (target_index + 1) % self.targets.len();
         self.pipeline_dirty = false;
         self.mono_dirty = false;
         self.poly_dirty = false;
         Ok(PresentedFrame {
-            gpu_res_id: Some(self.target_bo.id),
+            gpu_res_id: Some(target.bo.id),
             width: self.width,
             height: self.height,
             fence: Some(fence),
@@ -438,7 +592,15 @@ impl MaliPresenter {
 impl Drop for MaliPresenter {
     fn drop(&mut self) {
         let Ok(mut device) = self.device.try_borrow_mut() else { return };
-        for bo in [self.pipeline_bo, self.target_bo, self.mono_bo, self.poly_bo] {
+        for target in &self.targets {
+            if let Some(fence) = target.pending_fence {
+                let _ = device.wait_fence(fence);
+            }
+        }
+        for target in &self.targets {
+            let _ = device.free_bo(&target.bo);
+        }
+        for bo in [self.pipeline_bo, self.mono_bo, self.poly_bo] {
             let _ = device.free_bo(&bo);
         }
     }
@@ -456,8 +618,26 @@ impl ScenePresenter for MaliPresenter {
     }
 
     fn render(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
+        self.render_tracked(scene, None)
+    }
+
+    fn uses_gpu(&self) -> bool {
+        true
+    }
+
+    fn capabilities(&self) -> PresenterCapabilities {
+        PresenterCapabilities::ALL
+    }
+}
+
+impl MaliPresenter {
+    fn render_tracked(
+        &mut self,
+        scene: &Scene,
+        damage: Option<&[Rectangle]>,
+    ) -> Result<PresentedFrame, PresenterError> {
         self.stats.render_calls += 1;
-        match self.render_inner(scene) {
+        match self.render_inner(scene, damage) {
             Ok(frame) => {
                 self.stats.frames_rendered += 1;
                 Ok(frame)
@@ -470,12 +650,13 @@ impl ScenePresenter for MaliPresenter {
         }
     }
 
-    fn uses_gpu(&self) -> bool {
-        true
-    }
-
-    fn capabilities(&self) -> PresenterCapabilities {
-        PresenterCapabilities::ALL
+    /// Render a frame and report clipped dirty rectangles to the display backend.
+    pub fn render_damaged(
+        &mut self,
+        scene: &Scene,
+        damage: &[Rectangle],
+    ) -> Result<PresentedFrame, PresenterError> {
+        self.render_tracked(scene, Some(damage))
     }
 }
 
@@ -484,15 +665,23 @@ impl ScenePresenter for MaliPresenter {
 /// so `R9Window` falls back to [`crate::SoftwareScenePresenter`].
 pub struct MaliWindowFactory {
     device: Option<Rc<RefCell<Box<dyn MaliDevice>>>>,
+    config: MaliPresenterConfig,
 }
 
 impl MaliWindowFactory {
     pub fn new(device: Rc<RefCell<Box<dyn MaliDevice>>>) -> Self {
-        Self { device: Some(device) }
+        Self { device: Some(device), config: MaliPresenterConfig::default() }
+    }
+
+    pub fn with_config(
+        device: Rc<RefCell<Box<dyn MaliDevice>>>,
+        config: MaliPresenterConfig,
+    ) -> Self {
+        Self { device: Some(device), config }
     }
 
     pub fn unavailable() -> Self {
-        Self { device: None }
+        Self { device: None, config: MaliPresenterConfig::default() }
     }
 
     pub fn device(&self) -> Option<&Rc<RefCell<Box<dyn MaliDevice>>>> {
@@ -530,7 +719,12 @@ impl GpuWindowFactory for MaliWindowFactory {
         let Some(device) = self.device.as_ref() else {
             return Err(PresenterError::NoGpu);
         };
-        Ok(Box::new(MaliPresenter::from_shared(Rc::clone(device), width, height)?))
+        Ok(Box::new(MaliPresenter::from_shared_with_config(
+            Rc::clone(device),
+            width,
+            height,
+            self.config,
+        )?))
     }
 }
 
