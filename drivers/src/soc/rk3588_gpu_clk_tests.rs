@@ -7,9 +7,9 @@ use core::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use port::fdt::RegBlock;
 use super::rk3588_accel::{AccelKind, AccelNode, PhandleRef};
 use super::rk3588_gpu_clk::*;
+use port::fdt::RegBlock;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Event {
@@ -79,13 +79,7 @@ impl MockCru {
     }
 
     fn writes_at(&self, off: usize) -> Vec<u32> {
-        self.state
-            .borrow()
-            .writes
-            .iter()
-            .filter(|(o, _)| *o == off)
-            .map(|(_, v)| *v)
-            .collect()
+        self.state.borrow().writes.iter().filter(|(o, _)| *o == off).map(|(_, v)| *v).collect()
     }
 
     fn clear_log(&self) {
@@ -183,13 +177,7 @@ impl MockPmu {
     }
 
     fn writes_at(&self, off: usize) -> Vec<u32> {
-        self.state
-            .borrow()
-            .writes
-            .iter()
-            .filter(|(o, _)| *o == off)
-            .map(|(_, v)| *v)
-            .collect()
+        self.state.borrow().writes.iter().filter(|(o, _)| *o == off).map(|(_, v)| *v).collect()
     }
 
     fn write_order(&self) -> Vec<usize> {
@@ -317,11 +305,7 @@ fn valid_gpu_node() -> AccelNode {
         interrupt_cells: Some(3),
         raw_interrupts: vec![0, 150, 4, 0, 151, 4, 0, 152, 4],
         interrupts: Vec::new(),
-        interrupt_names: vec![
-            String::from("job"),
-            String::from("mmu"),
-            String::from("gpu"),
-        ],
+        interrupt_names: vec![String::from("job"), String::from("mmu"), String::from("gpu")],
         clocks: vec![
             cru_ref(&[CLK_GPU]),
             cru_ref(&[CLK_GPU_COREGROUP]),
@@ -368,10 +352,7 @@ fn gpu_clock_reset_and_power_domain_tables_match_mainline_bits() {
     assert_eq!(GPU_SRC_CLKSEL_REG, cru_clksel_con(158));
     assert_eq!(GPU_STACKS_CLKSEL_REG, cru_clksel_con(159));
 
-    assert_eq!(
-        gpu_reset_line(SRST_GPU).map(|r| (r.reg, r.bit)),
-        Some((cru_softrst_con(66), 4))
-    );
+    assert_eq!(gpu_reset_line(SRST_GPU).map(|r| (r.reg, r.bit)), Some((cru_softrst_con(66), 4)));
     assert_eq!(
         gpu_reset_line(SRST_SYS_GPU).map(|r| (r.reg, r.bit)),
         Some((cru_softrst_con(66), 5))
@@ -439,10 +420,7 @@ fn gpu_clock_gate_enable_disable_polls_and_is_idempotent() {
     cru.clear_log();
     clk.clock_disable(CLK_GPU).unwrap();
     assert_eq!(cru.reg(gate.reg) & gate.mask(), gate.mask());
-    assert_eq!(
-        cru.writes_at(gate.reg).last().copied(),
-        Some(gate.mask() | (gate.mask() << 16))
-    );
+    assert_eq!(cru.writes_at(gate.reg).last().copied(), Some(gate.mask() | (gate.mask() << 16)));
     cru.clear_log();
     clk.clock_disable(CLK_GPU).unwrap();
     assert!(cru.writes_at(gate.reg).is_empty(), "already disabled gate must not rewrite");
@@ -592,11 +570,7 @@ fn gpu_power_domain_timeouts_are_bounded_and_clean_up() {
     let err = clk.power_domain_on(PD_GPU).unwrap_err();
     assert!(err.contains("ack") || err.contains("timeout"), "unexpected err: {err}");
     assert!(!clk.power_domain_is_on(PD_GPU).unwrap(), "power must roll back off");
-    assert_eq!(
-        pmu.reg(PMU_PWR_OFFSET) & 1,
-        1,
-        "power-down bit restored after rollback"
-    );
+    assert_eq!(pmu.reg(PMU_PWR_OFFSET) & 1, 1, "power-down bit restored after rollback");
 
     // Timeout polling is bounded by poll_limit.
     let trace = Trace::default();
@@ -621,10 +595,7 @@ fn gpu_reset_lines_assert_deassert_and_timeout_are_bounded() {
     let line = gpu_reset_line(SRST_GPU).expect("SRST_GPU");
     clk.reset_assert(SRST_GPU).unwrap();
     assert_eq!(cru.reg(line.reg) & line.mask(), line.mask());
-    assert_eq!(
-        cru.writes_at(line.reg).last().copied(),
-        Some(line.mask() | (line.mask() << 16))
-    );
+    assert_eq!(cru.writes_at(line.reg).last().copied(), Some(line.mask() | (line.mask() << 16)));
 
     cru.clear_log();
     clk.reset_deassert(SRST_GPU).unwrap();
@@ -636,13 +607,7 @@ fn gpu_reset_lines_assert_deassert_and_timeout_are_bounded() {
     cru.set_stuck(line.reg);
     let err = clk.reset_assert(SRST_SYS_GPU).unwrap_err();
     assert!(err.contains("timeout"), "unexpected err: {err}");
-    let reads = cru
-        .state
-        .borrow()
-        .reads
-        .iter()
-        .filter(|&&off| off == line.reg)
-        .count();
+    let reads = cru.state.borrow().reads.iter().filter(|&&off| off == line.reg).count();
     assert!(reads <= 6, "reset poll bounded, read {reads} times");
 
     cru.clear_log();
@@ -821,11 +786,7 @@ fn gpu_fdt_validation_fails_closed_on_disabled_or_malformed_resources() {
     assert!(validate_gpu_fdt(&node).unwrap_err().contains("unsupported GPU reset"));
 
     let mut node = valid_gpu_node();
-    node.resets = vec![PhandleRef {
-        phandle: 2,
-        controller_path: None,
-        cells: vec![SRST_GPU],
-    }];
+    node.resets = vec![PhandleRef { phandle: 2, controller_path: None, cells: vec![SRST_GPU] }];
     assert!(validate_gpu_fdt(&node).unwrap_err().contains("malformed FDT reset"));
 
     let mut node = valid_gpu_node();
@@ -834,11 +795,7 @@ fn gpu_fdt_validation_fails_closed_on_disabled_or_malformed_resources() {
 }
 
 fn cru_ref_only_clocks() -> Vec<PhandleRef> {
-    vec![
-        cru_ref(&[CLK_GPU]),
-        cru_ref(&[CLK_GPU_COREGROUP]),
-        cru_ref(&[CLK_GPU_STACKS]),
-    ]
+    vec![cru_ref(&[CLK_GPU]), cru_ref(&[CLK_GPU_COREGROUP]), cru_ref(&[CLK_GPU_STACKS])]
 }
 
 #[test]
@@ -899,6 +856,6 @@ fn gpu_fdt_validation_uses_resolved_cru_controller_path() {
     // controller node's path spelling as long as it is resolved.
     let mut node = valid_gpu_node();
     node.assigned_clocks[0].controller_path = Some(String::from("/firmware/scmi-clocks"));
-    let resources = validate_gpu_fdt(&node).ok().expect("resolved non-CRU assigned clock");
+    let resources = validate_gpu_fdt(&node).expect("resolved non-CRU assigned clock");
     assert_eq!(resources.scmi_clock_rate_hz, Some(200_000_000));
 }

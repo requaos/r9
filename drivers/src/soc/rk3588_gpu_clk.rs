@@ -125,8 +125,7 @@ pub const PMU_REPAIR_STATUS_OFFSET: usize = 0x290;
 pub const GPU_FDT_CLOCKS: &[u32] = &[CLK_GPU, CLK_GPU_COREGROUP, CLK_GPU_STACKS];
 pub const GPU_FDT_POWER_DOMAINS: &[u32] = &[PD_GPU];
 /// All CRU gates needed for the GPU clock tree, parent first.
-pub const GPU_CLOCKS: &[u32] =
-    &[CLK_GPU_SRC, CLK_GPU, CLK_GPU_COREGROUP, CLK_GPU_STACKS];
+pub const GPU_CLOCKS: &[u32] = &[CLK_GPU_SRC, CLK_GPU, CLK_GPU_COREGROUP, CLK_GPU_STACKS];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClockGate {
@@ -244,22 +243,14 @@ fn clock_controller_path(node: &AccelNode) -> Result<String> {
     if node.clocks.is_empty() {
         return Err("rk3588-gpu-clk: gpu FDT has no clocks");
     }
-    if node
-        .clocks
-        .iter()
-        .any(|r| r.controller_path.is_none())
-    {
+    if node.clocks.iter().any(|r| r.controller_path.is_none()) {
         return Err("rk3588-gpu-clk: unresolved FDT clock reference");
     }
     if node.clocks.iter().any(|r| r.cells.len() != 1) {
         return Err("rk3588-gpu-clk: malformed FDT clock resources");
     }
     for &id in GPU_FDT_CLOCKS {
-        if !node
-            .clocks
-            .iter()
-            .any(|r| r.cells.len() == 1 && r.cells[0] == id)
-        {
+        if !node.clocks.iter().any(|r| r.cells.len() == 1 && r.cells[0] == id) {
             return Err("rk3588-gpu-clk: gpu FDT missing required clock");
         }
     }
@@ -270,10 +261,7 @@ fn clock_controller_path(node: &AccelNode) -> Result<String> {
         .and_then(|r| r.controller_path.clone())
         .ok_or("rk3588-gpu-clk: gpu FDT missing required clock")?;
     for &id in GPU_FDT_CLOCKS {
-        let Some(reference) = node
-            .clocks
-            .iter()
-            .find(|r| r.cells.len() == 1 && r.cells[0] == id)
+        let Some(reference) = node.clocks.iter().find(|r| r.cells.len() == 1 && r.cells[0] == id)
         else {
             return Err("rk3588-gpu-clk: gpu FDT missing required clock");
         };
@@ -304,29 +292,19 @@ fn validate_resets(node: &AccelNode) -> Result<Vec<u32>> {
 
 fn validate_power_domain(node: &AccelNode) -> Result<()> {
     if node.power_domains.is_empty()
-        || node
-            .power_domains
-            .iter()
-            .any(|r| r.controller_path.is_none() || r.cells.len() != 1)
+        || node.power_domains.iter().any(|r| r.controller_path.is_none() || r.cells.len() != 1)
     {
         return Err("rk3588-gpu-clk: malformed FDT power-domain resources");
     }
     for &id in GPU_FDT_POWER_DOMAINS {
-        if !node
-            .power_domains
-            .iter()
-            .any(|r| r.cells.len() == 1 && r.cells[0] == id)
-        {
+        if !node.power_domains.iter().any(|r| r.cells.len() == 1 && r.cells[0] == id) {
             return Err("rk3588-gpu-clk: gpu FDT missing required power domain");
         }
     }
     Ok(())
 }
 
-fn validate_assigned_clocks(
-    node: &AccelNode,
-    cru_path: &str,
-) -> Result<Option<u32>> {
+fn validate_assigned_clocks(node: &AccelNode, cru_path: &str) -> Result<Option<u32>> {
     if !node.assigned_clock_parents.is_empty() {
         return Err("rk3588-gpu-clk: unsupported assigned clock parent on GPU node");
     }
@@ -427,14 +405,12 @@ impl<'a, C: RegMmio + ?Sized, P: RegMmio + ?Sized> Rk3588GpuClk<'a, C, P> {
     }
 
     pub fn clock_is_enabled(&self, id: u32) -> Result<bool> {
-        let gate = gpu_clock_gate(id)
-            .ok_or("rk3588-gpu-clk: unsupported GPU clock id")?;
+        let gate = gpu_clock_gate(id).ok_or("rk3588-gpu-clk: unsupported GPU clock id")?;
         Ok(self.cru.read32(gate.reg) & gate.mask() == 0)
     }
 
     pub fn clock_enable(&self, id: u32) -> Result<()> {
-        let gate = gpu_clock_gate(id)
-            .ok_or("rk3588-gpu-clk: unsupported GPU clock id")?;
+        let gate = gpu_clock_gate(id).ok_or("rk3588-gpu-clk: unsupported GPU clock id")?;
         let mask = gate.mask();
         if self.cru.read32(gate.reg) & mask == 0 {
             return Ok(());
@@ -444,8 +420,7 @@ impl<'a, C: RegMmio + ?Sized, P: RegMmio + ?Sized> Rk3588GpuClk<'a, C, P> {
     }
 
     pub fn clock_disable(&self, id: u32) -> Result<()> {
-        let gate = gpu_clock_gate(id)
-            .ok_or("rk3588-gpu-clk: unsupported GPU clock id")?;
+        let gate = gpu_clock_gate(id).ok_or("rk3588-gpu-clk: unsupported GPU clock id")?;
         let mask = gate.mask();
         if self.cru.read32(gate.reg) & mask == mask {
             return Ok(());
@@ -533,24 +508,21 @@ impl<'a, C: RegMmio + ?Sized, P: RegMmio + ?Sized> Rk3588GpuClk<'a, C, P> {
     }
 
     pub fn reset_assert(&self, id: u32) -> Result<()> {
-        let line = gpu_reset_line(id)
-            .ok_or("rk3588-gpu-clk: unsupported GPU reset id")?;
+        let line = gpu_reset_line(id).ok_or("rk3588-gpu-clk: unsupported GPU reset id")?;
         let mask = line.mask();
         self.cru.write32(line.reg, hiword_update(mask, mask, 0));
         self.poll_cru(line.reg, mask, mask, "rk3588-gpu-clk: reset assert timeout")
     }
 
     pub fn reset_deassert(&self, id: u32) -> Result<()> {
-        let line = gpu_reset_line(id)
-            .ok_or("rk3588-gpu-clk: unsupported GPU reset id")?;
+        let line = gpu_reset_line(id).ok_or("rk3588-gpu-clk: unsupported GPU reset id")?;
         let mask = line.mask();
         self.cru.write32(line.reg, hiword_update(0, mask, 0));
         self.poll_cru(line.reg, mask, 0, "rk3588-gpu-clk: reset deassert timeout")
     }
 
     pub fn power_domain_is_on(&self, id: u32) -> Result<bool> {
-        let pd = gpu_power_domain(id)
-            .ok_or("rk3588-gpu-clk: unsupported GPU power domain")?;
+        let pd = gpu_power_domain(id).ok_or("rk3588-gpu-clk: unsupported GPU power domain")?;
         Ok(self.pmu.read32(PMU_REPAIR_STATUS_OFFSET) & pd.repair_status_mask != 0)
     }
 
@@ -575,8 +547,7 @@ impl<'a, C: RegMmio + ?Sized, P: RegMmio + ?Sized> Rk3588GpuClk<'a, C, P> {
     }
 
     pub fn power_domain_on(&self, id: u32) -> Result<()> {
-        let pd = gpu_power_domain(id)
-            .ok_or("rk3588-gpu-clk: unsupported GPU power domain")?;
+        let pd = gpu_power_domain(id).ok_or("rk3588-gpu-clk: unsupported GPU power domain")?;
         if self.power_domain_is_on(id)? {
             return Ok(());
         }
@@ -603,8 +574,7 @@ impl<'a, C: RegMmio + ?Sized, P: RegMmio + ?Sized> Rk3588GpuClk<'a, C, P> {
     }
 
     pub fn power_domain_off(&self, id: u32) -> Result<()> {
-        let pd = gpu_power_domain(id)
-            .ok_or("rk3588-gpu-clk: unsupported GPU power domain")?;
+        let pd = gpu_power_domain(id).ok_or("rk3588-gpu-clk: unsupported GPU power domain")?;
         if !self.power_domain_is_on(id)? {
             return Ok(());
         }
