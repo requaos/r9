@@ -509,3 +509,274 @@ UART at 115200 8N1 with a sacrificial microSD, capture the A0.3 U-Boot/FDT/
 storage inventory, then run the two-boot A1 serial checkpoint and A2 read-only
 `#S`/SD checkpoint. Do not claim RV2 readiness or run destructive media tests
 until those captures exist. No physical media was modified during this work.
+
+---
+
+## 11. A/B closure continuation — writable `/tmp`, staging, firmware and extent packaging (2026-12-24)
+
+- **Venue:** macOS arm64 (`aarch64-apple-darwin`), Nix 2.35.6 on an
+  aarch64-darwin host with the configured remote aarch64-linux builder,
+  QEMU 11.1.2 `virt` with OpenSBI 1.8.1. Host, cross-build/Nix, and QEMU
+  evidence are separated below.
+- **Hardware state:** still **no physical Orange Pi RV2, 3.3 V UART,
+  sacrificial microSD, vendor SD, or NVMe attached**. No physical RV2
+  result is claimed. No destructive physical operation, SPI NOR write,
+  vendor-card write, or NVMe LBA-0 write was performed.
+- **Branch/worktree:** `feat/rv2-platform` in
+  `/Users/neilskinner/code/r9-wt-rv2-platform` (continuation of the
+  A1–A3 worktree). All new logs are under the untracked evidence tree
+  `target/gates/orangepi-rv2/`.
+
+### 11.1 Track B — writable `/tmp` via existing Rust `ramfs`
+
+- `sys/src/libstd_r9/examples/boot/src/lib.rs`:
+  - `BootOps::start_ramfs(objtype, mountpoint)` added and called by
+    `boot()` after the root binds, time and swap start, before `init`.
+  - `SystemBoot::start_ramfs` looks for `/{objtype}/bin/ramfs`,
+    `/bin/ramfs`, then `/boot/ramfs`, and runs `ramfs -S tmp -m /tmp`.
+    The `-S tmp` posting is mounted at `/tmp` in the boot namespace and
+    posted as `#s/tmp` for a fresh namespace to re-mount.
+- `riscv64/src/main.rs` boot selection now prefers `/boot/boot` (the
+  initrd installer medium's boot program), then `/init`,
+  `/riscv64/bin/init`, `/riscv64/init`; minimal bootfs images retain
+  their direct `/init` entry.
+- Namespace fixtures for aarch64, x86_64 and riscv64 plus
+  `xtask/fixtures/desktop/namespace.root-disk` add
+  `mount -c #s/tmp /tmp`; the RV2 fixture re-mounts `#s/boot /root` and
+  `bind -a /root /` as well.
+- `riscv64/src/pagealloc.rs` exposes `frame_counts()`; `riscv64/src/main.rs`
+  installs `#c/swap` snapshot hooks so `/dev/swap` reports real managed
+  frame counters instead of zero. `inst/src/remote_pkg.rs` parses that
+  text (`parse_swap_free_bytes`) and probes `/dev/swap` or `#c/swap`
+  before falling back to `df`; focused host tests cover the parser.
+- `riscv64/src/exec.rs` reloads `satp` (`vm::activate(new_root)`) after
+  installing the new exec address space. This fixes the child process
+  fault seen when a freshly exec'd program ran before timer preemption
+  switched address spaces (`cause=12`, `sepc=0x2000000000` in the
+  earlier QEMU probe).
+- `xtask/manifests/riscv64/install.toml` adds `/boot/{boot,paqfs,fossilsrv}`,
+  `/lib/writeprobe.rc`, and `/riscv64/bin/{echo,mkdir,mv,rm,cp,dd,grep}`
+  (all backed by already-built std ELFs); the rebuilt installer archive
+  is 66 members.
+- `xtask/fixtures/root/build/riscv64/root-tree/lib/writeprobe.rc` exercises
+  mount/create/write/readback/truncate/mkdir/rename/second-process/union
+  create/remove/fresh-ramfs/`/tmp/inst-stage`/`#c/swap` free-space.
+
+QEMU `virt` control evidence (not RV2 hardware):
+`target/gates/orangepi-rv2/install-staging.log` and the earlier
+`install-writeprobe.log` record `boot.paq` -> `/boot/boot` -> init ->
+installer TUI -> `q` -> `rc /lib/writeprobe.rc`; all 13 probe markers
+report `WP-OK` and `WP-DONE`, including
+`WP-OK inst-stage` and `WP-OK free-space`.
+
+### 11.2 Track B — validated live installer staging
+
+- Added `rv2_live_staging_failures_leave_media_unchanged_and_secrets_absent`
+  in `inst/tests/factory_flow.rs`. It exercises a RISC-V `WizardCore`
+  against a synthetic target media file:
+  - RV2 dry-run staging writes `hardware.nix` and `configuration.nix`
+    into the stage directory, emits `OK sysname=desk arch=riscv64 digest=...`,
+    leaves no password/secret markers, creates no `adm/mesh`, and never
+    invokes `r9-rebuild`.
+  - Signed `remote_pkg::stage_packages` for `PkgArch::Riscv64` stages and
+    independently verifies the fixture closure without touching media or
+    invoking the destructive command.
+  - A wrong trust key fails signature verification before any destructive
+    command; no `pkgs.verified`/`pkgs.idx` is produced and media bytes
+    remain identical.
+  - `StageOptions::with_free_bytes(0)` fails capacity preflight before
+    copying a blob; media bytes remain identical and no destructive
+    command runs.
+- Live QEMU staging (`target/gates/orangepi-rv2/install-staging.log`):
+  after the writeprobe, the actual RV2 initrd executed
+  `/bin/inst --dry-run --non-interactive --stage-dir /tmp/inst-stage
+  --sysname rv2-test --domain test.r9 --topology 1b --arch riscv64
+  --diskless` and printed
+  `OK sysname=rv2-test arch=riscv64 digest=4934fed... stage=/tmp/inst-stage`
+  followed by `dry-run: staged /tmp/inst-stage/hardware.nix and
+  /tmp/inst-stage/configuration.nix; r9-rebuild not invoked`.
+- **Limit exposed honestly:** the same run printed warnings that
+  `mesh-authority`, `mesh-discover`, `cpu`, `cpu-migration` and
+  `programs-git` are not supported on `riscv64` hardware. The installer
+  catalog's `ALL_ARCHES` and packaged service closure are not yet
+  expanded for those RV2 services; only the writable `/tmp`, stage
+  files, and signed package-staging path are validated here. Full RV2
+  factory apply/reboot/recovery is still blocked, not claimed.
+
+### 11.3 Track A — RV2 firmware, DTB and board-reserved extents
+
+- `nix/firmware/orangepi-rv2.nix` now pins and builds the complete
+  vendor-compatible chain:
+  - SpacemiT U-Boot/FSBL archive `3b5dc97b...`
+    SHA-256 `73721a97...6592` -> `FSBL.bin` (217,568 B),
+    `bootinfo_sd.bin` (80 B), `u-boot.itb` (2,052,038 B),
+    `u-boot-env-default.bin` (16,384 B).
+  - SpacemiT OpenSBI `fe3b1fbb...`
+    SHA-256 `c84da810...d163b7` -> `fw_dynamic.bin` (266,064 B),
+    `fw_dynamic.itb` (266,823 B).
+  - Mainline Linux DTS commit `19ccdec1...`, eight raw files pinned by
+    SHA-256, patched by `nix/firmware/k1-orangepi-rv2-r9.patch` for the
+    8 GiB RV2 RAM banks (`0x0+0x80000000` and
+    `0x1_0000_0000+0x1_8000_0000`) and the 2 MiB OpenSBI reserved range;
+    built DTB is 35,661 B with SHA-256
+    `bda37d58b1b6da8174b710435f76061558582f99a8ae414c720728660db75a1e`,
+    byte-identical to committed `riscv64/lib/k1-orangepi-rv2.dtb`.
+  - Cross-build uses `pkgsCross.riscv64` with the configured Linux
+    builder; build fixes found while validating: OpenSBI needs
+    `PLATFORM_DEFCONFIG=k1_defconfig`, `-std=gnu11` plus
+    `-Wno-error=maybe-uninitialized` for GCC 16, `mkimage` (`ubootTools`)
+    and shebang patching; U-Boot needs target `dtc` in PATH and host
+    `cc`. License/notice files are committed under `firmware/rv2/` and
+    recorded in `THIRD_PARTY_LICENSES.md`.
+- `nix/hardware/boards/orangepi-rv2-extents.manifest` is the single
+  layout source shared by Nix and Rust (`r9-rebuild` embeds it with
+  `include_str!`). The built firmware sizes required correcting the
+  initially assumed OpenSBI/UBoot extents: OpenSBI is now
+  `0x100000+0x080000` (512 KiB, 4 KiB aligned to `0x40000`) and U-Boot
+  moves to `0x180000+0x200000` (ends `0x380000`); FSBL primary/backup,
+  env, bootinfo, `9fat` (`0x400000+0x08000000`), `gen-0000`
+  (`0x8400000+0x04000000`) and mutable `r9nvram` (`0xc400000+0x400000`)
+  remain as validated in the manifest. GPT names are `fsbl`, `env`,
+  `fsbl_1`, `opensbi`, `uboot`, `bootfs`, `gen-0000`, `r9nvram`.
+- `r9-rebuild/src/extents.rs` parses/validates the manifest;
+  `r9-rebuild/src/gpt.rs` writes primary/backup GPT and a protective MBR
+  while preserving bootinfo at offset 0; `partition.rs` adds
+  manifest-aware planning, validation and `wipe_disk_preserving`;
+  `factory.rs` routes RISC-V same-SD apply through those helpers so
+  every preserved manifest extent is byte-for-byte untouched and named
+  GPT entries survive. `riscv64/src/platform/orangepi_rv2/sd.rs` reads
+  the primary GPT on SD init; `port/src/devsd.rs` registers all named
+  GPT partitions on `#S`. Host tests cover parsing, overlap/alignment
+  rejection, GPT headers/CRC, preservation, and `#S` registration.
+- `nix/hardware/boards/orangepi-rv2.nix` sets
+  `hardware.dtb = "/boot/spacemit/k1-orangepi-rv2.dtb"`.
+  `nix/launch/image.nix` stages the pinned DTB at that path for every
+  riscv64 image, checks it byte-for-byte against the firmware derivation,
+  and records `"dtb"` in `meta.json`. `sourcePath` now includes the
+  extent manifest needed by `r9-rebuild`'s `include_str!`.
+- `flake.nix` exports `packages.<system>.orangepi-rv2-dtb` and
+  `orangepi-rv2-firmware`; the latter is built with the Linux
+  `pkgsCross.riscv64` builder and the complete firmware derivation built
+  successfully in this venue.
+- `scripts/rv2_sd_image.py` builds a deterministic 512-byte-sector GPT
+  SD image from the manifest, firmware output, flat r9 kernel binary and
+  paqfs installer initrd: FAT32 boot and gen-0000 partitions with LFN
+  entries, FIT (`Image.itb`) containing flat kernel + DTB + initrd,
+  vendor U-Boot `env_k1-x.txt` (`product_name=k1-orangepi-rv2`,
+  `knl_name=Image.itb`, `dtb_name=k1-orangepi-rv2.dtb`,
+  `ramdisk_name=r9-install.paq` and an explicit `boot_kernel` raw-initrd
+  load path), `boot.cfg` hash/reference checks, DTB identity checks,
+  extents readback and preserved-region validation. It rejects ELF input
+  as `--kernel-flat`.
+- `scripts/mk-rv2-sdcard.sh` wraps the builder with optional firmware,
+  kernel and initrd defaults; `--flash DEVICE` requires an exact matching
+  `--confirm-device DEVICE` and refuses primary/root media. It was not
+  run against any device.
+- `scripts/test_rv2_sd_image.py` host tests cover manifest extents,
+  FAT32 boot-sector/file layout, GPT CRC/entries, and overlap rejection.
+
+Host/Nix/QEMU evidence for this continuation is recorded in
+`target/gates/orangepi-rv2/ab-final/` (repeat-1 and repeat-2 logs) and
+`target/gates/orangepi-rv2/`:
+- `nix build --no-link --print-out-paths
+  'path:.#packages.aarch64-darwin.orangepi-rv2-dtb'` — PASS; built DTB
+  SHA-256 matches committed `bda37d58...5a1e` byte-for-byte.
+- `nix build --no-link --print-out-paths
+  'path:.#packages.aarch64-darwin.orangepi-rv2-firmware'` — PASS; all
+  firmware artifacts present.
+- `scripts/mk-rv2-sdcard.sh` (using the built firmware, flat RV2 kernel
+  and `target/images/riscv64/install.paq`) produced deterministic 256 MiB
+  GPT/FAT images in two consecutive runs with identical SHA-256
+  `9ea1a485...c4ea3`; reports have all `checks` true
+  (`bootConfigReferences`, `dtbIdentity`, `extents`, `filesPresent`,
+  `flatKernel`, `preservedExtentsInitialized`, `vendorEnvReferences`)
+  and `dtbSha256=bda37d58...5a1e`. An ad-hoc 512 MiB run produced
+  `ea292845...97f3`. `fsck.fat -n` on the extracted 9fat and gen-0000
+  FAT32 partitions reports clean filesystems (`fsck_rc=0`,
+  `rv2-sd-fsck.log`).
+- `python3 -m unittest scripts/test_rv2_sd_image.py` — 4 passed (twice).
+- All host test, clippy, RISC-V cross-build, xtask check/test, Nix
+  flake/parity and QEMU repeat-2 logs are collected under
+  `target/gates/orangepi-rv2/ab-final/`; exact results are summarized in
+  §12 below.
+
+### 11.4 Remaining blockers (no hardware success claimed)
+
+- **Physical RV2 A0/A1/A2/A3 and B3 checks remain blocked.** On this
+  macOS venue `ls /dev/ttyUSB* /dev/ttyACM* /dev/serial/by-id/*` finds no
+  UART, and no RV2 board or sacrificial SD is attached. The vendor SD
+  was never read or written; SPI NOR and NVMe were never touched.
+  Therefore there is no physical RV2 serial log, no vendor boot/FDT
+  capture, no SD initialization, no same-SD apply, no installed-generation
+  reboot, and no gen-0000 recovery proof. The manifest comments still
+  require the A0 vendor FDT capture to confirm or amend the RAM/OpenSBI/
+  firmware extents before a physical boot claim.
+- **Full RV2 installer apply is not yet claimed.** The QEMU live staging
+  run warns that several service contributors are not supported on
+  `riscv64` by the installer catalog; `inst` can write and package-stage
+  the RV2 base configuration into `/tmp/inst-stage`, but full service
+  selection/factory-reset/reboot/recovery remains for follow-up work
+  and hardware validation.
+- **Firmware boot on silicon is unverified.** The Nix-built FSBL,
+  OpenSBI, U-Boot, env and DTB are packaged and host-checked, but no
+  vendor boot contract capture or RV2 power-on test was possible.
+- No physical destructive tests were run; the owner must explicitly
+  approve the exact sacrificial device and test before any flashing.
+
+## 12. Repeat-2 gate results (2026-12-24)
+
+All raw logs are under `target/gates/orangepi-rv2/ab-final/`; each
+command was run twice unless noted. A `.rc` file accompanies each log
+with `0` for success.
+
+### Host and Nix
+
+| Gate | Result (run 1 / run 2) |
+|---|---|
+| `cargo test --manifest-path sys/src/libstd_r9/examples/boot/Cargo.toml` | 12 passed / 12 passed |
+| `cargo test --manifest-path sys/src/libstd_r9/examples/ramfs/Cargo.toml` | 28 passed / 28 passed |
+| `cargo test -p port --lib devsd_tests` | 24 passed / 24 passed |
+| `cargo test --manifest-path sys/src/libstd_r9/examples/inst/Cargo.toml` | 150 passed / 150 passed (includes the new RV2 staging test) |
+| `cargo test --manifest-path sys/src/libstd_r9/examples/r9-rebuild/Cargo.toml` | 182 passed / 182 passed |
+| `cargo test --manifest-path sys/src/lib/r9-nixcfg/Cargo.toml` | 232 passed / 232 passed |
+| `cargo test --manifest-path tools/nixcfg-parity/Cargo.toml` | 21 passed / 21 passed |
+| `cargo test -p riscv64 --bins --target aarch64-apple-darwin` | 54 passed / 54 passed |
+| `python3 -m unittest scripts/test_rv2_sd_image.py` | 4 passed / 4 passed |
+| `cargo xtask check` | rc=0 / rc=0 |
+| `cargo xtask test` | 5468 passed / 5468 passed after clean sequential rerun |
+| `nix flake check --no-build` | rc=0 / rc=0 (after new files were committed/tracked) |
+| `nix build .#packages.aarch64-darwin.orangepi-rv2-dtb` | rc=0 / rc=0; DTB hash matches committed file |
+| `nix build .#packages.aarch64-darwin.orangepi-rv2-firmware` | rc=0 / rc=0; all firmware files present |
+| `r9Image` RV2 `bootstrap=true`, `installerMode="tiny"`, `baseManifest="bootfs"` | rc=0; `root.img` 1 GiB, `meta.json` has `"dtb": "/boot/spacemit/k1-orangepi-rv2.dtb"` and `installerGeneration: "gen-0000"` |
+
+Transient-load note: a concurrent run of `cargo xtask test` during the
+Nix `r9Image` compile hit the unrelated timing-sensitive
+`port/src/qlock.rs::tests::contenders_park_and_every_increment_lands`
+assertion (`some contender parked`); the isolated rerun and both clean
+sequential `cargo xtask test` runs completed with 5468 passed / 0
+failed each. No qlock code was changed.
+
+### RISC-V builds, QEMU and packaging
+
+| Gate | Result (run 1 / run 2) |
+|---|---|
+| `cargo xtask build --arch riscv64 --config orangepi_rv2` | rc=0 / rc=0 |
+| `cargo xtask dist --arch riscv64 --config orangepi_rv2` | rc=0 / rc=0 |
+| `cargo xtask build --arch riscv64 --config virt` | rc=0 / rc=0 |
+| `cargo xtask image --arch riscv64 --image install` | rc=0 / rc=0 (66 members) |
+| `gates/riscv64/boot-smoke.sh` | PASS / PASS (QEMU virt legacy self-check) |
+| QEMU install.paq -> writeprobe + live `inst --dry-run` | PASS / PASS (all 13 `WP-OK` markers and `WP-DONE`; `OK sysname=rv2-test arch=riscv64 digest=4934fed...`; `dry-run: staged ...; r9-rebuild not invoked`) |
+| `scripts/mk-rv2-sdcard.sh` real firmware + flat RV2 kernel + install.paq | rc=0 / rc=0; identical image SHA-256 `9ea1a485...c4ea3`; all report checks true; extracted 9fat and gen-0000 `fsck.fat -n` clean |
+| `cargo xtask clippy --arch riscv64 --config orangepi_rv2` / `virt` | rc=0 / rc=0 (pre-existing warnings only) |
+| `cargo clippy -p drivers --all-targets` / `-p xtask --all-targets` / `-p riscv64 --all-targets --target aarch64-apple-darwin` | rc=0 / rc=0 / rc=0 (pre-existing warnings only) |
+
+### Physical venue check (blocker, not success)
+
+`target/gates/orangepi-rv2/ab-final/physical-check-1.log` and
+`physical-check-2.log` are identical host captures showing:
+`/dev/ttyUSB*`, `/dev/ttyACM*`, `/dev/serial/by-id/*`, `/dev/sd*`, and
+`/dev/mmcblk*` are absent; `lsusb` is not installed; only the host's
+internal `disk0`/APFS volumes are present. These are records of the
+physical blocker, **not** physical RV2 test results. The two required
+physical checks could not be run because no RV2, UART or sacrificial SD
+exists in this venue.
