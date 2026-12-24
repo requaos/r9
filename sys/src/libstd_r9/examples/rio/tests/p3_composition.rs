@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use r9_desktop_config::{Palette, Preset, ShadowSpec};
+use r9_desktop_config::{Palette, Preset, ResolvedDesktop, ShadowSpec};
 use r9_draw::{Color, Point, Rectangle};
 use r9_gpui::atlas::{AtlasKind, AtlasRect, AtlasTile};
 use r9_gpui::composition::{
@@ -24,9 +24,16 @@ use rio::window::WindowManager;
 
 const SCREEN: Rectangle = Rectangle::from_coords(0, 0, 320, 240);
 
+fn dark_theme() -> Theme {
+    let mut resolved = ResolvedDesktop::default();
+    resolved.palette = Palette::preset(Preset::Dark);
+    resolved.border_width = 4;
+    Theme::from_resolved(&resolved)
+}
+
 fn dark_compositor(screen: Rectangle) -> (GpuiCompositor, Theme) {
-    let theme = Theme::from_palette(&Palette::preset(Preset::Dark), 4);
-    let style = GpuiStyle::new(theme);
+    let theme = dark_theme();
+    let style = GpuiStyle::new(theme.clone());
     (
         GpuiCompositor::with_style(screen, style, r9_gpui::presenter::PresenterCapabilities::ALL),
         theme,
@@ -631,7 +638,7 @@ fn rio_sustained_layered_composition_is_bounded_and_matches_a_full_redraw() {
     let two = wm.alloc_window("two", "-r 90 60 260 190");
     let three = wm.alloc_window("three", "-r 150 30 300 150");
     wm.window_mut(two).unwrap().bind_gpu(0xCAFE, 128, 96);
-    let theme = Theme::from_palette(&Palette::preset(Preset::Dark), 4);
+    let theme = dark_theme();
     let style = GpuiStyle::new(theme)
         .with_shadow(Some(ShadowSpec {
             offset_x: 4,
