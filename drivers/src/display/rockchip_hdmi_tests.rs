@@ -41,8 +41,6 @@ const I2CM_FM_EN: u32 = 1 << 0;
 
 const I2CM_OP_DONE_IRQ: u32 = 1 << 0;
 const I2CM_NACK_RCVD_IRQ: u32 = 1 << 2;
-const I2CM_OP_DONE_CLEAR: u32 = 1 << 0;
-const I2CM_NACK_RCVD_CLEAR: u32 = 1 << 2;
 
 // RK3588 sys_grf / vo1_grf offsets (rk3588-base.dtsi + dw_hdmi_qp-rockchip.c).
 const SYS_GRF_SOC_CON2: usize = 0x0308;
@@ -112,10 +110,6 @@ impl MockMmio {
         self.writes(off).last().copied()
     }
 
-    fn has_write(&self, off: usize, val: u32) -> bool {
-        self.writes(off).contains(&val)
-    }
-
     fn set_ddc(&self, bytes: &[u8], mode: DdcMode) {
         *self.shared.ddc.borrow_mut() =
             Some(DdcMock { bytes: bytes.to_vec(), mode });
@@ -166,7 +160,6 @@ impl HdmiMmio for MockMmio {
                             }
                         }
                     };
-                    drop(ddc);
                     match status {
                         Some(st) => {
                             self.shared.regs.borrow_mut().insert(MAINUNIT_1_INT_STATUS, st);
@@ -585,12 +578,14 @@ fn ddc_reads_edid_blocks_and_rejects_bad_edid_nack_timeout() {
     assert!(err.contains("checksum"), "unexpected error: {err}");
     assert_eq!(qp_bad.state(), HdmiState::Connected);
 
-    // Truncated extension: base advertises block1 but DDC only delivers block0.
+    // Truncated extension: base advertises block1 but block1 NACKs on DDC.
     let (mut qp_trunc, mmio_trunc, _s, _v) = setup_hdmi(0);
     qp_trunc.init().unwrap();
-    mmio_trunc.set_ddc(&realistic_edid()[..128], DdcMode::Normal);
+    mmio_trunc.set_ddc(&realistic_edid(), DdcMode::NackBlock(1));
     connect(&mut qp_trunc, 0);
-    assert!(qp_trunc.read_edid().is_err());
+    let err = qp_trunc.read_edid().unwrap_err();
+    assert!(err.contains("NACK"), "unexpected truncated error: {err}");
+    assert_eq!(qp_trunc.state(), HdmiState::Connected);
 
     // NACK.
     let (mut qp_nack, mmio_nack, _s, _v) = setup_hdmi(0);
