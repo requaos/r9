@@ -748,7 +748,7 @@ impl<'a> InstGui<'a> {
             ListId::Desktop => 7,
             ListId::Rio => 4,
             ListId::StorageDisks => 3,
-            ListId::Packages => {
+            ListId::Services | ListId::Packages => {
                 let content_h = (self.height - HEADER_H - FOOTER_H - 18).max(0);
                 let fixed: i32 = self
                     .page_controls()

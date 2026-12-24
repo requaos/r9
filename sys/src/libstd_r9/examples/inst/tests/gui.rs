@@ -1031,6 +1031,64 @@ fn packages_list_fills_the_window_and_wheel_scrolls_with_a_list_scrollbar() {
 }
 
 #[test]
+fn services_list_fills_the_window_and_wheel_scrolls_with_a_list_scrollbar() {
+    let mut core = new_core("service-list-scroll");
+    let mut view = InstGui::new(&mut core, 1180, 760);
+    navigate(&mut view, Page::Services);
+    let rows = view.state().service_rows().len();
+    assert!(rows > 30, "expected a long service catalog, got {rows}");
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Services, 0)).is_some());
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Services, 30)).is_none());
+    let thumb = view
+        .hit_rect(&HitTarget::ListScrollbarThumb(ListId::Services))
+        .expect("services list scrollbar thumb");
+    let track = view
+        .hit_rect(&HitTarget::ListScrollbarTrack(ListId::Services))
+        .expect("services list scrollbar track");
+    let list = view
+        .hit_rect(&HitTarget::Control(Control::List(ListId::Services)))
+        .expect("services list");
+    assert!(thumb.max.y - thumb.min.y >= 24);
+    assert!(track.min.y <= thumb.min.y && thumb.max.y <= track.max.y);
+    let tall = list.dy();
+
+    // The list scales with the window instead of staying at a fixed row count.
+    view.resize(900, 520);
+    let short = view
+        .hit_rect(&HitTarget::Control(Control::List(ListId::Services)))
+        .expect("services list after resize");
+    assert!(short.dy() < tall, "services list should scale with window height");
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Services, 18)).is_none());
+
+    let x = (short.min.x + short.max.x) / 2;
+    let y = (short.min.y + short.max.y) / 2;
+    assert_eq!(view.handle_scroll_at(-10.0, x, y), GuiAction::Changed);
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Services, 0)).is_none());
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Services, 10)).is_some());
+
+    // Dragging the list thumb back to the top restores the first rows.
+    let thumb = view.hit_rect(&HitTarget::ListScrollbarThumb(ListId::Services)).unwrap();
+    let track = view.hit_rect(&HitTarget::ListScrollbarTrack(ListId::Services)).unwrap();
+    let drag_x = (thumb.min.x + thumb.max.x) / 2;
+    let drag_y = (thumb.min.y + thumb.max.y) / 2;
+    let _ = view.handle_click(drag_x, drag_y);
+    let top_y = track.min.y;
+    let top = r9_gpui::Point::new(r9_gpui::px(drag_x as f32), r9_gpui::px(top_y as f32));
+    let _ = view.handle_mouse_move(&MouseMoveEvent {
+        position: top,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    });
+    let _ = view.handle_mouse_up(&MouseUpEvent {
+        button: MouseButton::Left,
+        position: top,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    });
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Services, 0)).is_some());
+}
+
+#[test]
 fn graphical_display_requires_the_window_system_serving_wsys() {
     // The gen-0000 installer session on raspi4b has #i bound at /dev/draw
     // but no rio serving /dev/wsys: draw alone must not select the GUI.
