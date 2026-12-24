@@ -16,7 +16,7 @@ pub mod serial;
 pub mod irq;
 pub mod soc;
 pub mod display;
-#[cfg(any(test, feature = "drv-bcm2711-v3d", feature = "drv-v3d"))]
+#[cfg(any(test, feature = "drv-bcm2711-v3d", feature = "drv-v3d", feature = "drv-mali"))]
 pub mod gpu;
 #[cfg(any(test, feature = "drv-rknn"))]
 pub mod npu;
