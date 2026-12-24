@@ -31,8 +31,13 @@ fn inventory() -> inst::wizard::HardwareInventory {
 }
 
 fn temp_stage(label: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "r9-inst-{label}-{}-{}",
+    let base = if cfg!(unix) && PathBuf::from("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let path = base.join(format!(
+        "r9i-{label}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

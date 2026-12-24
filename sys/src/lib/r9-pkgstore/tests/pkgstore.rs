@@ -71,6 +71,24 @@ fn sample_index(arch: PkgArch) -> PkgIndex {
             vec!["/<objtype>/bin/exportfs".to_owned()],
             "",
         ),
+        PkgRecord::new(
+            "discover",
+            "0.1.0",
+            arch,
+            score(0x77),
+            "system",
+            vec!["/<objtype>/bin/discover".to_owned()],
+            "",
+        ),
+        PkgRecord::new(
+            "domd",
+            "0.1.0",
+            arch,
+            score(0x88),
+            "system",
+            vec!["/<objtype>/bin/domd".to_owned()],
+            "",
+        ),
     ];
     PkgIndex::new(arch, 1_700_000_000, entries)
         .expect("index")
@@ -189,7 +207,7 @@ fn resolution_is_deterministic_and_emits_lock_manifest_and_gc_roots() {
         let first = resolve_generation_packages(&node, &index).expect("resolve");
         let second = resolve_generation_packages(&node, &index).expect("resolve again");
         assert_eq!(first, second);
-        assert_eq!(first.package_count(), 6);
+        assert_eq!(first.package_count(), 8);
         assert_eq!(first.initrd.len(), 1);
         assert_eq!(first.initrd[0].name, "boot");
         assert!(first.system.iter().any(|pkg| pkg.name == "migd"));
@@ -197,6 +215,8 @@ fn resolution_is_deterministic_and_emits_lock_manifest_and_gc_roots() {
         assert!(first.system.iter().any(|pkg| pkg.name == "cpusrv"));
         assert!(first.system.iter().any(|pkg| pkg.name == "exportfs"));
         assert!(first.system.iter().any(|pkg| pkg.name == "beacon"));
+        assert!(first.system.iter().any(|pkg| pkg.name == "discover"));
+        assert!(first.system.iter().any(|pkg| pkg.name == "domd"));
         assert!(first.pkgs_lock_text().contains(&format!(
             "migd 0.1.0 {}",
             encode_hex(&score(0x11))
@@ -204,7 +224,7 @@ fn resolution_is_deterministic_and_emits_lock_manifest_and_gc_roots() {
         assert!(first.gc_roots.contains(&encode_hex(&score(0x11))));
         assert!(first.gc_roots.contains(&encode_hex(&score(0x22))));
         assert!(first.gc_roots.contains(&encode_hex(&score(0x33))));
-        assert_eq!(first.gc_roots.lines().count(), 6);
+        assert_eq!(first.gc_roots.lines().count(), 8);
         assert!(first.pkg_manifest.contains(&format!("arch={}", pkg_arch.as_str())));
         assert_eq!(
             first.find_for_binary("migd", "/bin/migd").map(|pkg| pkg.name.as_str()),
@@ -362,7 +382,24 @@ fn source_tree_resolution_pins_score_tree_root_manifest_and_gc_roots() {
             vec!["/<objtype>/bin/boot".to_owned()],
             "",
         );
-        let index = PkgIndex::new(pkg_arch, 1, vec![record, boot])
+        let mut entries = vec![record, boot];
+        for (name, tag) in [
+            ("beacon", 0x44u8),
+            ("discover", 0x77),
+            ("domd", 0x88),
+            ("exportfs", 0x66),
+        ] {
+            entries.push(PkgRecord::new(
+                name,
+                "0.1.0",
+                pkg_arch,
+                score(tag),
+                "system",
+                vec![format!("/<objtype>/bin/{name}")],
+                "",
+            ));
+        }
+        let index = PkgIndex::new(pkg_arch, 1, entries)
             .expect("source index")
             .signed(&SEED)
             .unwrap();
@@ -395,7 +432,7 @@ fn source_tree_resolution_pins_score_tree_root_manifest_and_gc_roots() {
             .spec;
         let resolved = resolve_generation_packages(&spec, &index).expect("resolve source");
         assert_eq!(resolved.source.len(), 1);
-        assert_eq!(resolved.package_count(), 2);
+        assert_eq!(resolved.package_count(), 6);
         assert_eq!(resolved.source[0].tree_root, blake3_hex(&bytes));
         assert!(resolved.pkg_manifest.contains(&format!(
             "source\tr9-fonts\t0.0.0\t{}\t\t{}\n",

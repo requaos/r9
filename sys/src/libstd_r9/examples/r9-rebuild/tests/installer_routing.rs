@@ -393,6 +393,21 @@ fn fixture_scripts_and_image_assembly_wire_installer_routing_and_minimal_namespa
         let line = line.trim();
         line.starts_with("bind #I") || line.starts_with("bind -a #l")
     }));
+    // A display-only rio launcher is allowed for the GUI wizard, but it must
+    // stay conditional on /dev/draw and the staged gen-0000 desktop.cfg, and
+    // the console installer must remain the fallback.
+    for line in session.lines() {
+        let line = line.trim();
+        if line.contains("rio") {
+            assert!(
+                line.starts_with("#")
+                    || line.starts_with("if(/bin/test")
+                    || line.starts_with("/bin/rio")
+                    || line.contains("rio exited"),
+                "unexpected rio use in installer session: {line}"
+            );
+        }
+    }
     assert!(!session.contains("fbcons"));
     assert!(!session.contains("r9_activate"));
 
