@@ -252,11 +252,11 @@ fn rational_best_approximation(
         let d2 = d0.saturating_add(a.saturating_mul(d1));
         if n2 > max_numerator || d2 > max_denominator {
             let mut t = u64::MAX;
-            if d1 != 0 {
-                t = (max_denominator - d0) / d1;
+            if let Some(limit) = max_denominator.saturating_sub(d0).checked_div(d1) {
+                t = limit;
             }
-            if n1 != 0 {
-                t = t.min((max_numerator - n0) / n1);
+            if let Some(limit) = max_numerator.saturating_sub(n0).checked_div(n1) {
+                t = t.min(limit);
             }
             if d1 == 0
                 || t.saturating_mul(2) > a
@@ -290,7 +290,7 @@ fn ropll_calc(rate_hz: u64) -> Option<RoplConfig> {
         if !(2_000_000..=4_000_000).contains(&fvco) {
             continue;
         }
-        let mdiv = (fvco + fref - 1) / fref;
+        let mdiv = fvco.div_ceil(fref);
         if !(20..=255).contains(&mdiv) {
             continue;
         }
@@ -759,10 +759,10 @@ fn validate_preflight(
         return Err("hdmi: mode not supported by edid");
     }
     let tmds_char_rate_hz = compute_tmds_rate(mode, bpc)?;
-    if let Some(max_mhz) = edid.max_tmds_clock_mhz {
-        if tmds_char_rate_hz > u64::from(max_mhz) * 1_000_000 {
-            return Err("hdmi: TMDS rate exceeds sink max TMDS clock");
-        }
+    if let Some(max_mhz) = edid.max_tmds_clock_mhz
+        && tmds_char_rate_hz > u64::from(max_mhz) * 1_000_000
+    {
+        return Err("hdmi: TMDS rate exceeds sink max TMDS clock");
     }
     Ok(LinkValidation {
         tmds_char_rate_hz,

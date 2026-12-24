@@ -223,14 +223,14 @@ impl HdmiLink for MockLink {
     }
 }
 
-fn setup_phy(
-    status: u32,
-) -> (
+type PhySetup = (
     HdptxPhy<MockMmio, MockMmio, MockPhyPlatform>,
     MockMmio,
     MockMmio,
     Rc<RefCell<Vec<String>>>,
-) {
+);
+
+fn setup_phy(status: u32) -> PhySetup {
     let phy_mmio = MockMmio::new();
     let grf = MockMmio::new();
     grf.set(GRF_HDPTX_STATUS, status);
@@ -468,7 +468,7 @@ fn hpd_debouncer_standalone_edge_cases() {
     assert!(!deb.stable());
     assert_eq!(deb.update(false, 0), None);
     assert_eq!(deb.update(true, 10), None);
-    assert_eq!(deb.candidate(), true);
+    assert!(deb.candidate());
     assert_eq!(deb.update(true, 10 + HOTPLUG_DEBOUNCE_NS - 1), None);
     assert_eq!(deb.update(true, 10 + HOTPLUG_DEBOUNCE_NS), Some(true));
     assert_eq!(deb.update(true, u64::MAX), None);

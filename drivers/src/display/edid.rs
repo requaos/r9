@@ -363,7 +363,7 @@ struct ExtState<'a> {
 
 fn parse_cta_extension(block: &[u8], state: &mut ExtState<'_>) -> Result<()> {
     let dtd_offset = block[2] as usize;
-    if dtd_offset < 4 || dtd_offset >= EDID_BLOCK_LEN {
+    if !(4..EDID_BLOCK_LEN).contains(&dtd_offset) {
         return Err("edid: invalid CTA DTD offset");
     }
     let mut index = 4usize;
@@ -385,10 +385,10 @@ fn parse_cta_extension(block: &[u8], state: &mut ExtState<'_>) -> Result<()> {
             2 => {
                 for &svd in data {
                     let vic = svd & 0x7F;
-                    if let Some(mode) = cea_vic_mode(vic) {
-                        if state.edid.modes.len() < MAX_DTD_COUNT + 32 {
-                            state.edid.modes.push(mode);
-                        }
+                    if let Some(mode) = cea_vic_mode(vic)
+                        && state.edid.modes.len() < MAX_DTD_COUNT + 32
+                    {
+                        state.edid.modes.push(mode);
                     }
                 }
             }
@@ -428,10 +428,10 @@ fn parse_cta_extension(block: &[u8], state: &mut ExtState<'_>) -> Result<()> {
         let dtd: [u8; 18] = block[offset..offset + 18]
             .try_into()
             .map_err(|_| "edid: truncated CTA DTD")?;
-        if let Some(mode) = parse_dtd(&dtd) {
-            if state.edid.modes.len() < MAX_DTD_COUNT + 32 {
-                state.edid.modes.push(mode);
-            }
+        if let Some(mode) = parse_dtd(&dtd)
+            && state.edid.modes.len() < MAX_DTD_COUNT + 32
+        {
+            state.edid.modes.push(mode);
         }
         offset += 18;
     }
@@ -508,10 +508,10 @@ pub fn select_initial_mode(edid: &Edid) -> Option<Mode> {
     if edid.supports_mode(&Mode::MODE_1080P60) {
         return Some(Mode::MODE_1080P60);
     }
-    if let Some(preferred) = edid.preferred_mode {
-        if !preferred.interlaced {
-            return Some(preferred);
-        }
+    if let Some(preferred) = edid.preferred_mode
+        && !preferred.interlaced
+    {
+        return Some(preferred);
     }
     edid.modes.iter().copied().find(|mode| !mode.interlaced)
 }

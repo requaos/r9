@@ -358,10 +358,10 @@ fn compose<M: FrameMemory>(
             }
         }
     }
-    if let Some(old) = old_cursor_rect {
-        if let Some(area) = clip_to_fb(mode, fb, old) {
-            copy_rect(mem, buffer, fb, area)?;
-        }
+    if let Some(old) = old_cursor_rect
+        && let Some(area) = clip_to_fb(mode, fb, old)
+    {
+        copy_rect(mem, buffer, fb, area)?;
     }
     let new_rect = cursor.filter(|c| !c.image.pixels.is_empty()).and_then(|c| cursor_rect(c, mode));
     if let Some(rect) = new_rect {
@@ -391,7 +391,7 @@ fn validate_buffer(buffer: BufferConfig, mode: &Mode) -> Result<()> {
     if buffer.stride < row {
         return Err("vop2: stride smaller than active row");
     }
-    if buffer.stride % 4 != 0 {
+    if !buffer.stride.is_multiple_of(4) {
         return Err("vop2: stride not 4-byte aligned");
     }
     if buffer.stride / 4 > 0xFFFF {
