@@ -1345,7 +1345,14 @@ fn rocket_drain_context_cancels_jobs_before_releasing_resources() {
 
 #[test]
 fn rocket_compute_only_has_no_display_surface_or_capability() {
-    let sources = [("mod.rs", include_str!("mod.rs")), ("rocket.rs", include_str!("rocket.rs"))];
+    let sources = [
+        ("mod.rs", include_str!("mod.rs")),
+        ("rocket.rs", include_str!("rocket.rs")),
+        (
+            "orangepi5pro/npu.rs",
+            include_str!("../../../aarch64/src/platform/orangepi5pro/npu.rs"),
+        ),
+    ];
     const FORBIDDEN: &[&str] = &[
         "fn draw(",
         "fn render(",

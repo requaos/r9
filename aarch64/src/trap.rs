@@ -506,6 +506,8 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
         i if platform::virt::pci::is_virtio_irq_intid(i) => {
             platform::virt::pci::dispatch_virtio_irq(i)
         }
+        #[cfg(all(platform = "orangepi5pro", feature = "drv-rknn"))]
+        i if platform::npu::is_irq(i) => platform::npu::irq(i),
         platform::gic::SPURIOUS_INTID => {} // spurious: acked, no EOI
         _ => iprintln!("unhandled IRQ {intid} (raw {raw:#x})"),
     }

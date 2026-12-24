@@ -14,6 +14,8 @@ pub mod drivers;
 pub mod gic;
 pub mod mailbox;
 pub mod mem;
+#[cfg(feature = "drv-rknn")]
+pub mod npu;
 pub mod rtc;
 pub mod smp;
 pub mod timer;

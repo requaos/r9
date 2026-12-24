@@ -133,6 +133,8 @@ pub fn tick() {
     }
     if cpu0 {
         crate::platform::board::heartbeat();
+        #[cfg(feature = "drv-rknn")]
+        super::npu::tick();
         port::smp::watchdog_check_all(watchdog_threshold_ticks());
     }
 }

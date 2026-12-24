@@ -2205,6 +2205,8 @@ pub fn init_devices(dt: &DeviceTree) {
         let inventory = drivers::soc::rk3588_accel::inventory(dt);
         println!("orangepi5pro: accel fdt {}", inventory.summary());
     }
+    #[cfg(feature = "drv-rknn")]
+    super::npu::init(dt);
     // Console RX is SPI 333 -> INTID 365; arm it for the future trap dispatch.
     super::gic::enable(super::uart::CONSOLE_INTID, 0xA0);
 }
