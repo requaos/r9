@@ -1,3 +1,5 @@
+#[cfg(any(test, feature = "drv-vop2", feature = "drv-rockchip-hdmi"))]
+pub mod edid;
 #[cfg(any(test, feature = "drv-simplefb"))]
 pub mod simplefb;
 #[cfg(any(test, feature = "drv-vc4-display"))]
@@ -6,6 +8,9 @@ pub mod vc4_display;
 pub mod bcm2711_hevc;
 #[cfg(any(test, feature = "drv-bcm2711-unicam"))]
 pub mod bcm2711_unicam;
+
+#[cfg(test)]
+mod edid_tests;
 
 #[cfg(test)]
 mod simplefb_tests;
