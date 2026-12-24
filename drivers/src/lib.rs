@@ -95,6 +95,8 @@ pub use display::vop2;
 pub use display::rockchip_hdmi;
 #[cfg(any(test, feature = "drv-rockchip-dp"))]
 pub use display::dp;
+#[cfg(any(test, feature = "drv-lt8711uxd"))]
+pub use display::lt8711uxd;
 #[cfg(any(test, feature = "drv-simplefb"))]
 pub use display::simplefb;
 #[cfg(any(test, feature = "drv-vc4-display"))]
