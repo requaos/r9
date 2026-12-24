@@ -1372,12 +1372,12 @@ fn rknn_pipeline_mock_issues_only_compute_operations() {
 // ---------------------------------------------------------------------------
 
 use drivers::npu::rocket::{
-    PC_INTERRUPT_RAW_STATUS, PC_OPERATION_ENABLE, PC_VERSION, PC_VERSION_NUM, ROCKET_IMAGE_FIXUP_BYTES,
-    ROCKET_IMAGE_HEADER_BYTES, RocketBlock, RocketConfig, RocketDma, RocketIommu, RocketNpu,
-    RocketPlatform, RocketRegs, RocketRegisterImage, RocketTensorFixup, PC_INTERRUPT_DPU_0,
+    PC_INTERRUPT_DPU_0, PC_INTERRUPT_RAW_STATUS, PC_OPERATION_ENABLE, PC_VERSION, PC_VERSION_NUM,
+    ROCKET_IMAGE_FIXUP_BYTES, ROCKET_IMAGE_HEADER_BYTES, RocketBlock, RocketConfig, RocketDma,
+    RocketIommu, RocketNpu, RocketPlatform, RocketRegisterImage, RocketRegs, RocketTensorFixup,
 };
-use r9_infer::pipeline::StageRange;
 use r9_infer::npu::NpuHandle;
+use r9_infer::pipeline::StageRange;
 
 #[derive(Clone)]
 struct RocketMockRegs {
@@ -1400,7 +1400,11 @@ impl RocketRegs for RocketMockRegs {
             (RocketBlock::Pc, PC_VERSION) => 1,
             (RocketBlock::Pc, PC_VERSION_NUM) => 0,
             (RocketBlock::Pc, PC_INTERRUPT_RAW_STATUS) => {
-                if self.enabled.borrow()[core] { PC_INTERRUPT_DPU_0 } else { 0 }
+                if self.enabled.borrow()[core] {
+                    PC_INTERRUPT_DPU_0
+                } else {
+                    0
+                }
             }
             _ => 0,
         }
@@ -1522,12 +1526,7 @@ impl RocketMockIommu {
     }
 
     fn active_maps(&self) -> Vec<(u64, u64)> {
-        self.state
-            .borrow()
-            .domains
-            .values()
-            .flat_map(|maps| maps.iter().copied())
-            .collect()
+        self.state.borrow().domains.values().flat_map(|maps| maps.iter().copied()).collect()
     }
 
     fn domain_count(&self) -> usize {
@@ -1574,7 +1573,8 @@ impl RocketIommu for RocketMockIommu {
     fn unmap(&mut self, domain: u32, iova: u64, _len: usize) -> Result<(), &'static str> {
         let mut state = self.state.borrow_mut();
         let maps = state.domains.get_mut(&domain).ok_or("mock iommu: unknown domain")?;
-        let index = maps.iter().position(|&(addr, _)| addr == iova).ok_or("mock iommu: unknown map")?;
+        let index =
+            maps.iter().position(|&(addr, _)| addr == iova).ok_or("mock iommu: unknown map")?;
         maps.remove(index);
         Ok(())
     }
@@ -1647,13 +1647,14 @@ impl NpuFs for DevnpuFs {
             .strip_prefix("/npu/")
             .ok_or_else(|| NpuError::Protocol("path is not under /npu".into()))?;
         let root = port::devgpu::attach().map_err(|e| NpuError::Io(e.to_string()))?;
-        let mut chan = port::devgpu::walk(&root, b"npu").map_err(|e| NpuError::Io(e.to_string()))?;
+        let mut chan =
+            port::devgpu::walk(&root, b"npu").map_err(|e| NpuError::Io(e.to_string()))?;
         for component in rest.split('/') {
             chan = port::devgpu::walk(&chan, component.as_bytes())
                 .map_err(|e| NpuError::Io(e.to_string()))?;
         }
-        let opened = port::devgpu::open(&chan, port::dat::ORDWR)
-            .map_err(|e| NpuError::Io(e.to_string()))?;
+        let opened =
+            port::devgpu::open(&chan, port::dat::ORDWR).map_err(|e| NpuError::Io(e.to_string()))?;
         let handle = self.next;
         self.next += 1;
         self.chans.insert(handle, opened);
@@ -1684,8 +1685,14 @@ fn integration_rknn_devnpu_rocket_enforces_mapping_and_rejects_operation_descrip
     let regs = RocketMockRegs::new(1);
     let dma = RocketMockDma::new(2 * 1024 * 1024);
     let iommu = RocketMockIommu::new(1);
-    let rocket = RocketNpu::new(regs, dma.clone(), iommu.clone(), RocketMockPlatform, RocketConfig::default())
-        .expect("rocket init");
+    let rocket = RocketNpu::new(
+        regs,
+        dma.clone(),
+        iommu.clone(),
+        RocketMockPlatform,
+        RocketConfig::default(),
+    )
+    .expect("rocket init");
     port::devnpu::publish_npu(Box::new(rocket)).expect("publish rocket backend");
     assert!(port::devnpu::npu_bound());
 
@@ -1695,11 +1702,9 @@ fn integration_rknn_devnpu_rocket_enforces_mapping_and_rejects_operation_descrip
     let config = tiny_config();
     let model = Arc::new(ModelWeights::synthetic(config, 0x9a9a).unwrap());
     let view = model.stage_view(StageRange::whole(config.n_layers)).unwrap();
-    let mut backend = RknnBackend::with_fallback(
-        FsNpuTransport::with_base(DevnpuFs::new(), b"/npu"),
-        CpuBackend,
-    )
-    .unwrap();
+    let mut backend =
+        RknnBackend::with_fallback(FsNpuTransport::with_base(DevnpuFs::new(), b"/npu"), CpuBackend)
+            .unwrap();
     backend.prepare_stage(&view).unwrap();
     let x: Vec<f32> = (0..config.hidden).map(|index| (index as f32 - 2.0) * 0.1).collect();
     let weight = &model.layers[0].attn_q;
@@ -1745,4 +1750,3 @@ fn integration_rknn_devnpu_rocket_enforces_mapping_and_rejects_operation_descrip
     assert_eq!(linked & 0xffff, 0x0044);
     assert_eq!((linked >> 16) & 0xffff_ffff, tensor_iova);
 }
-

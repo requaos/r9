@@ -570,7 +570,6 @@ fn npu_models_tensors_jobs_fences_and_cross_context_denial() {
         .unwrap_err();
     devgpu_write(&mut model_a, b"load 1 deadbeef\n");
     assert_eq!(read_text(&mut model_a), "model 1 4096 empty\n");
-    devgpu::write(&mut model_a, b"load 1 00\n", 0).unwrap_err();
     devgpu::write(&mut model_a, b"load 9 00\n", 0).unwrap_err();
 
     let mut tensor_a = open_ctx_node(&ctx_a, b"tensor", ORDWR);

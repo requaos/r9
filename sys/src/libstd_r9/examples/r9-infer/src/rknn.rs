@@ -409,6 +409,10 @@ impl<T: NpuTransport, E: ComputeBackend> RknnBackend<T, E> {
             .checked_add(1)
             .ok_or_else(|| NpuError::Bounds("tensor id space exhausted".into()))?;
         self.npu.alloc_tensor(id, bytes as u64)?;
+        if let Err(error) = self.npu.map_tensor(id) {
+            let _ = self.npu.free_tensor(id);
+            return Err(error);
+        }
         self.next_tensor_id = next;
         self.tensor_count += 1;
         self.stats.tensors_resident = self.tensor_count as u64;

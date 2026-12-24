@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -219,6 +219,205 @@ impl Default for RocketConfig {
             job_timeout_ms: ROCKET_JOB_TIMEOUT_MS,
         }
     }
+}
+
+/// Magic of a compiled Rocket register image (distinct from the high-level
+/// `R9NPUOP1` operation descriptor).
+pub const ROCKET_IMAGE_MAGIC: [u8; 8] = *b"R9RKTIMG";
+/// The high-level userland operation-descriptor magic; never a register image.
+pub const ROCKET_HIGH_LEVEL_OP_MAGIC: [u8; 8] = *b"R9NPUOP1";
+/// Register image format version.
+pub const ROCKET_IMAGE_VERSION: u32 = 1;
+/// Fixed header length of a compiled register image.
+pub const ROCKET_IMAGE_HEADER_BYTES: usize = 16;
+/// One fixup record: `word_index u32 || tensor_id u32 || reserved [u8; 8]`.
+pub const ROCKET_IMAGE_FIXUP_BYTES: usize = 16;
+/// Register-command value field position (bits 47:16) and mask.
+pub const ROCKET_REG_VALUE_SHIFT: u32 = 16;
+pub const ROCKET_REG_VALUE_MASK: u64 = 0x0000_ffff_ffff_0000;
+const ROCKET_REG_FIXED_MASK: u64 = !ROCKET_REG_VALUE_MASK;
+
+/// One logical tensor fixup: patch the 32-bit value field of the command
+/// word at `word_index` with the mapped IOVA of logical `tensor_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RocketTensorFixup {
+    pub word_index: u32,
+    pub tensor_id: u32,
+}
+
+/// A compiled Rocket register image: command words plus explicit logical
+/// tensor fixups.  The high-level `R9NPUOP1` operation descriptor is not one
+/// of these and is refused by [`RocketRegisterImage::decode`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RocketRegisterImage {
+    pub words: Vec<u64>,
+    pub fixups: Vec<RocketTensorFixup>,
+}
+
+impl RocketRegisterImage {
+    /// Validate the image's bounds and fixup table.
+    pub fn validate(&self) -> Result<()> {
+        if self.words.is_empty() {
+            return Err("rocket: register image has no register commands");
+        }
+        let mut seen = BTreeSet::new();
+        for fixup in &self.fixups {
+            if fixup.tensor_id == 0 {
+                return Err("rocket: register image fixup has a zero tensor id");
+            }
+            if fixup.word_index as usize >= self.words.len() {
+                return Err("rocket: register image fixup word index out of range");
+            }
+            if !seen.insert(fixup.word_index) {
+                return Err("rocket: register image has a duplicate fixup word");
+            }
+        }
+        Ok(())
+    }
+
+    /// Encode the fixed-header image: magic, version, fixup count, fixup
+    /// records (16 bytes each, reserved zero), then 64-bit command words.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let fixup_count = u32::try_from(self.fixups.len())
+            .map_err(|_| "rocket: too many register image fixups")?;
+        let fixups_len = self
+            .fixups
+            .len()
+            .checked_mul(ROCKET_IMAGE_FIXUP_BYTES)
+            .ok_or("rocket: register image size overflow")?;
+        let words_len =
+            self.words.len().checked_mul(8).ok_or("rocket: register image size overflow")?;
+        let total = ROCKET_IMAGE_HEADER_BYTES
+            .checked_add(fixups_len)
+            .and_then(|len| len.checked_add(words_len))
+            .ok_or("rocket: register image size overflow")?;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&ROCKET_IMAGE_MAGIC);
+        out.extend_from_slice(&ROCKET_IMAGE_VERSION.to_le_bytes());
+        out.extend_from_slice(&fixup_count.to_le_bytes());
+        for fixup in &self.fixups {
+            out.extend_from_slice(&fixup.word_index.to_le_bytes());
+            out.extend_from_slice(&fixup.tensor_id.to_le_bytes());
+            out.extend_from_slice(&[0u8; 8]);
+        }
+        for word in &self.words {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Decode and validate a compiled register image, failing closed on the
+    /// high-level operation magic and every malformed header or fixup.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() >= 8 && bytes[..8] == ROCKET_HIGH_LEVEL_OP_MAGIC {
+            return Err("rocket: R9NPUOP1 operation descriptor is not a Rocket register image");
+        }
+        if bytes.len() < ROCKET_IMAGE_HEADER_BYTES {
+            return Err("rocket: register image is truncated");
+        }
+        if bytes[..8] != ROCKET_IMAGE_MAGIC {
+            return Err("rocket: model image is not a compiled Rocket register image");
+        }
+        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if version != ROCKET_IMAGE_VERSION {
+            return Err("rocket: unsupported register image version");
+        }
+        let fixup_count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        let fixups_len = fixup_count
+            .checked_mul(ROCKET_IMAGE_FIXUP_BYTES)
+            .ok_or("rocket: register image fixup table is too large")?;
+        let cmd_start = ROCKET_IMAGE_HEADER_BYTES
+            .checked_add(fixups_len)
+            .ok_or("rocket: register image fixup table is too large")?;
+        if cmd_start > bytes.len() {
+            return Err("rocket: register image fixup table is truncated");
+        }
+        let words_bytes = bytes.len() - cmd_start;
+        if words_bytes == 0 {
+            return Err("rocket: register image has no register commands");
+        }
+        if words_bytes % 8 != 0 {
+            return Err("rocket: register image commands are not 64-bit words");
+        }
+        let mut fixups = Vec::with_capacity(fixup_count);
+        for index in 0..fixup_count {
+            let at = ROCKET_IMAGE_HEADER_BYTES + index * ROCKET_IMAGE_FIXUP_BYTES;
+            let word_index =
+                u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+            let tensor_id =
+                u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]]);
+            if bytes[at + 8..at + 16] != [0u8; 8] {
+                return Err("rocket: register image fixup has reserved bits set");
+            }
+            fixups.push(RocketTensorFixup { word_index, tensor_id });
+        }
+        let mut words = Vec::with_capacity(words_bytes / 8);
+        for chunk in bytes[cmd_start..].chunks_exact(8) {
+            words.push(u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
+        }
+        let image = RocketRegisterImage { words, fixups };
+        image.validate()?;
+        Ok(image)
+    }
+
+    /// Resolve logical tensor ids to mapped IOVAs and patch each command
+    /// word's value field while preserving its target/register bits.
+    pub fn link(&self, tensor_iovas: &BTreeMap<u32, u64>) -> Result<Vec<u64>> {
+        self.validate()?;
+        let mut out = self.words.clone();
+        for fixup in &self.fixups {
+            let iova = *tensor_iovas
+                .get(&fixup.tensor_id)
+                .ok_or("rocket: register image references a tensor not in submit")?;
+            if iova == 0 || iova > u64::from(u32::MAX) {
+                return Err("rocket: linked tensor iova out of range");
+            }
+            let word = out
+                .get_mut(fixup.word_index as usize)
+                .ok_or("rocket: register image fixup word index out of range")?;
+            *word =
+                (*word & ROCKET_REG_FIXED_MASK) | ((iova & 0xffff_ffff) << ROCKET_REG_VALUE_SHIFT);
+        }
+        Ok(out)
+    }
+}
+
+fn build_rocket_tasks(
+    image: &RocketRegisterImage,
+    model_iova: u64,
+    max_tasks_per_job: usize,
+) -> Result<(u64, Vec<RocketTask>)> {
+    let fixups_len = image
+        .fixups
+        .len()
+        .checked_mul(ROCKET_IMAGE_FIXUP_BYTES)
+        .ok_or("rocket: model task overflow")?;
+    let cmd_offset =
+        ROCKET_IMAGE_HEADER_BYTES.checked_add(fixups_len).ok_or("rocket: model task overflow")?;
+    let cmd_offset = u64::try_from(cmd_offset).map_err(|_| "rocket: model task overflow")?;
+    let regcmd_base = model_iova.checked_add(cmd_offset).ok_or("rocket: model iova overflow")?;
+    let total_words = image.words.len() as u64;
+    let max_words = (max_tasks_per_job as u64)
+        .checked_mul(u64::from(ROCKET_MAX_REGCMDS))
+        .ok_or("rocket: model task overflow")?;
+    if total_words > max_words {
+        return Err("rocket: model has too many stages");
+    }
+    let mut tasks = Vec::new();
+    let mut word_offset = 0u64;
+    while word_offset < total_words {
+        let chunk = core::cmp::min(total_words - word_offset, u64::from(ROCKET_MAX_REGCMDS));
+        let byte_offset = word_offset.checked_mul(8).ok_or("rocket: model offset overflow")?;
+        let regcmd = regcmd_base.checked_add(byte_offset).ok_or("rocket: model iova overflow")?;
+        let task = RocketTask::new(regcmd, chunk as u32);
+        task.validate()?;
+        tasks.push(task);
+        word_offset += chunk;
+    }
+    Ok((cmd_offset, tasks))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -470,7 +669,10 @@ struct ModelSlot {
     dma_len: usize,
     pa: u64,
     iova: u64,
-    loaded_len: usize,
+    loaded_len: u64,
+    image_bytes: Vec<u8>,
+    image: Option<RocketRegisterImage>,
+    cmd_offset: u64,
     tasks: Vec<RocketTask>,
 }
 
@@ -495,6 +697,7 @@ struct PendingJob {
     model_id: Option<u32>,
     tensors: Vec<u32>,
     desc: RocketJobDesc,
+    linked_words: Vec<u64>,
 }
 
 struct InFlightJob {
@@ -634,7 +837,7 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
         if self.contexts.get(&ctx_id).is_some_and(|ctx| ctx.draining) {
             return Err("rocket: context is draining");
         }
-        self.enqueue(ctx_id, desc, None, Vec::new())
+        self.enqueue(ctx_id, desc, None, Vec::new(), Vec::new())
     }
 
     pub fn handle_irq(&mut self, core: usize) -> RocketIrqStatus {
@@ -791,6 +994,43 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
     }
 
     fn start_job(&mut self, core: usize, job: PendingJob) -> bool {
+        if let Some(model_id) = job.model_id {
+            let target = self.contexts.get(&job.ctx_id).and_then(|ctx| {
+                ctx.models.get(&model_id).map(|model| {
+                    (
+                        model.pa,
+                        model.cmd_offset,
+                        model.image.as_ref().map_or(0, |image| image.words.len()),
+                    )
+                })
+            });
+            let Some((pa, cmd_offset, word_count)) = target else {
+                self.fail_job(job, "rocket: job model missing");
+                return false;
+            };
+            if word_count != job.linked_words.len() {
+                self.fail_job(job, "rocket: linked register image is inconsistent");
+                return false;
+            }
+            if !job.linked_words.is_empty() {
+                let offset = match usize::try_from(cmd_offset) {
+                    Ok(offset) => offset,
+                    Err(_) => {
+                        self.fail_job(job, "rocket: linked register image is inconsistent");
+                        return false;
+                    }
+                };
+                let mut bytes = Vec::with_capacity(job.linked_words.len() * 8);
+                for word in &job.linked_words {
+                    bytes.extend_from_slice(&word.to_le_bytes());
+                }
+                if self.dma.write(pa, offset, &bytes).is_err() {
+                    self.fail_job(job, "rocket: linked register image write failed");
+                    return false;
+                }
+                self.dma.sync_for_device(pa + cmd_offset, bytes.len());
+            }
+        }
         let Some(domain) = self.contexts.get(&job.ctx_id).map(|ctx| ctx.domain) else {
             self.fail_job(job, "rocket: job context missing");
             return false;
@@ -835,6 +1075,7 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
         desc: RocketJobDesc,
         model_id: Option<u32>,
         tensors: Vec<u32>,
+        linked_words: Vec<u64>,
     ) -> Result<u64> {
         if !self.cores.iter().any(|state| state.live && !state.broken) {
             return Err("rocket: no usable NPU core");
@@ -859,7 +1100,7 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
         let fence = self.next_fence;
         self.next_fence = fence.checked_add(1).ok_or("rocket: fence id space exhausted")?;
         self.fences.insert(fence, FenceRecord { ctx_id, state: FenceState::Pending });
-        self.queue.push_back(PendingJob { ctx_id, fence, model_id, tensors, desc });
+        self.queue.push_back(PendingJob { ctx_id, fence, model_id, tensors, desc, linked_words });
         self.stats.jobs_submitted += 1;
         self.dispatch();
         Ok(fence)
@@ -967,7 +1208,17 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
         let ctx = self.contexts.get_mut(&ctx_id).ok_or("rocket: no such context")?;
         ctx.models.insert(
             model_id,
-            ModelSlot { size, dma_len, pa, iova, loaded_len: 0, tasks: Vec::new() },
+            ModelSlot {
+                size,
+                dma_len,
+                pa,
+                iova,
+                loaded_len: 0,
+                image_bytes: Vec::new(),
+                image: None,
+                cmd_offset: 0,
+                tasks: Vec::new(),
+            },
         );
         self.total_model_bytes += size;
         Ok(())
@@ -977,42 +1228,52 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
         if data.is_empty() || data.len() % 8 != 0 {
             return Err("rocket: model image must be non-empty 64-bit words");
         }
-        let (pa, dma_len, size, iova) = {
+        let (pa, size, iova, loaded_len, old_len) = {
             let ctx = self.contexts.get(&ctx_id).ok_or("rocket: model is not owned by context")?;
             if ctx.draining {
                 return Err("rocket: context is draining");
             }
             let model = ctx.models.get(&model_id).ok_or("rocket: model is not owned by context")?;
-            (model.pa, model.dma_len, model.size, model.iova)
+            if model.loaded_len.checked_add(data.len() as u64).is_none_or(|end| end > model.size) {
+                return Err("rocket: model load exceeds model size");
+            }
+            (model.pa, model.size, model.iova, model.loaded_len, model.image_bytes.len())
         };
-        if data.len() as u64 > size {
-            return Err("rocket: model load exceeds model size");
+        if loaded_len == 0 {
+            if data[..8] == ROCKET_HIGH_LEVEL_OP_MAGIC {
+                return Err("rocket: R9NPUOP1 operation descriptor is not a Rocket register image");
+            }
+            if data[..8] != ROCKET_IMAGE_MAGIC {
+                return Err("rocket: model image is not a compiled Rocket register image");
+            }
         }
-        let total_words = (data.len() / 8) as u64;
-        let max_words = (self.config.max_tasks_per_job as u64)
-            .checked_mul(u64::from(ROCKET_MAX_REGCMDS))
-            .ok_or("rocket: model task overflow")?;
-        if total_words > max_words {
-            return Err("rocket: model has too many stages");
-        }
-        let mut tasks = Vec::new();
-        let mut word_offset = 0u64;
-        while word_offset < total_words {
-            let chunk = core::cmp::min(total_words - word_offset, u64::from(ROCKET_MAX_REGCMDS));
-            let byte_offset = word_offset.checked_mul(8).ok_or("rocket: model offset overflow")?;
-            let regcmd = iova.checked_add(byte_offset).ok_or("rocket: model iova overflow")?;
-            let task = RocketTask::new(regcmd, chunk as u32);
-            task.validate()?;
-            tasks.push(task);
-            word_offset += chunk;
-        }
-        self.dma.zero(pa, dma_len)?;
-        self.dma.write(pa, 0, data)?;
-        self.dma.sync_for_device(pa, data.len());
+        let offset = usize::try_from(loaded_len).map_err(|_| "rocket: model size overflow")?;
+        self.dma.write(pa, offset, data)?;
+        self.dma.sync_for_device(pa + offset as u64, data.len());
+        let new_len = loaded_len + data.len() as u64;
+        let max_tasks = self.config.max_tasks_per_job;
         let ctx = self.contexts.get_mut(&ctx_id).ok_or("rocket: no such context")?;
         let model = ctx.models.get_mut(&model_id).ok_or("rocket: model is not owned by context")?;
-        model.loaded_len = data.len();
-        model.tasks = tasks;
+        model.image_bytes.extend_from_slice(data);
+        model.loaded_len = new_len;
+        if new_len == size {
+            let built = RocketRegisterImage::decode(&model.image_bytes).and_then(|image| {
+                let (cmd_offset, tasks) = build_rocket_tasks(&image, iova, max_tasks)?;
+                Ok((image, cmd_offset, tasks))
+            });
+            match built {
+                Ok((image, cmd_offset, tasks)) => {
+                    model.image = Some(image);
+                    model.cmd_offset = cmd_offset;
+                    model.tasks = tasks;
+                }
+                Err(err) => {
+                    model.image_bytes.truncate(old_len);
+                    model.loaded_len = loaded_len;
+                    return Err(err);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1208,7 +1469,7 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
     }
 
     fn submit_inner(&mut self, ctx_id: u32, job: &NpuJobRequest) -> Result<u64> {
-        let (tasks, model_pa, model_len, tensor_syncs) = {
+        let (desc, model_pa, model_len, tensor_syncs, linked_words) = {
             let ctx = self.contexts.get(&ctx_id).ok_or("rocket: no such context")?;
             if ctx.draining {
                 return Err("rocket: context is draining");
@@ -1218,10 +1479,14 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
             }
             let model =
                 ctx.models.get(&job.model_id).ok_or("rocket: model is not owned by context")?;
-            if model.loaded_len == 0 || model.tasks.is_empty() {
+            let Some(image) = model.image.as_ref() else {
+                return Err("rocket: model is not loaded");
+            };
+            if model.loaded_len != model.size || model.tasks.is_empty() {
                 return Err("rocket: model is not loaded");
             }
             let mut desc_tensors = Vec::with_capacity(job.tensors.len());
+            let mut tensor_iovas = BTreeMap::new();
             let mut syncs = Vec::with_capacity(job.tensors.len());
             for &tensor_id in &job.tensors {
                 let tensor =
@@ -1230,17 +1495,19 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
                     return Err("rocket: tensor is not mapped");
                 };
                 desc_tensors.push(iova);
+                tensor_iovas.insert(tensor_id, iova);
                 syncs.push((tensor.pa, tensor.dma_len));
             }
+            let linked_words = image.link(&tensor_iovas)?;
             let desc = RocketJobDesc { tasks: model.tasks.clone(), tensors: desc_tensors };
             desc.validate(self.config.max_tasks_per_job, self.config.max_job_tensors)?;
-            (desc, model.pa, model.loaded_len, syncs)
+            (desc, model.pa, model.loaded_len as usize, syncs, linked_words)
         };
         for (pa, len) in tensor_syncs {
             self.dma.sync_for_device(pa, len);
         }
         self.dma.sync_for_device(model_pa, model_len);
-        self.enqueue(ctx_id, tasks, Some(job.model_id), job.tensors.clone())
+        self.enqueue(ctx_id, desc, Some(job.model_id), job.tensors.clone(), linked_words)
     }
 
     fn fence_completed_inner(&mut self, ctx_id: u32, fence: u64) -> Result<bool> {

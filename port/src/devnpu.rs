@@ -143,7 +143,7 @@ pub trait NpuBackend {
 
 struct NpuModel {
     size: u64,
-    loaded: bool,
+    loaded: u64,
 }
 
 struct NpuTensor {
@@ -606,7 +606,7 @@ impl NpuDevice {
                     push_dec(&mut s, id as u64);
                     s.push(' ');
                     push_dec(&mut s, model.size);
-                    s.push_str(if model.loaded { " loaded\n" } else { " empty\n" });
+                    s.push_str(if model.loaded == model.size { " loaded\n" } else { " empty\n" });
                 }
                 return copy_window_bytes(c, buf, eff_offset, s.as_bytes());
             }
@@ -717,7 +717,7 @@ impl NpuDevice {
                                 return Err("devnpu: too many NPU models");
                             }
                             npu_backend(backend)?.create_model(ctx_id, id, size)?;
-                            ctx.models.insert(id, NpuModel { size, loaded: false });
+                            ctx.models.insert(id, NpuModel { size, loaded: 0 });
                         }
                         "load" => {
                             let id = words
@@ -734,14 +734,20 @@ impl NpuDevice {
                             if data.is_empty() || data.len() > MAX_NPU_MODEL_LOAD_BYTES {
                                 return Err("devnpu: model load size out of range");
                             }
-                            let Some(model) = ctx.models.get_mut(&id) else {
+                            let Some(model) = ctx.models.get(&id) else {
                                 return Err("devnpu: model is not owned by this context");
                             };
-                            if data.len() as u64 > model.size {
+                            let new_loaded = model
+                                .loaded
+                                .checked_add(data.len() as u64)
+                                .ok_or("devnpu: model load overflows")?;
+                            if new_loaded > model.size {
                                 return Err("devnpu: model load exceeds model size");
                             }
                             npu_backend(backend)?.load_model(ctx_id, id, &data)?;
-                            model.loaded = true;
+                            if let Some(model) = ctx.models.get_mut(&id) {
+                                model.loaded = new_loaded;
+                            }
                         }
                         "free" => {
                             let id = words
@@ -940,6 +946,9 @@ impl NpuDevice {
                             for &tensor in &tensors {
                                 if !ctx.tensors.contains_key(&tensor) {
                                     return Err("devnpu: tensor is not owned by this context");
+                                }
+                                if !ctx.mappings.contains_key(&tensor) {
+                                    return Err("devnpu: tensor is not mapped");
                                 }
                             }
                             if ctx.jobs.len() >= MAX_NPU_JOBS_PER_CTX {

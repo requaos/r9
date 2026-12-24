@@ -811,7 +811,7 @@ fn job(tensors: &[u32]) -> NpuJobRequest {
 }
 
 fn prepare_ctx(npu: &mut impl NpuBackend, ctx: u32) {
-    npu.create_model(ctx, 1, 64).expect("create model");
+    npu.create_model(ctx, 1, 32).expect("create model");
     npu.load_model(ctx, 1, &small_model()).expect("load model");
     npu.alloc_tensor(ctx, 7, 16).expect("alloc tensor");
     npu.write_tensor(ctx, 7, 0, &[0u8; 16]).expect("write tensor");
@@ -953,7 +953,7 @@ fn register_image(words: Vec<u64>, fixups: Vec<RocketTensorFixup>) -> Vec<u8> {
 #[test]
 fn rocket_rejects_high_level_operation_descriptor_and_malformed_images() {
     let (mut npu, _regs, _dma, _iommu, _platform) = build_npu(RocketConfig::default());
-    npu.create_model(1, 1, 128).expect("create model");
+    npu.create_model(1, 1, 48).expect("create model");
 
     let mut high_level = b"R9NPUOP1".to_vec();
     high_level.extend_from_slice(&[0u8; 16]);
@@ -1022,11 +1022,11 @@ fn rocket_cumulative_model_load_appends_chunks_and_fails_closed() {
     npu.alloc_tensor(1, 7, 16).expect("alloc tensor");
     npu.map_tensor(1, 7).expect("map tensor");
 
-    npu.load_model(1, 1, &image[..5]).expect("first partial chunk");
+    npu.load_model(1, 1, &image[..8]).expect("first partial chunk");
     assert!(npu.submit(1, &job(&[])).unwrap_err().contains("not loaded"));
-    npu.load_model(1, 1, &image[5..11]).expect("second partial chunk");
+    npu.load_model(1, 1, &image[8..24]).expect("second partial chunk");
     assert!(npu.submit(1, &job(&[])).unwrap_err().contains("not loaded"));
-    npu.load_model(1, 1, &image[11..]).expect("final chunk completes image");
+    npu.load_model(1, 1, &image[24..]).expect("final chunk completes image");
     assert!(npu.load_model(1, 1, &[0u8; 8]).unwrap_err().contains("exceeds"));
 
     let fence = npu.submit(1, &job(&[])).expect("submit after complete load");
@@ -1141,7 +1141,7 @@ fn rocket_model_tensor_submit_completion_and_readback() {
     let max_tensor_bytes = config.max_tensor_bytes;
     let (mut npu, regs, dma, iommu, platform) = build_npu(config);
     assert_eq!(npu.info().unwrap(), NpuInfo { cores: 3, max_model_bytes, max_tensor_bytes });
-    npu.create_model(1, 1, 64).expect("create model");
+    npu.create_model(1, 1, 32).expect("create model");
     npu.load_model(1, 1, &small_model()).expect("load model");
     npu.alloc_tensor(1, 7, 16).expect("alloc tensor");
     npu.write_tensor(1, 7, 4, &[1, 2, 3, 4]).expect("write tensor");
@@ -1171,7 +1171,10 @@ fn rocket_model_tensor_submit_completion_and_readback() {
         .expect("PC start sequence");
     assert_eq!(writes[start + 1], (RocketBlock::Cna, CNA_S_POINTER, ROCKET_S_POINTER_JOB_START));
     assert_eq!(writes[start + 2], (RocketBlock::Core, CORE_S_POINTER, ROCKET_S_POINTER_JOB_START));
-    assert_eq!(writes[start + 3], (RocketBlock::Pc, PC_BASE_ADDRESS, model_iova as u32));
+    assert_eq!(
+        writes[start + 3],
+        (RocketBlock::Pc, PC_BASE_ADDRESS, (model_iova + ROCKET_IMAGE_HEADER_BYTES as u64) as u32)
+    );
     assert_eq!(writes[start + 4], (RocketBlock::Pc, PC_REGISTER_AMOUNTS, 0));
     assert_eq!(writes[start + 5], (RocketBlock::Pc, PC_INTERRUPT_MASK, PC_INTERRUPT_DPU));
     assert_eq!(writes[start + 6], (RocketBlock::Pc, PC_INTERRUPT_CLEAR, PC_INTERRUPT_DPU));
@@ -1208,7 +1211,6 @@ fn rocket_model_tensor_submit_completion_and_readback() {
     assert_eq!(dma.live_bytes(), 0);
     assert!(!platform.events().is_empty());
 }
-
 
 #[test]
 fn rocket_multi_task_job_advances_on_each_completion_irq() {
@@ -1395,7 +1397,7 @@ fn rocket_bounded_queue_and_fence_ordering_per_context() {
 
     // Same-context second job waits behind the first even when a core is free.
     let (mut npu2, regs2, _dma2, iommu2, _platform2) = build_npu(RocketConfig::default());
-    npu2.create_model(1, 1, 64).expect("model ctx1");
+    npu2.create_model(1, 1, 32).expect("model ctx1");
     npu2.load_model(1, 1, &small_model()).unwrap();
     npu2.alloc_tensor(1, 7, 16).unwrap();
     npu2.map_tensor(1, 7).unwrap();
@@ -1566,7 +1568,7 @@ fn port_devnpu_publishes_compute_only_rocket_backend() {
 
     let model = port::devgpu::walk(&ctx, b"model").expect("walk model");
     let mut model = port::devgpu::open(&model, ORDWR).expect("open model");
-    port::devgpu::write(&mut model, b"create 1 64\n", 0).expect("create model");
+    port::devgpu::write(&mut model, b"create 1 32\n", 0).expect("create model");
     let load_line = format!("load 1 {}\n", encode_image_hex(&small_model()));
     port::devgpu::write(&mut model, load_line.as_bytes(), 0).expect("load model");
 

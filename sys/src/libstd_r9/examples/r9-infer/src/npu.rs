@@ -941,6 +941,9 @@ impl<T: NpuTransport> NpuClient<T> {
             if !self.tensors.contains_key(&tensor) {
                 return Err(NpuError::Ownership("tensor is not owned by this context".into()));
             }
+            if !self.mapped.contains(&tensor) {
+                return Err(NpuError::Ownership("tensor is not mapped".into()));
+            }
         }
         let line = encode_submit(model_id, tensors)?;
         self.transport.write_node(self.ctx_id, NpuNode::Submit, line.as_bytes())?;
