@@ -149,6 +149,10 @@ impl Scene {
         &self.primitives
     }
 
+    pub(crate) fn primitives_mut(&mut self) -> &mut Vec<ScenePrimitive> {
+        &mut self.primitives
+    }
+
     pub fn len(&self) -> usize {
         self.primitives.len()
     }

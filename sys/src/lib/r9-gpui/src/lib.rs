@@ -15,6 +15,7 @@ pub mod atlas;
 pub mod composition;
 pub mod display;
 pub mod event;
+pub mod frame;
 pub mod geometry;
 pub mod gpu;
 pub mod keymap;
@@ -49,6 +50,11 @@ pub use event::{
     Chord, ChordEvent, ChordTracker, ClickDetector, EventLoop, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PlatformEvent, ScrollDelta, ScrollLines, ScrollWheelEvent,
     TouchPhase,
+};
+pub use frame::{
+    FrameError, FrameLayout, FrameLayoutSource, FramePhase, FramePipeline, FramePipelineError,
+    FramePipelineStats, Hitbox, LayoutContent, LayoutHitbox, LayoutLayer, LayoutText, Paint,
+    PhaseLogEntry, Prepaint, PrepaintFrame, PrepaintStats, TextPlacement,
 };
 pub use geometry::{Bounds, Pixels, Point, Size, px};
 pub use gpu::{VenusScenePresenter, VenusWindowFactory};
