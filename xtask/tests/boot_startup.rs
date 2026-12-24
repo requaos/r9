@@ -125,7 +125,7 @@ fn boot_timing_lines_are_parseable_and_gated() {
     let v3d = source("sys/src/libstd_r9/examples/rio/src/desktop/v3d_present.rs");
     assert!(v3d.contains("timing::mark(\"rio-v3d-ready\")"));
     let render = v3d
-        .find("self.presenter.render_damaged(&scene, &display_damage)?;")
+        .find("self.presenter.render(&prepaint.scene)?;")
         .expect("V3D render");
     let frame_mark = v3d.find("timing::mark(\"rio-first-hardware-frame\")").expect("frame mark");
     assert!(render < frame_mark, "first-frame mark fires only after V3D render succeeds");
