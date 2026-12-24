@@ -62,11 +62,7 @@ pub struct PowerHoldConfig {
 
 impl PowerHoldConfig {
     pub const fn new(active_level: PowerActiveLevel) -> Self {
-        Self {
-            active_level,
-            boot_delay_us: 0,
-            settle_delay_us: DEFAULT_POWER_SETTLE_US,
-        }
+        Self { active_level, boot_delay_us: 0, settle_delay_us: DEFAULT_POWER_SETTLE_US }
     }
 
     pub const fn with_delays(
@@ -74,11 +70,7 @@ impl PowerHoldConfig {
         boot_delay_us: u32,
         settle_delay_us: u32,
     ) -> Self {
-        Self {
-            active_level,
-            boot_delay_us,
-            settle_delay_us,
-        }
+        Self { active_level, boot_delay_us, settle_delay_us }
     }
 }
 
@@ -100,13 +92,7 @@ pub struct BridgePowerHold<L: PowerLine> {
 
 impl<L: PowerLine> BridgePowerHold<L> {
     pub const fn new(line: L, config: PowerHoldConfig) -> Self {
-        Self {
-            line,
-            config,
-            state: PowerState::Off,
-            applied: false,
-            enable_ops: 0,
-        }
+        Self { line, config, state: PowerState::Off, applied: false, enable_ops: 0 }
     }
 
     /// Hold the bridge rail enabled from boot before any HPD/EDID work.
@@ -223,10 +209,7 @@ pub struct BridgeConfig {
 
 impl BridgeConfig {
     pub const fn new(power: PowerHoldConfig) -> Self {
-        Self {
-            hpd_debounce_ns: DEFAULT_HPD_DEBOUNCE_NS,
-            power,
-        }
+        Self { hpd_debounce_ns: DEFAULT_HPD_DEBOUNCE_NS, power }
     }
 }
 
@@ -263,7 +246,7 @@ fn validate_timing_limits(mode: &Mode) -> Result<()> {
     {
         return Err("lt8711uxd: mode exceeds HDMI 2.0 TMDS limit (8K/FRL unsupported)");
     }
-    if mode.hfp % 2 != 0 {
+    if !mode.hfp.is_multiple_of(2) {
         return Err("lt8711uxd: hfp must be 2-pixel aligned");
     }
     if mode.hsync < 9 {
@@ -304,12 +287,7 @@ struct BridgeHpdDebouncer {
 
 impl BridgeHpdDebouncer {
     const fn new(debounce_ns: u64) -> Self {
-        Self {
-            debounce_ns,
-            stable: false,
-            candidate: false,
-            candidate_since_ns: 0,
-        }
+        Self { debounce_ns, stable: false, candidate: false, candidate_since_ns: 0 }
     }
 
     fn reset(&mut self, state: bool, now_ns: u64) {
@@ -726,10 +704,7 @@ impl<L: BridgeLink, P: PowerLine> Lt8711uxdBridge<L, P> {
                 self.store_edid(raw_bytes, edid);
                 if was_active
                     && let Some(mode) = saved_mode
-                    && self
-                        .edid
-                        .as_ref()
-                        .is_some_and(|edid| validate_mode(&mode, edid).is_ok())
+                    && self.edid.as_ref().is_some_and(|edid| validate_mode(&mode, edid).is_ok())
                 {
                     self.state = BridgeState::EdidReady;
                     self.modeset(mode)?;

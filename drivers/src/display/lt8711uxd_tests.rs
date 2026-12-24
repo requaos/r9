@@ -14,7 +14,7 @@ use std::rc::Rc;
 use port::Result;
 
 use super::dp::{CompanionDisplay, DpOutputControl, DualOutputCoordinator};
-use super::dp_tests::{build_edid, DpFixture};
+use super::dp_tests::{DpFixture, build_edid};
 use super::edid::Mode;
 use super::lt8711uxd::*;
 
@@ -53,11 +53,7 @@ impl PowerLine for MockPowerLine {
     fn set_level(&mut self, high: bool) -> Result<()> {
         let mut log = self.shared.borrow_mut();
         log.levels.push(high);
-        if log.fail_set {
-            Err("mock: power line set failed")
-        } else {
-            Ok(())
-        }
+        if log.fail_set { Err("mock: power line set failed") } else { Ok(()) }
     }
 
     fn delay_us(&mut self, us: u32) {
@@ -90,10 +86,8 @@ struct MockBridgeLink {
 
 impl MockBridgeLink {
     fn with_modes(modes: &[Mode]) -> (Self, Rc<RefCell<LinkLog>>) {
-        let shared = Rc::new(RefCell::new(LinkLog {
-            edid: build_edid(modes),
-            ..Default::default()
-        }));
+        let shared =
+            Rc::new(RefCell::new(LinkLog { edid: build_edid(modes), ..Default::default() }));
         (Self { shared: shared.clone() }, shared)
     }
 }
@@ -172,13 +166,7 @@ fn config(active: PowerActiveLevel) -> BridgeConfig {
     }
 }
 
-fn make_bridge(
-    modes: &[Mode],
-) -> (
-    MockBridge,
-    Rc<RefCell<LinkLog>>,
-    Rc<RefCell<PowerLog>>,
-) {
+fn make_bridge(modes: &[Mode]) -> (MockBridge, Rc<RefCell<LinkLog>>, Rc<RefCell<PowerLog>>) {
     let (link, link_log) = MockBridgeLink::with_modes(modes);
     let (line, power_log) = MockPowerLine::new(true);
     let bridge = Lt8711uxdBridge::new(link, line, config(PowerActiveLevel::ActiveHigh))
@@ -189,20 +177,14 @@ fn make_bridge(
 fn connect_bridge(bridge: &mut MockBridge, link_log: &Rc<RefCell<LinkLog>>) {
     link_log.borrow_mut().hpd = true;
     assert_eq!(bridge.poll_hotplug(0).unwrap(), None);
-    assert_eq!(
-        bridge.poll_hotplug(DEFAULT_HPD_DEBOUNCE_NS).unwrap(),
-        Some(BridgeEvent::Connected)
-    );
+    assert_eq!(bridge.poll_hotplug(DEFAULT_HPD_DEBOUNCE_NS).unwrap(), Some(BridgeEvent::Connected));
 }
 
 fn expect_err<T>(res: Result<T>, needle: &str) -> String {
     match res {
         Ok(_) => panic!("expected error containing {needle:?}, got Ok(..)"),
         Err(e) => {
-            assert!(
-                e.contains(needle),
-                "expected error containing {needle:?}, got {e:?}"
-            );
+            assert!(e.contains(needle), "expected error containing {needle:?}, got {e:?}");
             e.to_string()
         }
     }
@@ -268,8 +250,7 @@ fn power_held_from_boot_active_levels_delay_and_idempotent_reapply() {
     // Active-low boards drive the line low and still count as held.
     let (link2, _) = MockBridgeLink::with_modes(&[Mode::MODE_1080P60]);
     let (line2, power_log2) = MockPowerLine::new(true);
-    let bridge2 =
-        Lt8711uxdBridge::new(link2, line2, config(PowerActiveLevel::ActiveLow)).unwrap();
+    let bridge2 = Lt8711uxdBridge::new(link2, line2, config(PowerActiveLevel::ActiveLow)).unwrap();
     assert!(bridge2.power_held());
     assert_eq!(power_log2.borrow().levels, vec![false]);
 }
@@ -278,10 +259,7 @@ fn power_held_from_boot_active_levels_delay_and_idempotent_reapply() {
 fn power_unavailable_or_faulting_fails_closed() {
     let (link, link_log) = MockBridgeLink::with_modes(&[Mode::MODE_1080P60]);
     let (line, power_log) = MockPowerLine::new(false);
-    expect_err(
-        Lt8711uxdBridge::new(link, line, config(PowerActiveLevel::ActiveHigh)),
-        "power",
-    );
+    expect_err(Lt8711uxdBridge::new(link, line, config(PowerActiveLevel::ActiveHigh)), "power");
     assert!(power_log.borrow().levels.is_empty());
     assert_eq!(link_log.borrow().read_edid_calls, 0);
 
@@ -368,16 +346,9 @@ fn hpd_debounce_connect_bounce_unplug_replug_and_reprobe() {
 
     // Replug re-reads EDID and accepts a different independent mode.
     link_log.borrow_mut().hpd = true;
+    assert_eq!(bridge.poll_hotplug(t + DEFAULT_HPD_DEBOUNCE_NS * 2).unwrap(), None);
     assert_eq!(
-        bridge
-            .poll_hotplug(t + DEFAULT_HPD_DEBOUNCE_NS * 2)
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        bridge
-            .poll_hotplug(t + DEFAULT_HPD_DEBOUNCE_NS * 3)
-            .unwrap(),
+        bridge.poll_hotplug(t + DEFAULT_HPD_DEBOUNCE_NS * 3).unwrap(),
         Some(BridgeEvent::Connected)
     );
     assert_eq!(bridge.state(), BridgeState::EdidReady);
@@ -429,10 +400,7 @@ fn edid_read_failure_fails_closed_to_safe_mode_and_recovers() {
     link_log.borrow_mut().edid_fail = true;
     link_log.borrow_mut().edid_error = "mock: edid read failed";
     assert_eq!(bridge.poll_hotplug(0).unwrap(), None);
-    expect_err(
-        bridge.poll_hotplug(DEFAULT_HPD_DEBOUNCE_NS),
-        "edid read failed",
-    );
+    expect_err(bridge.poll_hotplug(DEFAULT_HPD_DEBOUNCE_NS), "edid read failed");
     assert_eq!(bridge.state(), BridgeState::SafeMode);
     assert_eq!(bridge.last_error(), Some("mock: edid read failed"));
     assert_eq!(bridge.active_mode(), None);
@@ -526,9 +494,7 @@ fn suspend_resume_reprobes_hpd_and_reapplies_mode() {
     // Link resume failure goes to safe mode.
     link_log.borrow_mut().hpd = true;
     bridge.poll_hotplug(DEFAULT_HPD_DEBOUNCE_NS * 2).unwrap();
-    bridge
-        .poll_hotplug(DEFAULT_HPD_DEBOUNCE_NS * 3)
-        .unwrap();
+    bridge.poll_hotplug(DEFAULT_HPD_DEBOUNCE_NS * 3).unwrap();
     bridge.modeset(Mode::MODE_1080P60).unwrap();
     bridge.suspend().unwrap();
     link_log.borrow_mut().fail_resume = true;
@@ -564,18 +530,16 @@ fn mode_validation_rejects_frl_8k_and_unsupported_modes() {
     assert_eq!(caps.i2c_address, None);
     assert_eq!(caps.max_dp_lanes, 2);
     assert_eq!(MAX_PIXEL_CLOCK_KHZ, 600_000);
-    assert!(AUTONOMOUS_STRAP_MODE);
-    assert!(R9_R17_R27_UNPOPULATED);
-    assert!(SUPPORTS_FRL == false);
-    assert!(SUPPORTS_8K == false);
+    const {
+        assert!(AUTONOMOUS_STRAP_MODE);
+        assert!(R9_R17_R27_UNPOPULATED);
+        assert!(!SUPPORTS_FRL);
+        assert!(!SUPPORTS_8K);
+    }
     assert!(I2C_ADDRESS_ABSENT.is_none());
 
-    let edid_bytes = build_edid(&[
-        Mode::MODE_1080P60,
-        Mode::MODE_1440P60,
-        Mode::MODE_4K30,
-        Mode::MODE_4K60,
-    ]);
+    let edid_bytes =
+        build_edid(&[Mode::MODE_1080P60, Mode::MODE_1440P60, Mode::MODE_4K30, Mode::MODE_4K60]);
     let edid = super::edid::parse(&edid_bytes).unwrap();
     validate_mode(&Mode::MODE_1080P60, &edid).unwrap();
     validate_mode(&Mode::MODE_1440P60, &edid).unwrap();
@@ -637,24 +601,22 @@ fn training_failure_enters_safe_mode_and_recover_retries() {
 fn autonomous_straps_need_no_i2c_and_dual_output_with_dp_core_is_independent() {
     // The bridge core has no I2C register path at all; autonomous straps are
     // documented in constants and the only sink interaction is HPD/EDID/link.
-    assert!(AUTONOMOUS_STRAP_MODE);
-    assert!(R9_R17_R27_UNPOPULATED);
+    const {
+        assert!(AUTONOMOUS_STRAP_MODE);
+        assert!(R9_R17_R27_UNPOPULATED);
+    }
     assert!(I2C_ADDRESS_ABSENT.is_none());
 
     let fx = DpFixture::with_modes(&[Mode::MODE_1080P60, Mode::MODE_1440P60, Mode::MODE_4K30]);
     fx.set_hpd(true);
     let link = DpCoreBridgeLink { fx };
     let (line, power_log) = MockPowerLine::new(true);
-    let mut bridge = Lt8711uxdBridge::new(link, line, config(PowerActiveLevel::ActiveHigh)).unwrap();
+    let mut bridge =
+        Lt8711uxdBridge::new(link, line, config(PowerActiveLevel::ActiveHigh)).unwrap();
 
     assert!(bridge.link().fx.dp.raw_hpd());
     assert_eq!(bridge.poll_hotplug(0).unwrap(), None);
-    assert_eq!(
-        bridge
-            .poll_hotplug(DEFAULT_HPD_DEBOUNCE_NS)
-            .unwrap(),
-        Some(BridgeEvent::Connected)
-    );
+    assert_eq!(bridge.poll_hotplug(DEFAULT_HPD_DEBOUNCE_NS).unwrap(), Some(BridgeEvent::Connected));
     assert_eq!(bridge.state(), BridgeState::EdidReady);
     assert_eq!(bridge.link().fx.dp.state(), super::dp::DpState::EdidReady);
 
@@ -662,26 +624,19 @@ fn autonomous_straps_need_no_i2c_and_dual_output_with_dp_core_is_independent() {
     coord.set_primary_mode(Mode::MODE_1080P60).unwrap();
     {
         let mut out = BridgeOutput { bridge: &mut bridge };
-        coord
-            .set_secondary_mode(Mode::MODE_1440P60, &mut out)
-            .unwrap();
+        coord.set_secondary_mode(Mode::MODE_1440P60, &mut out).unwrap();
     }
     assert_eq!(coord.modes().primary, Some(Mode::MODE_1080P60));
     assert_eq!(coord.modes().secondary, Some(Mode::MODE_1440P60));
     assert_eq!(bridge.state(), BridgeState::Active);
     assert_eq!(bridge.active_mode(), Some(Mode::MODE_1440P60));
-    assert_eq!(
-        bridge.link().fx.dp.active_mode(),
-        Some(&Mode::MODE_1440P60)
-    );
+    assert_eq!(bridge.link().fx.dp.active_mode(), Some(&Mode::MODE_1440P60));
     assert_eq!(coord.companion().vop2_programs.len(), 1);
 
     // Changing the secondary mode does not touch the primary output.
     {
         let mut out = BridgeOutput { bridge: &mut bridge };
-        coord
-            .set_secondary_mode(Mode::MODE_4K30, &mut out)
-            .unwrap();
+        coord.set_secondary_mode(Mode::MODE_4K30, &mut out).unwrap();
     }
     assert_eq!(coord.modes().primary, Some(Mode::MODE_1080P60));
     assert_eq!(coord.companion().vop2_programs.len(), 1);
@@ -703,9 +658,7 @@ fn autonomous_straps_need_no_i2c_and_dual_output_with_dp_core_is_independent() {
     bridge.link_mut().fx.set_hpd(false);
     assert_eq!(bridge.poll_hotplug(0).unwrap(), None);
     assert_eq!(
-        bridge
-            .poll_hotplug(DEFAULT_HPD_DEBOUNCE_NS)
-            .unwrap(),
+        bridge.poll_hotplug(DEFAULT_HPD_DEBOUNCE_NS).unwrap(),
         Some(BridgeEvent::Disconnected)
     );
     coord.secondary_disconnected();
@@ -737,12 +690,10 @@ fn fault_phy_lock_timeout_via_dp_core_enters_bridge_safe_mode_and_gpu_reset_isol
     fx.set_hpd(true);
     let link = DpCoreBridgeLink { fx };
     let (line, _) = MockPowerLine::new(true);
-    let mut bridge = Lt8711uxdBridge::new(link, line, config(PowerActiveLevel::ActiveHigh)).unwrap();
+    let mut bridge =
+        Lt8711uxdBridge::new(link, line, config(PowerActiveLevel::ActiveHigh)).unwrap();
     assert_eq!(bridge.poll_hotplug(0).unwrap(), None);
-    assert_eq!(
-        bridge.poll_hotplug(DEFAULT_HPD_DEBOUNCE_NS).unwrap(),
-        Some(BridgeEvent::Connected)
-    );
+    assert_eq!(bridge.poll_hotplug(DEFAULT_HPD_DEBOUNCE_NS).unwrap(), Some(BridgeEvent::Connected));
 
     bridge.link().fx.set_phy_lock_timeout(true);
     expect_err(bridge.modeset(Mode::MODE_1080P60), "PHY lock timeout");
@@ -855,12 +806,7 @@ struct TestCompanion {
 
 impl TestCompanion {
     fn new() -> Self {
-        Self {
-            mode: None,
-            active: false,
-            vop2_programs: Vec::new(),
-            hdmi_programs: Vec::new(),
-        }
+        Self { mode: None, active: false, vop2_programs: Vec::new(), hdmi_programs: Vec::new() }
     }
 }
 

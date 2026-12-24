@@ -220,7 +220,7 @@ fn rate_from_bw_code(code: u8) -> u32 {
 }
 
 fn link_status_byte(sink: &SinkState, addr: u32) -> u8 {
-    let lanes = sink.last_lanes.min(4).max(1) as usize;
+    let lanes = sink.last_lanes.clamp(1, 4) as usize;
     let fail_rate = sink.fail_rates.contains(&sink.last_link_rate_khz);
     let mut cr_ok = !sink.cr_fail_all && !fail_rate;
     let mut requested_adjust: Option<(u8, u8)> = None;
@@ -379,10 +379,7 @@ impl MockMmio {
         let regs = self.shared.regs.borrow();
         let mut out = Vec::with_capacity(size);
         for i in 0..size {
-            let word = regs
-                .get(&(DW_DP_AUX_DATA0 + (i / 4) * 4))
-                .copied()
-                .unwrap_or(0);
+            let word = regs.get(&(DW_DP_AUX_DATA0 + (i / 4) * 4)).copied().unwrap_or(0);
             out.push(((word >> ((i % 4) * 8)) & 0xFF) as u8);
         }
         out
@@ -421,7 +418,7 @@ impl MockMmio {
             }
             let short = self.shared.sink.borrow().aux_short_read;
             let count_field = if short { size as u32 } else { (size as u32) + 1 };
-            let status = ((count_field & 0x1F) << 19) | (0u32 << 4);
+            let status = (count_field & 0x1F) << 19;
             self.aux_complete(status, &data);
         } else {
             let data = self.aux_data(size);
@@ -578,11 +575,7 @@ impl DpMmio for MockMmio {
         let val = match off {
             DW_DP_HPD_STATUS => {
                 let sink = self.shared.sink.borrow();
-                let base = if sink.hpd {
-                    (HPD_STATE_PLUG << 9) | HPD_STATUS
-                } else {
-                    1 << 9
-                };
+                let base = if sink.hpd { (HPD_STATE_PLUG << 9) | HPD_STATUS } else { 1 << 9 };
                 base | sink.pending_hpd
             }
             _ => self.shared.regs.borrow().get(&off).copied().unwrap_or(0),
@@ -685,17 +678,8 @@ impl DpPhy for MockPhy {
         Ok(())
     }
 
-    fn set_voltages(
-        &mut self,
-        lanes: u8,
-        voltage: &[u8; 4],
-        pre_emphasis: &[u8; 4],
-    ) -> Result<()> {
-        self.shared
-            .phy
-            .borrow_mut()
-            .voltage_calls
-            .push((lanes, *voltage, *pre_emphasis));
+    fn set_voltages(&mut self, lanes: u8, voltage: &[u8; 4], pre_emphasis: &[u8; 4]) -> Result<()> {
+        self.shared.phy.borrow_mut().voltage_calls.push((lanes, *voltage, *pre_emphasis));
         Ok(())
     }
 
@@ -768,11 +752,7 @@ impl DpFixture {
         Self::with_edid(build_edid(modes), default_dpcd())
     }
 
-    pub(super) fn try_new(
-        edid: Vec<u8>,
-        dpcd: [u8; 16],
-        config: DpConfig,
-    ) -> Result<MockDp> {
+    pub(super) fn try_new(edid: Vec<u8>, dpcd: [u8; 16], config: DpConfig) -> Result<MockDp> {
         let shared = Rc::new(Shared::new(edid, dpcd));
         DpDisplay::new(
             MockMmio { shared: shared.clone() },
@@ -789,14 +769,6 @@ impl DpFixture {
 
     pub(super) fn set_edid(&self, edid: Vec<u8>) {
         self.shared.sink.borrow_mut().edid = edid;
-    }
-
-    pub(super) fn set_edid_fail(&self, fail: bool) {
-        self.shared.sink.borrow_mut().edid_fail = fail;
-    }
-
-    pub(super) fn set_dpcd(&self, offset: u32, value: u8) {
-        self.shared.sink.borrow_mut().dpcd.insert(offset, value);
     }
 
     pub(super) fn dpcd(&self, offset: u32) -> u8 {
@@ -851,11 +823,7 @@ impl DpFixture {
         self.shared.sink.borrow_mut().eq_lost = lost;
     }
 
-    pub(super) fn set_adjust(
-        &self,
-        request: Option<(u8, u8)>,
-        required: Option<(u8, u8)>,
-    ) {
+    pub(super) fn set_adjust(&self, request: Option<(u8, u8)>, required: Option<(u8, u8)>) {
         let mut sink = self.shared.sink.borrow_mut();
         sink.adjust_request = request;
         sink.require_lane_levels = required;
@@ -895,10 +863,6 @@ impl DpFixture {
 
     pub(super) fn last_write(&self, off: usize) -> Option<u32> {
         self.writes(off).last().copied()
-    }
-
-    pub(super) fn write_count(&self, off: usize) -> usize {
-        self.writes(off).len()
     }
 
     pub(super) fn delay_total_us(&self) -> u64 {
@@ -988,20 +952,13 @@ impl DpFixture {
     pub(super) fn ddc_segment(&self) -> u8 {
         self.shared.sink.borrow().ddc_segment
     }
-
-    pub(super) fn flush_aux_defer(&self) {
-        self.shared.sink.borrow_mut().aux_defer = 0;
-    }
 }
 
 fn expect_err<T>(res: Result<T>, needle: &str) -> String {
     match res {
         Ok(_) => panic!("expected error containing {needle:?}, got Ok(..)"),
         Err(e) => {
-            assert!(
-                e.contains(needle),
-                "expected error containing {needle:?}, got {e:?}"
-            );
+            assert!(e.contains(needle), "expected error containing {needle:?}, got {e:?}");
             e.to_string()
         }
     }
@@ -1081,16 +1038,10 @@ fn register_map_constants_match_mainline_dw_dp() {
     let mut bad = DpConfig::RK3588;
     bad.lanes = 4;
     let dpcd = default_dpcd();
-    expect_err(
-        DpFixture::try_new(build_edid(&[Mode::MODE_1080P60]), dpcd, bad),
-        "two lanes",
-    );
+    expect_err(DpFixture::try_new(build_edid(&[Mode::MODE_1080P60]), dpcd, bad), "two lanes");
     let mut bad = DpConfig::RK3588;
     bad.max_link_rate_khz = 1_000_000;
-    expect_err(
-        DpFixture::try_new(build_edid(&[Mode::MODE_1080P60]), dpcd, bad),
-        "link rate",
-    );
+    expect_err(DpFixture::try_new(build_edid(&[Mode::MODE_1080P60]), dpcd, bad), "link rate");
 }
 
 #[test]
@@ -1163,19 +1114,13 @@ fn aux_native_dpcd_read_write_and_command_encoding() {
     assert_eq!(caps[1], 0x1e);
 
     let mut too_big = [0u8; 17];
-    expect_err(
-        fx.dp.aux_transfer(DP_AUX_NATIVE_READ, 0, &mut too_big),
-        "payload",
-    );
-    expect_err(
-        fx.dp.aux_transfer(0x7, 0, &mut [0u8; 1]),
-        "request",
-    );
+    expect_err(fx.dp.aux_transfer(DP_AUX_NATIVE_READ, 0, &mut too_big), "payload");
+    expect_err(fx.dp.aux_transfer(0x7, 0, &mut [0u8; 1]), "request");
 
     // HPD_STATUS reads the plug state field (7) from mainline dw-dp.c.
     fx.set_hpd(true);
     assert!(fx.dp.raw_hpd());
-    assert_eq!(fx.shared.sink.borrow().hpd, true);
+    assert!(fx.shared.sink.borrow().hpd);
     fx.set_hpd(false);
     assert!(!fx.dp.raw_hpd());
 }
@@ -1279,10 +1224,7 @@ fn edid_read_uses_i2c_over_aux_chunks_and_segment_pointer() {
     let mut fx = DpFixture::with_edid(edid, default_dpcd());
     fx.set_hpd(true);
     fx.dp.poll_hotplug(0).unwrap();
-    assert_eq!(
-        fx.dp.poll_hotplug(HPD_DEBOUNCE_NS).unwrap(),
-        Some(DpHpdEvent::Connected)
-    );
+    assert_eq!(fx.dp.poll_hotplug(HPD_DEBOUNCE_NS).unwrap(), Some(DpHpdEvent::Connected));
     let parsed = fx.dp.edid().unwrap();
     assert!(parsed.supports_mode(&Mode::MODE_4K30));
     assert!(parsed.supports_mode(&Mode::MODE_1080P60));
@@ -1322,18 +1264,12 @@ fn link_training_two_lanes_uses_tps1_tps3_and_programs_video() {
     assert_eq!(fx.sink_power(), DPCD_SET_POWER_D0);
 
     // PHY is configured with two lanes and 8.1 Gbps HBR3 + SSC.
-    assert_eq!(
-        fx.phy_configures(),
-        vec![(LINK_RATE_HBR3_KHZ, 2, true)]
-    );
+    assert_eq!(fx.phy_configures(), vec![(LINK_RATE_HBR3_KHZ, 2, true)]);
     assert!(!fx.phy_voltages().is_empty());
 
     // Mainline link configuration registers.
     assert_eq!(fx.dpcd(DPCD_LINK_BW_SET), DP_LINK_BW_8_1);
-    assert_eq!(
-        fx.dpcd(DPCD_LANE_COUNT_SET),
-        2 | DP_LANE_COUNT_ENHANCED_FRAME_EN
-    );
+    assert_eq!(fx.dpcd(DPCD_LANE_COUNT_SET), 2 | DP_LANE_COUNT_ENHANCED_FRAME_EN);
     assert_eq!(fx.dpcd(DPCD_DOWNSPREAD_CTRL), DP_SPREAD_AMP_0_5);
     assert_eq!(fx.dpcd(DPCD_MAIN_LINK_CHANNEL_CODING_SET), DP_SET_ANSI_8B10B);
 
@@ -1344,11 +1280,7 @@ fn link_training_two_lanes_uses_tps1_tps3_and_programs_video() {
     let cctl_writes = fx.writes(DW_DP_CCTL);
     assert!(cctl_writes.iter().any(|w| w & CCTL_SCRAMBLE_DIS != 0));
     assert_eq!(cctl_writes.last().copied().unwrap() & CCTL_SCRAMBLE_DIS, 0);
-    assert!(
-        cctl_writes
-            .iter()
-            .any(|w| w & CCTL_ENHANCE_FRAMING_EN != 0)
-    );
+    assert!(cctl_writes.iter().any(|w| w & CCTL_ENHANCE_FRAMING_EN != 0));
 
     // PHYIF_CTRL: P3 -> configure -> P0 + lanes + transmitters enabled.
     let phyif = fx.writes(DW_DP_PHYIF_CTRL);
@@ -1356,29 +1288,16 @@ fn link_training_two_lanes_uses_tps1_tps3_and_programs_video() {
     let last_phyif = *phyif.last().unwrap();
     assert_eq!(last_phyif & PHYIF_CTRL_PHY_POWERDOWN_MASK, 0);
     assert_eq!(last_phyif & PHYIF_CTRL_PHY_LANES_MASK, 1 << 6);
-    assert_eq!(
-        last_phyif & PHYIF_CTRL_XMIT_ENABLE_MASK,
-        0b0011 << 8,
-        "two transmitters enabled"
-    );
+    assert_eq!(last_phyif & PHYIF_CTRL_XMIT_ENABLE_MASK, 0b0011 << 8, "two transmitters enabled");
 
     // Video stream is programmed for quad-pixel RGB888 and enabled last.
     let vsample = fx.last_write(DW_DP_VSAMPLE_CTRL).unwrap();
     assert_ne!(vsample & VSAMPLE_VIDEO_STREAM_ENABLE, 0);
-    assert_eq!(
-        vsample & VSAMPLE_PIXEL_MODE_MASK,
-        2 << VSAMPLE_PIXEL_MODE_SHIFT
-    );
+    assert_eq!(vsample & VSAMPLE_PIXEL_MODE_MASK, 2 << VSAMPLE_PIXEL_MODE_SHIFT);
     assert_eq!(vsample & VSAMPLE_VIDEO_MAPPING_MASK, 1 << 16);
 
-    let expected = timing_registers(
-        &Mode::MODE_1080P60,
-        LINK_RATE_HBR3_KHZ,
-        2,
-        PixelMode::Quad,
-        24,
-    )
-    .unwrap();
+    let expected =
+        timing_registers(&Mode::MODE_1080P60, LINK_RATE_HBR3_KHZ, 2, PixelMode::Quad, 24).unwrap();
     assert_eq!(fx.last_write(DW_DP_VIDEO_CONFIG1), Some(expected.video_config1));
     assert_eq!(fx.last_write(DW_DP_VIDEO_CONFIG2), Some(expected.video_config2));
     assert_eq!(fx.last_write(DW_DP_VIDEO_CONFIG3), Some(expected.video_config3));
@@ -1387,28 +1306,16 @@ fn link_training_two_lanes_uses_tps1_tps3_and_programs_video() {
     assert_eq!(fx.last_write(DW_DP_VIDEO_MSA1), Some(expected.video_msa1));
     assert_eq!(fx.last_write(DW_DP_VIDEO_MSA2), Some(expected.video_msa2));
     assert_eq!(fx.last_write(DW_DP_VIDEO_MSA3), Some(expected.video_msa3));
-    assert_eq!(
-        fx.last_write(DW_DP_VINPUT_POLARITY_CTRL),
-        Some(expected.vinput_polarity)
-    );
-    assert_eq!(
-        fx.last_write(DW_DP_VIDEO_HBLANK_INTERVAL),
-        Some(expected.hblank_interval)
-    );
+    assert_eq!(fx.last_write(DW_DP_VINPUT_POLARITY_CTRL), Some(expected.vinput_polarity));
+    assert_eq!(fx.last_write(DW_DP_VIDEO_HBLANK_INTERVAL), Some(expected.hblank_interval));
     assert!(fx.clock_enables() >= 1);
     assert!(fx.resets() >= 1);
 }
 
 #[test]
 fn timing_registers_encode_dw_dp_1080p60_fields() {
-    let t = timing_registers(
-        &Mode::MODE_1080P60,
-        LINK_RATE_HBR3_KHZ,
-        2,
-        PixelMode::Quad,
-        24,
-    )
-    .unwrap();
+    let t =
+        timing_registers(&Mode::MODE_1080P60, LINK_RATE_HBR3_KHZ, 2, PixelMode::Quad, 24).unwrap();
     assert_eq!(t.video_config1, (1920u32 << 16) | (280u32 << 2));
     assert_eq!(t.video_config2, (45u32 << 16) | 1080);
     assert_eq!(t.video_config3, (44u32 << 16) | 88);
@@ -1427,14 +1334,8 @@ fn timing_registers_encode_dw_dp_1080p60_fields() {
     assert_eq!(t.video_config5, (6 << 16) | (40 << 7) | 17);
 
     // 4K30 uses the same TMDS 600 MHz cap and is expressible on HBR2 2 lanes.
-    let t4k = timing_registers(
-        &Mode::MODE_4K30,
-        LINK_RATE_HBR2_KHZ,
-        2,
-        PixelMode::Quad,
-        24,
-    )
-    .unwrap();
+    let t4k =
+        timing_registers(&Mode::MODE_4K30, LINK_RATE_HBR2_KHZ, 2, PixelMode::Quad, 24).unwrap();
     assert_eq!(t4k.video_config1 >> 16, 3840);
     assert_eq!(t4k.video_msa1 >> 16, 82);
     assert_eq!(t4k.video_msa1 & 0xFFFF, 384);
@@ -1443,10 +1344,7 @@ fn timing_registers_encode_dw_dp_1080p60_fields() {
     // programming itself rejects invalid/8K modes through the same limits.
     let mut m = Mode::MODE_1080P60;
     m.hfp = 87;
-    expect_err(
-        timing_registers(&m, LINK_RATE_HBR3_KHZ, 2, PixelMode::Quad, 24),
-        "hfp",
-    );
+    expect_err(timing_registers(&m, LINK_RATE_HBR3_KHZ, 2, PixelMode::Quad, 24), "hfp");
 }
 
 #[test]
@@ -1518,13 +1416,32 @@ fn link_training_downgrades_on_failure_and_enforces_bandwidth() {
 }
 
 #[test]
+fn phy_limits_cap_negotiated_rate_and_configure_failure_safe_modes() {
+    // A PHY capped at HBR2 negotiates HBR2 even when the sink advertises HBR3.
+    let mut fx = DpFixture::with_modes(&[Mode::MODE_4K30]);
+    fx.connect().unwrap();
+    fx.set_phy_max_rate(LINK_RATE_HBR2_KHZ);
+    let train = fx.dp.modeset(&Mode::MODE_4K30).unwrap();
+    assert_eq!(train.rate_khz, LINK_RATE_HBR2_KHZ);
+    assert_eq!(fx.phy_configures(), vec![(LINK_RATE_HBR2_KHZ, 2, true)]);
+    assert_eq!(fx.dpcd(DPCD_LINK_BW_SET), DP_LINK_BW_5_4);
+
+    // PHY configuration errors propagate into safe mode and recover later.
+    let mut fx2 = DpFixture::with_modes(&[Mode::MODE_1080P60]);
+    fx2.connect().unwrap();
+    fx2.set_phy_fail_configure(true);
+    expect_err(fx2.dp.modeset(&Mode::MODE_1080P60), "phy configure failed");
+    assert_eq!(fx2.dp.state(), DpState::SafeMode);
+    fx2.set_phy_fail_configure(false);
+    fx2.dp.recover(Some(&Mode::MODE_1080P60)).unwrap();
+    assert_eq!(fx2.dp.state(), DpState::Active);
+}
+
+#[test]
 fn mode_validation_rejects_8k_frl_and_link_limit_violations() {
-    let edid = super::edid::parse(&build_edid(&[
-        Mode::MODE_1080P60,
-        Mode::MODE_4K30,
-        Mode::MODE_4K60,
-    ]))
-    .unwrap();
+    let edid =
+        super::edid::parse(&build_edid(&[Mode::MODE_1080P60, Mode::MODE_4K30, Mode::MODE_4K60]))
+            .unwrap();
     validate_mode(&Mode::MODE_1080P60, &edid).unwrap();
     validate_mode(&Mode::MODE_4K30, &edid).unwrap();
 
@@ -1565,10 +1482,7 @@ fn phy_lock_timeout_enters_safe_mode_and_recovers() {
     assert!(fx.dp.last_error().unwrap().contains("PHY lock timeout"));
     assert!(!fx.dp.is_active());
     assert!(fx.hook_events().iter().any(|e| e == "safe"));
-    assert_eq!(
-        fx.last_write(DW_DP_PHYIF_CTRL).unwrap() & PHYIF_CTRL_XMIT_ENABLE_MASK,
-        0
-    );
+    assert_eq!(fx.last_write(DW_DP_PHYIF_CTRL).unwrap() & PHYIF_CTRL_XMIT_ENABLE_MASK, 0);
     assert!(fx.phy_power_offs() >= 1);
     assert_eq_retry_recovery(&mut fx);
 }
@@ -1591,21 +1505,11 @@ fn link_training_failure_enters_safe_mode_and_reprobe_recovers() {
     assert_eq!(fx.dp.active_mode(), None);
     assert!(!fx.dp.is_active());
     assert!(fx.hook_events().iter().any(|e| e == "safe"));
-    assert_eq!(
-        fx.last_write(DW_DP_VSAMPLE_CTRL).unwrap() & VSAMPLE_VIDEO_STREAM_ENABLE,
-        0
-    );
+    assert_eq!(fx.last_write(DW_DP_VSAMPLE_CTRL).unwrap() & VSAMPLE_VIDEO_STREAM_ENABLE, 0);
     let tried: Vec<u32> = fx.phy_configures().iter().map(|c| c.0).collect();
     // RBR (2 lanes) cannot carry 1080p60 RGB888, so mainline-style
     // downgrade stops before configuring an unusable rate.
-    assert_eq!(
-        tried,
-        vec![
-            LINK_RATE_HBR3_KHZ,
-            LINK_RATE_HBR2_KHZ,
-            LINK_RATE_HBR_KHZ
-        ]
-    );
+    assert_eq!(tried, vec![LINK_RATE_HBR3_KHZ, LINK_RATE_HBR2_KHZ, LINK_RATE_HBR_KHZ]);
 
     // Re-probe after fixing the sink recovers to the requested mode.
     fx.set_cr_fail_all(false);
@@ -1637,10 +1541,7 @@ fn hotplug_debounce_unplug_replug_and_edid_reprobe() {
     assert_eq!(fx.dp.poll_hotplug(HPD_DEBOUNCE_NS).unwrap(), None);
     fx.set_hpd(true);
     assert_eq!(fx.dp.poll_hotplug(HPD_DEBOUNCE_NS).unwrap(), None);
-    assert_eq!(
-        fx.dp.poll_hotplug(HPD_DEBOUNCE_NS * 2).unwrap(),
-        Some(DpHpdEvent::Connected)
-    );
+    assert_eq!(fx.dp.poll_hotplug(HPD_DEBOUNCE_NS * 2).unwrap(), Some(DpHpdEvent::Connected));
     assert_eq!(fx.dp.state(), DpState::EdidReady);
     assert_eq!(fx.dp.edid_generation(), 1);
     fx.dp.modeset(&Mode::MODE_1080P60).unwrap();
@@ -1668,10 +1569,7 @@ fn hotplug_debounce_unplug_replug_and_edid_reprobe() {
     // Replug re-probes the sink and accepts a new independent mode.
     fx.set_hpd(true);
     assert_eq!(fx.dp.poll_hotplug(t + HPD_DEBOUNCE_NS * 2).unwrap(), None);
-    assert_eq!(
-        fx.dp.poll_hotplug(t + HPD_DEBOUNCE_NS * 3).unwrap(),
-        Some(DpHpdEvent::Connected)
-    );
+    assert_eq!(fx.dp.poll_hotplug(t + HPD_DEBOUNCE_NS * 3).unwrap(), Some(DpHpdEvent::Connected));
     assert_eq!(fx.dp.state(), DpState::EdidReady);
     assert_eq!(fx.dp.edid_generation(), 2);
     fx.dp.modeset(&Mode::MODE_1440P60).unwrap();
@@ -1704,10 +1602,7 @@ fn edid_change_reprobe_and_short_hpd_irq_retrain() {
     let configs_before = fx.phy_configures().len();
     fx.set_eq_lost(true);
     fx.raise_hpd_irq();
-    assert_eq!(
-        fx.dp.handle_hpd_interrupt(HPD_DEBOUNCE_NS).unwrap(),
-        Some(DpHpdEvent::Retrained)
-    );
+    assert_eq!(fx.dp.handle_hpd_interrupt(HPD_DEBOUNCE_NS).unwrap(), Some(DpHpdEvent::Retrained));
     assert_eq!(fx.dp.state(), DpState::Active);
     assert!(fx.phy_configures().len() > configs_before);
     assert_eq!(fx.dpcd(DPCD_SET_POWER) & 0x3, DPCD_SET_POWER_D0);
@@ -1716,10 +1611,7 @@ fn edid_change_reprobe_and_short_hpd_irq_retrain() {
     fx.set_eq_lost(false);
     fx.set_edid(build_edid(&[Mode::MODE_1080P60]));
     fx.raise_hpd_irq();
-    assert_eq!(
-        fx.dp.handle_hpd_interrupt(HPD_DEBOUNCE_NS).unwrap(),
-        Some(DpHpdEvent::EdidChanged)
-    );
+    assert_eq!(fx.dp.handle_hpd_interrupt(HPD_DEBOUNCE_NS).unwrap(), Some(DpHpdEvent::EdidChanged));
     assert_eq!(fx.dp.state(), DpState::EdidReady);
 }
 
@@ -1756,14 +1648,8 @@ fn dpms_off_on_suspend_resume_and_unplug_during_suspend() {
     assert!(!fx.dp.dpms_on());
     assert_eq!(fx.dp.active_mode(), Some(&Mode::MODE_1080P60));
     assert_eq!(fx.sink_power(), DPCD_SET_POWER_D3);
-    assert_eq!(
-        fx.last_write(DW_DP_PHYIF_CTRL).unwrap() & PHYIF_CTRL_XMIT_ENABLE_MASK,
-        0
-    );
-    assert_eq!(
-        fx.last_write(DW_DP_VSAMPLE_CTRL).unwrap() & VSAMPLE_VIDEO_STREAM_ENABLE,
-        0
-    );
+    assert_eq!(fx.last_write(DW_DP_PHYIF_CTRL).unwrap() & PHYIF_CTRL_XMIT_ENABLE_MASK, 0);
+    assert_eq!(fx.last_write(DW_DP_VSAMPLE_CTRL).unwrap() & VSAMPLE_VIDEO_STREAM_ENABLE, 0);
     assert!(fx.hook_dpms().contains(&false));
     // Idempotent DPMS off.
     fx.dp.set_dpms(false).unwrap();
@@ -1772,6 +1658,8 @@ fn dpms_off_on_suspend_resume_and_unplug_during_suspend() {
     assert!(fx.dp.dpms_on());
     assert!(fx.phy_configures().len() > configs);
     assert_eq!(fx.sink_power(), DPCD_SET_POWER_D0);
+    assert!(fx.phy_power_ons() >= 2);
+    assert_eq!(fx.power_set_history().last().copied(), Some(DPCD_SET_POWER_D0));
 
     // Suspend keeps the sink in D3, drops clocks and re-probes on resume.
     fx.dp.suspend().unwrap();
@@ -1793,14 +1681,8 @@ fn dpms_off_on_suspend_resume_and_unplug_during_suspend() {
     assert!(!fx.dp.is_active());
 
     fx.set_hpd(true);
-    assert_eq!(
-        fx.dp.poll_hotplug(HPD_DEBOUNCE_NS * 2).unwrap(),
-        None
-    );
-    assert_eq!(
-        fx.dp.poll_hotplug(HPD_DEBOUNCE_NS * 3).unwrap(),
-        Some(DpHpdEvent::Connected)
-    );
+    assert_eq!(fx.dp.poll_hotplug(HPD_DEBOUNCE_NS * 2).unwrap(), None);
+    assert_eq!(fx.dp.poll_hotplug(HPD_DEBOUNCE_NS * 3).unwrap(), Some(DpHpdEvent::Connected));
     fx.dp.modeset(&Mode::MODE_1080P60).unwrap();
     assert_eq!(fx.dp.state(), DpState::Active);
 }
@@ -1868,9 +1750,7 @@ fn dual_output_independent_modes_with_companion_vop2_hdmi() {
     let mut coord = DualOutputCoordinator::new(MockCompanion::new());
 
     coord.set_primary_mode(Mode::MODE_1080P60).unwrap();
-    coord
-        .set_secondary_mode(Mode::MODE_1440P60, &mut fx.dp)
-        .unwrap();
+    coord.set_secondary_mode(Mode::MODE_1440P60, &mut fx.dp).unwrap();
     assert_eq!(coord.modes().primary, Some(Mode::MODE_1080P60));
     assert_eq!(coord.modes().secondary, Some(Mode::MODE_1440P60));
     assert!(coord.modes().primary_on && coord.modes().secondary_on);
@@ -1879,9 +1759,7 @@ fn dual_output_independent_modes_with_companion_vop2_hdmi() {
     assert_eq!(fx.dp.active_mode(), Some(&Mode::MODE_1440P60));
 
     // Changing secondary does not reconfigure the primary VOP2/HDMI path.
-    coord
-        .set_secondary_mode(Mode::MODE_4K30, &mut fx.dp)
-        .unwrap();
+    coord.set_secondary_mode(Mode::MODE_4K30, &mut fx.dp).unwrap();
     assert_eq!(coord.modes().primary, Some(Mode::MODE_1080P60));
     assert_eq!(coord.modes().secondary, Some(Mode::MODE_4K30));
     assert_eq!(coord.companion().vop2_programs.len(), 1);
@@ -1913,9 +1791,7 @@ fn dual_output_independent_modes_with_companion_vop2_hdmi() {
     fx.dp.enter_safe_mode();
     assert_eq!(fx.dp.state(), DpState::SafeMode);
     assert_eq!(coord.companion().companion_mode(), Some(Mode::MODE_1080P60));
-    coord
-        .recover_secondary(Some(&Mode::MODE_4K30), &mut fx.dp)
-        .unwrap();
+    coord.recover_secondary(Some(&Mode::MODE_4K30), &mut fx.dp).unwrap();
     assert_eq!(fx.dp.state(), DpState::Active);
     assert_eq!(coord.modes().secondary, Some(Mode::MODE_4K30));
     assert_eq!(coord.modes().primary, Some(Mode::MODE_1080P60));

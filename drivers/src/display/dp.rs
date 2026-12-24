@@ -279,12 +279,8 @@ pub const LINK_RATE_RBR_KHZ: u32 = 162_000;
 pub const LINK_RATE_HBR_KHZ: u32 = 270_000;
 pub const LINK_RATE_HBR2_KHZ: u32 = 540_000;
 pub const LINK_RATE_HBR3_KHZ: u32 = 810_000;
-pub const DP_LINK_RATES: [u32; 4] = [
-    LINK_RATE_HBR3_KHZ,
-    LINK_RATE_HBR2_KHZ,
-    LINK_RATE_HBR_KHZ,
-    LINK_RATE_RBR_KHZ,
-];
+pub const DP_LINK_RATES: [u32; 4] =
+    [LINK_RATE_HBR3_KHZ, LINK_RATE_HBR2_KHZ, LINK_RATE_HBR_KHZ, LINK_RATE_RBR_KHZ];
 
 pub const DDC_I2C_ADDR: u8 = 0x50;
 pub const DDC_SEGMENT_ADDR: u8 = 0x30;
@@ -454,8 +450,7 @@ impl<M: DpMmio> DpTx<M> {
     /// `dw_dp_init_hw`: disable default fast training, enable HPD/AUX IRQs.
     pub fn init_hw(&self) {
         let cctl = self.mmio.read32(DW_DP_CCTL);
-        self.mmio
-            .write32(DW_DP_CCTL, cctl & !CCTL_DEFAULT_FAST_LINK_TRAIN_EN);
+        self.mmio.write32(DW_DP_CCTL, cctl & !CCTL_DEFAULT_FAST_LINK_TRAIN_EN);
         let hpd_en = self.mmio.read32(DW_DP_HPD_INTERRUPT_ENABLE);
         self.mmio.write32(
             DW_DP_HPD_INTERRUPT_ENABLE,
@@ -512,9 +507,7 @@ impl<M: DpMmio> DpTx<M> {
         }
         let base_request = request & !DP_AUX_I2C_MOT;
         let is_write = match base_request {
-            DP_AUX_NATIVE_WRITE
-            | DP_AUX_I2C_WRITE
-            | DP_AUX_I2C_WRITE_STATUS_UPDATE => true,
+            DP_AUX_NATIVE_WRITE | DP_AUX_I2C_WRITE | DP_AUX_I2C_WRITE_STATUS_UPDATE => true,
             DP_AUX_NATIVE_READ | DP_AUX_I2C_READ => false,
             _ => return Err("dp: invalid aux request"),
         };
@@ -522,11 +515,7 @@ impl<M: DpMmio> DpTx<M> {
             self.write_aux_data(buffer);
         }
 
-        let len_field = if size == 0 {
-            AUX_CMD_I2C_ADDR_ONLY
-        } else {
-            (size - 1) as u32
-        };
+        let len_field = if size == 0 { AUX_CMD_I2C_ADDR_ONLY } else { (size - 1) as u32 };
         let cmd = (u32::from(request & 0xF) << AUX_CMD_TYPE_SHIFT)
             | ((address & 0xFFFFF) << AUX_ADDR_SHIFT)
             | len_field;
@@ -535,8 +524,7 @@ impl<M: DpMmio> DpTx<M> {
         for _ in 0..AUX_POLL_LIMIT {
             let irq = self.mmio.read32(DW_DP_GENERAL_INTERRUPT);
             if irq & GENERAL_INTERRUPT_AUX_REPLY_EVENT != 0 {
-                self.mmio
-                    .write32(DW_DP_GENERAL_INTERRUPT, GENERAL_INTERRUPT_AUX_REPLY_EVENT);
+                self.mmio.write32(DW_DP_GENERAL_INTERRUPT, GENERAL_INTERRUPT_AUX_REPLY_EVENT);
                 let status = self.mmio.read32(DW_DP_AUX_STATUS);
                 if status & AUX_TIMEOUT != 0 {
                     return Err("dp: aux timeout");
@@ -587,8 +575,8 @@ impl LinkCaps {
             revision >= DPCD_REV_12 && (dpcd[2] & DP_MAX_LANE_COUNT_TPS3_SUPPORTED) != 0;
         let tps4_supported =
             revision >= DPCD_REV_14 && (dpcd[3] & DP_MAX_DOWNSPREAD_TPS4_SUPPORTED) != 0;
-        let fast_training = revision >= DPCD_REV_11
-            && (dpcd[3] & DP_MAX_DOWNSPREAD_NO_AUX_HANDSHAKE) != 0;
+        let fast_training =
+            revision >= DPCD_REV_11 && (dpcd[3] & DP_MAX_DOWNSPREAD_NO_AUX_HANDSHAKE) != 0;
         let channel_coding = (dpcd[6] & DP_CAP_ANSI_8B10B) != 0;
         let ssc = (dpcd[3] & DP_MAX_DOWNSPREAD_0_5) != 0;
         Ok(Self {
@@ -640,25 +628,14 @@ pub fn negotiate_link(
     phy_max_lanes: u8,
     config_lanes: u8,
 ) -> Result<LinkConfig> {
-    let limit = caps
-        .max_rate_khz
-        .min(platform_max_rate_khz)
-        .min(phy_max_rate_khz);
-    let rate_khz = DP_LINK_RATES
-        .iter()
-        .copied()
-        .find(|&r| r <= limit)
-        .ok_or("dp: no supported link rate")?;
+    let limit = caps.max_rate_khz.min(platform_max_rate_khz).min(phy_max_rate_khz);
+    let rate_khz =
+        DP_LINK_RATES.iter().copied().find(|&r| r <= limit).ok_or("dp: no supported link rate")?;
     let lanes = caps.max_lanes.min(phy_max_lanes).min(config_lanes);
     if !matches!(lanes, 1 | 2) {
         return Err("dp: unsupported lane count");
     }
-    Ok(LinkConfig {
-        rate_khz,
-        lanes,
-        enhanced_framing: caps.enhanced_framing,
-        ssc: caps.ssc,
-    })
+    Ok(LinkConfig { rate_khz, lanes, enhanced_framing: caps.enhanced_framing, ssc: caps.ssc })
 }
 
 pub fn bandwidth_ok(mode: &Mode, bpp: u8, lanes: u8, rate_khz: u32) -> bool {
@@ -709,7 +686,7 @@ fn validate_timing_limits(mode: &Mode) -> Result<()> {
     {
         return Err("dp: mode exceeds TMDS/DP limit (8K/FRL unsupported)");
     }
-    if mode.hfp % 2 != 0 {
+    if !mode.hfp.is_multiple_of(2) {
         return Err("dp: hfp must be 2-pixel aligned");
     }
     if mode.hsync < 9 {
@@ -913,12 +890,7 @@ pub struct HpdDebouncer {
 
 impl HpdDebouncer {
     pub const fn new(debounce_ns: u64) -> Self {
-        Self {
-            debounce_ns,
-            stable: false,
-            candidate: false,
-            candidate_since_ns: 0,
-        }
+        Self { debounce_ns, stable: false, candidate: false, candidate_since_ns: 0 }
     }
 
     pub fn reset(&mut self, state: bool, now_ns: u64) {
@@ -956,7 +928,7 @@ pub fn clock_recovery_ok(status: &[u8], lanes: u8) -> bool {
     }
     for lane in 0..lanes {
         let idx = usize::from(lane >> 1);
-        let shift = u8::from(lane & 1) * 4;
+        let shift = (lane & 1) * 4;
         let lane_status = (status[idx] >> shift) & 0xF;
         if lane_status & DP_LANE_CR_DONE == 0 {
             return false;
@@ -977,7 +949,7 @@ pub fn channel_eq_ok(status: &[u8], lanes: u8) -> bool {
     }
     for lane in 0..lanes {
         let idx = usize::from(lane >> 1);
-        let shift = u8::from(lane & 1) * 4;
+        let shift = (lane & 1) * 4;
         let lane_status = (status[idx] >> shift) & 0xF;
         if lane_status & DP_CHANNEL_EQ_BITS != DP_CHANNEL_EQ_BITS {
             return false;
@@ -1200,13 +1172,9 @@ impl<M: DpMmio, P: DpPlatform, Y: DpPhy, H: DpDisplayHook> DpDisplay<M, P, Y, H>
 
     fn reset_controller(&mut self) {
         let cur = self.tx.mmio.read32(DW_DP_SOFT_RESET_CTRL);
-        self.tx
-            .mmio
-            .write32(DW_DP_SOFT_RESET_CTRL, cur | SOFT_RESET_CONTROLLER);
+        self.tx.mmio.write32(DW_DP_SOFT_RESET_CTRL, cur | SOFT_RESET_CONTROLLER);
         self.platform.delay_us(10);
-        self.tx
-            .mmio
-            .write32(DW_DP_SOFT_RESET_CTRL, cur & !SOFT_RESET_CONTROLLER);
+        self.tx.mmio.write32(DW_DP_SOFT_RESET_CTRL, cur & !SOFT_RESET_CONTROLLER);
         self.platform.delay_us(10);
         self.tx.init_hw();
     }
@@ -1236,10 +1204,7 @@ impl<M: DpMmio, P: DpPlatform, Y: DpPhy, H: DpDisplayHook> DpDisplay<M, P, Y, H>
             4 => 0b1111,
             _ => 0,
         };
-        self.update_phyif(
-            PHYIF_CTRL_XMIT_ENABLE_MASK,
-            enable << PHYIF_CTRL_XMIT_ENABLE_SHIFT,
-        );
+        self.update_phyif(PHYIF_CTRL_XMIT_ENABLE_MASK, enable << PHYIF_CTRL_XMIT_ENABLE_SHIFT);
     }
 
     /// High-level AUX transfer with defer/timeout retries.
@@ -1313,11 +1278,7 @@ impl<M: DpMmio, P: DpPlatform, Y: DpPhy, H: DpDisplayHook> DpDisplay<M, P, Y, H>
             let n = (buf.len() - offset).min(AUX_MAX_PAYLOAD);
             let mut tmp = [0u8; AUX_MAX_PAYLOAD];
             tmp[..n].copy_from_slice(&buf[offset..offset + n]);
-            self.aux_transfer(
-                DP_AUX_NATIVE_WRITE,
-                address + offset as u32,
-                &mut tmp[..n],
-            )?;
+            self.aux_transfer(DP_AUX_NATIVE_WRITE, address + offset as u32, &mut tmp[..n])?;
             offset += n;
         }
         Ok(())
@@ -1346,11 +1307,7 @@ impl<M: DpMmio, P: DpPlatform, Y: DpPhy, H: DpDisplayHook> DpDisplay<M, P, Y, H>
     }
 
     fn i2c_read(&mut self, addr: u8, buf: &mut [u8]) -> Result<()> {
-        self.aux_transfer(
-            DP_AUX_I2C_READ | DP_AUX_I2C_MOT,
-            u32::from(addr),
-            buf,
-        )?;
+        self.aux_transfer(DP_AUX_I2C_READ | DP_AUX_I2C_MOT, u32::from(addr), buf)?;
         Ok(())
     }
 
@@ -1448,10 +1405,9 @@ impl<M: DpMmio, P: DpPlatform, Y: DpPhy, H: DpDisplayHook> DpDisplay<M, P, Y, H>
         let mut result: Result<()> = Ok(());
         if let Some(caps) = self.caps
             && self.tx.raw_hpd()
+            && let Err(e) = self.link_power_down(&caps)
         {
-            if let Err(e) = self.link_power_down(&caps) {
-                result = Err(e);
-            }
+            result = Err(e);
         }
         self.phy_xmit_enable(0);
         if let Err(e) = self.phy.power_off()
@@ -1466,9 +1422,7 @@ impl<M: DpMmio, P: DpPlatform, Y: DpPhy, H: DpDisplayHook> DpDisplay<M, P, Y, H>
 
     fn video_disable(&self) {
         let cur = self.tx.mmio.read32(DW_DP_VSAMPLE_CTRL);
-        self.tx
-            .mmio
-            .write32(DW_DP_VSAMPLE_CTRL, cur & !VSAMPLE_VIDEO_STREAM_ENABLE);
+        self.tx.mmio.write32(DW_DP_VSAMPLE_CTRL, cur & !VSAMPLE_VIDEO_STREAM_ENABLE);
     }
 
     fn video_enable(&mut self, mode: &Mode, train: &LinkTrainResult) -> Result<()> {
@@ -1485,30 +1439,21 @@ impl<M: DpMmio, P: DpPlatform, Y: DpPhy, H: DpDisplayHook> DpDisplay<M, P, Y, H>
         self.tx.mmio.write32(DW_DP_VIDEO_MSA1, timing.video_msa1);
         self.tx.mmio.write32(DW_DP_VIDEO_MSA2, timing.video_msa2);
         self.tx.mmio.write32(DW_DP_VIDEO_MSA3, timing.video_msa3);
-        self.tx
-            .mmio
-            .write32(DW_DP_VINPUT_POLARITY_CTRL, timing.vinput_polarity);
+        self.tx.mmio.write32(DW_DP_VINPUT_POLARITY_CTRL, timing.vinput_polarity);
         self.tx.mmio.write32(DW_DP_VIDEO_CONFIG1, timing.video_config1);
         self.tx.mmio.write32(DW_DP_VIDEO_CONFIG2, timing.video_config2);
         self.tx.mmio.write32(DW_DP_VIDEO_CONFIG3, timing.video_config3);
         self.tx.mmio.write32(DW_DP_VIDEO_CONFIG4, timing.video_config4);
         self.tx.mmio.write32(DW_DP_VIDEO_CONFIG5, timing.video_config5);
-        self.tx
-            .mmio
-            .write32(DW_DP_VIDEO_HBLANK_INTERVAL, timing.hblank_interval);
-        self.tx
-            .mmio
-            .write32(DW_DP_VSAMPLE_CTRL, vsample | VSAMPLE_VIDEO_STREAM_ENABLE);
+        self.tx.mmio.write32(DW_DP_VIDEO_HBLANK_INTERVAL, timing.hblank_interval);
+        self.tx.mmio.write32(DW_DP_VSAMPLE_CTRL, vsample | VSAMPLE_VIDEO_STREAM_ENABLE);
         Ok(())
     }
 
     fn set_training_pattern(&mut self, pattern: u8) -> Result<()> {
-        let scramble_disable = pattern != DP_TRAINING_PATTERN_DISABLE
-            && pattern != DP_TRAINING_PATTERN_4;
-        self.update_cctl(
-            CCTL_SCRAMBLE_DIS,
-            if scramble_disable { CCTL_SCRAMBLE_DIS } else { 0 },
-        );
+        let scramble_disable =
+            pattern != DP_TRAINING_PATTERN_DISABLE && pattern != DP_TRAINING_PATTERN_4;
+        self.update_cctl(CCTL_SCRAMBLE_DIS, if scramble_disable { CCTL_SCRAMBLE_DIS } else { 0 });
         let phy_pattern = match pattern {
             DP_TRAINING_PATTERN_DISABLE => 0u32,
             DP_TRAINING_PATTERN_1 => 1,
@@ -1536,10 +1481,9 @@ impl<M: DpMmio, P: DpPlatform, Y: DpPhy, H: DpDisplayHook> DpDisplay<M, P, Y, H>
 
     fn update_vs_emph(&mut self, lanes: u8) -> Result<()> {
         let lanes = lanes.min(4);
-        self.phy
-            .set_voltages(lanes, &self.train_vs, &self.train_pre)?;
+        self.phy.set_voltages(lanes, &self.train_vs, &self.train_pre)?;
         let mut buf = [0u8; 4];
-        for i in 0..usize::from(lanes) {
+        for (i, slot) in buf.iter_mut().enumerate().take(usize::from(lanes)) {
             let mut b = (self.train_vs[i] & 0x3) | ((self.train_pre[i] & 0x3) << 3);
             if self.voltage_max_reached[i] {
                 b |= DP_TRAIN_MAX_SWING_REACHED;
@@ -1547,12 +1491,9 @@ impl<M: DpMmio, P: DpPlatform, Y: DpPhy, H: DpDisplayHook> DpDisplay<M, P, Y, H>
             if self.pre_max_reached[i] {
                 b |= DP_TRAIN_MAX_PRE_EMPHASIS_REACHED;
             }
-            buf[i] = b;
+            *slot = b;
         }
-        self.dpcd_write(
-            DPCD_TRAINING_LANE0_SET,
-            &buf[..usize::from(lanes)],
-        )
+        self.dpcd_write(DPCD_TRAINING_LANE0_SET, &buf[..usize::from(lanes)])
     }
 
     fn training_clock_recovery_delay_us(&self) -> u32 {
@@ -1560,27 +1501,15 @@ impl<M: DpMmio, P: DpPlatform, Y: DpPhy, H: DpDisplayHook> DpDisplay<M, P, Y, H>
         if rev >= DPCD_REV_14 {
             return 100;
         }
-        let interval = self
-            .dpcd
-            .map(|d| d[DPCD_TRAINING_AUX_RD_INTERVAL as usize] & 0x7F)
-            .unwrap_or(0);
-        if interval == 0 {
-            100
-        } else {
-            u32::from(interval) * 4000
-        }
+        let interval =
+            self.dpcd.map(|d| d[DPCD_TRAINING_AUX_RD_INTERVAL as usize] & 0x7F).unwrap_or(0);
+        if interval == 0 { 100 } else { u32::from(interval) * 4000 }
     }
 
     fn training_channel_eq_delay_us(&self) -> u32 {
-        let interval = self
-            .dpcd
-            .map(|d| d[DPCD_TRAINING_AUX_RD_INTERVAL as usize] & 0x7F)
-            .unwrap_or(0);
-        if interval == 0 {
-            400
-        } else {
-            u32::from(interval) * 4000
-        }
+        let interval =
+            self.dpcd.map(|d| d[DPCD_TRAINING_AUX_RD_INTERVAL as usize] & 0x7F).unwrap_or(0);
+        if interval == 0 { 400 } else { u32::from(interval) * 4000 }
     }
 
     fn apply_adjustments(&mut self, status: &[u8], lanes: u8) -> bool {
@@ -1699,11 +1628,7 @@ impl<M: DpMmio, P: DpPlatform, Y: DpPhy, H: DpDisplayHook> DpDisplay<M, P, Y, H>
 
         let downspread_coding = [
             if caps.ssc { DP_SPREAD_AMP_0_5 } else { 0 },
-            if caps.channel_coding {
-                DP_SET_ANSI_8B10B
-            } else {
-                0
-            },
+            if caps.channel_coding { DP_SET_ANSI_8B10B } else { 0 },
         ];
         self.dpcd_write(DPCD_DOWNSPREAD_CTRL, &downspread_coding)?;
         Ok(())
@@ -1903,11 +1828,7 @@ impl<M: DpMmio, P: DpPlatform, Y: DpPhy, H: DpDisplayHook> DpDisplay<M, P, Y, H>
         if !self.tx.raw_hpd() {
             let was_active = matches!(self.state, DpState::Active | DpState::DpmsOff);
             self.disconnect_cleanup();
-            return Ok(ReprobeOutcome {
-                edid_changed: false,
-                was_active,
-                connected: false,
-            });
+            return Ok(ReprobeOutcome { edid_changed: false, was_active, connected: false });
         }
         let old = self.edid_raw.clone();
         let was_active = matches!(self.state, DpState::Active | DpState::DpmsOff);
@@ -1930,11 +1851,7 @@ impl<M: DpMmio, P: DpPlatform, Y: DpPhy, H: DpDisplayHook> DpDisplay<M, P, Y, H>
         } else if !was_active {
             self.state = DpState::EdidReady;
         }
-        Ok(ReprobeOutcome {
-            edid_changed: changed,
-            was_active,
-            connected: true,
-        })
+        Ok(ReprobeOutcome { edid_changed: changed, was_active, connected: true })
     }
 
     pub fn handle_hpd_interrupt(&mut self, now_ns: u64) -> Result<Option<DpHpdEvent>> {
@@ -1952,10 +1869,7 @@ impl<M: DpMmio, P: DpPlatform, Y: DpPhy, H: DpDisplayHook> DpDisplay<M, P, Y, H>
         }
         if pending & HPD_IRQ != 0 {
             if self.state == DpState::Active {
-                let lanes = self
-                    .link_cfg
-                    .map(|(_, lanes)| lanes)
-                    .unwrap_or(self.config.lanes);
+                let lanes = self.link_cfg.map(|(_, lanes)| lanes).unwrap_or(self.config.lanes);
                 let mut status = [0u8; DPCD_LINK_STATUS_SIZE];
                 if let Err(e) = self.dpcd_read(DPCD_LANE0_1_STATUS, &mut status) {
                     self.enter_safe_mode_with(e);
@@ -2179,13 +2093,7 @@ pub struct DualOutputCoordinator<C: CompanionDisplay> {
 
 impl<C: CompanionDisplay> DualOutputCoordinator<C> {
     pub const fn new(companion: C) -> Self {
-        Self {
-            companion,
-            primary: None,
-            secondary: None,
-            primary_on: false,
-            secondary_on: false,
-        }
+        Self { companion, primary: None, secondary: None, primary_on: false, secondary_on: false }
     }
 
     pub fn companion(&self) -> &C {
@@ -2212,11 +2120,7 @@ impl<C: CompanionDisplay> DualOutputCoordinator<C> {
         Ok(())
     }
 
-    pub fn set_secondary_mode<D: DpOutputControl>(
-        &mut self,
-        mode: Mode,
-        dp: &mut D,
-    ) -> Result<()> {
+    pub fn set_secondary_mode<D: DpOutputControl>(&mut self, mode: Mode, dp: &mut D) -> Result<()> {
         dp.apply_mode(&mode)?;
         self.secondary = Some(mode);
         self.secondary_on = true;
@@ -2297,12 +2201,8 @@ pub struct UsbdpTxDrive {
     pub reg0207: u8,
 }
 
-const USBDP_DRIVE_ZERO: UsbdpTxDrive = UsbdpTxDrive {
-    reg0204: 0,
-    reg0205: 0,
-    reg0206: 0,
-    reg0207: 0,
-};
+const USBDP_DRIVE_ZERO: UsbdpTxDrive =
+    UsbdpTxDrive { reg0204: 0, reg0205: 0, reg0206: 0, reg0207: 0 };
 
 const USBDP_DRIVE_RBR_HBR: [[UsbdpTxDrive; 4]; 4] = [
     [
