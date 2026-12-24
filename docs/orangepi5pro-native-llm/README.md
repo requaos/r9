@@ -6,6 +6,7 @@
 **Execution prompt:** [HANDOFF.md](HANDOFF.md)
 **Workstream matrix:** [EXECUTION.md](EXECUTION.md)
 **Evidence log:** [VERIFICATION.md](VERIFICATION.md)
+**Current handoff state:** [STATE.md](STATE.md)
 
 ## 1. Objective
 

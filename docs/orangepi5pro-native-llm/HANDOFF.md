@@ -10,6 +10,8 @@ Execute the approved plan; do not replace it with a new architecture or a vendor
 
 ## Read first
 
+Current execution state for the Linux/Orange Pi venue: [STATE.md](STATE.md).
+
 1. `docs/orangepi5pro-native-llm/README.md` — authoritative scope, constraints, phases, artifact identity, and acceptance matrix.
 2. `docs/orangepi5pro-native-llm/EXECUTION.md` — worktree ownership, dependencies, integration order, and pruning log.
 3. `docs/orangepi5pro-native-llm/VERIFICATION.md` — required evidence and current status.
