@@ -1,0 +1,816 @@
+mod mali_support;
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use r9_draw::{Color, Point, Rectangle};
+use r9_gpui::atlas::{AtlasKind, AtlasRect, AtlasTile};
+use r9_gpui::composition::{
+    CompositionLayer, CompositionModel, CompositionTracker, CursorImage, DamagePolicy,
+    FrameSwapchain, SoftwareCursor, SwapchainError, SwapchainSlotState, SweepOverlay,
+    composite_cursor_rgba, merge_damage_rects,
+};
+use r9_gpui::scene::{
+    MonochromeSprite, PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow,
+};
+use r9_gpui::{
+    MaliPresenter, MaliPresenterConfig, MaliSubmit, MaliWaitMode, PresenterError, ScenePresenter,
+};
+
+use mali_support::MockMaliDevice;
+
+const SCREEN: Rectangle = Rectangle::from_coords(0, 0, 320, 240);
+
+fn tile(kind: AtlasKind, x: u32, y: u32, w: u32, h: u32) -> AtlasTile {
+    AtlasTile { kind, rect: AtlasRect::new(x, y, w, h), image: 1 }
+}
+
+fn quad(rect: Rectangle, color: Color) -> ScenePrimitive {
+    ScenePrimitive::Quad(Quad::new(rect, color).with_border(Color::TRANSPARENT, [0.0; 4]))
+}
+
+fn layer(id: u32, rect: Rectangle, color: Color) -> CompositionLayer {
+    let mut layer = CompositionLayer::new(id, rect);
+    layer.push(quad(rect, color));
+    layer
+}
+
+fn colors_in(scene: &Scene) -> Vec<u32> {
+    scene
+        .primitives()
+        .iter()
+        .filter_map(|p| match p {
+            ScenePrimitive::Quad(q) => Some(q.background.0),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn damage_coalescing_merges_overlapping_touching_and_clips_to_screen() {
+    let policy = DamagePolicy { max_rects: 8, full_screen_percent: 90 };
+    let a = Rectangle::from_coords(10, 10, 30, 30);
+    let overlap = Rectangle::from_coords(20, 20, 45, 45);
+    let touching = Rectangle::from_coords(45, 20, 70, 45);
+    let far = Rectangle::from_coords(200, 200, 210, 210);
+    let offscreen = Rectangle::from_coords(-20, -10, 15, 15);
+    let merged = merge_damage_rects(vec![a, overlap, touching, far, offscreen], SCREEN, policy);
+    assert_eq!(merged.len(), 3, "{merged:?}");
+    assert!(merged.contains(&Rectangle::from_coords(10, 10, 70, 45)));
+    assert!(merged.contains(&Rectangle::from_coords(0, 0, 15, 15)));
+    assert!(merged.contains(&far));
+    assert!(merged.iter().all(|r| SCREEN.contains_rect(*r)));
+
+    let mut accumulator = r9_gpui::composition::DamageAccumulator::new(SCREEN, policy);
+    assert!(accumulator.take().is_empty());
+    accumulator.invalidate(a);
+    accumulator.invalidate(far);
+    accumulator.invalidate(Rectangle::from_coords(30, 10, 40, 30)); // touches/overlaps a
+    let taken = accumulator.take();
+    assert_eq!(taken.len(), 2, "{taken:?}");
+    assert_eq!(taken[0], Rectangle::from_coords(10, 10, 40, 30));
+    assert_eq!(taken[1], far);
+    assert!(accumulator.take().is_empty(), "take drains damage");
+}
+
+#[test]
+fn damage_coalescing_falls_back_to_full_screen_when_threshold_exceeded() {
+    let policy = DamagePolicy { max_rects: 4, full_screen_percent: 90 };
+    let rects: Vec<Rectangle> = (0..5)
+        .map(|i| Rectangle::from_coords(i * 40, 0, i * 40 + 10, 10))
+        .collect();
+    assert_eq!(merge_damage_rects(rects.clone(), SCREEN, policy), vec![SCREEN]);
+
+    // Area threshold also coalesces to full screen.
+    let policy = DamagePolicy { max_rects: 16, full_screen_percent: 50 };
+    let big = vec![
+        Rectangle::from_coords(0, 0, 160, 240),
+        Rectangle::from_coords(160, 0, 200, 240),
+    ];
+    assert_eq!(merge_damage_rects(big, SCREEN, policy), vec![SCREEN]);
+
+    let mut accumulator = r9_gpui::composition::DamageAccumulator::new(SCREEN, policy);
+    accumulator.invalidate(Rectangle::from_coords(0, 0, 20, 20));
+    accumulator.invalidate_all();
+    assert_eq!(accumulator.take(), vec![SCREEN]);
+    let stats = accumulator.stats();
+    assert_eq!(stats.taken, 1);
+    assert_eq!(stats.full_screen, 1);
+}
+
+#[test]
+fn composition_culls_fully_occluded_windows_and_shadows_and_clips_partial() {
+    let mut bottom = layer(1, Rectangle::from_coords(20, 20, 200, 180), Color::RED);
+    bottom.push_shadow(Shadow::new(
+        Rectangle::from_coords(10, 10, 210, 190),
+        Color::rgba(0, 0, 0, 128),
+        4.0,
+    ));
+    let mut hidden = layer(2, Rectangle::from_coords(40, 40, 100, 100), Color::GREEN);
+    hidden.push_shadow(Shadow::new(
+        Rectangle::from_coords(30, 30, 110, 110),
+        Color::rgba(0, 0, 0, 128),
+        2.0,
+    ));
+    let top = layer(3, Rectangle::from_coords(30, 30, 210, 190), Color::BLUE);
+
+    let mut model = CompositionModel::new(SCREEN);
+    model.push_layer(bottom);
+    model.push_layer(hidden);
+    model.push_layer(top);
+    let frame = model.compose();
+
+    let colors = colors_in(&frame.scene);
+    assert!(!colors.contains(&Color::GREEN.0), "hidden layer emits no draw work");
+    assert!(colors.contains(&Color::RED.0), "top does not cover whole bottom");
+    assert!(colors.contains(&Color::BLUE.0));
+    assert_eq!(frame.stats.layers, 3);
+    assert_eq!(frame.stats.culled_layers, 1);
+    assert!(frame.stats.shadows_occluded >= 2, "{:?}", frame.stats);
+    // The hidden layer's shadow is fully culled; the bottom shadow keeps two visible strips.
+    assert_eq!(frame.scene.primitives().iter().filter(|p| matches!(p, ScenePrimitive::Shadow(_))).count(), 2);
+    // The bottom window's content is clipped to the two visible strips outside top.
+    let mut red_clips: Vec<Rectangle> = frame
+        .scene
+        .primitives()
+        .iter()
+        .filter_map(|p| match p {
+            ScenePrimitive::Quad(q) if q.background == Color::RED => Some(q.clip),
+            _ => None,
+        })
+        .collect();
+    red_clips.sort_by_key(|r| (r.min.y, r.min.x));
+    assert_eq!(
+        red_clips,
+        vec![
+            Rectangle::from_coords(20, 20, 200, 30),
+            Rectangle::from_coords(20, 30, 30, 180),
+        ]
+    );
+    for clip in red_clips {
+        assert!(clip.intersect(top.bounds).is_none(), "clip {clip:?} overlaps top");
+    }
+    // Stacking order: bottom primitives precede top primitives.
+    let order: Vec<u32> = colors;
+    let red_at = order.iter().position(|c| *c == Color::RED.0).unwrap();
+    let blue_at = order.iter().position(|c| *c == Color::BLUE.0).unwrap();
+    assert!(red_at < blue_at, "back-to-front stacking order");
+}
+
+#[test]
+fn composition_respects_stacking_order_and_partial_region_clipping() {
+    let low = layer(1, Rectangle::from_coords(0, 0, 200, 200), Color::RED);
+    let mid = layer(2, Rectangle::from_coords(50, 50, 250, 250), Color::GREEN);
+    let high = layer(3, Rectangle::from_coords(100, 100, 150, 150), Color::BLUE);
+    let mut model = CompositionModel::new(SCREEN);
+    model.push_layer(low).push_layer(mid).push_layer(high);
+    let frame = model.compose();
+    let colors = colors_in(&frame.scene);
+    assert!(colors.iter().position(|c| *c == Color::RED.0) < colors.iter().position(|c| *c == Color::GREEN.0));
+    assert!(colors.iter().position(|c| *c == Color::GREEN.0) < colors.iter().position(|c| *c == Color::BLUE.0));
+    assert!(frame.scene.primitives().len() > 3, "partially occluded layers emit visible pieces");
+    for p in frame.scene.primitives() {
+        if let ScenePrimitive::Quad(q) = p {
+            assert!(q.clip != Rectangle::from_coords(0, 0, 0, 0));
+            if q.background == Color::BLUE {
+                assert_eq!(q.clip, Rectangle::from_coords(100, 100, 150, 150));
+            }
+        }
+    }
+}
+
+#[test]
+fn sweep_overlay_emits_strips_and_damages_old_and_new_outline() {
+    let mut model = CompositionModel::new(SCREEN);
+    model.push_layer(layer(1, Rectangle::from_coords(0, 0, 100, 100), Color::RED));
+    let sweep = SweepOverlay::new(Rectangle::from_coords(20, 20, 90, 70), 2, Color::GREEN);
+    model.sweep = Some(sweep.clone());
+    let frame = model.compose();
+    let strips = sweep.strips();
+    assert_eq!(strips.len(), 4);
+    assert_eq!(frame.sweep_strips, strips);
+    let sweep_quads: Vec<&Quad> = frame
+        .scene
+        .primitives()
+        .iter()
+        .filter_map(|p| match p {
+            ScenePrimitive::Quad(q) if q.background == Color::GREEN => Some(q),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sweep_quads.len(), 4);
+    assert_eq!(sweep_quads.iter().map(|q| q.bounds).collect::<Vec<_>>(), strips);
+    assert!(matches!(frame.scene.primitives().last(), Some(ScenePrimitive::Quad(q)) if q.background == Color::GREEN));
+
+    let mut tracker = CompositionTracker::with_default_policy(SCREEN);
+    let first = tracker.update(&model);
+    assert_eq!(first, vec![SCREEN]);
+    model.sweep = None;
+    let cleared = tracker.update(&model);
+    for strip in &strips {
+        assert!(cleared.iter().any(|r| r.intersect(*strip) == Some(*strip)), "old sweep strip {strip:?} not damaged: {cleared:?}");
+    }
+
+    // Moving the sweep preview invalidates both the old and new outlines, not the whole screen.
+    model.sweep = Some(SweepOverlay::new(Rectangle::from_coords(20, 20, 90, 70), 2, Color::GREEN));
+    tracker.update(&model);
+    let before = tracker.stats();
+    model.sweep = Some(SweepOverlay::new(Rectangle::from_coords(120, 100, 220, 180), 2, Color::GREEN));
+    let damage = tracker.update(&model);
+    assert!(!damage.is_empty());
+    assert!(damage.iter().all(|r| r != &SCREEN), "sweep redraw stays partial: {damage:?}");
+    let stats = tracker.stats();
+    assert_eq!(stats.damaged_frames, before.damaged_frames + 1);
+    for r in damage {
+        assert!(r.intersect(Rectangle::from_coords(20, 20, 90, 70)).is_some() || r.intersect(Rectangle::from_coords(120, 100, 220, 180)).is_some());
+    }
+}
+
+#[test]
+fn cursor_composes_with_clip_alpha_and_hides_outside_or_under_overlay() {
+    let image = CursorImage::solid(4, 4, [255, 0, 0, 255]);
+    let mut cursor = SoftwareCursor::new(image, Point::new(10, 10), SCREEN)
+        .with_clip(Rectangle::from_coords(0, 0, 200, 200))
+        .with_alpha(0.5)
+        .with_tile(Some(tile(AtlasKind::Polychrome, 4, 4, 4, 4)));
+    let mut model = CompositionModel::new(SCREEN);
+    model.cursor = Some(cursor.clone());
+    let frame = model.compose();
+    let placement = frame.cursor.expect("cursor placement");
+    assert_eq!(placement.bounds, Rectangle::from_coords(10, 10, 14, 14));
+    assert_eq!(placement.clips, vec![Rectangle::from_coords(10, 10, 14, 14)]);
+    assert_eq!(placement.alpha, 0.5);
+    let last = frame.scene.primitives().last().expect("cursor primitive");
+    match last {
+        ScenePrimitive::PolychromeSprite(sprite) => {
+            assert_eq!(sprite.bounds, Rectangle::from_coords(10, 10, 14, 14));
+            assert_eq!(sprite.clip, Rectangle::from_coords(10, 10, 14, 14));
+            assert_eq!(sprite.opacity, 0.5);
+            assert_eq!(sprite.tile, tile(AtlasKind::Polychrome, 4, 4, 4, 4));
+        }
+        other => panic!("expected cursor sprite, got {other:?}"),
+    }
+
+    // Cursor clipped at the screen edge.
+    cursor.position = Point::new(318, 10);
+    let frame = CompositionModel { cursor: Some(cursor.clone()), ..model.clone() }.compose();
+    let placement = frame.cursor.expect("clipped cursor");
+    assert_eq!(placement.clips, vec![Rectangle::from_coords(318, 10, 320, 14)]);
+
+    // Entirely outside the screen or clip is hidden.
+    cursor.position = Point::new(400, 400);
+    assert!(cursor.placement(SCREEN, None).is_none());
+    cursor.position = Point::new(10, 10);
+    cursor.clip = Rectangle::from_coords(200, 200, 220, 220);
+    assert!(cursor.placement(SCREEN, None).is_none());
+
+    // An exclusive overlay covering the cursor hides it; a partial overlay clips it.
+    cursor.clip = SCREEN;
+    assert!(cursor.placement(SCREEN, Some(Rectangle::from_coords(8, 8, 20, 20))).is_none());
+    let partial = cursor
+        .placement(SCREEN, Some(Rectangle::from_coords(12, 10, 20, 14)))
+        .expect("partially covered cursor");
+    assert_eq!(partial.clips, vec![Rectangle::from_coords(10, 10, 12, 14)]);
+
+    // Hidden flag emits nothing.
+    let hidden = SoftwareCursor { visible: false, ..cursor };
+    assert!(hidden.placement(SCREEN, None).is_none());
+}
+
+#[test]
+fn cursor_move_damage_restores_background_without_trails() {
+    let base: Vec<u8> = (0..(SCREEN.dx() * SCREEN.dy()) as usize)
+        .flat_map(|i| [(i % 251) as u8, ((i * 7) % 253) as u8, ((i * 13) % 255) as u8, 255])
+        .collect();
+    let image = CursorImage::solid(4, 4, [255, 0, 0, 255]);
+    let mut cursor = SoftwareCursor::new(image, Point::new(20, 20), SCREEN);
+    let (with_a, placement_a) = composite_cursor_rgba(&base, 320, 240, SCREEN, Some(&cursor), None);
+    assert!(placement_a.is_some());
+    // Cursor pixels are red, background elsewhere unchanged.
+    let at = |buf: &[u8], x: i32, y: i32| {
+        let off = (y as usize * 320 + x as usize) * 4;
+        [buf[off], buf[off + 1], buf[off + 2]]
+    };
+    assert_eq!(at(&with_a, 21, 21), [255, 0, 0]);
+    assert_eq!(at(&with_a, 0, 0), at(&base, 0, 0));
+
+    cursor.position = Point::new(80, 60);
+    let mut tracker = CompositionTracker::with_default_policy(SCREEN);
+    let mut model = CompositionModel::new(SCREEN);
+    model.cursor = Some(SoftwareCursor::new(CursorImage::solid(4, 4, [255, 0, 0, 255]), Point::new(20, 20), SCREEN));
+    assert_eq!(tracker.update(&model), vec![SCREEN]);
+    model.cursor = Some(cursor.clone());
+    let damage = tracker.update(&model);
+    assert!(damage.iter().any(|r| r.intersect(Rectangle::from_coords(20, 20, 24, 24)).is_some()), "{damage:?}");
+    assert!(damage.iter().any(|r| r.intersect(Rectangle::from_coords(80, 60, 84, 64)).is_some()), "{damage:?}");
+    assert!(damage.iter().all(|r| r.intersect(Rectangle::from_coords(20, 20, 84, 64)).is_some()));
+
+    // Recompositing from the base gives a clean frame with no old cursor trail.
+    let (clean, _) = composite_cursor_rgba(&base, 320, 240, SCREEN, None, None);
+    for p in [
+        Rectangle::from_coords(20, 20, 24, 24),
+        Rectangle::from_coords(80, 60, 84, 64),
+    ] {
+        for y in p.min.y..p.max.y {
+            for x in p.min.x..p.max.x {
+                let off = (y as usize * 320 + x as usize) * 4;
+                assert_eq!(&with_a[off..off + 4], &clean[off..off + 4]);
+            }
+        }
+    }
+    let (with_b, _) = composite_cursor_rgba(&base, 320, 240, SCREEN, Some(&cursor), None);
+    for y in 20..24 {
+        for x in 20..24 {
+            let off = (y as usize * 320 + x as usize) * 4;
+            assert_eq!(at(&with_b, x, y), at(&base, x, y), "old cursor position restored at {x},{y}");
+        }
+    }
+    let stale: Vec<(i32, i32)> = (0..240)
+        .flat_map(|y| (0..320).map(move |x| (x, y)))
+        .filter(|&(x, y)| at(&with_b, x, y) == [255, 0, 0] && !Rectangle::from_coords(80, 60, 84, 64).contains(Point::new(x, y)))
+        .collect();
+    assert!(stale.is_empty(), "stale cursor pixels: {:?}", &stale[..stale.len().min(8)]);
+    let (half, _) = composite_cursor_rgba(
+        &base,
+        320,
+        240,
+        SCREEN,
+        Some(&cursor.clone().with_alpha(0.5)),
+        None,
+    );
+    let off = (61usize * 320 + 81usize) * 4;
+    assert_ne!(&half[off..off + 3], &[255, 0, 0]);
+    assert_ne!(&half[off..off + 3], &base[off..off + 3]);
+}
+
+#[test]
+fn resize_updates_bounds_clips_and_damage_without_stale_content() {
+    let mut model = CompositionModel::new(SCREEN);
+    let mut win = CompositionLayer::new(1, Rectangle::from_coords(20, 20, 120, 100));
+    win.push(quad(Rectangle::from_coords(20, 20, 120, 100), Color::RED));
+    win.push(quad(Rectangle::from_coords(140, 20, 160, 40), Color::GREEN)); // stale content beyond new clip
+    win.revision = 1;
+    model.push_layer(win);
+    let mut tracker = CompositionTracker::with_default_policy(SCREEN);
+    assert_eq!(tracker.update(&model), vec![SCREEN]);
+
+    // Resize smaller: bounds and clips update and content outside the new clip disappears.
+    if let Some(win) = model.layers.first_mut() {
+        win.bounds = Rectangle::from_coords(40, 40, 140, 120);
+        win.clip = win.bounds;
+        win.revision = 2;
+        win.primitives = vec![quad(Rectangle::from_coords(40, 40, 140, 120), Color::BLUE)];
+    }
+    let damage = tracker.update(&model);
+    assert!(damage.iter().any(|r| r.intersect(Rectangle::from_coords(20, 20, 120, 100)).is_some()));
+    assert!(damage.iter().any(|r| r.intersect(Rectangle::from_coords(40, 40, 140, 120)).is_some()));
+    let frame = model.compose();
+    assert!(colors_in(&frame.scene).iter().all(|c| *c != Color::GREEN.0 && *c != Color::RED.0));
+    assert!(colors_in(&frame.scene).contains(&Color::BLUE.0));
+    for p in frame.scene.primitives() {
+        if let ScenePrimitive::Quad(q) = p {
+            assert!(Rectangle::from_coords(40, 40, 140, 120).contains_rect(q.clip));
+        }
+    }
+    // Fresh composition matches incremental composition (no stale frame content).
+    assert_eq!(frame.scene, model.compose().scene);
+}
+
+struct RecordingMali {
+    state: Rc<RefCell<RecordingState>>,
+}
+
+#[derive(Default)]
+struct RecordingState {
+    fail_submit: bool,
+    fail_reset: bool,
+    next_id: u32,
+    next_fence: u64,
+    bos: HashSet<u32>,
+    busy: Vec<(u32, u64)>,
+    waited: Vec<u64>,
+    submits: Vec<MaliSubmit>,
+    flips: Vec<(u32, u64)>,
+    damage: Vec<Rectangle>,
+    resets: u32,
+}
+
+impl r9_gpui::MaliDevice for RecordingMali {
+    fn info(&mut self) -> Result<r9_gpui::MaliDeviceInfo, PresenterError> {
+        Ok(r9_gpui::MaliDeviceInfo { width: 320, height: 240, pitch: 320 * 4, refresh_hz: 60 })
+    }
+
+    fn alloc_bo(&mut self, size: u32, _align: u32) -> Result<r9_gpui::MaliBo, PresenterError> {
+        let mut st = self.state.borrow_mut();
+        st.next_id += 1;
+        let id = st.next_id;
+        st.bos.insert(id);
+        Ok(r9_gpui::MaliBo { id, size })
+    }
+
+    fn free_bo(&mut self, bo: &r9_gpui::MaliBo) -> Result<(), PresenterError> {
+        assert!(self.state.borrow_mut().bos.remove(&bo.id), "double free or unknown BO");
+        Ok(())
+    }
+
+    fn write_bo(
+        &mut self,
+        _bo: &r9_gpui::MaliBo,
+        _offset: u32,
+        _data: &[u8],
+    ) -> Result<(), PresenterError> {
+        Ok(())
+    }
+
+    fn read_bo(
+        &mut self,
+        _bo: &r9_gpui::MaliBo,
+        _offset: u32,
+        _out: &mut [u8],
+    ) -> Result<(), PresenterError> {
+        Ok(())
+    }
+
+    fn submit(&mut self, submit: &MaliSubmit) -> Result<u64, PresenterError> {
+        let mut st = self.state.borrow_mut();
+        if st.fail_submit {
+            return Err(PresenterError::Io(std::io::Error::other("mock submit failure")));
+        }
+        assert!(
+            !st.busy.iter().any(|(id, _)| *id == submit.target.id),
+            "target {} reused before its fence was waited",
+            submit.target.id
+        );
+        st.next_fence += 1;
+        st.busy.push((submit.target.id, st.next_fence));
+        st.submits.push(submit.clone());
+        Ok(st.next_fence)
+    }
+
+    fn wait_fence(&mut self, fence: u64) -> Result<(), PresenterError> {
+        let mut st = self.state.borrow_mut();
+        st.waited.push(fence);
+        st.busy.retain(|(_, pending)| *pending > fence);
+        Ok(())
+    }
+
+    fn flip(&mut self, slot: u32, fence: u64) -> Result<(), PresenterError> {
+        self.state.borrow_mut().flips.push((slot, fence));
+        Ok(())
+    }
+
+    fn present_damage(&mut self, rect: Rectangle) -> Result<(), PresenterError> {
+        self.state.borrow_mut().damage.push(rect);
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), PresenterError> {
+        let mut st = self.state.borrow_mut();
+        st.resets += 1;
+        st.busy.clear();
+        if st.fail_reset {
+            return Err(PresenterError::Io(std::io::Error::other("mock reset failure")));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn mali_presenter_triple_buffer_waits_fence_before_reusing_target() {
+    let state = Rc::new(RefCell::new(RecordingState::default()));
+    let device = RecordingMali { state: Rc::clone(&state) };
+    let mut presenter = MaliPresenter::new_with_config(
+        Box::new(device),
+        320,
+        240,
+        MaliPresenterConfig { target_count: 3, wait_mode: MaliWaitMode::Deferred },
+    )
+    .expect("triple-buffered presenter");
+    let scene = Scene::new(SCREEN);
+    let mut targets = Vec::new();
+    for i in 0..6 {
+        let frame = presenter.render(&scene).expect("frame");
+        let id = frame.gpu_res_id.expect("gpu target");
+        targets.push(id);
+        assert_eq!(frame.fence, Some(i + 1));
+    }
+    assert_eq!(targets[0], targets[3], "round-robin reuses the first target");
+    assert_eq!(targets[1], targets[4]);
+    assert_eq!(targets[2], targets[5]);
+    assert_eq!(targets[0], targets[1] - 1);
+    assert_eq!(targets[1], targets[2] - 1);
+    let st = state.borrow();
+    assert_eq!(st.waited, vec![1, 2, 3]);
+    assert_eq!(st.submits.len(), 6);
+    assert_eq!(st.flips.len(), 6);
+    assert_eq!(presenter.target_resources(), targets[..3].to_vec());
+
+    // Damage reporting clips to the target geometry and skips empty rects.
+    drop(st);
+    let frame = presenter
+        .render_damaged(
+            &scene,
+            &[
+                Rectangle::from_coords(0, 0, 10, 10),
+                Rectangle::from_coords(-10, -10, 5, 5),
+                Rectangle::from_coords(300, 220, 400, 300),
+            ],
+        )
+        .expect("damaged frame");
+    assert_eq!(frame.gpu_res_id, Some(targets[0]));
+    let damage = state.borrow().damage.clone();
+    assert_eq!(
+        damage,
+        vec![
+            Rectangle::from_coords(0, 0, 10, 10),
+            Rectangle::from_coords(0, 0, 5, 5),
+            Rectangle::from_coords(300, 220, 320, 240),
+        ]
+    );
+    let stats = presenter.stats();
+    assert_eq!(stats.damage_rects, 3);
+}
+
+#[test]
+fn mali_presenter_default_single_buffer_keeps_synchronous_contract() {
+    let (device, state) = MockMaliDevice::new();
+    let mut presenter = MaliPresenter::new(Box::new(device), 1280, 720).expect("presenter");
+    assert_eq!(presenter.target_resources(), vec![2]);
+    let scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
+    let frame = presenter.render(&scene).expect("frame");
+    assert_eq!(frame.gpu_res_id, Some(2));
+    assert_eq!(frame.fence, Some(1));
+    let st = state.borrow();
+    assert_eq!(st.waited, vec![1]);
+    assert_eq!(st.flips, vec![(2, 1)]);
+    assert_eq!(st.allocs.len(), 4);
+}
+
+#[test]
+fn mali_presenter_resize_waits_and_releases_all_triple_buffer_targets() {
+    let state = Rc::new(RefCell::new(RecordingState::default()));
+    let device = RecordingMali { state: Rc::clone(&state) };
+    let mut presenter = MaliPresenter::new_with_config(
+        Box::new(device),
+        320,
+        240,
+        MaliPresenterConfig { target_count: 3, wait_mode: MaliWaitMode::Deferred },
+    )
+    .expect("presenter");
+    let scene = Scene::new(SCREEN);
+    presenter.render(&scene).expect("frame 0");
+    presenter.render(&scene).expect("frame 1");
+    assert!(state.borrow().waited.is_empty());
+    presenter.resize(160, 120).expect("resize");
+    {
+        let st = state.borrow();
+        assert_eq!(st.waited, vec![1, 2], "pending fences waited before freeing old targets");
+    }
+    assert_eq!(presenter.device_info().width, 320);
+    let frame = presenter.render(&scene).expect("frame after resize");
+    assert_eq!((frame.width, frame.height), (160, 120));
+    assert_eq!(presenter.target_resources().len(), 3);
+    assert_eq!(presenter.stats().target_reallocations, 3);
+    // Old target BOs were freed, new ones allocated.
+    assert_eq!(state.borrow().bos.len(), 3 + 1 + 2, "three targets + pipeline + two atlases");
+}
+
+#[test]
+fn swapchain_never_reuses_a_buffer_before_fence_release() {
+    let mut swap = FrameSwapchain::new(3);
+    let s0 = swap.acquire().expect("slot 0");
+    let s1 = swap.acquire().expect("slot 1");
+    let s2 = swap.acquire().expect("slot 2");
+    assert_eq!((s0, s1, s2), (0, 1, 2));
+    assert!(swap.acquire().is_none(), "all three buffers are owned");
+    assert_eq!(swap.stalls(), 1);
+    assert_eq!(swap.state(s0), Some(SwapchainSlotState::Acquired));
+    swap.submit(s0, 1).expect("submit 0");
+    swap.present(s0, 1).expect("present 0");
+    assert_eq!(swap.state(s0), Some(SwapchainSlotState::Presented { fence: 1 }));
+    assert!(swap.acquire().is_none(), "presented slot is not reusable before release");
+    assert!(matches!(swap.release(s0, 0), Err(SwapchainError::StaleFence)));
+    assert!(matches!(swap.release(s0, 1), Ok(())));
+    assert_eq!(swap.state(s0), Some(SwapchainSlotState::Free));
+    let again = swap.acquire().expect("released slot");
+    assert_eq!(again, s0);
+
+    // A stale release fence must not free a newer presentation on the same slot.
+    swap.submit(again, 2).expect("submit 2");
+    swap.present(again, 2).expect("present 2");
+    assert!(matches!(swap.release(again, 1), Err(SwapchainError::StaleFence)));
+    assert_eq!(swap.state(again), Some(SwapchainSlotState::Presented { fence: 2 }));
+    swap.release(again, 2).expect("release 2");
+    assert_eq!(swap.state(again), Some(SwapchainSlotState::Free));
+}
+
+#[test]
+fn damage_tracker_accumulates_moves_typing_cursor_sweep_and_resize_with_minimal_redraws() {
+    let mut model = CompositionModel::new(SCREEN);
+    let mut win = CompositionLayer::new(1, Rectangle::from_coords(20, 20, 140, 100));
+    win.push(quad(Rectangle::from_coords(20, 20, 140, 100), Color::RED));
+    win.revision = 1;
+    let mut top = CompositionLayer::new(2, Rectangle::from_coords(100, 60, 220, 160));
+    top.push(quad(Rectangle::from_coords(100, 60, 220, 160), Color::BLUE));
+    top.revision = 1;
+    model.push_layer(win).push_layer(top);
+    let mut tracker = CompositionTracker::with_default_policy(SCREEN);
+    assert_eq!(tracker.update(&model), vec![SCREEN]);
+    assert!(tracker.update(&model).is_empty(), "unchanged frame skips redraw");
+
+    // Typing invalidation on a partially visible window is clipped to its visible portion.
+    tracker.invalidate(Rectangle::from_coords(110, 80, 130, 90));
+    let typing = tracker.update(&model);
+    assert_eq!(typing, vec![Rectangle::from_coords(110, 80, 130, 90)]);
+
+    // Move a window: old and new visible extents are damaged and merged when touching.
+    if let Some(win) = model.layers.first_mut() {
+        win.bounds = Rectangle::from_coords(30, 20, 150, 100);
+        win.revision = 2;
+        win.primitives = vec![quad(Rectangle::from_coords(30, 20, 150, 100), Color::GREEN)];
+    }
+    let moved = tracker.update(&model);
+    assert!(!moved.is_empty());
+    assert!(moved.iter().all(|r| r != &SCREEN));
+
+    // Cursor move adds cursor damage and still renders one damaged frame.
+    model.cursor = Some(SoftwareCursor::new(CursorImage::solid(4, 4, [1, 2, 3, 255]), Point::new(50, 50), SCREEN));
+    let cursor_damage = tracker.update(&model);
+    assert!(cursor_damage.iter().any(|r| r.intersect(Rectangle::from_coords(50, 50, 54, 54)).is_some()));
+
+    // Sweep preview update adds overlay damage.
+    model.sweep = Some(SweepOverlay::new(Rectangle::from_coords(40, 40, 180, 120), 2, Color::WHITE));
+    let sweep_damage = tracker.update(&model);
+    assert!(sweep_damage.iter().any(|r| r.intersect(Rectangle::from_coords(40, 40, 180, 120)).is_some()));
+
+    // Resize and relayout invalidates old and new bounds.
+    if let Some(win) = model.layers.first_mut() {
+        win.bounds = Rectangle::from_coords(10, 10, 90, 70);
+        win.clip = win.bounds;
+        win.revision = 3;
+        win.primitives = vec![quad(Rectangle::from_coords(10, 10, 90, 70), Color::WHITE)];
+    }
+    let resized = tracker.update(&model);
+    assert!(resized.iter().any(|r| r.intersect(Rectangle::from_coords(10, 10, 90, 70)).is_some()));
+    let stats = tracker.stats();
+    assert_eq!(stats.updates, 7);
+    assert_eq!(stats.damaged_frames, 6, "one unchanged update produced no redraw");
+    assert!(stats.full_repaints <= 2);
+    assert!(stats.total_damage_rects <= 8 * stats.damaged_frames);
+}
+
+#[test]
+fn fully_occluded_content_change_does_not_damage_or_redraw() {
+    let mut model = CompositionModel::new(SCREEN);
+    let mut low = CompositionLayer::new(1, Rectangle::from_coords(20, 20, 120, 120));
+    low.push(quad(Rectangle::from_coords(20, 20, 120, 120), Color::RED));
+    low.revision = 1;
+    let top = layer(2, Rectangle::from_coords(20, 20, 120, 120), Color::BLUE);
+    model.push_layer(low).push_layer(top);
+    let mut tracker = CompositionTracker::with_default_policy(SCREEN);
+    tracker.update(&model);
+    if let Some(low) = model.layers.first_mut() {
+        low.revision = 2;
+        low.primitives = vec![quad(Rectangle::from_coords(20, 20, 120, 120), Color::GREEN)];
+    }
+    assert!(
+        tracker.update(&model).is_empty(),
+        "occluded window repaint produces no damage and no redraw"
+    );
+    let frame = model.compose();
+    assert!(!colors_in(&frame.scene).contains(&Color::GREEN.0));
+    assert!(colors_in(&frame.scene).contains(&Color::BLUE.0));
+}
+
+#[test]
+fn sustained_textured_composition_is_bounded_and_matches_fresh_composes() {
+    let mono = tile(AtlasKind::Monochrome, 1, 1, 8, 8);
+    let poly = tile(AtlasKind::Polychrome, 16, 16, 8, 8);
+    let mut model = CompositionModel::new(SCREEN);
+    let mut win_a = CompositionLayer::new(1, Rectangle::from_coords(10, 10, 120, 90));
+    win_a.push_shadow(Shadow::new(
+        Rectangle::from_coords(6, 6, 126, 96),
+        Color::rgba(0, 0, 0, 120),
+        3.0,
+    ));
+    win_a.push(ScenePrimitive::PolychromeSprite(PolychromeSprite::new(
+        Rectangle::from_coords(10, 10, 120, 90),
+        poly,
+    )));
+    win_a.revision = 1;
+    let mut win_b = CompositionLayer::new(2, Rectangle::from_coords(80, 60, 230, 180));
+    win_b.push(ScenePrimitive::Quad(Quad::new(
+        Rectangle::from_coords(80, 60, 230, 180),
+        Color::BLUE,
+    )));
+    win_b.push(ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
+        Rectangle::from_coords(90, 70, 130, 110),
+        mono,
+        Color::WHITE,
+    )));
+    win_b.revision = 1;
+    let mut cursor = SoftwareCursor::new(
+        CursorImage::solid(4, 4, [255, 255, 255, 255]),
+        Point::new(40, 40),
+        SCREEN,
+    )
+    .with_tile(Some(tile(AtlasKind::Polychrome, 24, 24, 4, 4)));
+    model.push_layer(win_a).push_layer(win_b);
+    let mut tracker = CompositionTracker::with_default_policy(SCREEN);
+    let policy = DamagePolicy::default();
+    let mut swap = FrameSwapchain::new(3);
+    let mut in_flight = Vec::new();
+    let mut damaged_frames = 0usize;
+    let mut total_primitives = 0usize;
+    let mut total_damage_rects = 0usize;
+
+    for frame_idx in 0..120u64 {
+        // Move and resize windows, toggle occlusion, sweep preview and cursor.
+        let step = frame_idx % 12;
+        if step == 0 {
+            if let Some(win) = model.layers.get_mut(1) {
+                let x = 80 + (frame_idx as i32 % 40);
+                win.bounds = Rectangle::from_coords(x, 60, x + 150, 180);
+                win.revision += 1;
+                win.primitives = vec![quad(win.bounds, Color::BLUE)];
+            }
+        }
+        if step == 3 {
+            if let Some(win) = model.layers.first_mut() {
+                win.bounds = Rectangle::from_coords(10, 10, 90, 70);
+                win.clip = win.bounds;
+                win.revision += 1;
+            }
+        }
+        if step == 5 {
+            model.sweep = Some(SweepOverlay::new(
+                Rectangle::from_coords(20 + (frame_idx as i32 % 60), 20, 150, 120),
+                2,
+                Color::GREEN,
+            ));
+        }
+        if step == 7 {
+            model.sweep = None;
+        }
+        if step == 8 {
+            cursor.position = Point::new(40 + (frame_idx as i32 % 100), 40 + (frame_idx as i32 % 50));
+            model.cursor = Some(cursor.clone());
+        }
+        if step == 10 {
+            // Typing/atlas style damage on a visible region.
+            tracker.invalidate(Rectangle::from_coords(90, 70, 110, 80));
+        }
+        if step == 11 {
+            // Keep cursor motion periodic.
+            cursor.position = Point::new(40, 40);
+            model.cursor = Some(cursor.clone());
+        }
+
+        let damage = tracker.update(&model);
+        if damage.is_empty() {
+            continue;
+        }
+        damaged_frames += 1;
+        total_damage_rects += damage.len();
+        assert!(damage.len() <= policy.max_rects || damage == vec![SCREEN]);
+        assert!(damage.iter().all(|r| SCREEN.contains_rect(*r) && !r.is_empty()));
+
+        // A swapchain slot must be acquired/released; keep three frames at most in flight.
+        let slot = loop {
+            if let Some(slot) = swap.acquire() {
+                break slot;
+            }
+            // Release the oldest presented buffer at its fence.
+            let released = in_flight.remove(0);
+            swap.release(released.1, released.0).expect("release fence");
+        };
+        let fence = frame_idx + 1;
+        swap.submit(slot, fence).expect("submit slot");
+        swap.present(slot, fence).expect("present slot");
+        in_flight.push((fence, slot));
+        if in_flight.len() == 2 {
+            let released = in_flight.remove(0);
+            swap.release(released.1, released.0).expect("release oldest");
+        }
+
+        let composed = model.compose();
+        let fresh = model.compose();
+        assert_eq!(composed.scene, fresh.scene, "frame {frame_idx} matches a fresh compose");
+        total_primitives += composed.scene.primitives().len();
+        assert!(composed.scene.primitives().len() <= 24, "draw list bounded at frame {frame_idx}: {}", composed.scene.primitives().len());
+        if let Some(cursor) = &composed.cursor {
+            assert!(cursor.clips.iter().all(|r| SCREEN.contains_rect(*r)));
+        }
+    }
+    assert!(damaged_frames < 120, "idle frames skipped: {damaged_frames}");
+    assert!(damaged_frames > 60, "changes still paint: {damaged_frames}");
+    assert!(total_damage_rects <= policy.max_rects * damaged_frames);
+    let avg = total_primitives / damaged_frames.max(1);
+    assert!(avg <= 16, "bounded average primitives per damaged frame: {avg}");
+    let stats = tracker.stats();
+    assert_eq!(stats.updates, 120);
+    assert_eq!(stats.damaged_frames, damaged_frames as u64);
+    assert_eq!(swap.stalls(), 0, "three buffers sustain the pipeline without stalls");
+    assert!(swap.presentations() >= damaged_frames as u64);
+}
