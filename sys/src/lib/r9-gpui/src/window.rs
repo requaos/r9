@@ -10,6 +10,7 @@ use r9_draw::scroll::{DEV_SCROLL, ScrollLines, read_scroll};
 
 use crate::display::R9Display;
 use crate::event::{EventLoop, PlatformEvent};
+use crate::frame::PrepaintFrame;
 use crate::geometry::{Bounds, Pixels, Point, Size, px};
 use crate::presenter::{
     GpuWindowFactory, Presentation, PresentedFrame, PresenterError, ScenePresenter,
@@ -151,6 +152,11 @@ impl R9Window {
         _damage: Option<Rectangle>,
     ) -> io::Result<()> {
         self.backend.write_wctl(self.id, &bind_gpu_command(gpu_res_id, width, height))
+    }
+
+    /// Render a prepainted frame's complete scene through the window presenter.
+    pub fn draw_frame(&self, frame: &PrepaintFrame) -> Result<PresentedFrame, PresenterError> {
+        self.draw(frame.scene())
     }
 
     pub fn draw(&self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {

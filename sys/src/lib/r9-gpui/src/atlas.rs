@@ -643,6 +643,12 @@ impl GlyphAtlas {
         std::mem::take(&mut self.pending)
     }
 
+    /// Pending uploads without draining them. Prepaint uses this to track
+    /// atlas bookkeeping while presenters remain the upload consumer.
+    pub fn pending_uploads(&self) -> &[AtlasUpload] {
+        &self.pending
+    }
+
     pub fn pending_len(&self) -> usize {
         self.pending.len()
     }
