@@ -122,7 +122,7 @@ case "$board_model" in
   *) die "wrong board: device-tree model is '$board_model' (expected Orange Pi 5 Pro)" ;;
 esac
 
-dest="$root_abs/$canonical_path"
+dest="$root_abs/${canonical_path#/}"
 model_dir=$(dirname -- "$dest")
 meta="$dest.meta.json"
 refuse_nix_store "$dest"
