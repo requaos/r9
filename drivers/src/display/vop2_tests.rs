@@ -294,6 +294,51 @@ fn enable_small(
     (disp, mmio, shared, mem, mode)
 }
 
+fn full_frame_mismatch(
+    mem: &MockMem,
+    phys: u64,
+    stride: u32,
+    fb: &Framebuffer2D,
+) -> Option<String> {
+    let mut total = 0usize;
+    let mut first = None;
+    for y in 0..fb.height() {
+        for x in 0..fb.width() {
+            let got = mem.raw_pixel(phys, stride, x, y);
+            let expected = xrgb(fb.pixel(x as i32, y as i32).expect("oracle pixel"));
+            if got != expected {
+                total += 1;
+                if first.is_none() {
+                    first = Some(format!(
+                        "first mismatch at ({x},{y}): got {got:#010x}, expected {expected:#010x}"
+                    ));
+                }
+            }
+        }
+    }
+    if total == 0 {
+        None
+    } else {
+        Some(format!(
+            "{total} of {} pixels differ at phys {phys:#x}; {}",
+            fb.width() * fb.height(),
+            first.unwrap_or_default()
+        ))
+    }
+}
+
+fn assert_full_frame(
+    mem: &MockMem,
+    phys: u64,
+    stride: u32,
+    fb: &Framebuffer2D,
+    label: &str,
+) {
+    if let Some(mismatch) = full_frame_mismatch(mem, phys, stride, fb) {
+        panic!("{label}: {mismatch}");
+    }
+}
+
 #[test]
 fn timing_registers_cover_1080p60_1440p60_and_4k_tmds() {
     let t = timing_registers(&Mode::MODE_1080P60).expect("1080p60 timing");
@@ -838,4 +883,246 @@ fn flip_timeout_cancels_pending_preserves_front_and_allows_reuse() {
     assert_eq!(mmio.last_write(REG_VP_INT_EN), Some(VOP_IRQ_FS_FIELD << 16));
     assert!(disp.queue_flip(FRONT_PA, &fb, None, &mut mem, Some(44), 0).is_err());
     assert!(disp.handle_vblank(9_999_999).is_err());
+}
+
+// P0 RED contract test.
+// Classification: HOST MOCK (in-memory MockMmio/MockPlatform/MockMem scanout
+// double plus a full-frame pixel oracle). Not a device-packet oracle.
+// PHYSICAL HARDWARE GATE PENDING: Orange Pi 5 Pro VOP2/HDMI scanout.
+//
+// P1 contract: every queued flip copies the complete source framebuffer into
+// the selected back buffer, regardless of any scheduling dirty hint.
+// Alternating disjoint damage must never resurrect stale pixels or revert
+// earlier content. The dirty rectangles here are deliberately alternating
+// disjoint halves; the source framebuffer oracle keeps both updates present.
+#[test]
+fn p0_red_vop2_alternating_disjoint_damage_requires_full_frame_copy() {
+    let stride = (64 + 16) * 4;
+    let (mut disp, mmio, _shared, mut mem, _mode) = enable_small(64, 32, stride);
+    let left = Rect::from_coords(0, 0, 32, 32);
+    let right = Rect::from_coords(32, 0, 64, 32);
+    let mut oracle = Framebuffer2D::new(64, 32, 0x102030FF);
+    assert_full_frame(&mem, FRONT_PA, stride, &oracle, "enable initial full frame");
+
+    let mut violations: Vec<String> = Vec::new();
+    let mut front = FRONT_PA;
+    let mut back = BACK_PA;
+    let mut seq = 0u32;
+    for (frame, dirty, rect, color) in [
+        (1u32, left, left, 0xFF0000FFu32),
+        (2, right, right, 0x0000FFFF),
+        (3, left, left, 0xC00040FF),
+        (4, right, right, 0x0080FFFF),
+    ] {
+        oracle.fill_rect(rect, color);
+        let fence = 100 + frame;
+        let ts = 16_666_667u64 * u64::from(frame);
+        if let Err(e) = disp.queue_flip(back, &oracle, Some(dirty), &mut mem, Some(fence), ts) {
+            violations.push(format!("frame {frame}: queue_flip({back:#x}) failed: {e}"));
+            break;
+        }
+        if let Some(mismatch) = full_frame_mismatch(&mem, back, stride, &oracle) {
+            violations.push(format!(
+                "frame {frame}: back buffer after queue_flip (dirty={dirty:?}): {mismatch}"
+            ));
+        }
+        let expected_front = front;
+        front = back;
+        back = if back == FRONT_PA { BACK_PA } else { FRONT_PA };
+        mmio.trigger_vblank();
+        let event = disp.handle_vblank(ts).expect("vblank").expect("vblank event");
+        seq = event.sequence;
+        if event.displayed_phys != front || event.released_phys != Some(expected_front) {
+            violations.push(format!("frame {frame}: unexpected vblank event {event:?}"));
+        }
+        if disp.front_phys() != Some(front) {
+            violations.push(format!(
+                "frame {frame}: front_phys {:?} != expected {front:#x}",
+                disp.front_phys()
+            ));
+        }
+        if let Some(mismatch) = full_frame_mismatch(&mem, front, stride, &oracle) {
+            violations.push(format!(
+                "frame {frame}: displayed front after vblank: {mismatch}"
+            ));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "VOP2 full-frame copy contract violations:\n{}",
+        violations.join("\n")
+    );
+    assert_eq!(seq, 4, "all four alternating flips should complete");
+}
+
+// P0 RED contract test.
+// Classification: HOST MOCK (in-memory MockMmio/MockPlatform/MockMem scanout
+// double). Not a device-packet oracle.
+// PHYSICAL HARDWARE GATE PENDING: Orange Pi 5 Pro VOP2/HDMI vblank/release.
+//
+// P1 contract: calling queue_flip while a flip is pending must return Ok and
+// queue/await the latest complete frame instead of failing with "vop2: flip
+// already pending" (which production callers surface as "flip still pending").
+// Coalescing the latest complete frame into the pending presentation is
+// permitted; deferring it to the next released buffer is also permitted. In
+// either case the active front is never overwritten while scanned out, out
+// fences are signaled only at vblank and in order, and the latest complete
+// frame is displayed within at most two vblanks.
+#[test]
+fn p0_red_vop2_queue_flip_while_pending_coalesces_or_awaits_latest_frame() {
+    let stride = 64 * 4;
+    let (mut disp, mmio, _shared, mut mem, _mode) = enable_small(64, 32, stride);
+    let initial = Framebuffer2D::new(64, 32, 0x102030FF);
+    let mut frame_a = Framebuffer2D::new(64, 32, 0x112233FF);
+    frame_a.fill_rect(Rect::from_coords(8, 8, 24, 24), 0xAA0000FF);
+    let mut frame_b = frame_a.clone();
+    frame_b.fill_rect(Rect::from_coords(32, 4, 60, 28), 0x0000CCFF);
+    frame_b.fill_rect(Rect::from_coords(8, 8, 24, 24), 0x00AA00FF);
+
+    let ts1 = 16_666_667u64;
+    disp.queue_flip(BACK_PA, &frame_a, None, &mut mem, Some(1), ts1)
+        .expect("first complete frame queues");
+    assert_eq!(disp.front_phys(), Some(FRONT_PA), "front not switched before vblank");
+    assert_eq!(disp.pending_phys(), Some(BACK_PA), "first frame pending on back");
+    assert_ne!(disp.pending_phys(), disp.front_phys(), "pending target is not front");
+    assert!(disp.is_buffer_busy(FRONT_PA), "active front remains busy");
+    assert_eq!(disp.last_signaled_fence(), None, "out fence not signaled before vblank");
+    assert_full_frame(&mem, BACK_PA, stride, &frame_a, "first queued full frame");
+    assert_full_frame(&mem, FRONT_PA, stride, &initial, "active front untouched before vblank");
+
+    // Second complete frame arrives before the first vblank.
+    let ts2 = 33_333_333u64;
+    let second = disp.queue_flip(BACK_PA, &frame_b, None, &mut mem, Some(2), ts2);
+    assert!(
+        second.is_ok(),
+        "queue_flip while pending must queue/await the latest complete frame, got: {second:?}"
+    );
+    assert_eq!(disp.front_phys(), Some(FRONT_PA), "front not switched before vblank");
+    assert_ne!(disp.pending_phys(), disp.front_phys(), "pending target is not front");
+    assert!(disp.is_buffer_busy(FRONT_PA), "active front remains busy");
+    assert_eq!(disp.last_signaled_fence(), None, "out fence not signaled before vblank");
+    assert_full_frame(
+        &mem,
+        FRONT_PA,
+        stride,
+        &initial,
+        "active front not overwritten while active",
+    );
+
+    let mut shown_latest = false;
+    let mut released_old_front = false;
+    let mut observed_fences: Vec<u32> = Vec::new();
+    let mut ts = ts2;
+    for round in 0..2u32 {
+        mmio.trigger_vblank();
+        let event = disp.handle_vblank(ts).expect("vblank").expect("vblank event");
+        let front = disp.front_phys().expect("front after vblank");
+        assert_eq!(event.displayed_phys, front, "event displayed matches front");
+        if let Some(fence) = event.out_fence {
+            assert!(fence == 1 || fence == 2, "unexpected out fence {fence}");
+            if let Some(prev) = observed_fences.last().copied() {
+                assert!(
+                    fence > prev,
+                    "out fences must be signaled in order: {observed_fences:?} then {fence}"
+                );
+            }
+            observed_fences.push(fence);
+            assert_eq!(disp.last_signaled_fence(), Some(fence), "fence signaled at vblank");
+        }
+        let expected_released = if round == 0 { Some(FRONT_PA) } else { Some(BACK_PA) };
+        assert_eq!(
+            event.released_phys, expected_released,
+            "round {round}: released buffer after vblank"
+        );
+        if event.released_phys == Some(FRONT_PA) {
+            released_old_front = true;
+        }
+        if full_frame_mismatch(&mem, front, stride, &frame_b).is_none() {
+            shown_latest = true;
+        } else if let Some(mismatch) = full_frame_mismatch(&mem, front, stride, &frame_a) {
+            panic!(
+                "round {round}: displayed front {front:#x} is neither complete frame A nor latest B: {mismatch}"
+            );
+        }
+        if shown_latest {
+            break;
+        }
+        ts += 16_666_667;
+    }
+    assert!(released_old_front, "old front released at first vblank");
+    assert!(shown_latest, "latest complete frame displayed within two vblanks");
+    assert_eq!(
+        observed_fences.last().copied(),
+        Some(2),
+        "latest frame's out fence signaled in order"
+    );
+}
+
+// P0 baseline ownership test (currently GREEN; not RED).
+// Classification: HOST MOCK (in-memory MockMmio/MockPlatform/MockMem scanout
+// double). Not a device-packet oracle.
+// PHYSICAL HARDWARE GATE PENDING: Orange Pi 5 Pro VOP2/HDMI vblank/release.
+//
+// Baseline oracle evidence for display-release ownership: the active front
+// cannot be targeted/overwritten before vblank release, the pending target is
+// never the front, out_fence is signaled only at vblank, and a released buffer
+// only becomes free/reusable after the vblank release.
+#[test]
+fn baseline_vop2_display_release_ownership_and_fence_timing() {
+    let stride = 64 * 4;
+    let (mut disp, mmio, _shared, mut mem, _mode) = enable_small(64, 32, stride);
+    let initial = Framebuffer2D::new(64, 32, 0x102030FF);
+    let mut next = initial.clone();
+    next.fill_rect(Rect::from_coords(4, 4, 60, 28), 0x336699FF);
+
+    // No pending flip: targeting the active front buffer is rejected without
+    // touching its pixels.
+    let active_front = disp.queue_flip(FRONT_PA, &next, None, &mut mem, Some(99), 0);
+    assert!(active_front.is_err(), "active front must not be targeted before release");
+    assert_eq!(disp.front_phys(), Some(FRONT_PA));
+    assert_eq!(disp.pending_phys(), None);
+    assert_full_frame(
+        &mem,
+        FRONT_PA,
+        stride,
+        &initial,
+        "rejected active-front target leaves front untouched",
+    );
+
+    disp.queue_flip(BACK_PA, &next, None, &mut mem, Some(7), 1_000)
+        .expect("queue complete frame");
+    assert_eq!(disp.front_phys(), Some(FRONT_PA), "front switches only at vblank");
+    assert_eq!(disp.pending_phys(), Some(BACK_PA), "pending target is back");
+    assert_ne!(disp.pending_phys(), disp.front_phys(), "pending target is not front");
+    assert!(disp.is_buffer_busy(FRONT_PA), "active front is busy before release");
+    assert!(disp.is_buffer_busy(BACK_PA), "pending target is busy before vblank");
+    assert_eq!(disp.last_signaled_fence(), None, "out_fence not signaled before vblank");
+    assert_full_frame(&mem, FRONT_PA, stride, &initial, "active front not overwritten");
+    assert_full_frame(&mem, BACK_PA, stride, &next, "pending target holds complete frame");
+
+    mmio.trigger_vblank();
+    let event = disp.handle_vblank(16_666_667).expect("vblank").expect("vblank event");
+    assert_eq!(event.displayed_phys, BACK_PA);
+    assert_eq!(event.released_phys, Some(FRONT_PA));
+    assert_eq!(event.out_fence, Some(7));
+    assert_eq!(disp.last_signaled_fence(), Some(7), "out_fence signaled at vblank");
+    assert_eq!(disp.front_phys(), Some(BACK_PA), "front switches at vblank");
+    assert_eq!(disp.pending_phys(), None);
+    assert!(!disp.is_buffer_busy(FRONT_PA), "released buffer free only after vblank");
+    assert!(disp.is_buffer_busy(BACK_PA), "displayed front remains busy");
+    assert_full_frame(&mem, BACK_PA, stride, &next, "displayed front matches full frame");
+
+    // The released buffer can now be reused as the next pending target.
+    let mut third = next.clone();
+    third.fill_rect(Rect::from_coords(0, 0, 8, 8), 0xABCDEFFF);
+    disp.queue_flip(FRONT_PA, &third, None, &mut mem, Some(8), 20_000_000)
+        .expect("reuse released front");
+    assert_eq!(disp.pending_phys(), Some(FRONT_PA));
+    assert_ne!(disp.pending_phys(), disp.front_phys(), "pending target is not front");
+    assert_full_frame(&mem, FRONT_PA, stride, &third, "released buffer reused after release");
+    mmio.trigger_vblank();
+    let event = disp.handle_vblank(33_333_333).expect("vblank").expect("vblank event");
+    assert_eq!(event.displayed_phys, FRONT_PA);
+    assert_eq!(event.released_phys, Some(BACK_PA));
+    assert_eq!(event.out_fence, Some(8));
 }
