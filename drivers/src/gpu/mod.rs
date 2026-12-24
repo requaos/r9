@@ -1,10 +1,21 @@
-//! Broadcom VideoCore VI (V3D 4.2) 3D GPU driver modules.
+//! GPU driver cores: Broadcom V3D 4.2 and Arm Mali-G610 Panthor CSF.
 
+#[cfg(any(test, feature = "drv-bcm2711-v3d", feature = "drv-v3d"))]
 pub mod v3d;
+#[cfg(any(test, feature = "drv-bcm2711-v3d", feature = "drv-v3d"))]
 pub mod v3d_cl;
+#[cfg(any(test, feature = "drv-bcm2711-v3d", feature = "drv-v3d"))]
 pub mod v3d_mmu;
+#[cfg(any(test, feature = "drv-bcm2711-v3d", feature = "drv-v3d"))]
 pub mod v3d_qpu;
+#[cfg(any(test, feature = "drv-bcm2711-v3d", feature = "drv-v3d"))]
 pub mod v3d_selftest;
+
+#[cfg(any(test, feature = "drv-mali"))]
+pub mod mali;
 
 #[cfg(test)]
 mod v3d_tests;
+
+#[cfg(test)]
+mod mali_tests;
