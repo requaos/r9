@@ -1,0 +1,38 @@
+# The riscv64 bootfs image manifest: a minimal serial/paqfs root that boots
+# the std rhello program as /init on QEMU virt and Orange Pi RV2.
+schema = 1
+arch = "riscv64"
+image = "bootfs"
+
+[[dir]]
+path = "/adm"
+
+[[dir]]
+path = "/bin"
+
+[[dir]]
+path = "/cfg"
+
+[[dir]]
+path = "/cfg/r9"
+
+[[dir]]
+path = "/dev"
+
+[[dir]]
+path = "/proc"
+
+[[dir]]
+path = "/riscv64"
+
+[[dir]]
+path = "/riscv64/bin"
+
+[[dir]]
+path = "/tmp"
+
+[[file]]
+path = "/init"
+source = "rust"
+from = "target/std/riscv64/rhello.elf"
+mode = "0755"

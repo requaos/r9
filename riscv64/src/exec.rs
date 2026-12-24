@@ -1,5 +1,5 @@
-//! Minimal ELF64 (EM_RISCV) exec loader plus a generated user self-test
-//! program (rfork -> child exit(7) -> await -> parent exit(49)).
+//! RISC-V ELF64 loader, exec replacement, stack/Tos seeding and initrd root
+//! file reading.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -7,7 +7,8 @@ use alloc::vec::Vec;
 use port::Result;
 
 use crate::dma;
-use crate::proc::UserSpace;
+use crate::proc::{Proc, SegKind, Segments, UserSpace};
+use crate::trap::TrapFrame;
 use crate::vm;
 
 pub const ELF_MACHINE_RISCV: u16 = 243;
@@ -18,6 +19,13 @@ const PT_INTERP: u32 = 3;
 const PT_TLS: u32 = 7;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
+
+pub const USTACKTOP: usize = vm::USER_STACK_TOP as usize;
+pub const USTOP: usize = vm::USTOP as usize;
+const TOS_SIZE: usize = 88;
+const TOS_CYCLEFREQ: usize = 40;
+const STACK_EAGER_PAGES: usize = 64;
+const ALIGN_PAGE: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ElfSegment {
@@ -103,7 +111,7 @@ pub fn parse_elf(elf: &[u8]) -> Result<ElfImage> {
             return Err("exec: segment is both writable and executable");
         }
         let end = va.checked_add(mem_len).ok_or("exec: segment overflow")?;
-        if va < vm::USER_BASE || end > vm::USER_STACK_TOP.saturating_sub(0x1_0000) {
+        if va < vm::USER_BASE || end > vm::USTOP {
             return Err("exec: segment outside the user image window");
         }
         let first_page = va & !(vm::PAGE_SIZE_U64 - 1);
@@ -117,14 +125,7 @@ pub fn parse_elf(elf: &[u8]) -> Result<ElfImage> {
                 return Err("exec: overlapping segment pages");
             }
         }
-        segments.push(ElfSegment {
-            va,
-            mem_len,
-            file_off: off,
-            file_len,
-            exec,
-            write,
-        });
+        segments.push(ElfSegment { va, mem_len, file_off: off, file_len, exec, write });
     }
     if segments.is_empty() {
         return Err("exec: no loadable segments");
@@ -138,12 +139,12 @@ pub fn parse_elf(elf: &[u8]) -> Result<ElfImage> {
 /// Map and copy every segment into a fresh user address space.
 pub fn load_into(space: &mut UserSpace, image: &ElfImage, bytes: &[u8]) -> Result<()> {
     for seg in &image.segments {
-        let flags = if seg.exec {
-            vm::Flags::user_rx()
+        let (flags, kind) = if seg.exec {
+            (vm::Flags::user_rx(), SegKind::Text)
         } else if seg.write {
-            vm::Flags::user_rw()
+            (vm::Flags::user_rw(), SegKind::Data)
         } else {
-            vm::Flags::user_ro()
+            (vm::Flags::user_ro(), SegKind::Rodata)
         };
         let end = seg.va + seg.mem_len;
         let file_end = seg.va + seg.file_len;
@@ -151,7 +152,7 @@ pub fn load_into(space: &mut UserSpace, image: &ElfImage, bytes: &[u8]) -> Resul
         let last = (end + vm::PAGE_SIZE_U64 - 1) & !(vm::PAGE_SIZE_U64 - 1);
         let mut page = first;
         while page < last {
-            let pa = space.map_new_page(page, flags)?;
+            let pa = space.map_new_page(page, flags, kind)?;
             let copy_start = page.max(seg.va);
             let copy_end = (page + vm::PAGE_SIZE_U64).min(file_end);
             if copy_start < copy_end {
@@ -166,6 +167,157 @@ pub fn load_into(space: &mut UserSpace, image: &ElfImage, bytes: &[u8]) -> Resul
         }
     }
     Ok(())
+}
+
+fn write_stack_bytes(space: &UserSpace, va: u64, bytes: &[u8]) -> Result<()> {
+    space.write_bytes(va, bytes)
+}
+
+fn seed_stack_and_tos(space: &mut UserSpace, args: &[&[u8]]) -> Result<(u64, u64)> {
+    if args.len() > 4096 {
+        return Err("exec: too many args");
+    }
+    let args_top = USTACKTOP - ALIGN_PAGE;
+    let floor = USTACKTOP - STACK_EAGER_PAGES * ALIGN_PAGE;
+    for i in 0..STACK_EAGER_PAGES - 1 {
+        let va = (args_top - (i + 1) * ALIGN_PAGE) as u64;
+        space.map_new_page(va, vm::Flags::user_rw(), SegKind::Stack)?;
+    }
+    let tos_page_va = (USTACKTOP - ALIGN_PAGE) as u64;
+    let tos_pa = space.map_new_page(tos_page_va, vm::Flags::user_rw(), SegKind::Tos)?;
+    let tos_va = ((USTACKTOP - TOS_SIZE) & !0xf) as u64;
+    let cyclefreq = crate::timer::timebase_hz();
+    let off = (tos_va + TOS_CYCLEFREQ as u64 - tos_page_va) as usize;
+    dma::write_bytes(tos_pa, off, &cyclefreq.to_le_bytes());
+
+    let mut cursor = args_top;
+    let mut arg_ptrs = Vec::with_capacity(args.len());
+    for arg in args {
+        let next = cursor
+            .checked_sub(arg.len())
+            .and_then(|c| c.checked_sub(1))
+            .ok_or("exec: args overflow the initial stack")?;
+        if next < floor {
+            return Err("exec: args overflow the initial stack");
+        }
+        cursor = next;
+        write_stack_bytes(space, cursor as u64, arg)?;
+        write_stack_bytes(space, (cursor + arg.len()) as u64, &[0])?;
+        arg_ptrs.push(cursor);
+    }
+    cursor &= !0xf;
+    let argc = args.len();
+    let slots = (argc + 2)
+        .checked_mul(8)
+        .ok_or("exec: args overflow the initial stack")?;
+    let sp = cursor
+        .checked_sub(slots)
+        .map(|s| s & !0xf)
+        .ok_or("exec: args overflow the initial stack")?;
+    if sp < floor {
+        return Err("exec: args overflow the initial stack");
+    }
+    let mut block = Vec::with_capacity(slots);
+    block.extend_from_slice(&(argc as u64).to_le_bytes());
+    for p in &arg_ptrs {
+        block.extend_from_slice(&(*p as u64).to_le_bytes());
+    }
+    block.extend_from_slice(&0u64.to_le_bytes());
+    write_stack_bytes(space, sp as u64, &block)?;
+    Ok((sp as u64, tos_va))
+}
+
+fn build_frame(entry: u64, sp: u64, tos_va: u64) -> TrapFrame {
+    let mut frame = TrapFrame::zero();
+    frame.set_pc(entry);
+    frame.set_sp(sp);
+    frame.set_a0(tos_va);
+    frame.sstatus = TrapFrame::seed_user_sstatus(crate::fpu::fp_present());
+    frame
+}
+
+/// Load `bytes` into a fresh address space, seed stack/Tos and build the
+/// initial user trap frame.
+pub fn load_program(
+    bytes: &[u8],
+    argv: &[&[u8]],
+    _preserve: Option<&Proc>,
+) -> Result<(UserSpace, Segments, TrapFrame)> {
+    let image = parse_elf(bytes)?;
+    let mut space = UserSpace::new()?;
+    load_into(&mut space, &image, bytes)?;
+    let infos: Vec<port::image::ImageSeg> = image
+        .segments
+        .iter()
+        .map(|s| port::image::ImageSeg {
+            va: s.va as usize,
+            mem_len: s.mem_len as usize,
+            file_off: s.file_off as usize,
+            file_len: s.file_len as usize,
+            exec: s.exec,
+            write: s.write,
+        })
+        .collect();
+    let img = port::image::Image::new(&infos, image.entry as usize, bytes.len() as u64, USTOP)?;
+    let heap_base = img.heap_floor();
+    let heap = port::mem::VirtRange::with_end(heap_base, heap_base);
+    let stack = port::mem::VirtRange::with_end(USTOP, USTACKTOP - ALIGN_PAGE);
+    let tos = port::mem::VirtRange::with_end(USTACKTOP - ALIGN_PAGE, USTACKTOP);
+    let (sp, tos_va) = seed_stack_and_tos(&mut space, argv)?;
+    let segments = Segments { image: img, heap, stack, tos, attached: Vec::new() };
+    let frame = build_frame(image.entry, sp, tos_va);
+    Ok((space, segments, frame))
+}
+
+/// Replace the current process image in place.  The new image is fully
+/// loaded before the old mappings are released, so an error leaves the old
+/// process intact.
+pub fn exec_replace(proc: &mut Proc, bytes: &[u8], argv: &[&[u8]]) -> Result<()> {
+    let (new_space, new_segments, new_frame) = load_program(bytes, argv, Some(proc))?;
+    // Close-on-exec fd sweep before the old namespace goes away.
+    let ce = {
+        let node = port::mcslock::LockNode::new();
+        let mut g = proc.fd_group.lock(&node);
+        g.take_cexec()
+    };
+    for c in ce {
+        port::namec::close_chan(&c);
+    }
+    // Free old mappings, then install the new address space.
+    proc.free_user_mappings();
+    proc.space = new_space;
+    proc.segments = Some(new_segments);
+    proc.record_argv(argv);
+    proc.note_queue.clear();
+    proc.notify_handler = None;
+    let frame_ptr = proc.frame_ptr();
+    if !frame_ptr.is_null() {
+        // SAFETY: frame_ptr is the TrapFrame slot on this proc's kernel stack.
+        unsafe { *frame_ptr = new_frame };
+    }
+    Ok(())
+}
+
+/// Read a regular file from the mounted devroot tree into memory.
+pub fn read_root_file(path: &[u8]) -> Result<Vec<u8>> {
+    let root = port::devroot::root().ok_or("exec: devroot not mounted")?;
+    let mut cur = root.attach_root()?;
+    for comp in path.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
+        cur = root.walk(&cur, comp)?;
+    }
+    let mut opened = root.open(&cur, port::dat::OEXEC)?;
+    let mut out = Vec::new();
+    let mut off = 0u64;
+    loop {
+        let mut buf = [0u8; 4096];
+        let n = root.read(&mut opened, &mut buf, off)?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+        off += n;
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -216,8 +368,13 @@ fn slli(rd: u32, rs1: u32, shamt: u32) -> u32 {
     i_type(0x13, rd, 1, rs1, shamt as i32)
 }
 
+#[allow(dead_code)]
 fn lw(rd: u32, rs1: u32, imm: i32) -> u32 {
     i_type(0x03, rd, 2, rs1, imm)
+}
+
+fn lb(rd: u32, rs1: u32, imm: i32) -> u32 {
+    i_type(0x03, rd, 0, rs1, imm)
 }
 
 fn lui(rd: u32, imm20: u32) -> u32 {
@@ -261,15 +418,15 @@ pub fn test_program_elf() -> Vec<u8> {
     code.push(lui(REG_T1, 1)); // 10 -> 0x1000 (scratch page offset)
     code.push(add(REG_T0, REG_T0, REG_T1)); // 11 -> USER_BASE+0x1000
     code.push(addi(REG_A0, REG_T0, 0)); // 12: scratch VA
-    code.push(addi(REG_A1, REG_ZERO, 4)); // 13
+    code.push(addi(REG_A1, REG_ZERO, 64)); // 13
     code.push(addi(REG_A7, REG_ZERO, SYS_AWAIT)); // 14
     code.push(ECALL); // 15
     code.push(lui(REG_T0, 0x20000)); // 16
     code.push(slli(REG_T0, REG_T0, 8)); // 17
     code.push(lui(REG_T1, 1)); // 18
     code.push(add(REG_T0, REG_T0, REG_T1)); // 19
-    code.push(lw(REG_A0, REG_T0, 0)); // 20: child status
-    code.push(addi(REG_A0, REG_A0, 42)); // 21 -> 49
+    code.push(lb(REG_A0, REG_T0, 8)); // 20: status digit in "2 0 0 0 7"
+    code.push(addi(REG_A0, REG_A0, -6)); // 21 -> 49
     code.push(addi(REG_A7, REG_ZERO, SYS_EXITS)); // 22
     code.push(ECALL); // 23
     code.push(jal_zero_loop()); // 24
@@ -280,9 +437,9 @@ pub fn test_program_elf() -> Vec<u8> {
 
     let ehdr_size = 64usize;
     let phdr_size = 56usize;
-    let code_off = 0x100usize;
+    let code_off = 0x1000usize;
     let scratch_off = (code_off + code_bytes.len() + 0x3f) & !0x3f;
-    let total = scratch_off + 4;
+    let total = scratch_off + 64;
     let mut elf = vec![0u8; total];
     elf[0..4].copy_from_slice(b"\x7fELF");
     elf[4] = 2; // ELFCLASS64
@@ -315,7 +472,7 @@ pub fn test_program_elf() -> Vec<u8> {
         PF_W,
         scratch_off as u64,
         vm::USER_BASE + 0x1000,
-        4,
+        64,
     );
     elf[code_off..code_off + code_bytes.len()].copy_from_slice(&code_bytes);
     elf

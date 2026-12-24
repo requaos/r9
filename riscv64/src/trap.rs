@@ -21,6 +21,10 @@ pub const SCAUSE_S_EXTERNAL: u64 = 9;
 pub const SCAUSE_ILLEGAL_INSN: u64 = 2;
 pub const SCAUSE_ECALL_U: u64 = 8;
 pub const SCAUSE_ECALL_S: u64 = 9;
+pub const NCONT: u64 = 0;
+pub const NDFLT: u64 = 1;
+pub const NRSTR: u64 = 2;
+pub const NSAVE: u64 = 3;
 
 /// Frame layout shared with trap.S: 32 GPR slots (x0..x31), then the
 /// supervisor CSRs.  Total size 288 bytes (16-byte aligned).
@@ -104,9 +108,10 @@ impl TrapFrame {
     }
 
     /// Standard user-entry sstatus: SPP=U, SPIE=1 (SIE comes back on sret),
-    /// FS=Initial when the FPU is present.
+    /// FS=Initial when the FPU is present.  SUM is kept set so S-mode
+    /// syscall and fault handlers can access validated user pages directly.
     pub fn seed_user_sstatus(fp_present: bool) -> u64 {
-        let mut s = SSTATUS_SPIE;
+        let mut s = SSTATUS_SPIE | SSTATUS_SUM;
         if fp_present {
             s |= 1 << SSTATUS_FS_SHIFT;
         }
@@ -144,6 +149,8 @@ pub fn init() {
             "la t0, trap_entry",
             "csrw stvec, t0",
             "csrw sscratch, zero",
+            "li t0, 1 << 18", // SSTATUS.SUM: S-mode may read/write U pages
+            "csrs sstatus, t0",
             out("t0") _,
             options(nostack),
         );
@@ -239,6 +246,13 @@ pub extern "C" fn trap_rust(frame: *mut TrapFrame) {
         }
         SCAUSE_ILLEGAL_INSN => {
             if crate::fpu::handle_illegal_vector_trap(frame) {
+                return;
+            }
+            fault(frame, code);
+        }
+        12 | 13 | 15 => {
+            if frame.from_user() && crate::proc::handle_page_fault(frame, code) {
+                crate::proc::maybe_preempt(frame);
                 return;
             }
             fault(frame, code);

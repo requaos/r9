@@ -86,11 +86,9 @@ let
       throw "r9Image: unsupported arch '${a}' (want aarch64, x86_64 or riscv64)";
 
   pickBaseManifest = { ai, kernelProfile, baseManifest }:
-    if ai.nixArch == "riscv64" then
-      throw "r9Image: riscv64 userland image packaging is pending A3 (serial/paqfs manifest not yet staged)"
-    else if baseManifest != null then baseManifest
+    if baseManifest != null then baseManifest
     else if lib.hasSuffix "desktop" kernelProfile || kernelProfile == "virtdesktop-debug" then "desktop-base"
-    else if ai.objtype == "arm64" then "bootfs"
+    else if ai.objtype == "arm64" || ai.objtype == "riscv64" then "bootfs"
     else "chain";
 
   kernelPackageNameFor = profile:

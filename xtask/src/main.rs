@@ -903,31 +903,75 @@ impl QemuStep {
                 }
             }
             Arch::Riscv64 => {
+                let config = self.config.clone();
+                let qcfg = config.qemu.as_ref();
+                let machine = qcfg.and_then(|q| q.machine.clone()).unwrap_or_else(|| "virt".to_string());
+                let memory = qcfg.and_then(|q| q.memory.clone()).unwrap_or_else(|| "1024M".to_string());
+                let smp = qcfg.and_then(|q| q.smp).unwrap_or(1);
+                let cpu = self.cpu.clone().or_else(|| qcfg.and_then(|q| q.cpu.clone())).unwrap_or_else(|| "rv64".to_string());
+                ensure_initrd_image(&config, self.arch, self.verbose)?;
+                let mut patched_config = config.clone();
+                if patched_config.qemu.as_ref().is_some_and(|q| q.initrd.is_some()) {
+                    let base_dtb = if let Some(dtb) = qcfg.and_then(|q| q.dtb.clone()) {
+                        dtb
+                    } else {
+                        let generated = "target/riscv64-virt.dtb".to_string();
+                        if let Some(parent) = std::path::Path::new(&generated).parent() {
+                            let _ = std::fs::create_dir_all(workspace().join(parent));
+                        }
+                        let status = Command::new(&qemu_system)
+                            .arg("-machine")
+                            .arg(format!("{machine},dumpdtb={generated}"))
+                            .arg("-bios")
+                            .arg("default")
+                            .arg("-display")
+                            .arg("none")
+                            .arg("-m")
+                            .arg(&memory)
+                            .status()?;
+                        if !status.success() {
+                            return Err("qemu dumpdtb failed".into());
+                        }
+                        generated
+                    };
+                    if let Some(q) = patched_config.qemu.as_mut() {
+                        q.dtb = Some(base_dtb);
+                    }
+                    prepare_initrd_dtb(&patched_config, workspace().to_str().unwrap(), self.arch)?;
+                }
                 let mut cmd = Command::new(qemu_system);
                 cmd.arg("-nographic");
-                //cmd.arg("-curses");
-                // cmd.arg("-bios").arg("none");
-                let dump_dtb = &self.dump_dtb;
-                if !dump_dtb.is_empty() {
-                    cmd.arg("-machine").arg(format!("virt,dumpdtb={dump_dtb}"));
+                if !self.dump_dtb.is_empty() {
+                    cmd.arg("-machine").arg(format!("{machine},dumpdtb={}", self.dump_dtb));
                 } else {
-                    cmd.arg("-machine").arg("virt");
+                    cmd.arg("-machine").arg(&machine);
                 }
-                cmd.arg("-cpu").arg("rv64");
-                // The default build does not produce disk.bin.
-                if false {
-                    cmd.arg("-drive").arg("file=disk.bin,format=raw,id=hd0");
-                    cmd.arg("-device").arg("virtio-blk-device,drive=hd0");
-                }
-                cmd.arg("-netdev").arg("type=user,id=net0");
-                cmd.arg("-device").arg("virtio-net-device,netdev=net0");
-                cmd.arg("-smp").arg("4");
-                cmd.arg("-m").arg("1024M");
+                cmd.arg("-cpu").arg(&cpu);
+                cmd.arg("-smp").arg(smp.to_string());
+                cmd.arg("-m").arg(&memory);
                 cmd.arg("-serial").arg("mon:stdio");
+                if let Some(qcfg) = &patched_config.qemu {
+                    if let Some(dtb) = &qcfg.dtb {
+                        cmd.arg("-dtb");
+                        if qcfg.initrd.is_some() {
+                            cmd.arg(xtask::config::Initrd::patched_dtb_path(dtb));
+                        } else {
+                            cmd.arg(dtb);
+                        }
+                    }
+                    if let Some(initrd) = &qcfg.initrd {
+                        cmd.arg("-device");
+                        cmd.arg(initrd.loader_device_arg(self.arch));
+                    }
+                    if let Some(extra) = &qcfg.extra {
+                        for arg in extra {
+                            cmd.arg(arg);
+                        }
+                    }
+                }
                 if self.wait_for_gdb {
                     cmd.arg("-s").arg("-S");
                 }
-                cmd.arg("-d").arg("guest_errors,unimp");
                 cmd.arg("-kernel");
                 cmd.arg(format!("target/{target}/{dir}/riscv64"));
                 cmd.current_dir(workspace());
@@ -3840,9 +3884,7 @@ fn objtype(arch: Arch) -> Result<&'static str> {
     match arch {
         Arch::Aarch64 => Ok("arm64"),
         Arch::X86_64 => Ok("amd64"),
-        Arch::Riscv64 => Err("a Harvey image manifest does not exist for riscv64 — the \
-                              manifests are per guest architecture (arm64, amd64)"
-            .into()),
+        Arch::Riscv64 => Ok("riscv64"),
     }
 }
 

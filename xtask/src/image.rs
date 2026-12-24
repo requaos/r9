@@ -284,10 +284,10 @@ pub fn validate(manifest: &Manifest) -> Result<()> {
         .into());
     }
     match manifest.arch.as_str() {
-        "arm64" | "amd64" => {}
+        "arm64" | "amd64" | "riscv64" => {}
         other => {
             return Err(format!(
-                "image manifest for \"{}\": arch = {other:?} is not one of \"arm64\", \"amd64\"",
+                "image manifest for \"{}\": arch = {other:?} is not one of \"arm64\", \"amd64\", \"riscv64\"",
                 manifest.image
             )
             .into())

@@ -1,0 +1,21 @@
+[build]
+target = "lib/riscv64-unknown-none-elf.json"
+buildflags = [
+    "-Z", "build-std=core,alloc"
+]
+
+[link]
+arch = 'riscv'
+script = 'riscv64/lib/kernel.ld'
+load-address = '0x80200000'
+
+[config]
+features = ["board-riscv-virt"]
+platform = "virt"
+
+[qemu]
+machine = "virt"
+cpu = "rv64"
+smp = 1
+memory = "1024M"
+initrd = { file = "image:bootfs", addr = 0x88000000 }

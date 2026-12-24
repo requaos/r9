@@ -23,7 +23,13 @@ pub const ROOT_ENTRIES: usize = 512;
 /// First user virtual address; well above the kernel identity window
 /// (0..32 GiB) and below the Sv39 lower-half limit (256 GiB).
 pub const USER_BASE: u64 = 0x0000_0020_0000_0000;
-pub const USER_STACK_TOP: u64 = USER_BASE + 0x0100_0000;
+/// Stack-growth bound (the donor's USTKSIZE reference value).
+pub const USTKSIZE: u64 = 16 * 1024 * 1024;
+/// Top of the user stack (exclusive), with the Tos page at the top.
+pub const USER_STACK_TOP: u64 = USER_BASE + 0x4000_0000;
+/// Ceiling for user image, heap and attached segments: below the stack
+/// growth window.
+pub const USTOP: u64 = USER_STACK_TOP - USTKSIZE;
 
 pub const SATP_MODE_SV39: u64 = 8 << 60;
 pub const SATP_PPN_MASK: u64 = (1 << 44) - 1;

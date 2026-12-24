@@ -14,6 +14,7 @@ mod dma;
 mod exec;
 #[allow(dead_code)]
 mod fpu;
+mod pagealloc;
 mod platform;
 #[allow(dead_code)]
 mod proc;
@@ -29,6 +30,7 @@ mod timer;
 mod trap;
 #[allow(dead_code)]
 mod uart16550;
+mod usermem;
 #[allow(dead_code)]
 mod vm;
 
@@ -134,6 +136,7 @@ pub extern "C" fn main9(hartid: usize, dtb_ptr: usize) -> ! {
         println!("riscv64: Zicbom self-check FAILED");
     }
 
+    let initrd = initrd_range(&dt);
     // Low-2 GiB DMA pool planning from DTB memory minus kernel/DTB/reserved.
     let mut excluded: Vec<(u64, u64)> = Vec::new();
     let (kstart, kend) = platform::memmap::kernel_image_range();
@@ -141,6 +144,9 @@ pub extern "C" fn main9(hartid: usize, dtb_ptr: usize) -> ! {
     excluded.push((dtb_ptr as u64, dtb_ptr as u64 + dt.size() as u64));
     for r in platform::board::reserved_ranges(&dt) {
         excluded.push(r);
+    }
+    if let Some((start, end)) = initrd {
+        excluded.push((start, end));
     }
     let mem_ranges = platform::board::memory_ranges(&dt);
     let window = dma::select_window_for_policy(
@@ -175,6 +181,15 @@ pub extern "C" fn main9(hartid: usize, dtb_ptr: usize) -> ! {
             sbi::shutdown();
         }
     }
+    let mut frame_excluded = excluded.clone();
+    if dma_ok {
+        frame_excluded.push((
+            dma_pool.base(),
+            dma_pool.base() + (dma_pool.pages() as u64) * dma::DMA_PAGE_SIZE as u64,
+        ));
+    }
+    pagealloc::init(&mem_ranges, &frame_excluded);
+    register_hooks();
 
     // Timer self-check exercises stvec/SIE/interrupt return end-to-end.
     let (timer_ok, timer_ticks) = timer::self_check();
@@ -219,29 +234,33 @@ pub extern "C" fn main9(hartid: usize, dtb_ptr: usize) -> ! {
         println!("riscv64: FPU self-check FAILED");
     }
 
-    // Trap/syscall/proc/exec/fork/await proof in U-mode.
+    // Trap/syscall/proc/exec/fork/await proof in U-mode (legacy smoke
+    // harness when no initrd is supplied; an initrd boots real userland
+    // below instead).
     trap::mask_irq();
-    let proc_result = proc::run_init(&exec::test_program_elf());
-    let pstats = proc::stats();
-    let proc_ok = matches!(proc_result, Ok(49))
-        && pstats.created == 2
-        && pstats.forked == 1
-        && pstats.exits == 2
-        && pstats.awaits == 1;
-    match proc_result {
-        Ok(status) => println!(
-            "riscv64: proc/exec {} init_exit={} procs={} forks={} exits={} awaits={}",
-            ok(proc_ok),
-            status,
-            pstats.created,
-            pstats.forked,
-            pstats.exits,
-            pstats.awaits
-        ),
-        Err(err) => println!("riscv64: proc/exec FAILED: {err}"),
-    }
-    if !proc_ok {
-        println!("riscv64: proc/exec self-check FAILED");
+    if initrd.is_none() {
+        let proc_result = proc::run_init(&exec::test_program_elf());
+        let pstats = proc::stats();
+        let proc_ok = matches!(proc_result, Ok(49))
+            && pstats.created == 2
+            && pstats.forked == 1
+            && pstats.exits == 2
+            && pstats.awaits == 1;
+        match proc_result {
+            Ok(status) => println!(
+                "riscv64: proc/exec {} init_exit={} procs={} forks={} exits={} awaits={}",
+                ok(proc_ok),
+                status,
+                pstats.created,
+                pstats.forked,
+                pstats.exits,
+                pstats.awaits
+            ),
+            Err(err) => println!("riscv64: proc/exec FAILED: {err}"),
+        }
+        if !proc_ok {
+            println!("riscv64: proc/exec self-check FAILED");
+        }
     }
 
     // OpenSBI HSM secondary hart bring-up + SBI IPI round-trip.
@@ -334,11 +353,211 @@ pub extern "C" fn main9(hartid: usize, dtb_ptr: usize) -> ! {
         }
     }
 
+    if let Some((start, end)) = initrd {
+        boot_userland(&dt, start, end);
+    }
+
     println!("riscv64: boot smoke complete");
     #[cfg(not(test))]
     sbi::shutdown();
     #[cfg(test)]
     loop {}
+}
+
+fn initrd_range(dt: &port::fdt::DeviceTree) -> Option<(u64, u64)> {
+    let chosen = dt.find_by_path("/chosen")?;
+    let start = dt.property(&chosen, "linux,initrd-start").and_then(|p| {
+        dt.property_value_as_u64(&p)
+            .or_else(|| dt.property_value_as_u32(&p).map(u64::from))
+    });
+    let end = dt.property(&chosen, "linux,initrd-end").and_then(|p| {
+        dt.property_value_as_u64(&p)
+            .or_else(|| dt.property_value_as_u32(&p).map(u64::from))
+    });
+    match (start, end) {
+        (Some(start), Some(end)) if end > start => Some((start, end)),
+        _ => None,
+    }
+}
+
+fn boot_userland(dt: &port::fdt::DeviceTree, start: u64, end: u64) -> ! {
+    let size = (end - start) as usize;
+    // SAFETY: the DTB range was validated against RAM and the kernel's
+    // identity map covers all RAM; the initrd bytes stay live for the boot.
+    let img: &'static [u8] =
+        unsafe { core::slice::from_raw_parts(start as *const u8, size) };
+    if let Err(err) = port::devroot::mount_initrd(img) {
+        println!("riscv64: devroot mount FAILED: {err}");
+        #[cfg(not(test))]
+        sbi::shutdown();
+        #[cfg(test)]
+        loop {}
+    }
+    let _root_env = port::devenv::seed_root_group(&[
+        (b"cputype", b"riscv64"),
+        (b"nobootprompt", b"embed"),
+        (b"readparts", b"0"),
+        (b"meshscale", b"1"),
+    ]);
+    println!("riscv64: devroot mounted initrd={} bytes", size);
+    let candidates: &[&[u8]] = &[
+        b"/init",
+        b"/riscv64/bin/init",
+        b"/riscv64/init",
+        b"/bin/init",
+        b"/riscv64/bin/rhello",
+        b"/rhello",
+        b"/riscv64/bin/inst",
+    ];
+    let mut chosen = None;
+    for path in candidates {
+        if let Ok(bytes) = exec::read_root_file(path) {
+            chosen = Some((*path, bytes));
+            break;
+        }
+    }
+    let Some((path, elf)) = chosen else {
+        println!("riscv64: userland entry not found in initrd");
+        #[cfg(not(test))]
+        sbi::shutdown();
+        #[cfg(test)]
+        loop {}
+    };
+    println!(
+        "riscv64: userland exec {} bytes at {}",
+        elf.len(),
+        core::str::from_utf8(path).unwrap_or("?")
+    );
+    let mut arg_store: Vec<Vec<u8>> = Vec::new();
+    if let Some(chosen) = dt.find_by_path("/chosen")
+        && let Some(prop) = dt.property(&chosen, "bootargs")
+        && let Some(bytes) = dt.property_value_bytes(&prop)
+    {
+        for tok in bytes.split(|b| b.is_ascii_whitespace()).filter(|t| !t.is_empty()) {
+            arg_store.push(tok.to_vec());
+        }
+    }
+    let mut all_args: Vec<Vec<u8>> = Vec::with_capacity(arg_store.len() + 1);
+    all_args.push(path.to_vec());
+    all_args.extend(arg_store);
+    println!("riscv64: userland args={}", all_args.len());
+    let argv_vec: Vec<&[u8]> = all_args.iter().map(|a| a.as_slice()).collect();
+    let argv = argv_vec.as_slice();
+    match proc::spawn_init(&elf, argv) {
+        Ok(pid) => {
+            println!("riscv64: userland pid={pid} entering scheduler");
+            match proc::run_scheduler() {
+                Ok(status) => println!("riscv64: userland exited status={status}"),
+                Err(err) => println!("riscv64: userland scheduler FAILED: {err}"),
+            }
+        }
+        Err(err) => println!("riscv64: userland spawn FAILED: {err}"),
+    }
+    #[cfg(not(test))]
+    sbi::shutdown();
+    #[cfg(test)]
+    loop {}
+}
+
+fn clock_hook() -> Option<port::devcons::BinTime> {
+    let freq = timer::timebase_hz();
+    let ticks = timer::read_time();
+    let ns = ticks.saturating_mul(1_000_000_000) / freq.max(1);
+    Some(port::devcons::BinTime { nsec: ns, ticks, hz: freq })
+}
+
+fn cons_current() -> u64 {
+    proc::current_pid().unwrap_or(0)
+}
+
+fn cons_drain(_buf: &mut [u8]) -> usize {
+    0
+}
+
+fn cons_block() {
+    proc::cons_block_current();
+}
+
+fn cons_post_group(readers: &[u64], msg: &[u8]) {
+    proc::post_note_group_of_members(readers, msg);
+}
+
+fn cons_echo(bytes: &[u8]) {
+    port::console::write_bytes(bytes);
+}
+
+fn cons_freeze_pending() -> bool {
+    false
+}
+
+fn rng_seed(_buf: &mut [u8]) -> usize {
+    0
+}
+
+fn rng_jitter() -> u64 {
+    timer::timebase_hz() ^ timer::read_time() ^ timer::ticks()
+}
+
+static HOOKS_ONCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn register_hooks() {
+    if HOOKS_ONCE.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    port::devenv::set_group_hook(proc::current_env_group);
+    port::devproc::set_post_hook(proc::post_note);
+    port::devproc::set_note_group_hooks(port::devproc::NoteGroupHooks {
+        noteid: proc::proc_noteid,
+        post: proc::post_note_group,
+        current: proc::current_pid_u64,
+    });
+    port::devproc::set_proc_hooks(port::devproc::ProcHooks {
+        list: proc::proc_list_live,
+        info: proc::proc_info,
+        set_pri: proc::proc_set_pri,
+        set_private: proc::proc_set_private,
+        waitstop: proc::proc_wait_stop,
+        kill: proc::proc_kill,
+        ns: proc::proc_ns,
+    });
+    port::devcons::set_pid_hook(cons_current);
+    port::devcons::set_clock_hook(clock_hook);
+    port::devcons::set_user_hooks(port::devcons::UserHooks {
+        current: proc::current_user,
+        set: proc::set_current_user,
+    });
+    port::devcons::set_rename_user_hook(proc::rename_user);
+    port::devcons::set_cons_hooks(port::devcons::ConsHooks {
+        current: cons_current,
+        drain_rx: cons_drain,
+        block: cons_block,
+        post_group: cons_post_group,
+        echo: cons_echo,
+        freeze_pending: cons_freeze_pending,
+    });
+    port::devcons::set_random_hooks(port::devcons::RandomHooks {
+        rng_seed,
+        jitter: rng_jitter,
+    });
+    port::namec::set_no_legacy_hook(proc::current_no_legacy);
+    port::devpipe::set_hooks(port::devpipe::PipeHooks {
+        current: proc::pipe_current_pid,
+        block: proc::pipe_block_current,
+        wake: proc::pipe_wake,
+        note_pending: proc::note_pending,
+    });
+    port::devsd::set_hooks(port::devsd::SdHooks {
+        current: proc::pipe_current_pid,
+        block: proc::pipe_block_current,
+        wake: proc::pipe_wake,
+        note_pending: proc::note_pending,
+    });
+    port::devdup::set_hooks(port::devdup::DupHooks {
+        resolve: proc::current_fd_resolve,
+        list: proc::current_fd_list,
+    });
+    port::devsrv::set_resolve_hook(proc::current_fd_resolve);
+    port::devssl::set_fd_resolve_hook(proc::current_fd_resolve);
 }
 
 #[cfg(not(test))]
