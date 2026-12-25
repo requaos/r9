@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use r9_draw::{Color, Rectangle};
 use r9_font::UiFont;
-use r9_gpui::atlas::{AtlasKind, GlyphAtlas, GlyphKey, SharedGlyphAtlas};
+use r9_gpui::atlas::{AtlasKind, AtlasRect, AtlasUpload, GlyphAtlas, GlyphKey, SharedGlyphAtlas};
 use r9_gpui::composition::{CompositionLayer, CompositionModel, CompositionTracker};
 use r9_gpui::mali::pipeline::{MALI_TEXTURE_MONO, pack_color};
 use r9_gpui::scene::{
@@ -30,7 +30,7 @@ use r9_gpui::software::SharedDisplay;
 use r9_gpui::text::TextPainter;
 use r9_gpui::{
     GpuWindowFactory, MaliDevice, MaliPresenter, MaliWindowFactory, Presentation, PrimitiveKind,
-    R9Platform, SceneBatcher, ScenePipelines, ScenePresenter, SoftwareScenePresenter,
+    R9Platform, SceneBatcher, SceneError, ScenePipelines, ScenePresenter, SoftwareScenePresenter,
     SoftwareSurface, V3dDevice, V3dPresenter, V3dWindowFactory, VenusScenePresenter,
     VenusWindowFactory, WindowOptions, WindowRenderPath,
 };
@@ -761,10 +761,8 @@ fn v3d_presenter_receives_text_painter_glyph_atlas_upload() {
 }
 
 // [device-packet oracle] Venus stages every pending AtlasUpload's pixels and
-// emits one copy command per upload before rendering. The wire API has no
-// buffer-offset/destination-rect fields, so packet verification checks the
-// bound staging object, destination image, extent, and staged pixel bytes at
-// the recorded 4-byte-aligned offsets.
+// emits one standard vkCmdCopyBufferToImage per upload, bracketed by transfer
+// layout barriers, before rendering starts.
 #[test]
 fn venus_scene_batcher_emits_atlas_upload_commands() {
     let gpu = MockGpu::new();
@@ -819,45 +817,160 @@ fn venus_scene_batcher_emits_atlas_upload_commands() {
             _ => None,
         })
         .expect("staging blob bind packet");
-    let copies: Vec<(u64, u64, u32, u32)> = packets
+    let begin_command_buffer = packets
         .iter()
-        .filter_map(|packet| match packet {
-            VenusPacket::CopyBufferToImage { buffer, image, width, height } => {
-                Some((*buffer, *image, *width, *height))
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(copy_buffer_to_image_count(&packets), copies.len());
-    assert_eq!(
-        copies.len(),
-        frame.atlas_uploads.len(),
-        "one copy command per staged AtlasUpload"
-    );
+        .position(|packet| matches!(packet, VenusPacket::BeginCommandBuffer(_)))
+        .expect("begin command buffer packet");
     let begin_rendering = packets
         .iter()
         .position(|packet| matches!(packet, VenusPacket::BeginRendering { .. }))
         .expect("begin rendering packet");
-    let first_copy = packets
+    let barrier_indices: Vec<usize> = packets
         .iter()
-        .position(|packet| matches!(packet, VenusPacket::CopyBufferToImage { .. }))
-        .expect("copy packet");
-    assert!(first_copy < begin_rendering, "atlas uploads must be copied before rendering");
+        .enumerate()
+        .filter_map(|(index, packet)| {
+            matches!(packet, VenusPacket::PipelineBarrier { .. }).then_some(index)
+        })
+        .collect();
+    let copy_indices: Vec<usize> = packets
+        .iter()
+        .enumerate()
+        .filter_map(|(index, packet)| {
+            matches!(packet, VenusPacket::CopyBufferToImage { .. }).then_some(index)
+        })
+        .collect();
+    assert_eq!(copy_buffer_to_image_count(&packets), copy_indices.len());
+    assert_eq!(
+        copy_indices.len(),
+        frame.atlas_uploads.len(),
+        "one copy command per staged AtlasUpload"
+    );
+    assert_eq!(barrier_indices.len(), 2, "pre-copy and post-copy barriers");
+    assert!(begin_command_buffer < barrier_indices[0]);
+    assert_eq!(
+        copy_indices,
+        vec![barrier_indices[0] + 1, barrier_indices[0] + 2, barrier_indices[0] + 3],
+        "copies immediately follow the pre-copy barrier in upload order"
+    );
+    assert_eq!(copy_indices[2] + 1, barrier_indices[1]);
+    assert!(
+        barrier_indices[1] < begin_rendering,
+        "transfer barrier completes before rendering starts"
+    );
+
+    let barrier_images = [10u64, 20];
+    match &packets[barrier_indices[0]] {
+        VenusPacket::PipelineBarrier {
+            command_buffer,
+            src_stage,
+            dst_stage,
+            dependency_flags,
+            memory_barrier_count,
+            buffer_memory_barrier_count,
+            image_barrier_count,
+            image_barriers,
+        } => {
+            assert_eq!(*command_buffer, 1);
+            assert_eq!(*src_stage, r9_venus::protocol::vk::PIPELINE_STAGE_TOP_OF_PIPE);
+            assert_eq!(*dst_stage, r9_venus::protocol::vk::PIPELINE_STAGE_TRANSFER);
+            assert_eq!(*dependency_flags, 0);
+            assert_eq!((*memory_barrier_count, *buffer_memory_barrier_count), (0, 0));
+            assert_eq!(*image_barrier_count, barrier_images.len() as u32);
+            assert_eq!(image_barriers.len(), barrier_images.len());
+            for (barrier, expected_image) in image_barriers.iter().zip(barrier_images) {
+                assert_eq!(barrier.s_type, 45);
+                assert_eq!(barrier.p_next, 0);
+                assert_eq!(barrier.src_access, 0);
+                assert_eq!(barrier.dst_access, r9_venus::protocol::vk::ACCESS_TRANSFER_WRITE);
+                assert_eq!(barrier.old_layout, r9_venus::protocol::vk::IMAGE_LAYOUT_UNDEFINED);
+                assert_eq!(
+                    barrier.new_layout,
+                    r9_venus::protocol::vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                );
+                assert_eq!(barrier.src_queue_family, u32::MAX);
+                assert_eq!(barrier.dst_queue_family, u32::MAX);
+                assert_eq!(barrier.image, expected_image);
+                assert_eq!(barrier.aspect_mask, r9_venus::protocol::vk::ASPECT_COLOR);
+                assert_eq!((barrier.base_mip_level, barrier.level_count), (0, 1));
+                assert_eq!((barrier.base_array_layer, barrier.layer_count), (0, 1));
+            }
+        }
+        other => panic!("expected pre-copy barrier, got {other:?}"),
+    }
+    match &packets[barrier_indices[1]] {
+        VenusPacket::PipelineBarrier {
+            command_buffer,
+            src_stage,
+            dst_stage,
+            dependency_flags,
+            memory_barrier_count,
+            buffer_memory_barrier_count,
+            image_barrier_count,
+            image_barriers,
+        } => {
+            assert_eq!(*command_buffer, 1);
+            assert_eq!(*src_stage, r9_venus::protocol::vk::PIPELINE_STAGE_TRANSFER);
+            assert_eq!(*dst_stage, r9_venus::protocol::vk::PIPELINE_STAGE_FRAGMENT_SHADER);
+            assert_eq!(*dependency_flags, 0);
+            assert_eq!((*memory_barrier_count, *buffer_memory_barrier_count), (0, 0));
+            assert_eq!(*image_barrier_count, barrier_images.len() as u32);
+            assert_eq!(image_barriers.len(), barrier_images.len());
+            for (barrier, expected_image) in image_barriers.iter().zip(barrier_images) {
+                assert_eq!(barrier.src_access, r9_venus::protocol::vk::ACCESS_TRANSFER_WRITE);
+                assert_eq!(barrier.dst_access, r9_venus::protocol::vk::ACCESS_SHADER_READ);
+                assert_eq!(
+                    barrier.old_layout,
+                    r9_venus::protocol::vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                );
+                assert_eq!(
+                    barrier.new_layout,
+                    r9_venus::protocol::vk::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                );
+                assert_eq!(barrier.image, expected_image);
+            }
+        }
+        other => panic!("expected post-copy barrier, got {other:?}"),
+    }
 
     let expected_images = [10u64, 10, 20];
     let expected_extents = [(8u32, 8u32), (5, 3), (3, 2)];
     let expected_bytes: [&[u8]; 3] = [&mono_pixels, &tail_pixels, &poly_pixels];
     for (index, upload) in frame.atlas_uploads.iter().enumerate() {
-        let (buffer, image, width, height) = copies[index];
-        assert_eq!(buffer, staging_object, "copy {index} names the bound staging object");
-        assert_eq!(image, upload.image, "copy {index} destination image");
-        assert_eq!(image, expected_images[index], "copy {index} destination image id");
+        let VenusPacket::CopyBufferToImage {
+            command_buffer,
+            buffer,
+            image,
+            dst_image_layout,
+            region_count,
+            regions,
+        } = &packets[copy_indices[index]]
+        else {
+            panic!("expected copy packet at {}", copy_indices[index]);
+        };
+        assert_eq!(*command_buffer, 1);
+        assert_eq!(*buffer, staging_object, "copy {index} names the bound staging object");
+        assert_eq!(*image, upload.image, "copy {index} destination image");
+        assert_eq!(*image, expected_images[index], "copy {index} destination image id");
+        assert_eq!(*dst_image_layout, r9_venus::protocol::vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        assert_eq!(*region_count, 1);
+        assert_eq!(regions.len(), 1);
+        let region = &regions[0];
+        assert_eq!(region.buffer_offset, u64::from(frame.upload_offsets[index]));
+        assert_eq!(region.buffer_row_length, upload.rect.width);
+        assert_eq!(region.buffer_image_height, upload.rect.height);
+        assert_eq!(region.aspect_mask, r9_venus::protocol::vk::ASPECT_COLOR);
+        assert_eq!(region.mip_level, 0);
+        assert_eq!(region.base_array_layer, 0);
+        assert_eq!(region.layer_count, 1);
+        assert_eq!(region.image_x, upload.rect.x as i32);
+        assert_eq!(region.image_y, upload.rect.y as i32);
+        assert_eq!(region.image_z, 0);
         assert_eq!(
-            (width, height),
-            (upload.rect.width, upload.rect.height),
+            (region.extent_width, region.extent_height, region.extent_depth),
+            (upload.rect.width, upload.rect.height, 1),
             "copy {index} extent matches the upload rect"
         );
-        assert_eq!((width, height), expected_extents[index]);
+        assert_eq!((region.extent_width, region.extent_height), expected_extents[index]);
         assert_eq!(upload.bytes, expected_bytes[index], "upload {index} pixel bytes");
         let offset = frame.upload_offsets[index] as usize;
         assert_eq!(offset % 4, 0, "upload {index} staging offset must be 4-byte aligned");
@@ -877,6 +990,237 @@ fn venus_scene_batcher_emits_atlas_upload_commands() {
         "background + primitive instances + 4-byte-aligned upload payloads"
     );
     assert_eq!(staging[367], 0, "one padding byte aligns the third upload to 4 bytes");
+    assert!(
+        state.borrow().blobs.contains_key(&frame.staging.gpu_res_id),
+        "staging blob must stay alive in VenusFrame through completion"
+    );
+}
+
+// [device-packet oracle] Multiple uploads into one atlas image carry distinct
+// staged source offsets and adjacent/overlapping destination rectangles, with
+// one transfer barrier pair for the image.
+#[test]
+fn venus_stage_encodes_overlapping_and_adjacent_uploads_to_same_image() {
+    let gpu = MockGpu::new();
+    let state = gpu.shared();
+    let ctx = GpuContext::open(gpu).expect("open mock Venus context");
+    let mut batcher = SceneBatcher::new(SCREEN);
+    let first: Vec<u8> = (0..15).map(|i| (i * 5 + 1) as u8).collect();
+    let adjacent: Vec<u8> = (0..8).map(|i| (i * 9 + 2) as u8).collect();
+    let overlapping: Vec<u8> = (0..8).map(|i| (i * 13 + 3) as u8).collect();
+    let uploads = [
+        (AtlasRect::new(3, 2, 5, 3), first.clone()),
+        (AtlasRect::new(8, 2, 4, 2), adjacent.clone()),
+        (AtlasRect::new(5, 3, 4, 2), overlapping.clone()),
+    ];
+    for (rect, bytes) in &uploads {
+        batcher
+            .push_upload(AtlasUpload {
+                image: 10,
+                kind: AtlasKind::Monochrome,
+                rect: *rect,
+                bytes: bytes.clone(),
+            })
+            .expect("valid upload");
+    }
+    let frame = batcher
+        .stage(&ctx, 99, &ScenePipelines::default(), 1, 1, 64, 64)
+        .expect("stage uploads");
+    assert_eq!(frame.upload_offsets, vec![96, 112, 120]);
+    let staging = {
+        let state = state.borrow();
+        last_staging_bytes(&state)
+    };
+    let packets = decode_venus_stream(frame.commands.as_bytes());
+    let barriers: Vec<&VenusPacket> = packets
+        .iter()
+        .filter(|packet| matches!(packet, VenusPacket::PipelineBarrier { .. }))
+        .collect();
+    assert_eq!(barriers.len(), 2);
+    for barrier in &barriers {
+        let VenusPacket::PipelineBarrier { image_barrier_count, image_barriers, .. } = barrier
+        else {
+            unreachable!();
+        };
+        assert_eq!(*image_barrier_count, 1);
+        assert_eq!(image_barriers.len(), 1);
+        assert_eq!(image_barriers[0].image, 10);
+    }
+    let copies: Vec<&VenusPacket> = packets
+        .iter()
+        .filter(|packet| matches!(packet, VenusPacket::CopyBufferToImage { .. }))
+        .collect();
+    assert_eq!(copies.len(), uploads.len());
+    for (index, ((rect, bytes), upload)) in uploads.iter().zip(&frame.atlas_uploads).enumerate() {
+        let VenusPacket::CopyBufferToImage { image, regions, .. } = copies[index] else {
+            unreachable!();
+        };
+        assert_eq!(*image, 10);
+        assert_eq!(regions.len(), 1);
+        let region = &regions[0];
+        assert_eq!(region.buffer_offset, u64::from(frame.upload_offsets[index]));
+        assert_eq!(region.buffer_row_length, rect.width);
+        assert_eq!(region.buffer_image_height, rect.height);
+        assert_eq!((region.image_x, region.image_y), (rect.x as i32, rect.y as i32));
+        assert_eq!(
+            (region.extent_width, region.extent_height, region.extent_depth),
+            (rect.width, rect.height, 1)
+        );
+        let offset = frame.upload_offsets[index] as usize;
+        assert_eq!(&staging[offset..offset + bytes.len()], bytes.as_slice());
+        assert_eq!(&upload.bytes, bytes);
+    }
+    assert_eq!(staging[111], 0, "first upload padded to 4-byte boundary");
+    assert_eq!(staging[96..111], first);
+    assert_eq!(staging[112..120], adjacent);
+    assert_eq!(staging[120..128], overlapping);
+}
+
+#[test]
+fn venus_upload_validation_rejects_bad_rects_counts_and_overflow() {
+    let gpu = MockGpu::new();
+    let state = gpu.shared();
+    let ctx = GpuContext::open(gpu).expect("open mock Venus context");
+
+    let mut batcher = SceneBatcher::new(SCREEN);
+    let invalid = [
+        AtlasUpload {
+            image: 10,
+            kind: AtlasKind::Monochrome,
+            rect: AtlasRect::new(0, 0, 0, 2),
+            bytes: Vec::new(),
+        },
+        AtlasUpload {
+            image: 10,
+            kind: AtlasKind::Monochrome,
+            rect: AtlasRect::new(0, 0, 2, 0),
+            bytes: Vec::new(),
+        },
+        AtlasUpload {
+            image: 10,
+            kind: AtlasKind::Monochrome,
+            rect: AtlasRect::new(0, 0, 4, 3),
+            bytes: vec![0; 11],
+        },
+        AtlasUpload {
+            image: 20,
+            kind: AtlasKind::Polychrome,
+            rect: AtlasRect::new(2, 3, 3, 2),
+            bytes: vec![0; 20],
+        },
+    ];
+    for upload in invalid {
+        assert!(matches!(
+            batcher.push_upload(upload),
+            Err(SceneError::InvalidUpload(_))
+        ));
+    }
+    assert!(batcher.uploads().is_empty());
+
+    let coord_overflow = AtlasUpload {
+        image: 10,
+        kind: AtlasKind::Monochrome,
+        rect: AtlasRect::new(i32::MAX as u32 - 1, 0, 2, 1),
+        bytes: vec![7; 2],
+    };
+    assert_eq!(batcher.push_upload(coord_overflow), Err(SceneError::Overflow));
+    let size_overflow = AtlasUpload {
+        image: 20,
+        kind: AtlasKind::Polychrome,
+        rect: AtlasRect::new(0, 0, u32::MAX, u32::MAX),
+        bytes: vec![0; 1],
+    };
+    assert_eq!(batcher.push_upload(size_overflow), Err(SceneError::Overflow));
+
+    let mut too_many = SceneBatcher::new(SCREEN);
+    for i in 0..650u32 {
+        too_many
+            .push_upload(AtlasUpload {
+                image: 10,
+                kind: AtlasKind::Monochrome,
+                rect: AtlasRect::new(i % 64, 0, 1, 1),
+                bytes: vec![i as u8],
+            })
+            .expect("tiny upload valid");
+    }
+    assert_eq!(
+        too_many.stage(&ctx, 99, &ScenePipelines::default(), 1, 1, 64, 64).err(),
+        Some(SceneError::Venus(r9_venus::VenusError::OutOfBounds)),
+        "copy stream over 64 KiB must fail before submission"
+    );
+    assert!(state.borrow().cmd_bytes().is_empty());
+}
+
+// [device-packet oracle] The presenter remembers atlas image layouts across
+// frames so partial updates preserve earlier tile contents.
+#[test]
+fn venus_presenter_tracks_atlas_layout_across_partial_updates() {
+    let gpu = MockGpu::new();
+    let state = gpu.shared();
+    let ctx = GpuContext::open(gpu).expect("open mock Venus context");
+    let atlas = GlyphAtlas::shared_with_size(10, 20, 64, 64);
+    let mut presenter = VenusScenePresenter::with_shared_atlas(
+        Arc::clone(&ctx),
+        64,
+        64,
+        ScenePipelines::default(),
+        1,
+        atlas.clone(),
+    )
+    .expect("Venus presenter");
+    let key = GlyphKey::new(1, 1, 8, AtlasKind::Monochrome);
+    let tile = atlas
+        .borrow_mut()
+        .insert(key, 4, 4, &[0x55; 16])
+        .expect("tile");
+    let mut scene = scene64(Color::BLACK);
+    scene.push(ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
+        Rectangle::from_coords(4, 4, 8, 8),
+        tile,
+        Color::WHITE,
+    )));
+    let frame1 = presenter.render(&scene).expect("frame 1");
+    assert_eq!(frame1.atlas_uploads, 1);
+    let first_len = state.borrow().cmd_bytes().len();
+    atlas
+        .borrow_mut()
+        .update_region(key, 1, 1, 2, 2, &[0x77; 4])
+        .expect("partial update");
+    let frame2 = presenter.render(&scene).expect("frame 2");
+    assert_eq!(frame2.atlas_uploads, 1);
+    let bytes = state.borrow().cmd_bytes();
+    let packets = decode_venus_stream(&bytes[first_len..]);
+    let pre = packets
+        .iter()
+        .find_map(|packet| match packet {
+            VenusPacket::PipelineBarrier { src_stage, image_barriers, .. }
+                if *src_stage == r9_venus::protocol::vk::PIPELINE_STAGE_TOP_OF_PIPE =>
+            {
+                Some(image_barriers)
+            }
+            _ => None,
+        })
+        .expect("frame 2 pre barrier");
+    assert_eq!(pre.len(), 1);
+    assert_eq!(
+        pre[0].old_layout,
+        r9_venus::protocol::vk::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        "partial update must preserve previous atlas tiles"
+    );
+    assert_eq!(
+        pre[0].new_layout,
+        r9_venus::protocol::vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    );
+    let copy = packets
+        .iter()
+        .find_map(|packet| match packet {
+            VenusPacket::CopyBufferToImage { regions, .. } => Some(regions),
+            _ => None,
+        })
+        .expect("frame 2 copy");
+    assert_eq!(copy.len(), 1);
+    assert_eq!((copy[0].image_x, copy[0].image_y), (tile.rect.x as i32 + 1, tile.rect.y as i32 + 1));
+    assert_eq!((copy[0].extent_width, copy[0].extent_height), (2, 2));
 }
 
 // [device-packet oracle] VenusScenePresenter renders a complete target with
@@ -939,14 +1283,9 @@ fn venus_presenter_renders_complete_target_with_background_and_atlas_uploads() {
         actual, expected,
         "Venus presenter must preserve exact back-to-front primitive order after background"
     );
-    let copies: Vec<(u64, u64, u32, u32)> = packets
+    let copies: Vec<&VenusPacket> = packets
         .iter()
-        .filter_map(|packet| match packet {
-            VenusPacket::CopyBufferToImage { buffer, image, width, height } => {
-                Some((*buffer, *image, *width, *height))
-            }
-            _ => None,
-        })
+        .filter(|packet| matches!(packet, VenusPacket::CopyBufferToImage { .. }))
         .collect();
     assert_eq!(copies.len(), 1);
     let expected_tile = scene
@@ -957,12 +1296,54 @@ fn venus_presenter_renders_complete_target_with_background_and_atlas_uploads() {
             _ => None,
         })
         .expect("glyph sprite");
-    assert_eq!(copies[0].1, expected_tile.image, "copy targets the shared atlas image");
+    let VenusPacket::CopyBufferToImage {
+        buffer,
+        image,
+        dst_image_layout,
+        region_count,
+        regions,
+        ..
+    } = copies[0]
+    else {
+        unreachable!("filtered copy packets");
+    };
+    assert_eq!(*image, expected_tile.image, "copy targets the shared atlas image");
     assert_eq!(
-        (copies[0].2, copies[0].3),
-        (expected_tile.rect.width, expected_tile.rect.height),
+        *dst_image_layout,
+        r9_venus::protocol::vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    );
+    assert_eq!(*region_count, 1);
+    assert_eq!(regions.len(), 1);
+    let region = &regions[0];
+    assert_eq!(region.buffer_offset % 4, 0);
+    assert_eq!(region.buffer_row_length, expected_tile.rect.width);
+    assert_eq!(region.buffer_image_height, expected_tile.rect.height);
+    assert_eq!((region.image_x, region.image_y), (expected_tile.rect.x as i32, expected_tile.rect.y as i32));
+    assert_eq!(
+        (region.extent_width, region.extent_height, region.extent_depth),
+        (expected_tile.rect.width, expected_tile.rect.height, 1),
         "copy extent matches the glyph tile"
     );
+    let copy_position = packets
+        .iter()
+        .position(|packet| matches!(packet, VenusPacket::CopyBufferToImage { .. }))
+        .expect("copy position");
+    let barrier_positions: Vec<usize> = packets
+        .iter()
+        .enumerate()
+        .filter_map(|(index, packet)| {
+            matches!(packet, VenusPacket::PipelineBarrier { .. }).then_some(index)
+        })
+        .collect();
+    assert_eq!(barrier_positions.len(), 2);
+    assert!(barrier_positions[0] < copy_position);
+    assert!(copy_position < barrier_positions[1]);
+    let begin_rendering = packets
+        .iter()
+        .position(|packet| matches!(packet, VenusPacket::BeginRendering { .. }))
+        .expect("begin rendering");
+    assert!(barrier_positions[1] < begin_rendering);
+    let _ = buffer;
 }
 
 // [host mock] V3D waits the prior frame's fence synchronously before writing a

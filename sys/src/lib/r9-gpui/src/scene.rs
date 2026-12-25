@@ -1,12 +1,14 @@
 //! GPUI-shaped scene primitives and their Venus instance staging.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use r9_draw::{Color, Rectangle};
+use r9_venus::protocol::{ImageBarrier, vk};
 use r9_venus::{
-    BlobUsage, GpuBlob, GpuContext, GpuResId, GpuTransport, VenusCmdBuf, VenusError, VkExtent2D,
-    VkRect2D,
+    BlobUsage, BufferImageCopy, GpuBlob, GpuContext, GpuResId, GpuTransport, VenusCmdBuf,
+    VenusError, VkExtent2D, VkRect2D,
 };
 
 use crate::atlas::{AtlasTile, AtlasUpload, GlyphAtlas};
@@ -365,7 +367,16 @@ impl SceneBatcher {
         for primitive in scene.primitives() {
             self.push(primitive);
         }
-        self.uploads.extend(atlas.take_uploads());
+        for upload in atlas.take_uploads() {
+            self.push_upload(upload)?;
+        }
+        Ok(())
+    }
+
+    /// Validate and queue a raw atlas upload for the next staged frame.
+    pub fn push_upload(&mut self, upload: AtlasUpload) -> Result<(), SceneError> {
+        validate_upload(&upload)?;
+        self.uploads.push(upload);
         Ok(())
     }
 
@@ -373,19 +384,25 @@ impl SceneBatcher {
     ///
     /// Staging layout: a full-target background Quad instance first, the
     /// ordered primitive batches next, then each pending atlas upload's pixel
-    /// bytes in order, each 4-byte aligned (offsets recorded in
-    /// `VenusFrame::upload_offsets`).
+    /// bytes in upload order, each 4-byte aligned (offsets recorded in
+    /// `VenusFrame::upload_offsets`).  The 4-byte alignment applies only to
+    /// staging offsets; `bufferRowLength` is the pixel width in texels
+    /// (`AtlasKind::bytes_per_pixel`: mono 1 bpp, poly 4 bpp) and
+    /// `bufferImageHeight` the pixel height.
     ///
-    /// Wire contract limitation: the `r9-venus` wire builder for
-    /// `cmd_copy_buffer_to_image` has no buffer-offset or destination-rect
-    /// fields (it encodes `command_buffer`, `buffer`, `image`, extent width and
-    /// height only). This encoder therefore emits, after `begin_command_buffer`
-    /// and before `cmd_begin_rendering`, one copy per `AtlasUpload` in upload
-    /// order with `buffer` = the bound staging object id, `image` =
-    /// `AtlasUpload::image`, and extent = the upload rect size; the staging
-    /// offset and destination rect `(x, y)` are implicit in the ordered staging
-    /// payload and `AtlasUpload::rect`, not representable on the wire. Full
-    /// offset/rect copies and a transfer barrier require extending `r9-venus`.
+    /// Wire contract: after `begin_command_buffer` and before
+    /// `cmd_begin_rendering`, the encoder emits one standard
+    /// `vkCmdCopyBufferToImage` (`VK_COMMAND_TYPE_vkCmdCopyBufferToImage_EXT`)
+    /// per `AtlasUpload` in upload order.  Each copy names the bound staging
+    /// object as `buffer`, sets `bufferOffset` to
+    /// `VenusFrame::upload_offsets[index]`, targets `AtlasUpload::image` in
+    /// `TRANSFER_DST_OPTIMAL` layout, and carries the single-mip,
+    /// single-layer colour subresource with destination offset
+    /// `(rect.x, rect.y, 0)` and extent `(rect.width, rect.height, 1)`.
+    /// A pre-copy pipeline barrier transitions every distinct destination
+    /// image to `TRANSFER_DST_OPTIMAL`; a post-copy barrier makes transfer
+    /// writes visible to fragment sampling and transitions those images to
+    /// `SHADER_READ_ONLY_OPTIMAL` before rendering starts.
     #[allow(clippy::too_many_arguments)]
     pub fn stage<T: GpuTransport>(
         &self,
@@ -396,6 +413,35 @@ impl SceneBatcher {
         queue: u64,
         width: u32,
         height: u32,
+    ) -> Result<VenusFrame<T>, SceneError> {
+        let mut layouts = BTreeMap::new();
+        self.stage_with_layouts(
+            ctx,
+            target,
+            pipelines,
+            command_buffer,
+            queue,
+            width,
+            height,
+            &mut layouts,
+        )
+    }
+
+    /// [`Self::stage`] with persistent per-image layout tracking.  The
+    /// presenter keeps the map across frames so a later partial atlas update
+    /// transitions from `SHADER_READ_ONLY_OPTIMAL` instead of discarding the
+    /// previous contents via `UNDEFINED`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_with_layouts<T: GpuTransport>(
+        &self,
+        ctx: &Arc<GpuContext<T>>,
+        target: GpuResId,
+        pipelines: &ScenePipelines,
+        command_buffer: u64,
+        queue: u64,
+        width: u32,
+        height: u32,
+        layouts: &mut BTreeMap<u64, u32>,
     ) -> Result<VenusFrame<T>, SceneError> {
         let width = width.max(1);
         let height = height.max(1);
@@ -439,18 +485,32 @@ impl SceneBatcher {
         }
 
         let mut upload_offsets = Vec::with_capacity(self.uploads.len());
+        let mut copy_regions = Vec::with_capacity(self.uploads.len());
+        let mut upload_images = Vec::new();
         for upload in &self.uploads {
+            validate_upload(upload)?;
             let aligned = staging.len().checked_add(3).ok_or(SceneError::Overflow)? & !3;
             if aligned > staging.len() {
                 staging.resize(aligned, 0);
             }
             let offset = u32::try_from(staging.len()).map_err(|_| SceneError::Overflow)?;
-            let end = staging
-                .len()
-                .checked_add(upload.bytes.len())
-                .ok_or(SceneError::Overflow)?;
+            let end = staging.len().checked_add(upload.bytes.len()).ok_or(SceneError::Overflow)?;
             u32::try_from(end).map_err(|_| SceneError::Overflow)?;
+            let x = i32::try_from(upload.rect.x).map_err(|_| SceneError::Overflow)?;
+            let y = i32::try_from(upload.rect.y).map_err(|_| SceneError::Overflow)?;
+            let region = BufferImageCopy::tightly_packed(
+                u64::from(offset),
+                x,
+                y,
+                upload.rect.width,
+                upload.rect.height,
+            );
+            region.validate().map_err(SceneError::Venus)?;
             upload_offsets.push(offset);
+            copy_regions.push(region);
+            if !upload_images.contains(&upload.image) {
+                upload_images.push(upload.image);
+            }
             staging.extend_from_slice(&upload.bytes);
         }
 
@@ -460,28 +520,58 @@ impl SceneBatcher {
             blob.write_at(0, &staging)?;
         }
 
+        let mut pre_barriers = Vec::with_capacity(upload_images.len());
+        let mut post_barriers = Vec::with_capacity(upload_images.len());
+        for &image in &upload_images {
+            let old_layout = layouts.get(&image).copied().unwrap_or(vk::IMAGE_LAYOUT_UNDEFINED);
+            pre_barriers.push(ImageBarrier {
+                src_access: 0,
+                dst_access: vk::ACCESS_TRANSFER_WRITE,
+                old_layout,
+                new_layout: vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                image,
+            });
+            post_barriers.push(ImageBarrier {
+                src_access: vk::ACCESS_TRANSFER_WRITE,
+                dst_access: vk::ACCESS_SHADER_READ,
+                old_layout: vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                new_layout: vk::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                image,
+            });
+        }
+
         let staging_object = ctx.alloc_venus_object_id();
         let mut commands = VenusCmdBuf::with_capacity(1024);
         commands.bind_blob(staging_object, blob.gpu_res_id, 0, blob.size_bytes as u64)?;
         commands.begin_command_buffer(command_buffer)?;
-        for upload in &self.uploads {
-            commands.cmd_copy_buffer_to_image(
+        if !pre_barriers.is_empty() {
+            commands.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PIPELINE_STAGE_TOP_OF_PIPE,
+                vk::PIPELINE_STAGE_TRANSFER,
+                &pre_barriers,
+            )?;
+        }
+        for (upload, region) in self.uploads.iter().zip(&copy_regions) {
+            commands.cmd_copy_buffer_to_image_regions(
                 command_buffer,
                 staging_object,
                 upload.image,
-                VkExtent2D { width: upload.rect.width, height: upload.rect.height },
+                vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                core::slice::from_ref(region),
             )?;
         }
-        commands.cmd_begin_rendering(
-            command_buffer,
-            VkExtent2D { width, height },
-            target,
-        )?;
+        if !post_barriers.is_empty() {
+            commands.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PIPELINE_STAGE_TRANSFER,
+                vk::PIPELINE_STAGE_FRAGMENT_SHADER,
+                &post_barriers,
+            )?;
+        }
+        commands.cmd_begin_rendering(command_buffer, VkExtent2D { width, height }, target)?;
         commands.cmd_set_viewport(command_buffer, 0.0, 0.0, width as f32, height as f32)?;
-        commands.cmd_set_scissor(
-            command_buffer,
-            VkRect2D { x: 0, y: 0, width, height },
-        )?;
+        commands.cmd_set_scissor(command_buffer, VkRect2D { x: 0, y: 0, width, height })?;
 
         for call in &draw_calls {
             let mut constants = Vec::with_capacity(16);
@@ -501,6 +591,10 @@ impl SceneBatcher {
 
         ctx.submit_bytes(commands.as_bytes())?;
         let fence = ctx.flush_and_signal_fence()?;
+
+        for image in upload_images {
+            layouts.insert(image, vk::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
 
         Ok(VenusFrame {
             staging: blob,
@@ -546,15 +640,18 @@ impl<T: GpuTransport> VenusFrame<T> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SceneError {
     Venus(VenusError),
-    /// A byte offset or buffer length exceeded `u32`.
+    /// A byte offset, coordinate, or length exceeded its wire range.
     Overflow,
+    /// An atlas upload's rectangle or pixel byte count is invalid.
+    InvalidUpload(&'static str),
 }
 
 impl fmt::Display for SceneError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Venus(err) => write!(f, "venus scene error: {err}"),
-            Self::Overflow => f.write_str("scene buffer exceeds 4 GiB"),
+            Self::Overflow => f.write_str("scene buffer exceeds 4 GiB or wire coordinate range"),
+            Self::InvalidUpload(reason) => write!(f, "invalid atlas upload: {reason}"),
         }
     }
 }
@@ -565,6 +662,31 @@ impl From<VenusError> for SceneError {
     fn from(err: VenusError) -> Self {
         Self::Venus(err)
     }
+}
+
+fn validate_upload(upload: &AtlasUpload) -> Result<(), SceneError> {
+    let rect = upload.rect;
+    if rect.width == 0 || rect.height == 0 {
+        return Err(SceneError::InvalidUpload("atlas upload rectangle is empty"));
+    }
+    let bpp = upload.kind.bytes_per_pixel() as u64;
+    let expected = u64::from(rect.width)
+        .checked_mul(u64::from(rect.height))
+        .and_then(|pixels| pixels.checked_mul(bpp))
+        .ok_or(SceneError::Overflow)?;
+    if expected != upload.bytes.len() as u64 {
+        return Err(SceneError::InvalidUpload(
+            "atlas upload byte count does not match width * height * bytes per pixel",
+        ));
+    }
+    let _ = i32::try_from(rect.x).map_err(|_| SceneError::Overflow)?;
+    let _ = i32::try_from(rect.y).map_err(|_| SceneError::Overflow)?;
+    let end_x = rect.x.checked_add(rect.width).ok_or(SceneError::Overflow)?;
+    let end_y = rect.y.checked_add(rect.height).ok_or(SceneError::Overflow)?;
+    if end_x > i32::MAX as u32 || end_y > i32::MAX as u32 {
+        return Err(SceneError::Overflow);
+    }
+    Ok(())
 }
 
 fn push_rect(buffer: &mut Vec<u8>, rect: Rectangle) {
