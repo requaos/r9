@@ -1,6 +1,7 @@
 //! The `#G` Venus scene presenter and its per-window factory.
 
 use std::cell::RefMut;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use r9_draw::Rectangle;
@@ -23,6 +24,7 @@ pub struct VenusScenePresenter<T: GpuTransport> {
     width: u32,
     height: u32,
     pending_fence: Option<r9_venus::FenceId>,
+    image_layouts: BTreeMap<u64, u32>,
 }
 
 impl<T: GpuTransport + 'static> VenusScenePresenter<T> {
@@ -40,7 +42,17 @@ impl<T: GpuTransport + 'static> VenusScenePresenter<T> {
         let mono_image = ctx.alloc_venus_object_id();
         let poly_image = ctx.alloc_venus_object_id();
         let atlas = GlyphAtlas::shared(mono_image, poly_image);
-        Ok(Self { ctx, target, pipelines, queue, atlas, width, height, pending_fence: None })
+        Ok(Self {
+            ctx,
+            target,
+            pipelines,
+            queue,
+            atlas,
+            width,
+            height,
+            pending_fence: None,
+            image_layouts: BTreeMap::new(),
+        })
     }
 
     /// Build a Venus presenter around a shared atlas handle (for example one
@@ -59,7 +71,17 @@ impl<T: GpuTransport + 'static> VenusScenePresenter<T> {
         let height = height.max(1);
         let target =
             GpuBlob::alloc(&ctx, target_bytes(width, height), BlobUsage::DeviceRenderTarget)?;
-        Ok(Self { ctx, target, pipelines, queue, atlas, width, height, pending_fence: None })
+        Ok(Self {
+            ctx,
+            target,
+            pipelines,
+            queue,
+            atlas,
+            width,
+            height,
+            pending_fence: None,
+            image_layouts: BTreeMap::new(),
+        })
     }
 
     pub fn target_resource(&self) -> u32 {
@@ -110,7 +132,7 @@ impl<T: GpuTransport + 'static> ScenePresenter for VenusScenePresenter<T> {
             batcher.push_scene(scene, &mut atlas)?;
         }
         let command_buffer = self.ctx.alloc_venus_object_id();
-        let frame = batcher.stage(
+        let frame = batcher.stage_with_layouts(
             &self.ctx,
             self.target.gpu_res_id,
             &self.pipelines,
@@ -118,6 +140,7 @@ impl<T: GpuTransport + 'static> ScenePresenter for VenusScenePresenter<T> {
             self.queue,
             self.width,
             self.height,
+            &mut self.image_layouts,
         )?;
         self.pending_fence = Some(frame.fence);
         frame.wait(&self.ctx)?;

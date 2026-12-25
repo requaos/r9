@@ -20,12 +20,21 @@
 //! this module wrote, are the test: `target/gates/gpu/14-02-T7/oracle/`.
 //!
 //! [`wire`](crate::wire) is the tree's older sketch of this protocol, with
-//! command numbers of its own; nothing here shares a byte with it.
+//! command numbers of its own; its `vkCmdCopyBufferToImage` and
+//! `vkCmdPipelineBarrier` builders now share the standard layout below.
+//!
+//! `vkCmdCopyBufferToImage` serialization is pinned to virglrenderer 1.3.0
+//! (`ca50e008863837e094747a69974dde3ae148aeaa`) and its generated
+//! venus-protocol (`git-9fa07f3cf7810df293abe0ff6a96032192f960d3`), verified
+//! against venus-protocol `v1.1.3` (`ca19b6358d7cc491bc3e4de76f04c6700876a8fa`)
+//! used by Mesa (`80b500ce96678ba025c26a8e80e5eef0956897f2`).
 
 #![forbid(unsafe_code)]
 
 use alloc::vec::Vec;
 use core::fmt;
+
+pub use crate::wire::{BufferImageCopy, VkExtent3D, VkImageSubresourceLayers, VkOffset3D};
 
 /// One submission's bound: the kernel wraps at most this much in one
 /// `SUBMIT_3D`, and the host takes at most 4 MiB.
@@ -82,6 +91,7 @@ pub mod cmd {
     pub const CMD_SET_VIEWPORT: u32 = 94;
     pub const CMD_SET_SCISSOR: u32 = 95;
     pub const CMD_DRAW: u32 = 106;
+    pub const CMD_COPY_BUFFER_TO_IMAGE: u32 = 115;
     pub const CMD_COPY_IMAGE_TO_BUFFER: u32 = 116;
     pub const CMD_PIPELINE_BARRIER: u32 = 126;
     pub const GET_DEVICE_QUEUE2: u32 = 155;
@@ -137,22 +147,32 @@ pub mod vk {
     pub const IMAGE_LAYOUT_UNDEFINED: u32 = 0;
     pub const IMAGE_LAYOUT_GENERAL: u32 = 1;
     pub const IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
+    pub const IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
     pub const IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
+    pub const IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
     pub const IMAGE_VIEW_TYPE_2D: u32 = 1;
     pub const ASPECT_COLOR: u32 = 1;
     pub const COMPONENT_SWIZZLE_IDENTITY: u32 = 0;
     pub const FORMAT_UNDEFINED: u32 = 0;
     pub const R8G8B8A8_UNORM: u32 = 37;
     pub const B8G8R8A8_UNORM: u32 = 44;
+    /// `VK_BUFFER_USAGE_TRANSFER_SRC_BIT`.
+    pub const BUFFER_USAGE_TRANSFER_SRC: u32 = 1 << 0;
     /// `VK_BUFFER_USAGE_TRANSFER_DST_BIT`.
     pub const BUFFER_USAGE_TRANSFER_DST: u32 = 1 << 1;
-    /// `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT`.
+    /// `VK_IMAGE_USAGE_TRANSFER_DST_BIT`.
+    pub const IMAGE_USAGE_TRANSFER_DST: u32 = 1 << 1;
+    /// `VK_IMAGE_USAGE_SAMPLED_BIT`.
+    pub const IMAGE_USAGE_SAMPLED: u32 = 1 << 2;
+    /// `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT`.
     pub const IMAGE_USAGE_COLOR_ATTACHMENT: u32 = 1 << 4;
     pub const IMAGE_USAGE_TRANSFER_SRC: u32 = 1 << 0;
+    pub const ACCESS_SHADER_READ: u32 = 1 << 5;
     pub const ACCESS_COLOR_ATTACHMENT_WRITE: u32 = 1 << 8;
     pub const ACCESS_TRANSFER_READ: u32 = 1 << 11;
     pub const ACCESS_TRANSFER_WRITE: u32 = 1 << 12;
     pub const ACCESS_MEMORY_WRITE: u32 = 1 << 16;
+    pub const PIPELINE_STAGE_FRAGMENT_SHADER: u32 = 1 << 7;
     pub const PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT: u32 = 1 << 10;
     pub const PIPELINE_STAGE_TRANSFER: u32 = 1 << 12;
     pub const PIPELINE_STAGE_TOP_OF_PIPE: u32 = 1 << 0;
@@ -220,6 +240,8 @@ pub enum ProtocolError {
     Short,
     /// A count word that is not what the command's shape says.
     BadCount { cmd_type: u32, want: u64, got: u64 },
+    /// A command field is outside the values its wire layout can encode.
+    InvalidArgument,
 }
 
 impl fmt::Display for ProtocolError {
@@ -234,6 +256,7 @@ impl fmt::Display for ProtocolError {
             ProtocolError::BadCount { cmd_type, want, got } => {
                 write!(f, "venus: command {cmd_type} replied {got} where {want} was sent")
             }
+            ProtocolError::InvalidArgument => f.write_str("venus: invalid command argument"),
         }
     }
 }
@@ -1088,6 +1111,67 @@ impl Cs {
         self.u32(1);
         self.u32(0);
         self.u32(0);
+    }
+
+    /// `vkCmdCopyBufferToImage` with one or more standard
+    /// `VkBufferImageCopy` regions.
+    pub fn cmd_copy_buffer_to_image_regions(
+        &mut self,
+        command_buffer: u64,
+        buffer: u64,
+        image: u64,
+        dst_image_layout: u32,
+        regions: &[BufferImageCopy],
+    ) -> Result<(), ProtocolError> {
+        if regions.is_empty() {
+            return Err(ProtocolError::InvalidArgument);
+        }
+        for region in regions {
+            region.validate().map_err(|_| ProtocolError::InvalidArgument)?;
+        }
+        let region_count =
+            u32::try_from(regions.len()).map_err(|_| ProtocolError::InvalidArgument)?;
+        self.begin(cmd::CMD_COPY_BUFFER_TO_IMAGE, Shape::None);
+        self.id(command_buffer);
+        self.id(buffer);
+        self.id(image);
+        self.u32(dst_image_layout);
+        self.u32(region_count);
+        self.count(regions.len())?;
+        for region in regions {
+            self.u64(region.buffer_offset);
+            self.u32(region.buffer_row_length);
+            self.u32(region.buffer_image_height);
+            self.u32(region.image_subresource.aspect_mask);
+            self.u32(region.image_subresource.mip_level);
+            self.u32(region.image_subresource.base_array_layer);
+            self.u32(region.image_subresource.layer_count);
+            self.i32(region.image_offset.x);
+            self.i32(region.image_offset.y);
+            self.i32(region.image_offset.z);
+            self.u32(region.image_extent.width);
+            self.u32(region.image_extent.height);
+            self.u32(region.image_extent.depth);
+        }
+        Ok(())
+    }
+
+    /// Region-copy builder alias for [`Self::cmd_copy_buffer_to_image_regions`].
+    pub fn cmd_copy_buffer_to_image(
+        &mut self,
+        command_buffer: u64,
+        buffer: u64,
+        image: u64,
+        dst_image_layout: u32,
+        regions: &[BufferImageCopy],
+    ) -> Result<(), ProtocolError> {
+        self.cmd_copy_buffer_to_image_regions(
+            command_buffer,
+            buffer,
+            image,
+            dst_image_layout,
+            regions,
+        )
     }
 
     pub fn cmd_copy_image_to_buffer(

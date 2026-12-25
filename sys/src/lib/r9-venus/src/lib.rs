@@ -29,7 +29,7 @@ pub mod wire;
 pub use blob::{BLOB_ALIGN, BlobUsage, GpuBlob, MAX_BLOB_SIZE};
 pub use context::{FENCE_WAIT_POLLS, FenceId, GpuContext, GpuResId, VenusError};
 pub use mapped::MappedBlob;
-pub use protocol::{Cs, MemoryProperties, ProtocolError, Reply, Shape, read_replies};
+pub use protocol::{Cs, ImageBarrier, MemoryProperties, ProtocolError, Reply, Shape, read_replies};
 pub use replay::{
     BlobBinding, GpuResRemapTable, MAX_VENUS_REPLAY_BYTES, MigWireError, RejectVentiWeights,
     ReplayError, ReplayStats, VentiWeightResolver, VenusCmdKind, VenusReplayHeader,
@@ -38,10 +38,13 @@ pub use replay::{
 pub use ringless::{MAX_LOAD, REPLY_BYTES, Ringless};
 pub use transport::{CloneSession, FsGpuTransport, FsOps, GpuTransport, Handle, Node};
 pub use wire::{
-    MAX_CMD_BUF, VENUS_CAPSET_ID, VenusCmdBuf, VenusCmdHeader, VkExtent2D, VkFormat, VkRect2D,
+    BufferImageCopy, MAX_CMD_BUF, VENUS_CAPSET_ID, VenusCmdBuf, VenusCmdHeader, VkExtent2D,
+    VkExtent3D, VkFormat, VkImageSubresourceLayers, VkOffset3D, VkRect2D,
 };
 
 #[cfg(test)]
 mod protocol_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wire_tests;
