@@ -2506,13 +2506,18 @@ pub trait GpuBackend {
         let reply = self.submit_control(&encode_get_display_info(0))?;
         decode_display_info_resp(&reply)
     }
-    /// Copy a `Framebuffer2D` to the bound 2D scanout and flush it.  The
-    /// 2D fallback backend implements this; a Venus-only backend leaves
-    /// the refusal.
+    /// Copy a complete `Framebuffer2D` to the bound 2D scanout and flush
+    /// it.  Every presentation replaces the full in-bounds frame.  The 2D
+    /// fallback backend implements this; a Venus-only backend leaves the
+    /// refusal.
     fn scanout_flush(&mut self, _fb: &crate::devdraw::Framebuffer2D) -> Result<()> {
         Err("devgpu: no 2D scanout")
     }
-    /// Copy the dirty sub-rectangle (or full frame if `None`) to the bound 2D scanout.
+    /// Present the complete in-bounds frame on the bound 2D scanout.
+    ///
+    /// The `dirty` rectangle is a scheduling/diagnostic hint only: every
+    /// implementation copies and presents the complete frame, ignoring the
+    /// hint.  Kept for compatibility with devdraw's flush hook.
     fn scanout_flush_rect(
         &mut self,
         fb: &crate::devdraw::Framebuffer2D,
@@ -2522,8 +2527,10 @@ pub trait GpuBackend {
     }
     /// Lay one row of pixel bytes into the 2D scanout's backing, in the
     /// scanout's own format, starting at pixel (`x`, `y`) — as many pixels
-    /// as the slice holds bytes divided by four.  [`scanout_show`](Self::scanout_show)
-    /// hands what was laid in to the display.
+    /// as the slice holds bytes divided by four.  This is the host-blit /
+    /// readback composition seam, not the devdraw presentation path.
+    /// [`scanout_show`](Self::scanout_show) hands what was laid in to the
+    /// display.
     fn scanout_store(&mut self, _x: u32, _y: u32, _bytes: &[u8]) -> Result<()> {
         Err("devgpu: no 2D scanout")
     }
@@ -2532,7 +2539,12 @@ pub trait GpuBackend {
     fn scanout_load(&mut self, _x: u32, _y: u32, _out: &mut [u8]) -> Result<()> {
         Err("devgpu: no 2D scanout")
     }
-    /// Hand a rectangle of the 2D scanout's backing to the display.
+    /// Hand a rectangle of the 2D scanout's backing to the display for the
+    /// host-blit/readback path: it presents the copied source rectangle,
+    /// not a partial frame presentation.  Devdraw presentation always
+    /// calls [`scanout_flush`](Self::scanout_flush) /
+    /// [`scanout_flush_rect`](Self::scanout_flush_rect) with the complete
+    /// frame.
     fn scanout_show(&mut self, _rect: GpuRect) -> Result<()> {
         Err("devgpu: no 2D scanout")
     }
@@ -2796,6 +2808,117 @@ pub fn scanout_rect_offset(
     let first = scanout_row_offset(width, backing_len, rect.x, rect.y, row_bytes)?;
     scanout_row_offset(width, backing_len, rect.x, last, row_bytes)?;
     Ok(first as u64)
+}
+
+/// The exact backing byte range a successful transfer of `rect` covers:
+/// from the first byte of its top row to the end of its last row.  The
+/// range includes inter-row padding when the rectangle is narrower than
+/// the scanout, and ends before any trailing row padding.
+pub fn scanout_rect_bytes(
+    scanout_width: u32,
+    scanout_height: u32,
+    backing_len: usize,
+    rect: GpuRect,
+) -> Result<core::ops::Range<usize>> {
+    let first = scanout_rect_offset(scanout_width, scanout_height, backing_len, rect)?;
+    let first =
+        usize::try_from(first).map_err(|_| "devgpu: the rectangle is outside the scanout")?;
+    let stride = (scanout_width as usize)
+        .checked_mul(4)
+        .ok_or("devgpu: scanout stride overflows")?;
+    let row_bytes = (rect.width as usize)
+        .checked_mul(4)
+        .ok_or("devgpu: the rectangle is too wide")?;
+    let rows_between = (rect.height as usize)
+        .checked_sub(1)
+        .ok_or("devgpu: empty scanout rectangle")?;
+    let last = first
+        .checked_add(
+            rows_between
+                .checked_mul(stride)
+                .ok_or("devgpu: scanout byte range overflows")?,
+        )
+        .and_then(|at| at.checked_add(row_bytes))
+        .ok_or("devgpu: scanout byte range overflows")?;
+    if last > backing_len {
+        return Err("devgpu: the rectangle is outside the scanout");
+    }
+    Ok(first..last)
+}
+
+/// The complete in-bounds rectangle of `fb` on a `width` x `height`
+/// scanout.  `None` when either dimension clips the frame to zero pixels.
+pub fn scanout_frame_rect(
+    width: u32,
+    height: u32,
+    fb: &crate::devdraw::Framebuffer2D,
+) -> Option<GpuRect> {
+    let w = width.min(fb.width());
+    let h = height.min(fb.height());
+    (w != 0 && h != 0).then(|| GpuRect::new(0, 0, w, h))
+}
+
+/// A complete-frame scanout presentation: the full in-bounds rectangle and
+/// the exact byte range (`start..end`, end exclusive) it covers in the
+/// scanout backing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanoutFrame {
+    pub rect: GpuRect,
+    pub bytes: core::ops::Range<usize>,
+}
+
+/// Write the complete in-bounds frame to a 2D scanout backing.
+///
+/// Every presentation is a full-frame replacement: the whole frame, clipped
+/// only to the scanout and source dimensions, is converted row by row into
+/// B8G8R8A8 bytes (Plan 9's `0xRRGGBBAA` word as B, G, R, A) and handed to
+/// `write_row` at the exact backing offset of each row.  Stride padding and
+/// rows outside the clipped frame are left untouched.  `dirty` is accepted
+/// only as devdraw's scheduling/diagnostic hint and never narrows the write.
+/// Returns the full rectangle and presented byte range, or `None` when the
+/// frame clips to zero pixels.
+pub fn flush_scanout_frame(
+    scanout_width: u32,
+    scanout_height: u32,
+    backing_len: usize,
+    fb: &crate::devdraw::Framebuffer2D,
+    _dirty: Option<crate::devdraw::Rect>,
+    mut write_row: impl FnMut(usize, &[u8]),
+) -> Result<Option<ScanoutFrame>> {
+    let Some(rect) = scanout_frame_rect(scanout_width, scanout_height, fb) else {
+        return Ok(None);
+    };
+    let bytes = scanout_rect_bytes(scanout_width, scanout_height, backing_len, rect)?;
+    let stride = (scanout_width as usize)
+        .checked_mul(4)
+        .ok_or("devgpu: scanout stride overflows")?;
+    let px_width = rect.width as usize;
+    let row_len = px_width.checked_mul(4).ok_or("devgpu: the row is too wide")?;
+    let fb_width = fb.width() as usize;
+    let pixels = fb.pixels();
+    let mut row = alloc::vec![0u8; row_len];
+    for y in 0..rect.height as usize {
+        let offset = bytes
+            .start
+            .checked_add(y.checked_mul(stride).ok_or("devgpu: scanout byte range overflows")?)
+            .ok_or("devgpu: scanout byte range overflows")?;
+        if offset
+            .checked_add(row_len)
+            .is_none_or(|end| end > bytes.end)
+        {
+            return Err("devgpu: the row is outside the scanout");
+        }
+        let src_start = y.checked_mul(fb_width).ok_or("devgpu: scanout source overflows")?;
+        let src_end =
+            src_start.checked_add(px_width).ok_or("devgpu: scanout source overflows")?;
+        let src = pixels.get(src_start..src_end).ok_or("devgpu: framebuffer is too small")?;
+        for (dst, &pixel) in row.chunks_exact_mut(4).zip(src.iter()) {
+            // Plan 9's 0xRRGGBBAA word as B,G,R,A bytes.
+            dst.copy_from_slice(&pixel.rotate_right(8).to_le_bytes());
+        }
+        write_row(offset, &row);
+    }
+    Ok(Some(ScanoutFrame { rect, bytes }))
 }
 
 /// What a blob is for; maps to `blob_mem`/`blob_flags`.
@@ -5237,7 +5360,8 @@ pub fn blob_segment(ctx_id: u32, slot_id: u32) -> Option<crate::attach::SharedId
     guard.as_ref()?.blob_segment(ctx_id, slot_id)
 }
 
-/// `#i`'s flush hook: copy the client's framebuffer to the 2D scanout.
+/// `#i`'s flush hook: copy the client's complete framebuffer to the 2D
+/// scanout.  `dirty` is passed along as a scheduling/diagnostic hint only.
 fn scanout_hook(
     fb: &crate::devdraw::Framebuffer2D,
     dirty: Option<crate::devdraw::Rect>,

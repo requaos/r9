@@ -858,11 +858,13 @@ impl DrawClient {
         }
     }
 
-    /// Harvey `drawflush`/`dstflush`: what a `v` from this client must scan
-    /// out of `presenter`'s framebuffer, only rects written to a screen: its
-    /// own (0) when it presents itself, else images still mirrored into the
-    /// owner's.  An image whose link was cut is off screen.  `None` when
-    /// nothing visible changed.
+    /// Harvey `drawflush`/`dstflush`: the dirty-rectangle hint a `v` from
+    /// this client reports for `presenter`'s framebuffer, only rects
+    /// written to a screen: its own (0) when it presents itself, else
+    /// images still mirrored into the owner's.  An image whose link was cut
+    /// is off screen.  `None` when nothing visible changed.  This is a
+    /// scheduling/diagnostic hint only; presentation always replaces the
+    /// complete frame.
     fn flush_bounds(&mut self, presents_itself: bool) -> Option<Rect> {
         let dirty = core::mem::take(&mut self.dirty);
         let links = &self.named_links;
@@ -1039,6 +1041,8 @@ pub struct DrawDevice {
     cons_x: i32,
     cons_y: i32,
     console_claimed: bool,
+    /// Framebuffer awaiting a flush and the dirty hint (not a partial
+    /// presentation request; consumers present the complete frame).
     pending_flush: Option<(Arc<Framebuffer2D>, Option<Rect>)>,
 }
 
@@ -1531,6 +1535,8 @@ impl DrawDevice {
             return self.apply_packet_inner(client_id, packet);
         }
         let pending = self.pending_flush.take();
+        // Preserve only the dirty hint across another packet; the hook
+        // still presents the complete frame.
         let owner_rect = pending.as_ref().and_then(|(fb, rect)| {
             self.clients
                 .iter()
@@ -1754,6 +1760,8 @@ impl DrawDevice {
                         .is_some_and(|&(_, image)| image != 0);
                 let bounds = self.client_mut_or(client_id)?.flush_bounds(flush_owner == client_id);
                 self.pending_flush = match bounds {
+                    // `Some(r)` is a scheduling/diagnostic hint; consumers
+                    // present the complete framebuffer.
                     Some(r) if !managed => {
                         self.clients.get(&flush_owner).map(|c| (Arc::clone(&c.fb), Some(r)))
                     }
@@ -3832,10 +3840,14 @@ static DEFERRED_REFS: crate::fdgrp::RefQueue = crate::fdgrp::RefQueue::new("draw
 #[cfg(test)]
 pub(crate) static GLOBAL_DRAW_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const CONS_DEFERRED_MAX: usize = 64 * 1024;
+/// The live backend's 2D flush.  The `Option<Rect>` is devdraw's dirty
+/// scheduling/diagnostic hint only: a hook must present the complete frame.
 type ScanoutHook = fn(&Framebuffer2D, Option<Rect>) -> Result<()>;
 static SCANOUT_HOOK: Lock<Option<ScanoutHook>> = Lock::new("drawscanout", None);
 
-/// Install the live backend's 2D flush (the `'v'` opcode calls it).
+/// Install the live backend's 2D flush (the `'v'` opcode calls it).  The
+/// dirty hint passed to the hook never narrows presentation: every hook
+/// scans out the complete framebuffer.
 pub fn set_scanout_hook(hook: ScanoutHook) {
     let node = LockNode::new();
     *SCANOUT_HOOK.lock(&node) = Some(hook);

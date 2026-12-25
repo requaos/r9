@@ -3019,6 +3019,41 @@ fn gpu_display_event_pending() -> bool {
     guard.as_ref().is_some_and(virtio::display_event_pending)
 }
 
+/// The complete-frame desktop scanout flush: the devdraw dirty rectangle is
+/// a scheduling/diagnostic hint only and never narrows the write.
+#[cfg(any(test, dev_gpu))]
+fn flush_desktop_scanout_frame(
+    scanout_width: u32,
+    scanout_height: u32,
+    backing_len: usize,
+    fb: &port::devdraw::Framebuffer2D,
+    dirty: Option<port::devdraw::Rect>,
+    write_row: impl FnMut(usize, &[u8]),
+) -> port::Result<Option<port::devgpu::ScanoutFrame>> {
+    port::devgpu::flush_scanout_frame(
+        scanout_width,
+        scanout_height,
+        backing_len,
+        fb,
+        dirty,
+        write_row,
+    )
+}
+
+/// The transfer/flush packets for one presented scanout rectangle,
+/// starting at the rectangle's first backing byte.
+#[cfg(any(test, dev_gpu))]
+fn scanout_present_packets(
+    resource: u32,
+    rect: port::devgpu::GpuRect,
+    bytes: &core::ops::Range<usize>,
+) -> (alloc::vec::Vec<u8>, alloc::vec::Vec<u8>) {
+    (
+        port::devgpu::encode_transfer_to_host_2d(0, resource, bytes.start as u64, rect),
+        port::devgpu::encode_resource_flush(0, resource, rect),
+    )
+}
+
 #[cfg(dev_gpu)]
 impl<M: RingMem> DesktopGpu<M> {
     fn new(
@@ -3119,9 +3154,8 @@ impl<M: RingMem> DesktopGpu<M> {
             crate::cache::clean_invalidate_range(page.1.start(), PAGE_SIZE_4K);
         }
         let res = self.resource.ok_or("virtio-gpu: no scanout resource")?;
-        let transfer = port::devgpu::encode_transfer_to_host_2d(0, res, bytes.start as u64, rect);
+        let (transfer, flush) = scanout_present_packets(res, rect, &bytes);
         port::devgpu::GpuBackend::submit_control(&mut self.inner, &transfer)?;
-        let flush = port::devgpu::encode_resource_flush(0, res, rect);
         port::devgpu::GpuBackend::submit_control(&mut self.inner, &flush)?;
         Ok(())
     }
@@ -3232,41 +3266,20 @@ impl<M: RingMem> port::devgpu::GpuBackend for DesktopGpu<M> {
         dirty: Option<port::devdraw::Rect>,
     ) -> port::Result<()> {
         self.bind_scanout()?;
-        let w = self.width.min(fb.width());
-        let h = self.height.min(fb.height());
-        if w == 0 || h == 0 {
+        // Full-frame scanout contract: `dirty` is a scheduling/diagnostic
+        // hint only; every presentation writes and shows the complete frame.
+        let Some(frame) = flush_desktop_scanout_frame(
+            self.width,
+            self.height,
+            self.scanout.len(),
+            fb,
+            dirty,
+            |offset, row| self.scanout.write_bytes(offset, row),
+        )?
+        else {
             return Ok(());
-        }
-        let (x0, y0, x1, y1) = match dirty {
-            Some(r) => {
-                let x0 = r.min.x.clamp(0, w as i32) as u32;
-                let y0 = r.min.y.clamp(0, h as i32) as u32;
-                let x1 = r.max.x.clamp(0, w as i32) as u32;
-                let y1 = r.max.y.clamp(0, h as i32) as u32;
-                if x0 >= x1 || y0 >= y1 {
-                    return Ok(());
-                }
-                (x0, y0, x1, y1)
-            }
-            None => (0, 0, w, h),
         };
-        let rw = x1 - x0;
-        let rh = y1 - y0;
-        let stride = self.width as usize * 4;
-        let fb_w = fb.width() as usize;
-        let pixels = fb.pixels();
-        let mut row = alloc::vec![0u8; rw as usize * 4];
-        for y in y0..y1 {
-            let src = &pixels[y as usize * fb_w + x0 as usize..y as usize * fb_w + x1 as usize];
-            for (dst, &pixel) in row.chunks_exact_mut(4).zip(src.iter()) {
-                // Plan 9's 0xRRGGBBAA word as B,G,R,A bytes.
-                dst.copy_from_slice(&pixel.rotate_right(8).to_le_bytes());
-            }
-            self.scanout.write_bytes(y as usize * stride + x0 as usize * 4, &row);
-        }
-        let first_byte = y0 as usize * stride + x0 as usize * 4;
-        let last_byte = ((y1 as usize - 1) * stride + x1 as usize * 4).saturating_sub(1);
-        self.show_rect(port::devgpu::GpuRect::new(x0, y0, rw, rh), first_byte..last_byte + 1)
+        self.show_rect(frame.rect, frame.bytes)
     }
 }
 
@@ -4688,5 +4701,166 @@ mod nvme_tests {
         );
         assert_eq!(nvme_bar_at(u64::MAX, u64::MAX, 0, 0x4000), None);
         assert_eq!(nvme_bar_at(0, u64::MAX, usize::MAX, 0x4000), None);
+    }
+}
+
+#[cfg(test)]
+mod gpu_scanout_tests {
+    use super::{flush_desktop_scanout_frame, scanout_present_packets};
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use port::devdraw::{Framebuffer2D, Rect};
+    use port::devgpu::{
+        decode_resource_flush, decode_transfer_to_host_2d, GpuRect, ScanoutFrame,
+    };
+
+    fn pattern_fb(width: u32, height: u32, seed: u32) -> Framebuffer2D {
+        let mut fb = Framebuffer2D::new(width, height, 0);
+        for y in 0..height {
+            for x in 0..width {
+                let r = (x * 31 + y * 17 + seed) & 0xFF;
+                let g = (x * 13 + y * 29 + seed * 3) & 0xFF;
+                let b = (x * 7 + y * 11 + seed * 5) & 0xFF;
+                fb.put_pixel(x as i32, y as i32, (r << 24) | (g << 16) | (b << 8) | 0xFF);
+            }
+        }
+        fb
+    }
+
+    fn expected_row(fb: &Framebuffer2D, y: u32, width: u32) -> Vec<u8> {
+        let mut row = Vec::new();
+        for x in 0..width {
+            let pixel = fb.pixel(x as i32, y as i32).expect("pixel");
+            row.extend_from_slice(&pixel.rotate_right(8).to_le_bytes());
+        }
+        row
+    }
+
+    fn run_flush(
+        width: u32,
+        height: u32,
+        fb: &Framebuffer2D,
+        dirty: Option<Rect>,
+    ) -> (Vec<u8>, Option<ScanoutFrame>, Vec<(usize, Vec<u8>)>) {
+        let len = width as usize * height as usize * 4;
+        let mut backing = vec![0xA5u8; len];
+        let mut writes = Vec::new();
+        let frame = flush_desktop_scanout_frame(width, height, len, fb, dirty, |offset, row| {
+            writes.push((offset, row.to_vec()));
+            backing[offset..offset + row.len()].copy_from_slice(row);
+        })
+        .expect("flush");
+        (backing, frame, writes)
+    }
+
+    #[test]
+    fn dirty_hints_never_narrow_virt_scanout() {
+        let fb = pattern_fb(8, 4, 5);
+        let hints = [
+            None,
+            Some(Rect::from_coords(0, 0, 1, 1)),
+            Some(Rect::from_coords(7, 3, 8, 4)),
+            Some(Rect::from_coords(0, 0, 4, 4)),
+            Some(Rect::from_coords(4, 0, 8, 4)),
+            Some(Rect::from_coords(3, 2, 3, 2)),
+            Some(Rect::from_coords(-10, -10, -1, -1)),
+            Some(Rect::from_coords(99, 99, 150, 150)),
+        ];
+        let baseline = run_flush(8, 4, &fb, None);
+        let baseline_frame = baseline.1.as_ref().expect("frame");
+        assert_eq!(baseline_frame.rect, GpuRect::new(0, 0, 8, 4));
+        assert_eq!(baseline_frame.bytes, 0..128);
+        for y in 0..4u32 {
+            let at = y as usize * 32;
+            assert_eq!(&baseline.0[at..at + 32], &expected_row(&fb, y, 8)[..]);
+        }
+        for hint in hints {
+            let run = run_flush(8, 4, &fb, hint);
+            assert_eq!(run.0, baseline.0, "virt hint {hint:?} changed pixels");
+            assert_eq!(run.1, baseline.1, "virt hint {hint:?} changed frame");
+            assert_eq!(run.2, baseline.2, "virt hint {hint:?} changed writes");
+            assert!(run.0.iter().all(|&b| b != 0xA5), "virt hint {hint:?} left sentinels");
+        }
+    }
+
+    #[test]
+    fn stride_padding_conversion_and_presented_packets_cover_the_full_frame() {
+        let mut fb = pattern_fb(4, 2, 7);
+        fb.put_pixel(0, 0, 0x1122_33FF);
+        let (backing, frame, writes) =
+            run_flush(6, 3, &fb, Some(Rect::from_coords(1, 0, 2, 1)));
+        let frame = frame.expect("frame");
+        assert_eq!(frame.rect, GpuRect::new(0, 0, 4, 2));
+        assert_eq!(frame.bytes, 0..40);
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0], (0, expected_row(&fb, 0, 4)));
+        assert_eq!(writes[1], (24, expected_row(&fb, 1, 4)));
+        assert_eq!(&backing[..4], &[0x33, 0x22, 0x11, 0xFF]);
+        assert_eq!(&backing[16..24], &[0xA5; 8]);
+        assert_eq!(&backing[40..48], &[0xA5; 8]);
+        assert_eq!(&backing[48..], &[0xA5; 24]);
+
+        let (transfer, flush) = scanout_present_packets(3, frame.rect, &frame.bytes);
+        let (_, offset, resource, rect) =
+            decode_transfer_to_host_2d(&transfer).expect("transfer");
+        assert_eq!(offset, frame.bytes.start as u64);
+        assert_eq!(resource, 3);
+        assert_eq!(rect, GpuRect::new(0, 0, 4, 2));
+        let (_, flush_resource, flush_rect) = decode_resource_flush(&flush).expect("flush");
+        assert_eq!(flush_resource, 3);
+        assert_eq!(flush_rect, GpuRect::new(0, 0, 4, 2));
+    }
+
+    #[test]
+    fn size_mismatches_zero_frames_and_bad_backing_are_safe() {
+        let small = pattern_fb(3, 2, 1);
+        let (backing, frame, _) = run_flush(5, 4, &small, None);
+        assert_eq!(frame.expect("clipped").rect, GpuRect::new(0, 0, 3, 2));
+        let mut expected = vec![0xA5u8; 5 * 4 * 4];
+        expected[0..12].copy_from_slice(&expected_row(&small, 0, 3));
+        expected[20..32].copy_from_slice(&expected_row(&small, 1, 3));
+        assert_eq!(backing, expected);
+
+        let large = pattern_fb(7, 5, 2);
+        let (backing, frame, _) = run_flush(4, 3, &large, None);
+        let frame = frame.expect("clipped");
+        assert_eq!(frame.rect, GpuRect::new(0, 0, 4, 3));
+        assert_eq!(frame.bytes, 0..48);
+        for y in 0..3u32 {
+            let at = y as usize * 16;
+            assert_eq!(&backing[at..at + 16], &expected_row(&large, y, 4)[..]);
+        }
+
+        let zero_w = Framebuffer2D::new(0, 5, 0xFFFF_FFFF);
+        assert_eq!(run_flush(4, 3, &zero_w, None).1, None);
+        let zero_h = Framebuffer2D::new(5, 0, 0xFFFF_FFFF);
+        assert_eq!(run_flush(4, 3, &zero_h, None).1, None);
+        let mut writes = 0usize;
+        let err = flush_desktop_scanout_frame(4, 3, 47, &large, None, |_, _| writes += 1)
+            .unwrap_err();
+        assert_eq!(err, "devgpu: the row is outside the scanout");
+        assert_eq!(writes, 0);
+    }
+
+    #[test]
+    fn resize_then_complete_frame_on_the_new_mode() {
+        let old_fb = pattern_fb(4, 2, 4);
+        let (_, old_frame, _) =
+            run_flush(4, 2, &old_fb, Some(Rect::from_coords(0, 0, 1, 1)));
+        assert_eq!(old_frame.expect("old").rect, GpuRect::new(0, 0, 4, 2));
+
+        let new_fb = pattern_fb(6, 3, 8);
+        let (backing, new_frame, _) =
+            run_flush(6, 3, &new_fb, Some(Rect::from_coords(5, 2, 6, 3)));
+        let frame = new_frame.expect("new");
+        assert_eq!(frame.rect, GpuRect::new(0, 0, 6, 3));
+        assert_eq!(frame.bytes, 0..72);
+        for y in 0..3u32 {
+            let at = y as usize * 24;
+            assert_eq!(&backing[at..at + 24], &expected_row(&new_fb, y, 6)[..]);
+        }
+        let (transfer, _) = scanout_present_packets(5, frame.rect, &frame.bytes);
+        let (_, offset, resource, rect) = decode_transfer_to_host_2d(&transfer).unwrap();
+        assert_eq!((offset, resource, rect), (0, 5, GpuRect::new(0, 0, 6, 3)));
     }
 }
