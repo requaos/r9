@@ -358,7 +358,10 @@ fn init_watchdog(dt: &DeviceTree) {
         return;
     };
     let wdt = DwWdt::new(mmio.clone());
-    if let Err(e) = wdt.set_period(0x0B) {
+    // Max period (~89 s at 24 MHz): board init runs with IRQs masked on the
+    // dev_exec path, so the CPU0-tick kick does not start until the first
+    // process returns to EL0.  A short period resets mid-boot.
+    if let Err(e) = wdt.set_period(0x0F) {
         println!("orangepi5pro: wdt period failed: {e}");
         return;
     }
@@ -1006,6 +1009,8 @@ static LIVE_EMMC: Lock<Option<LiveEmmc>> = Lock::new("orangepi5pro-emmc", None);
 #[cfg(any(test, feature = "drv-sdhci"))]
 fn init_emmc(dt: &DeviceTree) {
     let _ = dt;
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("emmc: enter\n");
     let mmio = match map_block("emmc", EMMC_BASE, 0x10000) {
         Ok(m) => m,
         Err(e) => {
@@ -1013,6 +1018,8 @@ fn init_emmc(dt: &DeviceTree) {
             return;
         }
     };
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("emmc: mapped\n");
     let host = Sdhci::new(&mmio);
     if host.reset_all().is_err()
         || host.set_bus_power(BusVoltage::V3_3).is_err()
@@ -1021,20 +1028,36 @@ fn init_emmc(dt: &DeviceTree) {
         println!("orangepi5pro: emmc host init failed");
         return;
     }
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("emmc: host init\n");
     if host.go_idle_state().is_err() {
         println!("orangepi5pro: emmc no card");
         return;
     }
-    let _ = host.send_if_cond(1, 0xAA);
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("emmc: idle\n");
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("emmc: opcond\n");
     let mut sdhc = false;
     let mut ready = false;
+    let mut failures = 0u32;
+    // eMMC answers CMD1 (SEND_OP_COND), not the SD ACMD41 pair.
     for _ in 0..1000 {
-        if let Ok(resp) = host.sd_send_op_cond(0, 0x40FF_8000) {
-            let ocr = resp.word0();
-            if ocr & (1 << 31) != 0 {
-                sdhc = ocr & (1 << 30) != 0;
-                ready = true;
-                break;
+        match host.send_op_cond(0x40FF_8000) {
+            Ok(resp) => {
+                failures = 0;
+                let ocr = resp.word0();
+                if ocr & (1 << 31) != 0 {
+                    sdhc = ocr & (1 << 30) != 0;
+                    ready = true;
+                    break;
+                }
+            }
+            Err(_) => {
+                failures += 1;
+                if failures >= 8 {
+                    break;
+                }
             }
         }
         delay_ms(1);
@@ -1043,6 +1066,8 @@ fn init_emmc(dt: &DeviceTree) {
         println!("orangepi5pro: emmc card not ready");
         return;
     }
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("emmc: opcond ready\n");
     let Ok(_) = host.all_send_cid() else {
         println!("orangepi5pro: emmc CID failed");
         return;
@@ -1240,6 +1265,8 @@ pub fn usb_kbd_pending() -> bool {
 ))]
 fn init_xhci(dt: &DeviceTree) {
     let _ = dt;
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("xhci: enter\n");
     let _ = drive_gpio(GPIO_USB_VBUS, true);
     let mmio = match map_block("xhci0", XHCI_BASE, 0x10000) {
         Ok(m) => m,
@@ -1952,6 +1979,8 @@ fn simplefb_scanout(fb: &Framebuffer2D, _dirty: Option<Rect>) -> Result<()> {
 
 #[cfg(any(test, feature = "drv-simplefb"))]
 fn init_simplefb(dt: &DeviceTree) {
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("simplefb: enter\n");
     let config = match SimpleFbConfig::from_fdt(dt) {
         Ok(config) => config,
         Err(e) => {
@@ -2195,7 +2224,11 @@ pub fn init_devices(dt: &DeviceTree) {
     super::lt8711uxd::init_boot_power();
     super::rtc::init(dt);
     let _ = probe_fdt_table_cmdline(dt, FDT_DRIVERS, &mut ctx, cmdline);
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("devices: fdt done\n");
     let _ = probe_pci_table_cmdline(&[YT6801_DEVICE], PCI_DRIVERS, &mut ctx, cmdline);
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("devices: pci done\n");
     #[cfg(any(
         feature = "drv-mali",
         feature = "drv-vop2",
@@ -2205,15 +2238,28 @@ pub fn init_devices(dt: &DeviceTree) {
         feature = "drv-rknn"
     ))]
     {
+        crate::pre_mmu::util::putstr_post_mmu("devices: accel\n");
         let inventory = drivers::soc::rk3588_accel::inventory(dt);
-        println!("orangepi5pro: accel fdt {}", inventory.summary());
+        crate::pre_mmu::util::putstr_post_mmu("devices: accel inv done\n");
+        let summary = inventory.summary();
+        crate::pre_mmu::util::putstr_post_mmu("devices: accel summary ");
+        crate::pre_mmu::util::putstr_post_mmu(summary.as_str());
+        crate::pre_mmu::util::putstr_post_mmu("\n");
     }
     #[cfg(feature = "drv-rknn")]
     super::npu::init(dt);
     #[cfg(feature = "drv-mali")]
-    super::mali::init(dt);
+    {
+        crate::pre_mmu::util::putstr_post_mmu("devices: mali\n");
+        super::mali::init(dt);
+        crate::pre_mmu::util::putstr_post_mmu("devices: mali done\n");
+    }
     #[cfg(all(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))]
-    super::hdmi::init(dt);
+    {
+        crate::pre_mmu::util::putstr_post_mmu("devices: hdmi\n");
+        super::hdmi::init(dt);
+        crate::pre_mmu::util::putstr_post_mmu("devices: hdmi done\n");
+    }
     // Console RX is SPI 333 -> INTID 365; arm it for the future trap dispatch.
     super::gic::enable(super::uart::CONSOLE_INTID, 0xA0);
 }

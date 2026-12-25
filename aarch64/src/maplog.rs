@@ -159,6 +159,14 @@ unsafe impl Frames for ArchFrames {
                 let _ = deallocate_physpage(PhysAddr::new(pa));
                 return Err(NoFrame);
             }
+            // The allocator's zero_frame is best-effort during its one-time
+            // alias setup; the Frames contract promises a zeroed frame, so
+            // zero it here through the alias just mapped.
+            // SAFETY: alias(pa) just mapped this exclusively owned frame
+            // read/write at KZERO + pa for PAGE_SIZE_4K bytes.
+            unsafe {
+                core::ptr::write_bytes((pa as usize).wrapping_add(KZERO) as *mut u8, 0, PAGE_SIZE_4K);
+            }
             Ok(pa)
         }
         #[cfg(test)]
@@ -232,6 +240,11 @@ unsafe impl Frames for ArchFramesNoEvict {
             if alias_no_evict(pa).is_err() {
                 let _ = deallocate_physpage(PhysAddr::new(pa));
                 return Err(NoFrame);
+            }
+            // SAFETY: alias_no_evict(pa) just mapped this exclusively owned
+            // frame read/write at KZERO + pa for PAGE_SIZE_4K bytes.
+            unsafe {
+                core::ptr::write_bytes((pa as usize).wrapping_add(KZERO) as *mut u8, 0, PAGE_SIZE_4K);
             }
             Ok(pa)
         }

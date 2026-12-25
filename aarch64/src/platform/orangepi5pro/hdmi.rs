@@ -8,6 +8,7 @@
 
 #![allow(dead_code)]
 
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use port::devdraw::{Framebuffer2D, Rect};
@@ -419,6 +420,7 @@ struct LiveHdmi {
     mem: OpiFrameMemory,
     front: BufferConfig,
     back: BufferConfig,
+    edid: Vec<u8>,
     next_fence: u32,
     vop_irq: u32,
     hpd_irq: u32,
@@ -451,6 +453,47 @@ fn native_scanout(fb: &Framebuffer2D, _dirty: Option<Rect>) -> Result<()> {
     vop.queue_flip(target_phys, fb, mem, Some(fence), now)?;
     *next_fence = fence.wrapping_add(1);
     Ok(())
+}
+
+/// Present a GPU-rendered buffer directly on VOP2 VP0 (zero-copy).  The
+/// buffer's physical address comes from the Mali blob registry; VOP2 takes
+/// the new base at the next vblank.  No CPU composition or cursor is done.
+pub fn present_direct(phys: u64) -> Result<()> {
+    let node = LockNode::new();
+    let mut guard = LIVE.lock(&node);
+    let Some(live) = guard.as_mut() else {
+        return Err("orangepi5pro-hdmi: not initialized");
+    };
+    // Re-presenting the buffer already being scanned out (or already queued)
+    // needs no new flip: VOP2 continuously scans the same base address.
+    if live.vop.front_phys() == Some(phys) || live.vop.pending_phys() == Some(phys) {
+        return Ok(());
+    }
+    let now = now_ns();
+    if live.vop.is_pending() {
+        live.vop.poll_flip_timeout(now)?;
+        if live.vop.is_pending() {
+            return Err("orangepi5pro-hdmi: flip still pending");
+        }
+    }
+    live.vop.queue_flip_direct(phys, None, now)
+}
+
+/// Current native HDMI mode as `(width, height, refresh_hz)`, if the link is
+/// active.  Used by the Mali display backend's `#G/mali/display/mode`.
+pub fn current_mode() -> Option<(u32, u32, u32)> {
+    let node = LockNode::new();
+    let guard = LIVE.lock(&node);
+    let live = guard.as_ref()?;
+    let mode = live.vop.mode()?;
+    Some((u32::from(mode.hactive), u32::from(mode.vactive), mode.refresh_hz()))
+}
+
+/// EDID captured when the native HDMI link came up.
+pub fn current_edid() -> Option<Vec<u8>> {
+    let node = LockNode::new();
+    let guard = LIVE.lock(&node);
+    guard.as_ref().map(|live| live.edid.clone())
 }
 
 pub fn is_irq(intid: u32) -> bool {
@@ -652,7 +695,8 @@ fn probe(dt: &DeviceTree<'_>) -> Result<()> {
         if !hdmi.stable_hpd() {
             return Err("orangepi5pro-hdmi: no stable HPD sink present");
         }
-        let edid = hdmi.read_edid()?;
+        let edid_raw = hdmi.read_edid_raw()?;
+        let edid = edid::parse(&edid_raw)?;
         let mode = edid::select_initial_mode(&edid)
             .ok_or("orangepi5pro-hdmi: EDID has no supported initial mode")?;
         let _preflight = drivers::rockchip_hdmi::validate_link_preflight(
@@ -708,6 +752,7 @@ fn probe(dt: &DeviceTree<'_>) -> Result<()> {
                 mem,
                 front,
                 back,
+                edid: edid_raw,
                 next_fence: 1,
                 vop_irq,
                 hpd_irq,

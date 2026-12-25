@@ -145,6 +145,11 @@ pub extern "C" fn main9(dtb_va: usize) {
         platform::devcons::init_early();
         println!("raspi4b: main9 dtb_va={dtb_va:#x}");
     }
+    #[cfg(platform = "orangepi5pro")]
+    {
+        crate::pre_mmu::util::install_early_console();
+        crate::pre_mmu::util::putstr_post_mmu("main9: enter\n");
+    }
     // Set TPIDR_EL1 = &PER_CPU[0] BEFORE trap::init installs
     // VBAR_EL1 — any trap that fires after the vectors are armed reads
     // cur_frame through TPIDR_EL1 (offset 0 of PerCpu).  Also publish
@@ -158,6 +163,8 @@ pub extern "C" fn main9(dtb_va: usize) {
     // real per-CPU hooks (the safe single-CPU defaults until now).
     smp::register_port_smp();
     trap::init();
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("main9: trap\n");
     // This CPU's cur_kstack (the PerCpu trap-entry-stack slot) starts at
     // the legacy interrupt stack so pre-process traps behave exactly as
     // before; the first proc's activation repoints it.  Before any IRQ
@@ -166,6 +173,8 @@ pub extern "C" fn main9(dtb_va: usize) {
     // The kernel-stack windows: one span of kernel addresses per table
     // slot, reserved before the first process is built into one (kstack.rs).
     kstack::init();
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("main9: kstack\n");
     // Raspi has no interrupt handlers to arm, so unmask at the point the
     // combined trap::init always unmasked.  Virt deliberately does NOT unmask
     // here — it calls unmask_irq() after GIC + timer + UART RX are armed.
@@ -201,6 +210,8 @@ pub extern "C" fn main9(dtb_va: usize) {
             .unwrap()
     };
     let dtb_physrange = PhysRange::with_pa_len(PhysAddr::new((dtb_va - KZERO) as u64), dt.size());
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("main9: dtb\n");
     boot_time::arm_from_dt(&dt);
 
     // Initrd discovery: the host places the image in
@@ -252,6 +263,8 @@ pub extern "C" fn main9(dtb_va: usize) {
         None => None,
     };
     let initrd_physrange = initrd.as_ref().map(|(_, _, _, r)| r.clone());
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("main9: initrd\n");
 
     // Reserve 0..0x80000 on raspi4b so pagealloc never zeroes armstub8 or the
     // secondary-core spin-table (0xd8..0xf8).
@@ -270,13 +283,21 @@ pub extern "C" fn main9(dtb_va: usize) {
         initrd_physrange,
     ];
     physranges.sort_by_key(|a| a.as_ref().map(|r| r.start()));
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("main9: pagealloc\n");
     if let Err(err) = pagealloc::init_page_allocator(&dt, physranges.into_iter().flatten()) {
         panic!("error:Couldn't mark unused pages as free: err: {:?}", err);
     }
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("main9: pagealloc ok\n");
     #[cfg(not(test))]
     allocator::heap_grows_from_the_page_allocator();
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("main9: heap\n");
 
     platform::devcons::init(&dt);
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("main9: devcons\n");
     boot_time::mark("kernel-console");
     println!();
     println!("r9 from the Internet");
@@ -889,7 +910,9 @@ fn exec_bootstrap(
     // #e/nobootprompt before any argv fallback).
     let name = core::str::from_utf8(leaf).unwrap_or("?");
     let argv: &[&[u8]] = &[leaf];
+    println!("exec: new_user_proc");
     let mut proc = proc::new_user_proc(name).unwrap_or_else(|err| panic!("proc: {err}"));
+    println!("exec: proc ready");
     // The first process's namespace root — slash and dot both
     // start at the devroot attach (the donor's slash/dot; rfork inherits
     // them, exec preserves them).  Every later proc gets its own Chan value
@@ -900,8 +923,10 @@ fn exec_bootstrap(
     // explicitly — the slash/dot seeding's twin; Proc::new's fresh empty
     // group is the never-seeded default).
     proc.env_group = root_env;
+    println!("exec: exec_into");
     exec::exec_into(&mut proc, img, &bin, name, argv)
         .unwrap_or_else(|err| panic!("exec: {entry_str}: {err}"));
+    println!("exec: exec_into ok");
     // SAFETY: proc.frame names the seeded forkret frame on the proc's
     // freshly-mapped kstack (exec_into's construction); read-only here.
     let frame = unsafe { &*proc.frame };

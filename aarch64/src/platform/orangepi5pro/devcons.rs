@@ -24,14 +24,24 @@ pub fn set_dtb_va(va: usize) {
 }
 
 pub fn init(dt: &DeviceTree) {
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("devcons: enter\n");
     Console::set_uart(|| {
+        #[cfg(platform = "orangepi5pro")]
+        crate::pre_mmu::util::putstr_post_mmu("devcons: uart2 new\n");
         let uart = Uart2::new(dt);
+        #[cfg(platform = "orangepi5pro")]
+        crate::pre_mmu::util::putstr_post_mmu("devcons: uart2 got\n");
         match uart {
             Ok(uart) => {
+                #[cfg(platform = "orangepi5pro")]
+                crate::pre_mmu::util::putstr_post_mmu("devcons: uart2 init\n");
                 if let Err(msg) = uart.init() {
                     println!("orangepi5pro: uart2 init failed: {msg}");
                     return Err("can't initialise uart");
                 }
+                #[cfg(platform = "orangepi5pro")]
+                crate::pre_mmu::util::putstr_post_mmu("devcons: uart2 ready\n");
                 super::uart::publish_regs(uart.mmio_clone());
 
                 static UART: SyncUnsafeCell<MaybeUninit<Uart2>> =
@@ -52,7 +62,11 @@ pub fn init(dt: &DeviceTree) {
             }
         }
     });
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("devcons: set done\n");
     super::mem::log_memory_map(dt);
+    #[cfg(platform = "orangepi5pro")]
+    crate::pre_mmu::util::putstr_post_mmu("devcons: memlog done\n");
 }
 
 #[cfg(dev_exec)]

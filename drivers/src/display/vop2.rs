@@ -185,7 +185,10 @@ struct Cursor {
 
 #[derive(Clone, Copy, Debug)]
 struct PendingFlip {
-    slot: usize,
+    /// CPU double-buffer slot when this flip came from `queue_flip`; `None`
+    /// for a direct GPU-BO scanout flip.
+    slot: Option<usize>,
+    phys: u64,
     out_fence: Option<u32>,
     deadline_ns: u64,
 }
@@ -389,6 +392,7 @@ pub struct Vop2Display<M: Vop2Mmio, P: Vop2Platform> {
     enabled: bool,
     buffers: [BufferConfig; 2],
     front: usize,
+    front_phys: u64,
     pending: Option<PendingFlip>,
     vblank_seq: u32,
     last_vblank_ns: u64,
@@ -405,6 +409,7 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
             enabled: false,
             buffers: [BufferConfig::new(0, 0); 2],
             front: 0,
+            front_phys: 0,
             pending: None,
             vblank_seq: 0,
             last_vblank_ns: 0,
@@ -536,6 +541,7 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         self.enabled = true;
         self.buffers = [front, back];
         self.front = 0;
+        self.front_phys = front.phys;
         self.pending = None;
         self.vblank_seq = 0;
         self.last_vblank_ns = now_ns;
@@ -610,7 +616,38 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
             .write32(CLUSTER0_BASE + CLUSTER_WIN_YRGB_MST, target_phys as u32);
         self.cfg_done();
         self.pending = Some(PendingFlip {
-            slot: target_slot,
+            slot: Some(target_slot),
+            phys: target_phys,
+            out_fence,
+            deadline_ns: now_ns.saturating_add(FLIP_TIMEOUT_NS),
+        });
+        Ok(())
+    }
+
+    /// Queue a scanout flip to an arbitrary DMA address, for a GPU-rendered
+    /// buffer that is not one of the two CPU double-buffer slots.  No CPU
+    /// composition or cursor is performed; the GPU owns the pixels.
+    pub fn queue_flip_direct(
+        &mut self,
+        target_phys: u64,
+        out_fence: Option<u32>,
+        now_ns: u64,
+    ) -> Result<()> {
+        if !self.enabled {
+            return Err("vop2: display not enabled");
+        }
+        if self.pending.is_some() {
+            return Err("vop2: flip already pending");
+        }
+        if target_phys == 0 || !target_phys.is_multiple_of(4) {
+            return Err("vop2: bad direct scanout address");
+        }
+        self.mmio
+            .write32(CLUSTER0_BASE + CLUSTER_WIN_YRGB_MST, target_phys as u32);
+        self.cfg_done();
+        self.pending = Some(PendingFlip {
+            slot: None,
+            phys: target_phys,
             out_fence,
             deadline_ns: now_ns.saturating_add(FLIP_TIMEOUT_NS),
         });
@@ -634,14 +671,17 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         }
         self.vblank_seq = self.vblank_seq.wrapping_add(1);
         self.last_vblank_ns = timestamp_ns;
-        let displayed_before = self.buffers[self.front].phys;
+        let displayed_before = self.front_phys;
         if let Some(pending) = self.pending.take() {
-            self.front = pending.slot;
+            if let Some(slot) = pending.slot {
+                self.front = slot;
+            }
+            self.front_phys = pending.phys;
             self.last_signaled_fence = pending.out_fence;
             Ok(Some(VblankEvent {
                 sequence: self.vblank_seq,
                 timestamp_ns,
-                displayed_phys: self.buffers[self.front].phys,
+                displayed_phys: self.front_phys,
                 released_phys: Some(displayed_before),
                 out_fence: pending.out_fence,
             }))
@@ -662,7 +702,7 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
             return Ok(());
         }
         self.pending = None;
-        let front_phys = self.buffers[self.front].phys;
+        let front_phys = self.front_phys;
         self.mmio
             .write32(CLUSTER0_BASE + CLUSTER_WIN_YRGB_MST, front_phys as u32);
         self.cfg_done();
@@ -670,11 +710,11 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
     }
 
     pub fn front_phys(&self) -> Option<u64> {
-        self.enabled.then(|| self.buffers[self.front].phys)
+        self.enabled.then_some(self.front_phys)
     }
 
     pub fn pending_phys(&self) -> Option<u64> {
-        self.pending.map(|p| self.buffers[p.slot].phys)
+        self.pending.map(|p| p.phys)
     }
 
     pub fn is_pending(&self) -> bool {
@@ -685,8 +725,7 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         if !self.enabled {
             return false;
         }
-        self.buffers[self.front].phys == phys
-            || self.pending.is_some_and(|p| self.buffers[p.slot].phys == phys)
+        self.front_phys == phys || self.pending.is_some_and(|p| p.phys == phys)
     }
 
     pub fn is_enabled(&self) -> bool {

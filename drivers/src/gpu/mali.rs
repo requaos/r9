@@ -619,6 +619,10 @@ pub trait MaliMmio {
         self.write32(off, val as u32);
         self.write32(off + 4, (val >> 32) as u32);
     }
+
+    /// Optional bring-up marker sink (the OPi MMIO adapter routes this to
+    /// the early UART; mocks and other backends ignore it).
+    fn debug_marker(&self, _marker: &str) {}
 }
 
 impl<T: MaliMmio + ?Sized> MaliMmio for &T {
@@ -633,6 +637,9 @@ impl<T: MaliMmio + ?Sized> MaliMmio for &T {
     }
     fn write64(&self, off: usize, val: u64) {
         (**self).write64(off, val)
+    }
+    fn debug_marker(&self, marker: &str) {
+        (**self).debug_marker(marker)
     }
 }
 
@@ -674,6 +681,15 @@ pub trait MaliPlatform {
         Ok(())
     }
     fn wait_us(&mut self, _us: u32) {}
+    /// Poll budget for a fence wait (each iteration waits 1 us).  Platforms
+    /// with a real GPU override this to cover a frame; the mock default keeps
+    /// the host tests' timeout bounded.
+    fn wait_poll_limit(&self) -> u32 {
+        super::mali_csf::WAIT_POLL_LIMIT
+    }
+    /// Optional bring-up marker sink (the OPi platform routes this to the
+    /// early UART; the mock and other platforms ignore it).
+    fn debug_marker(&mut self, _marker: &str) {}
 }
 
 impl<T: MaliPlatform + ?Sized> MaliPlatform for &mut T {
@@ -697,6 +713,12 @@ impl<T: MaliPlatform + ?Sized> MaliPlatform for &mut T {
     }
     fn wait_us(&mut self, us: u32) {
         (**self).wait_us(us)
+    }
+    fn wait_poll_limit(&self) -> u32 {
+        (**self).wait_poll_limit()
+    }
+    fn debug_marker(&mut self, marker: &str) {
+        (**self).debug_marker(marker)
     }
 }
 

@@ -51,7 +51,7 @@ pub fn read_reg(range: &VirtRange, offset: usize) -> u32 {
 
 /// Write a u8 into the reg RegBlock at offset from reg.addr.
 /// Panics if offset is outside any range specified by reg.len.
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 pub fn write_reg8(range: &VirtRange, offset: usize, val: u8) {
     let dst = range.offset_addr(offset).expect("offset outside bounds");
     // SAFETY: write_reg's contract — a volatile 8-bit write of the mapped
@@ -62,7 +62,7 @@ pub fn write_reg8(range: &VirtRange, offset: usize, val: u8) {
 
 /// Read a u8 from the reg RegBlock at offset from reg.addr.
 /// Panics if offset is outside any range specified by reg.len.
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 pub fn read_reg8(range: &VirtRange, offset: usize) -> u8 {
     let src = range.offset_addr(offset).expect("offset outside bounds");
     // SAFETY: write_reg's contract — a volatile 8-bit read of the mapped
@@ -75,7 +75,7 @@ pub fn read_reg8(range: &VirtRange, offset: usize) -> u8 {
 
 /// Write a u16 into the reg RegBlock at offset from reg.addr.
 /// Panics if offset is outside any range specified by reg.len.
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 pub fn write_reg16(range: &VirtRange, offset: usize, val: u16) {
     let dst = range.offset_addr(offset).expect("offset outside bounds");
     // SAFETY: write_reg's contract — a volatile 16-bit write of the mapped
@@ -85,7 +85,7 @@ pub fn write_reg16(range: &VirtRange, offset: usize, val: u16) {
 
 /// Read a u16 from the reg RegBlock at offset from reg.addr.
 /// Panics if offset is outside any range specified by reg.len.
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 pub fn read_reg16(range: &VirtRange, offset: usize) -> u16 {
     let src = range.offset_addr(offset).expect("offset outside bounds");
     // SAFETY: write_reg's contract — a volatile 16-bit read of the mapped
@@ -95,7 +95,7 @@ pub fn read_reg16(range: &VirtRange, offset: usize) -> u16 {
 
 /// Write a u64 into the reg RegBlock at offset from reg.addr.
 /// Panics if offset is outside any range specified by reg.len.
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 pub fn write_reg64(range: &VirtRange, offset: usize, val: u64) {
     let dst = range.offset_addr(offset).expect("offset outside bounds");
     // SAFETY: write_reg's contract — a volatile 64-bit write of the mapped
@@ -105,7 +105,7 @@ pub fn write_reg64(range: &VirtRange, offset: usize, val: u64) {
 
 /// Read a u64 from the reg RegBlock at offset from reg.addr.
 /// Panics if offset is outside any range specified by reg.len.
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 pub fn read_reg64(range: &VirtRange, offset: usize) -> u64 {
     let src = range.offset_addr(offset).expect("offset outside bounds");
     // SAFETY: write_reg's contract — a volatile 64-bit read of the mapped

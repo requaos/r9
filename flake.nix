@@ -76,6 +76,7 @@
         , installVirtDtbs ? false
         , src ? ./.
         , versionOverride ? null
+        , extraEnv ? { }
         }:
         let
           isAarch64 = arch == "aarch64";
@@ -117,6 +118,7 @@
           buildPhase = ''
             runHook preBuild
             ${objcopyExport toolchain}
+            ${nixpkgs.lib.concatStringsSep "\n" (nixpkgs.lib.mapAttrsToList (k: v: "export ${k}=${nixpkgs.lib.escapeShellArg v}") extraEnv)}
             ${buildCmd}
             runHook postBuild
           '';
@@ -624,6 +626,21 @@ EARLY
             pname = "r9-kernel-orangepi-rv2";
             elfName = "kernel-riscv64.elf";
           };
+          kernel-orangepi5proshell = mkKernel {
+            arch = "aarch64";
+            config = "orangepi5proshell";
+            pname = "r9-kernel-orangepi5proshell";
+            elfName = "kernel-orangepi5pro.elf";
+            kernelFeatures = [
+              "board-orangepi5pro"
+              "drv-vop2"
+              "drv-rockchip-hdmi"
+              "drv-mali"
+            ];
+            extraEnv = {
+              R9_MALI_CSF_FW = "${maliCsffw}/lib/firmware/arm/mali/arch10.8/mali_csffw.bin";
+            };
+          };
           # 2026-11-30: the RELEASE-profile kernel — kernel-x64's build
           # with `--release`, the same store-path contract
           # (kernel-x64.elf).  Until this every kernel the flake built,
@@ -691,6 +708,7 @@ EARLY
           r9AuthdomainGen = import ./nix/authdomain-gen.nix {
             inherit pkgs;
           };
+          maliCsffw = import ./nix/firmware/mali-csffw.nix { inherit pkgs; };
           # The host mkpaqfs is the built-in pure-Rust tools/r9-mkpaqfs
           # (the image engine's own default), built on every system.
           r9Mkpaqfs = import ./nix/r9-mkpaqfs.nix {
@@ -759,10 +777,14 @@ EARLY
                   rel = nixpkgs.lib.removePrefix ((toString ./.) + "/") (toString path);
                   parts = nixpkgs.lib.splitString "/" rel;
                   base = nixpkgs.lib.head parts;
-                in !(base == "nix" || base == "gates" || base == "docs"
-                  || base == ".planning" || base == ".github" || base == ".claude"
-                  || rel == "flake.nix" || rel == "flake.lock"
-                  || builtins.any (c: c == "target" || c == ".git") parts);
+                  manifestRel = "nix/hardware/boards/orangepi-rv2-extents.manifest";
+                  manifestAncestor = rel == "nix" || rel == "nix/hardware"
+                    || rel == "nix/hardware/boards";
+                in manifestAncestor || rel == manifestRel
+                  || !(base == "nix" || base == "gates" || base == "docs"
+                    || base == ".planning" || base == ".github" || base == ".claude"
+                    || rel == "flake.nix" || rel == "flake.lock"
+                    || builtins.any (c: c == "target" || c == ".git") parts);
           };
           installLockHasSources = lf:
             let lock = builtins.fromTOML (builtins.readFile lf); in
@@ -828,6 +850,11 @@ EARLY
               cp target/images/${archDir}/install.paq "$out/install.paq"
               runHook postInstall
             '';
+          };
+          installInitrdA64 = mkInstallInitrd {
+            suffix = "a64";
+            xtaskArch = "aarch64";
+            archDir = "aarch64";
           };
         in
         {
@@ -914,11 +941,7 @@ EARLY
             xtaskArch = "x86-64";
             archDir = "x86_64";
           };
-          initrd-install-a64 = mkInstallInitrd {
-            suffix = "a64";
-            xtaskArch = "aarch64";
-            archDir = "aarch64";
-          };
+          initrd-install-a64 = installInitrdA64;
           initrd-install-rv64 = pkgs.stdenv.mkDerivation {
             pname = "r9-initrd-install-rv64";
             version = self.shortRev or "wip";
@@ -1041,9 +1064,17 @@ EARLY
         // {
           # The host mkpaqfs and authdomain-gen on all three systems
           # (01-14's R9_AUTHDOMAIN_GEN; the archive builder is built in).
-          inherit kernel-orangepi-rv2;
+          inherit kernel-orangepi-rv2 kernel-orangepi5proshell;
+          mk-opi5pro-sdcard = import ./nix/opi5pro-sdcard.nix {
+            inherit pkgs toolchain;
+            lib = nixpkgs.lib;
+            scriptsDir = ./scripts;
+            kernelElf = "${kernel-orangepi5proshell}/kernel-orangepi5pro.elf";
+            installPaq = "${installInitrdA64}/install.paq";
+          };
           r9-mkpaqfs = r9Mkpaqfs;
-          mali-csffw = import ./nix/firmware/mali-csffw.nix { inherit pkgs; };
+          inherit maliCsffw;
+          mali-csffw = maliCsffw;
           orangepi-rv2-dtb =
             (import ./nix/firmware/orangepi-rv2.nix {
               inherit pkgs;
@@ -1575,6 +1606,10 @@ EARLY
               pkgs.git
               pkgs.stdenv.cc
             ]}/bin/mesh-telemetry-host";
+          };
+          mk-opi5pro-sdcard = {
+            type = "app";
+            program = "${self.packages.${system}.mk-opi5pro-sdcard}/bin/mk-opi5pro-sdcard";
           };
         }
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {

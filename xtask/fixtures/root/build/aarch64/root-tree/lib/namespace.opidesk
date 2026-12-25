@@ -1,0 +1,37 @@
+# /lib/namespace for the r9 boot chain image — scoped
+# from lib/namespace, modeled on sys/src/9k/k10/root/k10root.namespace's
+# shape.  No network binds (#I/#l0) and no factotum mount — auth is
+# stub-by-absence and the embedded root has no network.
+#
+# The RE-MOUNT pair comes FIRST (the binding finding,
+# proven empirically on the donor): newns's rfork(RFENVG|RFCNAMEG) WIPES
+# the mount table boot built, so the paqfs tree must be re-attached at
+# /root (via #s/boot — the devsrv entry boot's srvcreate posted) and
+# re-bound onto / before any /root-prefixed bind can resolve.  Without
+# this pair, the bin binds below fail soft and init's exec of /bin/rc
+# stalls.
+
+# re-mount the root server (the wiped table's reconstruction): MREPL so
+# /root resolves to the server's tree even over a minimal initrd.
+mount #s/boot /root
+bind -a /root /
+
+# kernel devices
+bind -a #c /dev
+bind #d /fd
+bind -c #e /env
+bind #p /proc
+bind -c #s /srv
+
+# standard bin
+bind /root/$cputype/bin /bin
+bind -a /root/rc/bin /bin
+
+# writable scratch: boot's ramfs -S tmp post, re-mounted after RFCNAMEG
+mount -c #s/tmp /tmp
+
+
+# native draw and pointer input for rio
+bind #i /dev/draw
+bind #i/mouse /dev/mouse
+bind #G /dev/gpu

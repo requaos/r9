@@ -48,7 +48,7 @@ pub const TEXT_MAP_BASE: usize = 0x10000;
 const TOS_SIZE: usize = 88;
 /// `cyclefreq` follows the 40-byte `prof` structure. On virt the kernel
 /// publishes the generic counter rate for `Instant` to scale CNTVCT_EL0.
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 const TOS_CYCLEFREQ: usize = 40;
 /// Eager stack depth, including the top Tos page. The seed accommodates a
 /// large argument block and early frames; the full growth limit is USTKSIZE.
@@ -662,11 +662,15 @@ pub fn exec_into(
     args: &[&[u8]],
 ) -> Result<()> {
     let backing = ByteBacking::Paq { dir: bin.clone(), image };
+    println!("exec_into: read_image");
     let loaded = read_image(&backing)?;
     let entry = loaded.image.entry() as u64;
     let segments = segments_for(loaded, Vec::new());
+    println!("exec_into: segments");
     let source = ByteSource::new(backing);
+    println!("exec_into: install_image");
     let (user_sp, tos_va) = install_image(proc, source, name, args, segments)?;
+    println!("exec_into: installed");
 
     // The forkret-shaped frame at kstack_top - 288 (the published TrapFrame
     // stride): R0 = tos, SP = seeded user stack, PC = entry, PSR = 0 (EL0t),
@@ -675,6 +679,7 @@ pub fn exec_into(
     let frame = seed_exec_frame(proc.kstack_top, entry, user_sp as u64, tos_va as u64);
     proc.frame = frame;
     proc.state = ProcState::Ready;
+    println!("exec_into: enqueue");
     // The frame-seeded proc is now schedulable — enter it into
     // the run queues (Ready ⟺ enqueued; an idle CPU is IPI'd).  The
     // bootstrap first proc's entry goes stale when activate_first makes
@@ -682,6 +687,7 @@ pub fn exec_into(
     // other consumer (rfork-free child construction — the churn driver,
     // later exec'd children) is picked off the queue.
     crate::proc::enqueue_ready(proc.pid);
+    println!("exec_into: done");
     Ok(())
 }
 
@@ -953,7 +959,7 @@ fn seed_user_pages(proc: &mut Proc, args: &[&[u8]]) -> Result<(usize, usize)> {
     let tos_va = (USTACKTOP - TOS_SIZE) & !0xf;
     // virt is the userland venue (dev_exec); the other boards compile this
     // loader for their host-test leg and have no generic timer module.
-    #[cfg(any(platform = "virt", platform = "raspi4b"))]
+    #[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
     {
         let cyclefreq = crate::platform::timer::raw_counter_freq();
         // SAFETY: map_one_user_page installed the writable kernel alias. The

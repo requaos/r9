@@ -1330,17 +1330,26 @@ impl MaliMmu {
         as_id: u32,
         root: u64,
     ) -> Result<()> {
+        mmio.debug_marker("mali mmu: enable enter\n");
         if as_id >= 32 || self.as_present & (1 << as_id) == 0 {
             return Err(ERR_GPU_NO_AS);
         }
+        mmio.debug_marker("mali mmu: wait1\n");
         self.wait_as_ready(mmio, as_id, DEFAULT_POLL_LIMIT)?;
+        mmio.debug_marker("mali mmu: w transtab\n");
         mmio.write64(Self::as_reg(as_id, AS_TRANSTAB), root);
+        mmio.debug_marker("mali mmu: w memattr\n");
         mmio.write64(Self::as_reg(as_id, AS_MEMATTR), self.config.memattr());
+        mmio.debug_marker("mali mmu: w transcfg\n");
         mmio.write64(Self::as_reg(as_id, AS_TRANSCFG), self.config.transcfg());
+        mmio.debug_marker("mali mmu: w update\n");
         mmio.write32(Self::as_reg(as_id, AS_COMMAND), AS_COMMAND_UPDATE);
+        mmio.debug_marker("mali mmu: wait2\n");
         self.wait_as_ready(mmio, as_id, DEFAULT_POLL_LIMIT)?;
+        mmio.debug_marker("mali mmu: mask\n");
         let mask = mmio.read32(MMU_INT_MASK);
         mmio.write32(MMU_INT_MASK, mask | (1 << as_id));
+        mmio.debug_marker("mali mmu: enabled\n");
         Ok(())
     }
 
