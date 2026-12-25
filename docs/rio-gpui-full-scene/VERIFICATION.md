@@ -233,11 +233,10 @@ refresh-rate claims.
 The physical evidence template above remains **pending** for every row: no
 physical Orange Pi 5 Pro, V3D, VOP2/HDMI, Mali, or Venus hardware run was
 performed in this environment. Host mocks and device-packet oracles do not
-satisfy physical acceptance. Known non-OPi partial scanout paths remain in
+satisfy physical acceptance. Known non-OPi partial scanout paths remained at that time in
 `aarch64/src/platform/raspi4b/board.rs` and virtio-gpu `scanout_flush_rect`
-(`aarch64/src/platform/virt/pci.rs`, `x86_64/src/platform/q35/pci.rs`); `port/src`
-was intentionally not edited pending owner approval, and its devdraw dirty hint
-is ignored by the full-frame OPi VOP2/SimpleFB paths.
+(`aarch64/src/platform/virt/pci.rs`, `x86_64/src/platform/q35/pci.rs`); they
+were removed by the 2026-12-25 consolidation recorded below.
 
 - No model files or proprietary artifacts were changed or downloaded.
 
@@ -275,3 +274,81 @@ and Orange Pi VOP2/HDMI pixel/scanout/vblank/release gates remain pending.
 Mali production display remains explicitly fail-closed. No `port/src` files
 were changed (no owner approval stop required), and `port/src/devdraw.rs`'s
 dirty hint is ignored by full-frame VOP2/SimpleFB paths.
+
+## Non-OPi full-frame scanout consolidation (2026-12-25)
+
+Branch `fix/non-opi-full-frame-scanout`, rebased on main `d6338002` (not merged
+or pushed). Commits:
+
+- `89ee4b64` display: add complete-frame scanout flush contract
+- `ef5c0d85` raspi4b: scan out complete frames on every flush
+- `b1f2820b` virtio-gpu: present complete frames on virt scanout
+- `73db542e` virtio-gpu: present complete frames on q35 scanout
+
+Contract: every presentation is a complete-frame replacement. The devdraw
+flush hook's `Option<Rect>` remains an API-compatible scheduling/diagnostic
+hint only; `GpuBackend::scanout_flush_rect` keeps its API and documents that it
+ignores the hint, delegating to the shared `port::devgpu::flush_scanout_frame`
+helper for the desktop virtio-gpu backends. raspi4b's `fb_scanout_copy` ignores
+the hint while preserving pitch handling, packed conversion, volatile writes,
+and the final `dsb sy`.
+
+Host-mock evidence:
+
+- `cargo test -p port --test devgpu_scanout_frame_test`: 4 passed. Covers
+  `None`/tiny/disjoint/empty/out-of-bounds hints, exact B8G8R8A8 conversion,
+  stride padding, full `GpuRect` and byte range, zero-sized frames, size
+  mismatch clipping, invalid backing rejection, and resize followed by a
+  complete new-mode frame.
+- `cargo test -p drivers`: 834 passed; full-frame PresentQueue/VOP2/SimpleFB
+  and VirtIO-GPU/Venus tests preserved.
+- `cargo test -p port --lib --tests`: passed; `cargo xtask test`: passed.
+- `cargo test --manifest-path sys/src/lib/r9-gpui/Cargo.toml`: passed;
+  `cargo test --manifest-path sys/src/lib/r9-venus/Cargo.toml`: 24 passed.
+- raspi4b platform host tests (`platform="raspi4b"`,
+  `fb_scanout_tests`): 2 passed. Proves tiny/empty/out-of-bounds hints copy
+  every in-bounds pixel including sentinels outside the hint, pitch padding
+  untouched, packed conversion, zero/mismatched sizes and bad regions safe.
+- aarch64 virt platform host tests (`platform="virt"`, `dev_gpu`,
+  `gpu_scanout_tests`): 4 passed. Covers identical hint invariance on the
+  platform wrapper, conversion/stride/padding, full `GpuRect` plus transfer
+  offset/first byte and flush rect/last byte range, zero/mismatched frames,
+  and resize to a new mode.
+- q35 platform host tests (`gpu_scanout_tests` in
+  `x86_64/src/platform/q35/pci.rs`) mirror the virt suite. They were added
+  and the production q35gpu kernel build/clippy pass on the arm64 Darwin host;
+  the x86_64 host unit-test target has no x86_64 host std on this machine, so
+  their execution awaits an x86_64 host CI leg.
+- `cargo xtask clippy --arch aarch64 --config raspi4b`,
+  `--config virtgpu`, and `--arch x86-64 --config q35gpu`: passed (existing
+  warnings only). Cross-builds `cargo xtask build` for `raspi4b`, `virtgpu`,
+  and `q35gpu`: passed.
+
+QEMU evidence (aarch64/virt 2D device, TCG):
+
+- `gates/gpu/gpu-smoke.sh`: PASS, serial capture
+  `target/gates/gpu/gpu-aarch64.log` with `virtio-gpu: 2D scanout 1280x800
+  bound`, `devdraw: #i client 1 screen 1280x800 draw 64x64 flush ok`, and
+  `gpu: boot check PASS`.
+- QMP `screendump` capture `target/gates/gpu/virt-full-frame.ppm` (1280x800,
+  25,125 white pixels, 24,156 of them outside the 64x64 dirty hint region) and
+  serial `target/gates/gpu/virt-screendump-serial.log`.
+- x86_64/q35 QEMU gate skipped with `GATE-VENUE`: the q35 GRUB ISO channel
+  needs an x86_64-linux host (`grub-mkrescue`/r9-iso-builder); no q35 QEMU
+  run was performed on this Darwin arm64 host.
+- No physical Raspberry Pi 4B or other hardware validation was performed;
+  raspi4b evidence is host-mock plus aarch64 kernel cross-build only.
+
+Remaining partial scanout seams that are not presentation paths:
+
+- `GpuBackend::scanout_store`/`scanout_show` and `readback_rows`
+  (`port/src/devgpu.rs`) copy a source rectangle from a mapped blob into the
+  scanout for the host-blit / Venus readback composition path. They are
+  explicitly documented as not the devdraw presentation path; the following
+  devdraw flush presents the complete frame.
+- `devdraw`'s `flush_bounds`/`pending_flush` still compute and pass the dirty
+  hint for scheduling/diagnostics, but no flush hook narrows presentation on
+  it.
+- `drivers/src/display/present.rs` damage helpers and `present_tests` remain
+  scheduling/diagnostic utilities; `FrameSubmission` carries no damage and
+  every `FlipTarget::queue_flip` presents a complete `FlipSurface`.
