@@ -323,6 +323,76 @@ struct LiveFb {
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
 static LIVE_FB: SyncUnsafeCell<Option<LiveFb>> = SyncUnsafeCell::new(None);
 
+/// Copy the complete in-bounds framebuffer into the VideoCore scanout.
+///
+/// Every presentation replaces the complete frame clipped only to the
+/// framebuffer and display dimensions; the `_dirty` devdraw hint is a
+/// scheduling/diagnostic hint only and never narrows the copy.  Pitch
+/// padding and pixels beyond the source frame remain untouched, and the
+/// writes stay volatile for the write-combining mapping.
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
+fn fb_scanout_copy(
+    dst: &mut [u8],
+    info: &FbInfo,
+    fb: &Framebuffer2D,
+    _dirty: Option<Rect>,
+) -> Result<()> {
+    let w = fb.width().min(info.width) as usize;
+    let h = fb.height().min(info.height) as usize;
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
+    let pitch = info.pitch as usize;
+    let row_bytes = w.checked_mul(4).ok_or("raspi4b-fb: scanout row overflows")?;
+    if pitch < row_bytes || !pitch.is_multiple_of(4) || (dst.as_ptr() as usize) & 3 != 0 {
+        return Err("raspi4b-fb: invalid framebuffer pitch or alignment");
+    }
+    let needed = (h - 1)
+        .checked_mul(pitch)
+        .and_then(|start| start.checked_add(row_bytes))
+        .ok_or("raspi4b-fb: scanout region overflows")?;
+    if needed > dst.len() {
+        return Err("raspi4b-fb: scanout region exceeds mapped framebuffer");
+    }
+    let src_w = fb.width() as usize;
+    let pixels = fb.pixels();
+    let pixel = |rgba: u32| rgba.swap_bytes() & 0x00FF_FFFF;
+    for y in 0..h {
+        let row_off = y * pitch;
+        // SAFETY: `needed` proves `row_off + row_bytes <= dst.len()`, the
+        // base and pitch are 4-byte aligned, and the slice is exclusively
+        // borrowed for this copy.
+        let mut dest = unsafe { dst.as_mut_ptr().add(row_off) as *mut u32 };
+        let src_start = y * src_w;
+        let src_row = pixels
+            .get(src_start..src_start + w)
+            .ok_or("raspi4b-fb: framebuffer is smaller than its geometry")?;
+        let mut at = 0usize;
+        if (dest as usize) & 7 != 0 && at < src_row.len() {
+            // SAFETY: `dest` is 4-byte aligned and inside the row.
+            unsafe { core::ptr::write_volatile(dest, pixel(src_row[at])) };
+            // SAFETY: one pixel into the validated row.
+            dest = unsafe { dest.add(1) };
+            at += 1;
+        }
+        while at + 1 < src_row.len() {
+            let pair = u64::from(pixel(src_row[at]))
+                | (u64::from(pixel(src_row[at + 1])) << 32);
+            // SAFETY: the alignment step makes `dest` 8-byte aligned and the
+            // pair stays inside the validated row.
+            unsafe { core::ptr::write_volatile(dest as *mut u64, pair) };
+            // SAFETY: two pixels into the validated row.
+            dest = unsafe { dest.add(2) };
+            at += 2;
+        }
+        if at < src_row.len() {
+            // SAFETY: the remaining pixel is 4-byte aligned and inside the row.
+            unsafe { core::ptr::write_volatile(dest, pixel(src_row[at])) };
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
 fn fb_scanout_flush(fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
     // SAFETY: LIVE_FB is published once during single-CPU boot before
@@ -331,45 +401,14 @@ fn fb_scanout_flush(fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
     let Some(live) = live.as_ref() else {
         return Err("raspi4b-fb: not initialized");
     };
-    let w = fb.width().min(live.info.width) as i32;
-    let h = fb.height().min(live.info.height) as i32;
-    let (x0, y0, x1, y1) = match dirty {
-        Some(r) => (r.min.x.max(0), r.min.y.max(0), r.max.x.min(w), r.max.y.min(h)),
-        None => (0, 0, w, h),
+    // SAFETY: live.va maps live.info.size bytes of Normal Non-Cacheable
+    // (Write-Combining) framebuffer memory for the kernel lifetime; scanout
+    // is serialized by devdraw.
+    let dst = unsafe {
+        core::slice::from_raw_parts_mut(live.va as *mut u8, live.info.size as usize)
     };
-    if x0 >= x1 || y0 >= y1 {
-        return Ok(());
-    }
-    let src_w = fb.width() as usize;
-    let pixels = fb.pixels();
-    let pitch = live.info.pitch as usize;
-    let x_start = x0 as usize;
-    let x_len = (x1 - x0) as usize;
-    let pixel = |rgba: u32| rgba.swap_bytes() & 0x00FF_FFFF;
-    for y in y0..y1 {
-        let row_va = live.va + (y as usize) * pitch + x_start * 4;
-        let src_start = (y as usize) * src_w + x_start;
-        let src_row = &pixels[src_start..src_start + x_len];
-        // SAFETY: live.va maps live.info.size bytes of Normal Non-Cacheable
-        // (Write-Combining) framebuffer memory aligned to 4 bytes.
-        let mut dst = row_va as *mut u32;
-        let mut at = 0usize;
-        if (dst as usize) & 7 != 0 && at < src_row.len() {
-            unsafe { core::ptr::write_volatile(dst, pixel(src_row[at])) };
-            dst = unsafe { dst.add(1) };
-            at += 1;
-        }
-        while at + 1 < src_row.len() {
-            let pair = u64::from(pixel(src_row[at]))
-                | (u64::from(pixel(src_row[at + 1])) << 32);
-            unsafe { core::ptr::write_volatile(dst as *mut u64, pair) };
-            dst = unsafe { dst.add(2) };
-            at += 2;
-        }
-        if at < src_row.len() {
-            unsafe { core::ptr::write_volatile(dst, pixel(src_row[at])) };
-        }
-    }
+    // Full-frame scanout contract: the devdraw dirty hint is ignored.
+    fb_scanout_copy(dst, &live.info, fb, dirty)?;
     // SAFETY: flush write-combining buffers to SDRAM for VideoCore HDMI scanout.
     #[cfg(not(test))]
     unsafe {
@@ -429,6 +468,153 @@ fn init_framebuffer() {
         "raspi4b: fb {}x{}x{} pitch={} pa={:#x}",
         info.width, info.height, info.depth, info.pitch, info.phys_addr
     );
+}
+
+#[cfg(test)]
+mod fb_scanout_tests {
+    use super::*;
+
+    #[repr(align(8))]
+    struct AlignedBytes([u8; 512]);
+
+    impl AlignedBytes {
+        fn sentinel() -> Self {
+            Self([0xA5; 512])
+        }
+    }
+
+    fn pattern_fb(width: u32, height: u32, seed: u32) -> Framebuffer2D {
+        let mut fb = Framebuffer2D::new(width, height, 0);
+        for y in 0..height {
+            for x in 0..width {
+                let r = (x * 29 + y * 13 + seed) & 0xFF;
+                let g = (x * 17 + y * 31 + seed * 3) & 0xFF;
+                let b = (x * 11 + y * 7 + seed * 5) & 0xFF;
+                fb.put_pixel(
+                    x as i32,
+                    y as i32,
+                    (r << 24) | (g << 16) | (b << 8) | 0xFF,
+                );
+            }
+        }
+        fb
+    }
+
+    fn info(width: u32, height: u32, pitch: u32) -> FbInfo {
+        FbInfo { phys_addr: 0, size: 512, pitch, width, height, depth: 32 }
+    }
+
+    fn pixel_bytes(rgba: u32) -> [u8; 4] {
+        (rgba.swap_bytes() & 0x00FF_FFFF).to_le_bytes()
+    }
+
+    fn assert_pixel(dst: &[u8], pitch: usize, x: u32, y: u32, rgba: u32) {
+        let at = y as usize * pitch + x as usize * 4;
+        assert_eq!(&dst[at..at + 4], &pixel_bytes(rgba), "pixel ({x},{y})");
+    }
+
+    #[test]
+    fn dirty_hints_never_narrow_the_full_frame_copy() {
+        let mut fb = pattern_fb(4, 3, 9);
+        fb.put_pixel(0, 0, 0x1234_56FF);
+        let display = info(4, 3, 20);
+        let hints = [
+            None,
+            Some(Rect::from_coords(0, 0, 1, 1)),
+            Some(Rect::from_coords(3, 2, 4, 3)),
+            Some(Rect::from_coords(2, 1, 2, 1)),
+            Some(Rect::from_coords(-40, -10, -1, -1)),
+            Some(Rect::from_coords(100, 100, 200, 200)),
+        ];
+        let mut baseline = AlignedBytes::sentinel();
+        fb_scanout_copy(&mut baseline.0, &display, &fb, None).expect("full frame");
+        for hint in hints {
+            let mut dst = AlignedBytes::sentinel();
+            fb_scanout_copy(&mut dst.0, &display, &fb, hint).expect("full frame");
+            assert_eq!(dst.0, baseline.0, "hint {hint:?}");
+            for y in 0..3u32 {
+                for x in 0..4u32 {
+                    assert_pixel(&dst.0, 20, x, y, fb.pixel(x as i32, y as i32).unwrap());
+                }
+                let row = y as usize * 20;
+                assert_eq!(&dst.0[row + 16..row + 20], &[0xA5; 4], "pitch padding row {y}");
+            }
+            assert_eq!(&dst.0[60..], &[0xA5; 452], "tail beyond rows untouched");
+        }
+
+        // A tiny hint still replaces sentinel pixels far outside the hint
+        // and emits exact packed conversion bytes for the first pixel.
+        let mut dst = AlignedBytes::sentinel();
+        fb_scanout_copy(
+            &mut dst.0,
+            &display,
+            &fb,
+            Some(Rect::from_coords(0, 0, 1, 1)),
+        )
+        .expect("tiny hint");
+        assert_eq!(&dst.0[..4], &[0x12, 0x34, 0x56, 0x00]);
+        assert_eq!(&dst.0[12..16], &pixel_bytes(fb.pixel(3, 0).unwrap()));
+        assert_eq!(&dst.0[52..56], &pixel_bytes(fb.pixel(3, 2).unwrap()));
+    }
+
+    #[test]
+    fn size_mismatches_zero_frames_and_bad_regions_are_safe() {
+        let mut dst = AlignedBytes::sentinel();
+
+        let zero_w = Framebuffer2D::new(0, 4, 0xFFFF_FFFF);
+        fb_scanout_copy(&mut dst.0, &info(4, 3, 20), &zero_w, None).expect("zero width");
+        assert!(dst.0.iter().all(|&b| b == 0xA5));
+        let zero_h = Framebuffer2D::new(4, 0, 0xFFFF_FFFF);
+        fb_scanout_copy(&mut dst.0, &info(4, 3, 20), &zero_h, None).expect("zero height");
+        assert!(dst.0.iter().all(|&b| b == 0xA5));
+        let fb = pattern_fb(4, 3, 1);
+        fb_scanout_copy(&mut dst.0, &info(0, 3, 20), &fb, None).expect("zero display width");
+        assert!(dst.0.iter().all(|&b| b == 0xA5));
+        fb_scanout_copy(&mut dst.0, &info(4, 0, 20), &fb, None).expect("zero display height");
+        assert!(dst.0.iter().all(|&b| b == 0xA5));
+
+        // Display smaller than source: only the top-left in-bounds pixels
+        // are replaced, and the rest of the mapped buffer stays sentinel.
+        let large = pattern_fb(6, 4, 2);
+        let small_display = info(4, 2, 20);
+        fb_scanout_copy(
+            &mut dst.0,
+            &small_display,
+            &large,
+            Some(Rect::from_coords(0, 0, 4, 2)),
+        )
+        .expect("large source");
+        for y in 0..2u32 {
+            for x in 0..4u32 {
+                assert_pixel(&dst.0, 20, x, y, large.pixel(x as i32, y as i32).unwrap());
+            }
+            let row = y as usize * 20;
+            assert_eq!(&dst.0[row + 16..row + 20], &[0xA5; 4]);
+        }
+        assert_eq!(&dst.0[40..], &[0xA5; 472], "rows beyond display untouched");
+
+        // Source smaller than display: only the source rows/columns are
+        // replaced; the rest of the scanout stays as it was.
+        let mut dst = AlignedBytes::sentinel();
+        let small = pattern_fb(2, 2, 3);
+        fb_scanout_copy(&mut dst.0, &info(4, 3, 20), &small, None).expect("small source");
+        for y in 0..2u32 {
+            for x in 0..2u32 {
+                assert_pixel(&dst.0, 20, x, y, small.pixel(x as i32, y as i32).unwrap());
+            }
+            let row = y as usize * 20;
+            assert_eq!(&dst.0[row + 8..row + 20], &[0xA5; 12], "outside source row {y}");
+        }
+        assert_eq!(&dst.0[40..], &[0xA5; 472], "row beyond source untouched");
+
+        // Invalid pitch/alignment/region is rejected before any write.
+        let mut dst = AlignedBytes::sentinel();
+        assert!(fb_scanout_copy(&mut dst.0, &info(4, 2, 12), &fb, None).is_err());
+        assert!(fb_scanout_copy(&mut dst.0, &info(4, 2, 18), &fb, None).is_err());
+        assert!(fb_scanout_copy(&mut dst.0[1..], &info(4, 2, 20), &fb, None).is_err());
+        assert!(fb_scanout_copy(&mut dst.0[..20], &info(4, 2, 20), &fb, None).is_err());
+        assert!(dst.0.iter().all(|&b| b == 0xA5));
+    }
 }
 
 // ---------------------------------------------------------------------------
