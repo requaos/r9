@@ -9,7 +9,7 @@ use crate::replay::{
 use crate::{
     BlobUsage, CloneSession, Cs, FsGpuTransport, FsOps, GpuBlob, GpuContext, GpuResId,
     GpuTransport, Handle, MAX_BLOB_SIZE, MAX_CMD_BUF, MappedBlob, Node, VenusCmdBuf, VenusError,
-    VkExtent2D, VkRect2D, wire,
+    VkRect2D, wire,
 };
 
 #[derive(Clone, Debug)]
@@ -337,7 +337,7 @@ fn wire_builder_and_validator_refuse_bad_headers_and_oob() {
 
     let mut cmds = VenusCmdBuf::new();
     cmds.cmd_set_scissor(1, VkRect2D { x: -1, y: 2, width: 3, height: 4 }).unwrap();
-    cmds.cmd_copy_buffer_to_image(1, 2, 3, VkExtent2D { width: 64, height: 32 }).unwrap();
+    cmds.cmd_copy_buffer_to_image_region(1, 2, 3, 7, 0, 0, 0, 64, 32).unwrap();
     assert_eq!(cmds.command_count(), 2);
     assert_eq!(cmds.finish().unwrap(), cmds.as_bytes());
     assert_eq!(wire::parse_header(cmds.as_bytes()).unwrap().cmd_type, wire::VN_CMD_CMD_SET_SCISSOR);

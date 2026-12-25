@@ -349,7 +349,38 @@ O_DISPATCH(vkSetReplyCommandStreamMESA)
    vkr_cs_encoder_set_stream(&ctx->encoder, &reply_res, desc->offset, desc->size);
 }
 
-O_DISPATCH(vkCmdPipelineBarrier) { (void)args; }
+O_DISPATCH(vkCmdPipelineBarrier)
+{
+   printf("BARRIER %u %u %u %u %u %u", args->srcStageMask, args->dstStageMask,
+          args->dependencyFlags, args->memoryBarrierCount, args->bufferMemoryBarrierCount,
+          args->imageMemoryBarrierCount);
+   for (uint32_t i = 0; i < args->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier *b = &args->pImageMemoryBarriers[i];
+      printf(" IMAGE %u %u %u %u %u %u %u %u %u %u %u %u", (uint32_t)b->sType,
+             b->srcAccessMask, b->dstAccessMask, (uint32_t)b->oldLayout,
+             (uint32_t)b->newLayout, b->srcQueueFamilyIndex, b->dstQueueFamilyIndex,
+             b->subresourceRange.aspectMask, b->subresourceRange.baseMipLevel,
+             b->subresourceRange.levelCount, b->subresourceRange.baseArrayLayer,
+             b->subresourceRange.layerCount);
+   }
+   printf("\n");
+}
+
+O_DISPATCH(vkCmdCopyBufferToImage)
+{
+   printf("COPY %u %u", (uint32_t)args->dstImageLayout, args->regionCount);
+   for (uint32_t i = 0; i < args->regionCount; i++) {
+      const VkBufferImageCopy *r = &args->pRegions[i];
+      printf(" REGION %" PRIu64 " %u %u %u %u %u %u %d %d %d %u %u %u",
+             r->bufferOffset, r->bufferRowLength, r->bufferImageHeight,
+             r->imageSubresource.aspectMask, r->imageSubresource.mipLevel,
+             r->imageSubresource.baseArrayLayer, r->imageSubresource.layerCount,
+             r->imageOffset.x, r->imageOffset.y, r->imageOffset.z,
+             r->imageExtent.width, r->imageExtent.height, r->imageExtent.depth);
+   }
+   printf("\n");
+}
+
 O_DISPATCH(vkCmdBeginRendering) { (void)args; }
 O_DISPATCH(vkCmdEndRendering) { (void)args; }
 O_DISPATCH(vkCmdBindPipeline) { (void)args; }
@@ -403,6 +434,7 @@ init_dispatch(struct vkr_context *ctx)
    SET(vkGetDeviceQueue2);
    SET(vkSetReplyCommandStreamMESA);
    SET(vkCmdPipelineBarrier);
+   SET(vkCmdCopyBufferToImage);
    SET(vkCmdBeginRendering);
    SET(vkCmdEndRendering);
    SET(vkCmdBindPipeline);

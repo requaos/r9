@@ -1070,7 +1070,7 @@ impl<T: GpuTransport, E: ComputeBackend> VenusBackend<T, E> {
         cmds.begin_command_buffer(command_buffer)?;
         cmds.cmd_push_constants(command_buffer, object, 0x20, 0, &params)?;
         cmds.bind_blob(object, blob.gpu_res_id, 0, size as u64)?;
-        cmds.cmd_pipeline_barrier(command_buffer, 0x10, 0x20)?;
+        cmds.cmd_pipeline_barrier(command_buffer, 0x10, 0x20, &[])?;
         cmds.end_command_buffer(command_buffer)?;
         cmds.queue_submit(0, 0)?;
         self.ctx.submit_bytes(cmds.as_bytes())?;

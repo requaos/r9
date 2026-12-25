@@ -334,6 +334,107 @@ fn the_host_takes_every_command_and_its_replies_read_back() {
 }
 
 #[test]
+fn the_host_decodes_standard_copy_buffer_to_image_and_barriers() {
+    let Some(oracle) = oracle() else {
+        eprintln!(
+            "R9: the Venus oracle is not built; see target/gates/gpu/14-02-T7/oracle/build.sh"
+        );
+        return;
+    };
+    let ids = Ids::new();
+    let mut cs = Cs::new();
+    batch_one(&mut cs, &ids).expect("batch one");
+    batch_two(&mut cs, &ids, 0).expect("batch two");
+    cs.begin_command_buffer(ids.command_buffer, true);
+    cs.cmd_pipeline_barrier(
+        ids.command_buffer,
+        vk::PIPELINE_STAGE_TOP_OF_PIPE,
+        vk::PIPELINE_STAGE_TRANSFER,
+        &[ImageBarrier {
+            src_access: 0,
+            dst_access: vk::ACCESS_TRANSFER_WRITE,
+            old_layout: vk::IMAGE_LAYOUT_UNDEFINED,
+            new_layout: vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            image: ids.image,
+        }],
+    )
+    .expect("pre barrier");
+    cs.cmd_copy_buffer_to_image(
+        ids.command_buffer,
+        ids.buffer,
+        ids.image,
+        vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        &[BufferImageCopy::tightly_packed(0, 3, 4, 5, 3)],
+    )
+    .expect("copy");
+    cs.cmd_pipeline_barrier(
+        ids.command_buffer,
+        vk::PIPELINE_STAGE_TRANSFER,
+        vk::PIPELINE_STAGE_FRAGMENT_SHADER,
+        &[ImageBarrier {
+            src_access: vk::ACCESS_TRANSFER_WRITE,
+            dst_access: vk::ACCESS_SHADER_READ,
+            old_layout: vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            new_layout: vk::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            image: ids.image,
+        }],
+    )
+    .expect("post barrier");
+    cs.end_command_buffer(ids.command_buffer);
+    cs.queue_submit(ids.queue, &[ids.command_buffer], ids.fence).expect("submit");
+    cs.wait_for_fences(ids.device, &[ids.fence], u64::MAX).expect("wait");
+
+    let dir = std::env::temp_dir().join(format!("r9-venus-copy-oracle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("scratch directory");
+    let stream = dir.join("stream.bin");
+    let replies_path = dir.join("replies.bin");
+    std::fs::write(&stream, cs.as_bytes().expect("stream")).expect("write stream");
+    let out = Command::new(&oracle)
+        .arg("replies")
+        .arg(&stream)
+        .arg(&replies_path)
+        .output()
+        .expect("run oracle");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let written = std::fs::read(&replies_path).ok();
+    if std::env::var_os("R9_VENUS_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(
+        out.status.success(),
+        "host decoder refused copy/barrier stream:\n{text}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let copy_line = text
+        .lines()
+        .find(|line| line.starts_with("COPY "))
+        .unwrap_or_else(|| panic!("no COPY line in oracle output:\n{text}"));
+    assert_eq!(
+        copy_line, "COPY 7 1 REGION 0 5 3 1 0 0 1 3 4 0 5 3 1",
+        "oracle decoded copy fields:\n{text}"
+    );
+    let barrier_lines: Vec<&str> =
+        text.lines().filter(|line| line.starts_with("BARRIER ")).collect();
+    assert_eq!(barrier_lines.len(), 2, "{text}");
+    assert_eq!(
+        barrier_lines[0],
+        "BARRIER 1 4096 0 0 0 1 IMAGE 45 0 4096 0 7 4294967295 4294967295 1 0 1 0 1",
+        "{text}"
+    );
+    assert_eq!(
+        barrier_lines[1],
+        "BARRIER 4096 128 0 0 0 1 IMAGE 45 4096 32 7 5 4294967295 4294967295 1 0 1 0 1",
+        "{text}"
+    );
+    let replies = read_replies(&cs, &written.expect("host replies")).expect("read replies");
+    assert_eq!(
+        replies.len(),
+        cs.commands().iter().filter(|(_, shape, _)| *shape != Shape::None).count()
+    );
+    assert!(replies.iter().all(Reply::is_ok), "{replies:?}");
+}
+
+#[test]
 fn replies_read_back_from_the_layouts() {
     // Hand-made from the reply encoders: what three commands' replies
     // look like when all succeed.
