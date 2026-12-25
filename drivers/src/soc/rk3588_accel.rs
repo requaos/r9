@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -230,7 +231,51 @@ impl fmt::Display for AcceleratorInventory {
 
 pub fn inventory(dt: &DeviceTree<'_>) -> AcceleratorInventory {
     let mut inventory = AcceleratorInventory::default();
+    // One pass over the FDT builds the node, phandle, path and parent
+    // indexes.  The board's DTB lives in uncached memory; resolving each
+    // phandle or parent by rescanning the whole tree (as `find_phandle` /
+    // `parent` do) took long enough to trip the boot watchdog.
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut phandles: BTreeMap<u32, Node> = BTreeMap::new();
+    let mut paths: BTreeMap<usize, String> = BTreeMap::new();
+    let mut parents: BTreeMap<usize, Node> = BTreeMap::new();
+    let mut stack: Vec<Node> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     for node in dt.nodes() {
+        let depth = node.depth();
+        while stack.len() > depth {
+            stack.pop();
+            names.pop();
+        }
+        if let Some(parent) = stack.last().copied() {
+            parents.insert(node.start(), parent);
+        }
+        let name = dt.node_name(&node).unwrap_or("");
+        if depth == 0 {
+            paths.insert(node.start(), String::from("/"));
+            stack.push(node);
+            names.push(String::new());
+        } else {
+            let mut path = String::new();
+            for part in names.iter().skip(1) {
+                path.push('/');
+                path.push_str(part);
+            }
+            path.push('/');
+            path.push_str(name);
+            paths.insert(node.start(), path);
+            stack.push(node);
+            names.push(String::from(name));
+        }
+        if let Some(phandle) = dt
+            .property(&node, "phandle")
+            .and_then(|p| dt.property_value_as_u32(&p))
+        {
+            phandles.insert(phandle, node);
+        }
+        nodes.push(node);
+    }
+    for node in nodes {
         let Some((kind, matched_compatible)) = classify_node(dt, &node) else {
             continue;
         };
@@ -245,7 +290,15 @@ pub fn inventory(dt: &DeviceTree<'_>) -> AcceleratorInventory {
         if bucket.len() >= MAX_NODES_PER_KIND {
             continue;
         }
-        bucket.push(parse_node(dt, node, kind, matched_compatible));
+        bucket.push(parse_node(
+            dt,
+            node,
+            kind,
+            matched_compatible,
+            &phandles,
+            &paths,
+            &parents,
+        ));
     }
     inventory
 }
@@ -273,17 +326,20 @@ fn parse_node(
     node: Node,
     kind: AccelKind,
     matched_compatible: String,
+    phandles: &BTreeMap<u32, Node>,
+    paths: &BTreeMap<usize, String>,
+    parents: &BTreeMap<usize, Node>,
 ) -> AccelNode {
     let name = String::from(dt.node_name(&node).unwrap_or(""));
-    let path = node_path(dt, &node);
+    let path = paths.get(&node.start()).cloned().unwrap_or_default();
     let compatible = parse_string_list(dt, &node, "compatible", MAX_STRING_ENTRIES);
     let status = parse_string_list(dt, &node, "status", 1).into_iter().next();
-    let regs = dt.property_reg_iter(node).take(MAX_REG_BLOCKS).collect();
+    let regs = parse_regs(dt, &node, parents);
 
-    let interrupt_parent_phandle = resolve_interrupt_parent(dt, &node);
-    let parent_node = interrupt_parent_phandle.and_then(|phandle| dt.find_phandle(phandle));
+    let interrupt_parent_phandle = resolve_interrupt_parent(dt, &node, parents);
+    let parent_node = interrupt_parent_phandle.and_then(|phandle| phandles.get(&phandle).copied());
     let interrupt_parent_path =
-        parent_node.as_ref().map(|parent| node_path(dt, parent));
+        parent_node.as_ref().and_then(|parent| paths.get(&parent.start()).cloned());
     let interrupt_cells = parent_node
         .as_ref()
         .and_then(|parent| dt.node_interrupt_cells(parent))
@@ -300,7 +356,10 @@ fn parse_node(
                 if chunk.len() != stride {
                     break;
                 }
-                let decoded = if stride == 3 {
+                // RK3588 vendor DTBs describe the GIC with four cells
+                // (`type number flags extra`); mainline uses three.  The
+                // first three carry the GIC interrupt spec in both shapes.
+                let decoded = if stride == 3 || stride == 4 {
                     decode_gic_interrupt(chunk[0], chunk[1], chunk[2])
                 } else {
                     None
@@ -316,15 +375,25 @@ fn parse_node(
         }
     }
 
-    let clocks = parse_phandle_refs(dt, &node, "clocks", "#clock-cells", MAX_RESOURCE_REFS);
+    let clocks =
+        parse_phandle_refs(dt, &node, "clocks", "#clock-cells", MAX_RESOURCE_REFS, phandles, paths);
     let clock_names = parse_string_list(dt, &node, "clock-names", MAX_STRING_ENTRIES);
-    let resets = parse_phandle_refs(dt, &node, "resets", "#reset-cells", MAX_RESOURCE_REFS);
+    let resets =
+        parse_phandle_refs(dt, &node, "resets", "#reset-cells", MAX_RESOURCE_REFS, phandles, paths);
     let reset_names = parse_string_list(dt, &node, "reset-names", MAX_STRING_ENTRIES);
-    let power_domains =
-        parse_phandle_refs(dt, &node, "power-domains", "#power-domain-cells", MAX_RESOURCE_REFS);
+    let power_domains = parse_phandle_refs(
+        dt,
+        &node,
+        "power-domains",
+        "#power-domain-cells",
+        MAX_RESOURCE_REFS,
+        phandles,
+        paths,
+    );
     let power_domain_names =
         parse_string_list(dt, &node, "power-domain-names", MAX_STRING_ENTRIES);
-    let iommus = parse_phandle_refs(dt, &node, "iommus", "#iommu-cells", MAX_RESOURCE_REFS);
+    let iommus =
+        parse_phandle_refs(dt, &node, "iommus", "#iommu-cells", MAX_RESOURCE_REFS, phandles, paths);
     let iommu_names = parse_string_list(dt, &node, "iommu-names", MAX_STRING_ENTRIES);
     let assigned_clocks = parse_phandle_refs(
         dt,
@@ -332,6 +401,8 @@ fn parse_node(
         "assigned-clocks",
         "#clock-cells",
         MAX_RESOURCE_REFS,
+        phandles,
+        paths,
     );
     let assigned_clock_parents = parse_phandle_refs(
         dt,
@@ -339,6 +410,8 @@ fn parse_node(
         "assigned-clock-parents",
         "#clock-cells",
         MAX_RESOURCE_REFS,
+        phandles,
+        paths,
     );
     let assigned_clock_rates =
         property_u32_list(dt, &node, "assigned-clock-rates", MAX_RESOURCE_REFS);
@@ -376,7 +449,57 @@ fn parse_node(
     }
 }
 
-fn resolve_interrupt_parent(dt: &DeviceTree<'_>, node: &Node) -> Option<u32> {
+fn parse_regs(
+    dt: &DeviceTree<'_>,
+    node: &Node,
+    parents: &BTreeMap<usize, Node>,
+) -> Vec<RegBlock> {
+    let parent = parents.get(&node.start()).copied();
+    let (address_cells, size_cells) = dt.node_address_size_cells(parent);
+    if address_cells == 0 || address_cells > 2 || size_cells > 2 {
+        return Vec::new();
+    }
+    let Some(prop) = dt.property(node, "reg") else {
+        return Vec::new();
+    };
+    let Some(value) = dt.property_value_bytes(&prop) else {
+        return Vec::new();
+    };
+    let address_size = address_cells * 4;
+    let len_size = size_cells * 4;
+    let stride = address_size + len_size;
+    let mut regs = Vec::new();
+    let mut offset = 0usize;
+    while regs.len() < MAX_REG_BLOCKS && offset + stride <= value.len() {
+        let Some(addr) = be_cells(&value[offset..offset + address_size]) else {
+            break;
+        };
+        let len = if size_cells > 0 {
+            be_cells(&value[offset + address_size..offset + stride])
+        } else {
+            None
+        };
+        regs.push(RegBlock { addr, len });
+        offset += stride;
+    }
+    regs
+}
+
+fn be_cells(bytes: &[u8]) -> Option<u64> {
+    match bytes.len() {
+        4 => Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64),
+        8 => Some(u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ])),
+        _ => None,
+    }
+}
+
+fn resolve_interrupt_parent(
+    dt: &DeviceTree<'_>,
+    node: &Node,
+    parents: &BTreeMap<usize, Node>,
+) -> Option<u32> {
     let mut current = Some(*node);
     let mut steps = 0usize;
     while let Some(candidate) = current {
@@ -387,7 +510,7 @@ fn resolve_interrupt_parent(dt: &DeviceTree<'_>, node: &Node) -> Option<u32> {
         if let Some(phandle) = property_u32(dt, &candidate, "interrupt-parent") {
             return Some(phandle);
         }
-        current = dt.parent(&candidate);
+        current = parents.get(&candidate.start()).copied();
     }
     None
 }
@@ -398,6 +521,8 @@ fn parse_phandle_refs(
     prop_name: &str,
     cells_prop_name: &str,
     max_refs: usize,
+    phandles: &BTreeMap<u32, Node>,
+    paths: &BTreeMap<usize, String>,
 ) -> Vec<PhandleRef> {
     let words = property_cells(dt, node, prop_name, MAX_REF_WORDS);
     let mut refs = Vec::new();
@@ -405,11 +530,11 @@ fn parse_phandle_refs(
     while index < words.len() && refs.len() < max_refs {
         let phandle = words[index];
         index += 1;
-        let Some(provider) = dt.find_phandle(phandle) else {
+        let Some(provider) = phandles.get(&phandle).copied() else {
             refs.push(PhandleRef { phandle, controller_path: None, cells: Vec::new() });
             break;
         };
-        let controller_path = Some(node_path(dt, &provider));
+        let controller_path = paths.get(&provider.start()).cloned();
         let Some(spec_cells) = property_u32(dt, &provider, cells_prop_name) else {
             refs.push(PhandleRef { phandle, controller_path, cells: Vec::new() });
             break;
@@ -432,30 +557,6 @@ fn parse_phandle_refs(
         refs.push(PhandleRef { phandle, controller_path, cells });
     }
     refs
-}
-
-fn node_path(dt: &DeviceTree<'_>, node: &Node) -> String {
-    const MAX_PATH_DEPTH: usize = 64;
-    let mut parts: Vec<&str> = Vec::new();
-    let mut current = Some(*node);
-    while let Some(candidate) = current {
-        if parts.len() >= MAX_PATH_DEPTH {
-            break;
-        }
-        if candidate.depth() > 0 {
-            parts.push(dt.node_name(&candidate).unwrap_or(""));
-        }
-        current = dt.parent(&candidate);
-    }
-    if parts.is_empty() {
-        return String::from("/");
-    }
-    let mut path = String::new();
-    for part in parts.iter().rev() {
-        path.push('/');
-        path.push_str(part);
-    }
-    path
 }
 
 fn property_u32(dt: &DeviceTree<'_>, node: &Node, name: &str) -> Option<u32> {

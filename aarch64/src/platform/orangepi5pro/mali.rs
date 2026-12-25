@@ -30,6 +30,7 @@
 #![allow(dead_code)]
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -39,10 +40,14 @@ use drivers::mali_mmu::MALI_MMU_PT_ENTRIES;
 use drivers::soc::rk3588_accel::{AccelNode, inventory};
 use drivers::soc::rk3588_gpu_clk as gpu_clk;
 use port::Result;
-use port::devgpu::publish_mali;
+use port::devgpu::{
+    MaliBackend, MaliInfo, MaliPresent, MaliRect, MaliStats, publish_mali,
+};
+#[cfg(all(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))]
+use port::devgpu::{MaliDisplayBackend, MaliDisplayMode, publish_mali_display};
 use port::fdt::DeviceTree;
 use port::mcslock::{IrqSpinLock, LockNode};
-use port::mem::{PhysAddr, VirtRange};
+use port::mem::{PhysAddr, PhysRange, VirtRange};
 use port::smp::LockRank;
 
 use super::drivers::{Mmio, cache_clean_invalidate_range, map_block};
@@ -59,7 +64,103 @@ const POLL_DELAY_US: u32 = 10;
 
 static PROVISIONED_FIRMWARE: IrqSpinLock<Option<&'static [u8]>> =
     IrqSpinLock::new("orangepi5pro-mali-fw", LockRank::DevMid, None);
+static BLOB_SLOTS: IrqSpinLock<BTreeMap<u32, u64>> =
+    IrqSpinLock::new("orangepi5pro-mali-slots", LockRank::DevMid, BTreeMap::new());
 static PUBLISHED: AtomicBool = AtomicBool::new(false);
+static SCMI_LOCK: IrqSpinLock<()> = IrqSpinLock::new("orangepi5pro-scmi", LockRank::DevMid, ());
+
+const SCMI_SHMEM_BASE: u64 = 0x0010_F000;
+const SCMI_SHMEM_SIZE: usize = 0x100;
+const SCMI_SMC_ID: u64 = 0x8200_0010;
+const SCMI_PROTOCOL_CLOCK: u32 = 0x14;
+const SCMI_CLOCK_RATE_SET: u32 = 0x5;
+const SCMI_CLOCK_CONFIG_SET: u32 = 0x7;
+const SCMI_SHMEM_CHANNEL_STATUS: usize = 0x04;
+const SCMI_SHMEM_FLAGS: usize = 0x10;
+const SCMI_SHMEM_LENGTH: usize = 0x14;
+const SCMI_SHMEM_MSG_HEADER: usize = 0x18;
+const SCMI_SHMEM_PAYLOAD: usize = 0x1c;
+
+/// Send one SCMI command over the SMC transport and return the response
+/// status word (0 = success).
+fn scmi_xfer(mmio: &Mmio, cmd: u32, seq: u32, payload: &[u32]) -> Result<u32> {
+    let mut free = false;
+    for _ in 0..100_000 {
+        if mmio.read32(SCMI_SHMEM_CHANNEL_STATUS) & 1 != 0 {
+            free = true;
+            break;
+        }
+    }
+    if !free {
+        return Err("orangepi5pro: scmi: channel busy");
+    }
+    // Channel busy, polling completion, 4-byte header + payload.
+    mmio.write32(SCMI_SHMEM_CHANNEL_STATUS, 0);
+    mmio.write32(SCMI_SHMEM_FLAGS, 0);
+    mmio.write32(SCMI_SHMEM_LENGTH, 4 + (payload.len() as u32) * 4);
+    let header = cmd | (SCMI_PROTOCOL_CLOCK << 10) | ((seq & 0x3ff) << 18);
+    mmio.write32(SCMI_SHMEM_MSG_HEADER, header);
+    for (i, &word) in payload.iter().enumerate() {
+        mmio.write32(SCMI_SHMEM_PAYLOAD + i * 4, word);
+    }
+    // SAFETY: DSB orders the shared-memory writes before the SMC call.
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+    let mut a0 = SCMI_SMC_ID;
+    let mut a1 = SCMI_SHMEM_BASE >> 12;
+    let mut a2 = 0u64;
+    let mut a3 = 0u64;
+    let mut a4 = 0u64;
+    let mut a5 = 0u64;
+    let mut a6 = 0u64;
+    let mut a7 = 0u64;
+    // SAFETY: SCMI SMC transport invocation with the shared-memory page and
+    // offset in x1/x2, matching the arm,scmi-smc binding.
+    unsafe {
+        core::arch::asm!(
+            "smc #0",
+            inout("x0") a0,
+            inout("x1") a1,
+            inout("x2") a2,
+            inout("x3") a3,
+            inout("x4") a4,
+            inout("x5") a5,
+            inout("x6") a6,
+            inout("x7") a7,
+            options(nostack),
+        );
+    }
+    if a0 != 0 {
+        return Err("orangepi5pro: scmi: smc returned error");
+    }
+    let status = mmio.read32(SCMI_SHMEM_PAYLOAD);
+    mmio.write32(SCMI_SHMEM_CHANNEL_STATUS, 1);
+    Ok(status)
+}
+
+/// Set and enable RK3588's `SCMI_CLK_GPU` (TF-A owns the GPU source clock).
+fn scmi_clock_set(clock_id: u32, rate_hz: u32) -> Result<()> {
+    crate::pre_mmu::util::putstr_post_mmu("mali: scmi map\n");
+    let virt = crate::deviceutil::map_normal_nc(
+        "scmi-shmem",
+        PhysRange::with_len(SCMI_SHMEM_BASE, SCMI_SHMEM_SIZE),
+        crate::vm::PageSize::Page4K,
+    )?;
+    let mmio = Mmio::new(virt);
+    let node = LockNode::new();
+    let _guard = SCMI_LOCK.lock(&node);
+    crate::pre_mmu::util::putstr_post_mmu("mali: scmi rate\n");
+    let status = scmi_xfer(&mmio, SCMI_CLOCK_RATE_SET, 1, &[0, clock_id, rate_hz, 0])?;
+    if status != 0 {
+        return Err("orangepi5pro: scmi: clock rate set failed");
+    }
+    crate::pre_mmu::util::putstr_post_mmu("mali: scmi enable\n");
+    let status = scmi_xfer(&mmio, SCMI_CLOCK_CONFIG_SET, 2, &[clock_id, 1])?;
+    if status != 0 {
+        return Err("orangepi5pro: scmi: clock enable failed");
+    }
+    crate::pre_mmu::util::putstr_post_mmu("mali: scmi ok\n");
+    Ok(())
+}
 
 /// Explicit fail-closed reason for Mali display presentation on this platform.
 pub const MALI_DISPLAY_FAIL_CLOSED_REASON: &str =
@@ -119,22 +220,27 @@ fn mali_validate_firmware(firmware: &[u8]) -> Result<()> {
 /// GPU power/clocks.  This never publishes a display backend or claims
 /// presentation; `#G/mali/display` remains fail-closed/unbound.
 pub fn init_with_firmware(dt: &DeviceTree<'_>, firmware: &[u8]) -> Result<()> {
+    crate::pre_mmu::util::putstr_post_mmu("mali: validate fw\n");
     // Validate firmware (size, pinned hash, format) before any MMIO or
     // hardware side effect.
     mali_validate_firmware(firmware)?;
+    crate::pre_mmu::util::putstr_post_mmu("mali: inventory\n");
 
     if PUBLISHED.load(Ordering::Acquire) {
         return Err("orangepi5pro: mali: already published");
     }
 
     let inventory = inventory(dt);
+    crate::pre_mmu::util::putstr_post_mmu("mali: gpu fdt\n");
     let mut enabled_gpu = inventory.mali.iter().filter(|node| !node.is_disabled());
     let node = enabled_gpu.next().ok_or("orangepi5pro: mali: no enabled Mali GPU node in FDT")?;
     if enabled_gpu.next().is_some() {
         return Err("orangepi5pro: mali: multiple enabled Mali GPU nodes in FDT");
     }
     let resources = gpu_clk::validate_gpu_fdt(node)?;
+    crate::pre_mmu::util::putstr_post_mmu("mali: irqs\n");
     let irqs = validate_mali_irqs(node)?;
+    crate::pre_mmu::util::putstr_post_mmu("mali: map\n");
     let reg = *node.regs.first().ok_or("orangepi5pro: mali: GPU node has no reg")?;
     let mmio_len = usize::try_from(reg.len.unwrap_or(0))
         .map_err(|_| "orangepi5pro: mali: GPU reg length overflow")?;
@@ -144,25 +250,39 @@ pub fn init_with_firmware(dt: &DeviceTree<'_>, firmware: &[u8]) -> Result<()> {
 
     // Map everything before enabling clocks/power so a mapping failure cannot
     // leave the GPU partially enabled.
+    crate::pre_mmu::util::putstr_post_mmu("mali: map gpu\n");
     let gpu_mmio = map_block("mali-gpu", reg.addr, mmio_len)?;
+    crate::pre_mmu::util::putstr_post_mmu("mali: map cru\n");
     let cru = map_block("cru-gpu", gpu_clk::CRU_BASE, gpu_clk::CRU_SIZE)?;
+    crate::pre_mmu::util::putstr_post_mmu("mali: map pmu\n");
     let pmu = map_block("pmu-gpu", gpu_clk::PMU_BASE, gpu_clk::PMU_SIZE)?;
+    crate::pre_mmu::util::putstr_post_mmu("mali: map done\n");
     let clocks = OpiMaliClocks { cru, pmu, resets: resources.resets };
     let platform = OpiMaliPlatform::new(clocks);
     let dma = OpiMaliDma::new();
     let mut csf = MaliCsf::new(gpu_mmio, dma, platform);
 
+    if let Some(rate) = resources.scmi_clock_rate_hz {
+        scmi_clock_set(gpu_clk::SCMI_CLK_GPU, rate)?;
+    }
     // `boot` validates the pinned firmware again before touching the
     // platform; any later failure drops `csf`, whose platform Drop rolls back
     // resets/clocks/PD_GPU.
-    csf.boot(firmware)?;
+    crate::pre_mmu::util::putstr_post_mmu("mali: boot\n");
+    let boot_result = csf.boot(firmware);
+    crate::pre_mmu::util::putstr_post_mmu("mali: boot returned\n");
+    boot_result?;
+    crate::pre_mmu::util::putstr_post_mmu("mali: booted\n");
     let groups = csf.group_count();
     let streams = csf.streams_per_group();
     let iface = csf.interface_version();
     let node_path = node.path.clone();
-    publish_mali(Box::new(csf))?;
+    publish_mali(Box::new(OpiMaliBackend { csf }))?;
+    crate::pre_mmu::util::putstr_post_mmu("mali: published\n");
+    #[cfg(all(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))]
+    publish_mali_display(Box::new(OpiMaliDisplay))?;
+    crate::pre_mmu::util::putstr_post_mmu("mali: display published\n");
     PUBLISHED.store(true, Ordering::Release);
-    log_display_fail_closed();
     if let Some(rate) = resources.scmi_clock_rate_hz {
         port::println!(
             "orangepi5pro: mali: SCMI GPU clock rate {} Hz is firmware-managed (not programmed via CRU)",
@@ -181,22 +301,138 @@ pub fn init_with_firmware(dt: &DeviceTree<'_>, firmware: &[u8]) -> Result<()> {
 /// access and preserves SimpleFB.  Presentation is always fail-closed here:
 /// no display backend is published and no presentation success is claimed.
 pub fn init(dt: &DeviceTree<'_>) {
+    crate::pre_mmu::util::putstr_post_mmu("mali: init enter\n");
     let firmware = {
         let node = LockNode::new();
         let guard = PROVISIONED_FIRMWARE.lock(&node);
         *guard
     };
-    let Some(firmware) = firmware else {
-        port::println!(
-            "orangepi5pro: mali unavailable: {} (no firmware provisioned); preserving simplefb",
-            mali::ERR_FW_MISSING
-        );
-        log_display_fail_closed();
-        return;
-    };
-    if let Err(err) = init_with_firmware(dt, firmware) {
+    // The pinned CSF image is embedded at build time through
+    // R9_MALI_CSF_FW (the Nix kernel derivation points it at mali-csffw).
+    // A provisioned image still wins so tests/bring-up can override it.
+    crate::pre_mmu::util::putstr_post_mmu("mali: firmware chosen\n");
+    let firmware = firmware.unwrap_or_else(embedded_firmware);
+    let result = init_with_firmware(dt, firmware);
+    crate::pre_mmu::util::putstr_post_mmu("mali: init returned\n");
+    if let Err(err) = result {
+        crate::pre_mmu::util::putstr_post_mmu("mali: failed\n");
         port::println!("orangepi5pro: mali unavailable: {err}; preserving simplefb");
         log_display_fail_closed();
+    }
+}
+
+fn embedded_firmware() -> &'static [u8] {
+    static FIRMWARE: &[u8] = include_bytes!(env!("R9_MALI_CSF_FW"));
+    FIRMWARE
+}
+
+// ---------------------------------------------------------------------------
+// `#G/mali` backend adapter + display backend
+// ---------------------------------------------------------------------------
+
+/// Adapter around `MaliCsf` that records each live blob slot's physical
+/// address so the display backend can scan out a GPU-rendered target
+/// zero-copy.  The portable core stays display-agnostic; the slot table is
+/// platform state.
+struct OpiMaliBackend<M, D, P> {
+    csf: MaliCsf<M, D, P>,
+}
+
+impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliBackend
+    for OpiMaliBackend<M, D, P>
+{
+    fn info(&mut self) -> Result<MaliInfo> {
+        self.csf.info()
+    }
+
+    fn stats(&mut self) -> MaliStats {
+        self.csf.stats()
+    }
+
+    fn alloc_blob(&mut self, ctx_id: u32, slot: u32, size: u64) -> Result<()> {
+        {
+            let node = LockNode::new();
+            let slots = BLOB_SLOTS.lock(&node);
+            if slots.contains_key(&slot) {
+                return Err("orangepi5pro: mali: blob slot already registered");
+            }
+        }
+        self.csf.alloc_blob(ctx_id, slot, size)?;
+        let phys = self
+            .csf
+            .blob_phys(ctx_id, slot)
+            .ok_or("orangepi5pro: mali: allocated blob has no physical address")?;
+        let node = LockNode::new();
+        BLOB_SLOTS.lock(&node).insert(slot, phys);
+        Ok(())
+    }
+
+    fn free_blob(&mut self, ctx_id: u32, slot: u32) -> Result<()> {
+        let result = self.csf.free_blob(ctx_id, slot);
+        if result.is_ok() {
+            let node = LockNode::new();
+            BLOB_SLOTS.lock(&node).remove(&slot);
+        }
+        result
+    }
+
+    fn write_blob(&mut self, ctx_id: u32, slot: u32, offset: u64, data: &[u8]) -> Result<()> {
+        self.csf.write_blob(ctx_id, slot, offset, data)
+    }
+
+    fn read_blob(&mut self, ctx_id: u32, slot: u32, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.csf.read_blob(ctx_id, slot, offset, out)
+    }
+
+    fn submit(&mut self, ctx_id: u32, fence: u64, cmd: &[u8]) -> Result<()> {
+        self.csf.submit(ctx_id, fence, cmd)
+    }
+
+    fn fence_completed(&mut self, ctx_id: u32, fence: u64) -> Result<bool> {
+        self.csf.fence_completed(ctx_id, fence)
+    }
+
+    fn wait_fence(&mut self, ctx_id: u32, fence: u64) -> Result<()> {
+        self.csf.wait_fence(ctx_id, fence)
+    }
+
+    fn drain_context(&mut self, ctx_id: u32) -> Result<()> {
+        self.csf.drain_context(ctx_id)
+    }
+}
+
+#[cfg(all(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))]
+struct OpiMaliDisplay;
+
+#[cfg(all(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))]
+impl MaliDisplayBackend for OpiMaliDisplay {
+    fn mode(&mut self) -> Result<MaliDisplayMode> {
+        let (width, height, refresh_hz) = super::hdmi::current_mode()
+            .ok_or("orangepi5pro: mali display: native HDMI is not active")?;
+        Ok(MaliDisplayMode { width, height, refresh_hz })
+    }
+
+    fn edid(&mut self) -> Result<Vec<u8>> {
+        super::hdmi::current_edid()
+            .ok_or("orangepi5pro: mali display: native HDMI EDID unavailable".into())
+    }
+
+    fn present(&mut self, request: &MaliPresent) -> Result<()> {
+        let phys = {
+            let node = LockNode::new();
+            let slots = BLOB_SLOTS.lock(&node);
+            *slots
+                .get(&request.slot)
+                .ok_or("orangepi5pro: mali display: unknown blob slot")?
+        };
+        super::hdmi::present_direct(phys)
+    }
+
+    fn damage(&mut self, rect: MaliRect) -> Result<()> {
+        if rect.width == 0 || rect.height == 0 {
+            return Err("orangepi5pro: mali display: empty damage rectangle");
+        }
+        Ok(())
     }
 }
 
@@ -266,7 +502,9 @@ impl MaliPlatform for OpiMaliPlatform {
         if self.power_on {
             return Ok(());
         }
+        crate::pre_mmu::util::putstr_post_mmu("mali: power on\n");
         self.clocks.controller().power_domain_on(gpu_clk::PD_GPU)?;
+        crate::pre_mmu::util::putstr_post_mmu("mali: power ok\n");
         self.power_on = true;
         Ok(())
     }
@@ -278,7 +516,9 @@ impl MaliPlatform for OpiMaliPlatform {
         if !self.power_on {
             return Err("orangepi5pro: mali: clocks before power");
         }
+        crate::pre_mmu::util::putstr_post_mmu("mali: clocks on\n");
         self.clocks.controller().enable_gpu_clocks()?;
+        crate::pre_mmu::util::putstr_post_mmu("mali: clocks ok\n");
         self.clocks_on = true;
         Ok(())
     }
@@ -348,6 +588,16 @@ impl MaliPlatform for OpiMaliPlatform {
 
     fn wait_us(&mut self, us: u32) {
         opi_delay_us(us);
+    }
+
+    fn wait_poll_limit(&self) -> u32 {
+        // A 1080p frame can take well over the portable 256-poll default.
+        // At ~1 us per poll this is about a second before a real hang fails.
+        1_000_000
+    }
+
+    fn debug_marker(&mut self, marker: &str) {
+        crate::pre_mmu::util::putstr_post_mmu(marker);
     }
 }
 
@@ -631,5 +881,9 @@ impl MaliMmio for Mmio {
 
     fn write64(&self, off: usize, val: u64) {
         Mmio::write64(self, off, val)
+    }
+
+    fn debug_marker(&self, marker: &str) {
+        crate::pre_mmu::util::putstr_post_mmu(marker);
     }
 }

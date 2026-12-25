@@ -299,6 +299,24 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
             putstr("error:vminit:init_vm: map Early UART failed\n");
         }
     }
+
+    #[cfg(platform = "orangepi5pro")]
+    {
+        let uart_range = PhysRange::with_pa_len(PhysAddr::new(0xFEB5_0000), PageSize::Page4K.size());
+        if map_phys_range(
+            root_page_table,
+            &mut physpage_allocator,
+            "Early UART",
+            &uart_range,
+            VaMapping::Offset(KZERO),
+            Entry::rw_device(),
+            PageSize::Page4K,
+        )
+        .is_err()
+        {
+            putstr("error:vminit:init_vm: map Early UART failed\n");
+        }
+    }
     // puttable(&root_page_table);
     // let page_table1: &Table =
     //     unsafe { &*(root_page_table.entries[256].phys_addr().addr() as *const Table) };

@@ -176,7 +176,7 @@ impl<'a> DeviceTree<'a> {
     }
 
     /// Return the node's #address-cells and #size-cells values as a tuple
-    fn node_address_size_cells(&self, node: Option<Node>) -> (usize, usize) {
+    pub fn node_address_size_cells(&self, node: Option<Node>) -> (usize, usize) {
         let address_cells = node
             .and_then(|n| self.property(&n, "#address-cells"))
             .and_then(|p| self.property_value_as_u32(&p))
@@ -806,6 +806,11 @@ impl Node {
 
     pub fn depth(&self) -> usize {
         self.depth
+    }
+
+    /// Byte offset of this node's `FDT_BEGIN_NODE` token in the struct block.
+    pub fn start(&self) -> usize {
+        self.start
     }
 }
 

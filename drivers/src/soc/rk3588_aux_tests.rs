@@ -138,11 +138,11 @@ fn trng_timeout_is_bounded() {
 fn wdt_enable_period_and_kick_sequence() {
     let mmio = MemMmio::new();
     mmio.regs.borrow_mut().insert(WDT_TORR, 0xA0);
-    mmio.regs.borrow_mut().insert(WDT_CR, WDT_CR_IRQ_MASK);
+    mmio.regs.borrow_mut().insert(WDT_CR, WDT_CR_RMOD);
     let wdt = DwWdt::new(&mmio);
 
     assert_eq!(wdt.set_period(0x0B), Ok(()));
-    assert_eq!(mmio.reg(WDT_TORR), 0xAB);
+    assert_eq!(mmio.reg(WDT_TORR), 0xBB);
     assert_eq!(
         wdt.set_period(WDT_TORR_MAX + 1),
         Err("rk3588 wdt: period out of range")
@@ -150,15 +150,15 @@ fn wdt_enable_period_and_kick_sequence() {
     assert_eq!(mmio.writes.borrow().len(), 1);
 
     wdt.enable();
-    assert_eq!(mmio.reg(WDT_CR), WDT_CR_ENABLE | WDT_CR_RESET_PULSE);
+    assert_eq!(mmio.reg(WDT_CR), WDT_CR_ENABLE);
     wdt.kick();
     assert_eq!(mmio.reg(WDT_CRR), WDT_CRR_RESTART);
 
     assert_eq!(
         mmio.writes.borrow().as_slice(),
         [
-            (WDT_TORR, 0xAB),
-            (WDT_CR, WDT_CR_ENABLE | WDT_CR_RESET_PULSE),
+            (WDT_TORR, 0xBB),
+            (WDT_CR, WDT_CR_ENABLE),
             (WDT_CRR, WDT_CRR_RESTART),
         ]
         .as_slice()
@@ -172,7 +172,7 @@ fn wdt_enable_period_and_kick_sequence() {
 fn wdt_trigger_reset_uses_shortest_period_and_restart_key() {
     let mmio = MemMmio::new();
     mmio.regs.borrow_mut().insert(WDT_TORR, 0x50);
-    mmio.regs.borrow_mut().insert(WDT_CR, WDT_CR_IRQ_MASK);
+    mmio.regs.borrow_mut().insert(WDT_CR, WDT_CR_RMOD);
     let wdt = DwWdt::new(&mmio);
 
     wdt.trigger_reset();
@@ -180,14 +180,14 @@ fn wdt_trigger_reset_uses_shortest_period_and_restart_key() {
     assert_eq!(
         mmio.writes.borrow().as_slice(),
         [
-            (WDT_TORR, 0x50),
-            (WDT_CR, WDT_CR_ENABLE | WDT_CR_RESET_PULSE),
+            (WDT_TORR, 0),
+            (WDT_CR, WDT_CR_ENABLE),
             (WDT_CRR, WDT_CRR_RESTART),
         ]
         .as_slice()
     );
     assert_eq!(mmio.reg(WDT_TORR) & WDT_TORR_MASK, 0);
-    assert_eq!(mmio.reg(WDT_CR), WDT_CR_ENABLE | WDT_CR_RESET_PULSE);
+    assert_eq!(mmio.reg(WDT_CR), WDT_CR_ENABLE);
     assert_eq!(mmio.reg(WDT_CRR), WDT_CRR_RESTART);
 }
 

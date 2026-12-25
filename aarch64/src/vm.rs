@@ -697,7 +697,23 @@ impl RootPageTable {
         let mut startva = None;
         let mut endva = 0;
         let mut currva = 0;
+        #[cfg(platform = "orangepi5pro")]
+        let trace_gpu = debug_name == "mali-gpu";
+        #[cfg(platform = "orangepi5pro")]
+        if trace_gpu {
+            crate::pre_mmu::util::putstr_post_mmu("gpu map start\n");
+        }
+        #[cfg(platform = "orangepi5pro")]
+        let mut traced_pages = 0usize;
         for pa in range.step_by_rounded(page_size.size()) {
+            #[cfg(platform = "orangepi5pro")]
+            if trace_gpu && traced_pages % 64 == 0 {
+                crate::pre_mmu::util::putstr_post_mmu("gpu map page\n");
+            }
+            #[cfg(platform = "orangepi5pro")]
+            {
+                traced_pages += 1;
+            }
             if startva.is_none() {
                 currva = va_mapping.map(pa);
                 startva = Some(currva);
@@ -713,6 +729,10 @@ impl RootPageTable {
                 page_size,
                 pgtype,
             )?;
+        }
+        #[cfg(platform = "orangepi5pro")]
+        if trace_gpu {
+            crate::pre_mmu::util::putstr_post_mmu("gpu map end\n");
         }
         let mapped_virtrange = startva.map(|startva| VirtRange(startva..endva));
         mapped_virtrange.ok_or(PageTableError::PhysRangeIsZero)

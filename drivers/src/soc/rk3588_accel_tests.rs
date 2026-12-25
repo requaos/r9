@@ -748,3 +748,30 @@ fn inventory_counts_are_bounded() {
     // The node has no interrupt-parent, so the raw cells stay un-chunked.
     assert!(first.interrupts.is_empty());
 }
+
+
+#[test]
+fn gic_four_cell_vendor_spec_decodes() {
+    let mut b = DtbBuilder::new();
+    b.begin_node("");
+    b.prop_u32("#address-cells", 2);
+    b.prop_u32("#size-cells", 2);
+    b.begin_node("intc");
+    b.prop_u32("#interrupt-cells", 4);
+    b.prop_u32("phandle", GIC);
+    b.end_node();
+    b.begin_node("gpu");
+    b.prop_strings("compatible", &["arm,mali-valhall"]);
+    b.prop_u32("interrupt-parent", GIC);
+    b.prop_u32s("interrupts", &[0, 0x9c, 4, 0]);
+    b.end_node();
+    b.end_node();
+    let blob = b.finish();
+    let dt = DeviceTree::new(&blob).expect("dt");
+    let inv = inventory(&dt);
+    let irq = &inv.mali[0].interrupts[0];
+    assert_eq!(
+        irq.decoded,
+        Some(DecodedGicInterrupt { kind: GicIrqKind::Spi, number: 0x9c, flags: 4, irq: 188 })
+    );
+}

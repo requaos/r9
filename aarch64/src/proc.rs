@@ -3493,7 +3493,7 @@ pub fn mnt_contention_wait() {
 /// plan 17-02): park for at least `ms` milliseconds on the 1 kHz virt tick
 /// (1 ms/tick, minimum 1 tick), wakeable early via [`pipe_wake`].
 pub fn kproc_sleep_ms(ms: u64) {
-    #[cfg(all(dev_exec, any(platform = "virt", platform = "raspi4b")))]
+    #[cfg(all(dev_exec, any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro")))]
     {
         port::smp::prepare_block();
         let deadline = crate::platform::timer::ticks().saturating_add(ms.max(1));
@@ -3502,7 +3502,7 @@ pub fn kproc_sleep_ms(ms: u64) {
         }
         block();
     }
-    #[cfg(not(all(dev_exec, any(platform = "virt", platform = "raspi4b"))))]
+    #[cfg(not(all(dev_exec, any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))))]
     {
         let _ = ms;
         block();

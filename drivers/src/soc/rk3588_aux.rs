@@ -74,18 +74,19 @@ impl<M: Mmio32> RkTrng<M> {
 // Synopsys DW watchdog (0xFEAF_0000)
 // ---------------------------------------------------------------------------
 
-/// Register offsets for the RK3588 DW WDT integration: TORR 0x00, CRR 0x08,
-/// CR 0x0C. TORR[3:0] selects the timeout period; CR bit 0 enables the
-/// counter, bit 1 routes timeout to the reset pulse, bit 2 masks interrupts.
+/// Register offsets for the RK3588 DW WDT integration: CR 0x00, TORR 0x04,
+/// CCVR 0x08, CRR 0x0C (the Linux/U-Boot designware_wdt layout).
+/// CR bit 0 enables the counter and bit 1 is RMOD (0 = reset, 1 = IRQ).
+/// TORR[3:0] selects the timeout period and TORR[7:4] is TOPINIT.
 /// CRR only accepts the documented restart key 0x76.
-pub const WDT_TORR: usize = 0x00;
-pub const WDT_CRR: usize = 0x08;
-pub const WDT_CR: usize = 0x0C;
+pub const WDT_CR: usize = 0x00;
+pub const WDT_TORR: usize = 0x04;
+pub const WDT_CRR: usize = 0x0C;
 pub const WDT_CRR_RESTART: u32 = 0x76;
 pub const WDT_CR_ENABLE: u32 = 1 << 0;
-pub const WDT_CR_RESET_PULSE: u32 = 1 << 1;
-pub const WDT_CR_IRQ_MASK: u32 = 1 << 2;
+pub const WDT_CR_RMOD: u32 = 1 << 1;
 pub const WDT_TORR_MASK: u32 = 0x0F;
+pub const WDT_TORR_TOPINIT_SHIFT: u32 = 4;
 pub const WDT_TORR_MAX: u8 = 0x0F;
 
 pub struct DwWdt<M: Mmio32> {
@@ -97,21 +98,23 @@ impl<M: Mmio32> DwWdt<M> {
         Self { mmio }
     }
 
-    /// Select the timeout period index in TORR[3:0], preserving reserved bits.
+    /// Select the timeout period in TORR (TOP and TOPINIT), preserving bits
+    /// above the low byte.
     pub fn set_period(&self, period: u8) -> Result<()> {
         if period > WDT_TORR_MAX {
             return Err("rk3588 wdt: period out of range");
         }
         let torr = self.mmio.read32(WDT_TORR);
-        self.mmio.write32(WDT_TORR, (torr & !WDT_TORR_MASK) | u32::from(period));
+        let v = u32::from(period);
+        self.mmio
+            .write32(WDT_TORR, (torr & !0xFF) | v | (v << WDT_TORR_TOPINIT_SHIFT));
         Ok(())
     }
 
-    /// Enable the watchdog with reset-pulse output and interrupts unmasked.
+    /// Enable the watchdog in reset mode (RMOD = 0).
     pub fn enable(&self) {
         let cr = self.mmio.read32(WDT_CR);
-        let cr = (cr & !WDT_CR_IRQ_MASK) | WDT_CR_ENABLE | WDT_CR_RESET_PULSE;
-        self.mmio.write32(WDT_CR, cr);
+        self.mmio.write32(WDT_CR, (cr & !WDT_CR_RMOD) | WDT_CR_ENABLE);
     }
 
     pub fn disable(&self) {
@@ -124,14 +127,12 @@ impl<M: Mmio32> DwWdt<M> {
     }
 
     /// Force a reset without a second CRR key: select the shortest timeout
-    /// (TORR=0), enable the reset-pulse output with interrupts unmasked, then
-    /// reload the counter with the restart key so it expires immediately.
+    /// (TORR=0), put the watchdog in reset mode, then reload the counter with
+    /// the restart key so it expires immediately.
     pub fn trigger_reset(&self) {
-        let torr = self.mmio.read32(WDT_TORR);
-        self.mmio.write32(WDT_TORR, torr & !WDT_TORR_MASK);
+        self.mmio.write32(WDT_TORR, 0);
         let cr = self.mmio.read32(WDT_CR);
-        let cr = (cr & !WDT_CR_IRQ_MASK) | WDT_CR_ENABLE | WDT_CR_RESET_PULSE;
-        self.mmio.write32(WDT_CR, cr);
+        self.mmio.write32(WDT_CR, (cr & !WDT_CR_RMOD) | WDT_CR_ENABLE);
         self.kick();
     }
 }

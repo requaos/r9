@@ -45,32 +45,32 @@ impl RegBlock {
         io::write_or_reg(&self.range, offset, val)
     }
 
-    #[cfg(any(platform = "virt", platform = "raspi4b"))]
+    #[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
     pub fn read8(&self, offset: usize) -> u8 {
         io::read_reg8(&self.range, offset)
     }
 
-    #[cfg(any(platform = "virt", platform = "raspi4b"))]
+    #[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
     pub fn write8(&self, offset: usize, val: u8) {
         io::write_reg8(&self.range, offset, val)
     }
 
-    #[cfg(any(platform = "virt", platform = "raspi4b"))]
+    #[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
     pub fn read16(&self, offset: usize) -> u16 {
         io::read_reg16(&self.range, offset)
     }
 
-    #[cfg(any(platform = "virt", platform = "raspi4b"))]
+    #[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
     pub fn write16(&self, offset: usize, val: u16) {
         io::write_reg16(&self.range, offset, val)
     }
 
-    #[cfg(any(platform = "virt", platform = "raspi4b"))]
+    #[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
     pub fn read64(&self, offset: usize) -> u64 {
         io::read_reg64(&self.range, offset)
     }
 
-    #[cfg(any(platform = "virt", platform = "raspi4b"))]
+    #[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
     pub fn write64(&self, offset: usize, val: u64) {
         io::write_reg64(&self.range, offset, val)
     }

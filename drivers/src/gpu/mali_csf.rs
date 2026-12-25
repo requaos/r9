@@ -662,6 +662,12 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
             .map_or(0, |rt| rt.queue.pending.len())
     }
 
+    /// Physical base address of a live context blob (for a display backend
+    /// that scans out a GPU-rendered BO directly).
+    pub fn blob_phys(&self, ctx_id: u32, slot: u32) -> Option<u64> {
+        self.contexts.get(&ctx_id)?.blobs.get(&slot).map(|blob| blob.phys)
+    }
+
     pub fn context_needs_recreate(&self, ctx_id: u32) -> bool {
         self.contexts.get(&ctx_id).is_some_and(|c| c.needs_recreate)
     }
@@ -694,15 +700,22 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
         self.platform.enable_clocks()?;
         self.platform.deassert_resets()?;
 
+        self.platform.debug_marker("mali: read gpu id\n");
         let info = MaliGpuInfo::read(&self.mmio)?;
+        self.platform.debug_marker("mali: gpu id ok\n");
         if !info.gpu_id.is_g610() {
             return Err(ERR_GPU_ARCH);
         }
         gpu_set_coherency(&self.mmio, GPU_COHERENCY_NONE);
+        self.platform.debug_marker("mali: l2 power\n");
         gpu_l2_power_on(&self.mmio, DEFAULT_POLL_LIMIT)?;
+        self.platform.debug_marker("mali: l2 ok\n");
         self.info = Some(info);
 
-        if let Err(err) = self.init_firmware(&layout) {
+        self.platform.debug_marker("mali: fw init\n");
+        let fw_result = self.init_firmware(&layout);
+        self.platform.debug_marker("mali: fw init returned\n");
+        if let Err(err) = fw_result {
             self.teardown_mcu();
             return Err(err);
         }
@@ -728,8 +741,11 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
     fn init_firmware(&mut self, layout: &FwLayout) -> Result<()> {
         let info = self.info.ok_or(ERR_NOT_BOOTED)?;
         let config = MmuConfig::new(info.va_bits, info.pa_bits, self.coherent)?;
+        self.platform.debug_marker("mali: fw mmu\n");
         let mmu = MaliMmu::new(config, info.as_present)?;
+        self.platform.debug_marker("mali: fw vm\n");
         let mut mcu_vm = MaliVm::new(&mut self.dma, config)?;
+        self.platform.debug_marker("mali: fw sections\n");
         let mut sections: Vec<McuSection> = Vec::new();
         let mut shared_section: Option<McuSection> = None;
         for (idx, sec) in layout.sections.iter().enumerate() {
@@ -769,6 +785,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
             }
             sections.push(mcu_sec);
         }
+        self.platform.debug_marker("mali: fw mapped\n");
         let shared = match shared_section {
             Some(s) => s,
             None => {
@@ -788,6 +805,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
             return Err(err);
         }
 
+        self.platform.debug_marker("mali: fw mcu start\n");
         self.mmio.write32(JOB_INT_MASK, u32::MAX);
         self.mmio.write32(JOB_INT_CLEAR, u32::MAX);
         self.mmio.write32(MCU_CONTROL, MCU_CONTROL_AUTO);
@@ -813,6 +831,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
             }
             return Err(err);
         }
+        self.platform.debug_marker("mali: fw mcu irq\n");
         let status = self.mmio.read32(MCU_STATUS);
         if status != MCU_STATUS_ENABLED {
             let _ = mmu.disable_as(&self.mmio, 0);
@@ -824,6 +843,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
         }
         self.mmio.write32(JOB_INT_CLEAR, JOB_INT_GLOBAL_IF);
 
+        self.platform.debug_marker("mali: fw interfaces\n");
         let (glb, csg_ifaces, cs_ifaces) = self.parse_interfaces(shared)?;
         self.mcu_vm = Some(mcu_vm);
         self.mcu_sections = sections;
@@ -833,7 +853,9 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
         self.csg_ifaces = csg_ifaces;
         self.cs_ifaces = cs_ifaces;
         self.csg_owner = vec![None; glb.group_num as usize];
+        self.platform.debug_marker("mali: fw global iface\n");
         self.init_global_iface(glb, &info)?;
+        self.platform.debug_marker("mali: fw done\n");
         Ok(())
     }
 
@@ -2068,7 +2090,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliBackend for 
         if fence > ctx.last_fence {
             return Err(ERR_FENCE_NOT_EMITTED);
         }
-        for _ in 0..WAIT_POLL_LIMIT {
+        for _ in 0..self.platform.wait_poll_limit() {
             let _ = self.handle_job_irq()?;
             if self.contexts.get(&ctx_id).is_some_and(|c| c.faulted) {
                 return Err(ERR_CTX_FAULTED);

@@ -68,7 +68,11 @@ impl Uart2 {
     pub fn new(dt: &DeviceTree) -> Result<Uart2> {
         let range = find_uart2_physrange(dt);
         let len = range.size().max(UART2_SIZE);
+        #[cfg(platform = "orangepi5pro")]
+        crate::pre_mmu::util::putstr_post_mmu("uart2: mapping\n");
         let virt = map_device_register("uart2", PhysRange::with_len(range.start().addr(), len), PageSize::Page4K)?;
+        #[cfg(platform = "orangepi5pro")]
+        crate::pre_mmu::util::putstr_post_mmu("uart2: mapped\n");
         Ok(Uart2 { mmio: Mmio::new(virt) })
     }
 

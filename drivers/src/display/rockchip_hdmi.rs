@@ -993,7 +993,7 @@ impl<M: HdmiMmio, S: HdmiMmio, V: HdmiMmio> HdmiQp<M, S, V> {
         Ok(out)
     }
 
-    pub fn read_edid(&mut self) -> Result<Edid> {
+    pub fn read_edid_raw(&mut self) -> Result<Vec<u8>> {
         if !self.stable_hpd() {
             return Err("hdmi: no hotplug");
         }
@@ -1009,9 +1009,13 @@ impl<M: HdmiMmio, S: HdmiMmio, V: HdmiMmio> HdmiQp<M, S, V> {
             let data = self.read_edid_block(block as u8)?;
             bytes.extend_from_slice(&data);
         }
-        let parsed = edid::parse(&bytes)?;
         self.state = HdmiState::EdidReady;
-        Ok(parsed)
+        Ok(bytes)
+    }
+
+    pub fn read_edid(&mut self) -> Result<Edid> {
+        let bytes = self.read_edid_raw()?;
+        edid::parse(&bytes)
     }
 
     fn write_avi_infoframe(&self, mode: &Mode) {

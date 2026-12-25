@@ -31,7 +31,9 @@ const GPIO_PUP_PDN_CNTRL_REG0: u32 = GPIO + 0xe4;
 // Raspi: the miniuart (see platform/raspi3b/uartmini.rs).
 // Virt: nothing -- qemu pre-configures the PL011 (DR writes work even with
 // UARTEN clear; qemu pre-configures the PL011).
-#[cfg(not(platform = "virt"))]
+// Orange Pi 5 Pro: nothing -- U-Boot already set uart2 to 1.5 Mbps; the
+// early putc writes its THR directly.
+#[cfg(any(platform = "raspi3b", platform = "raspi4b"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn init_early_uart() {
     // Calculate the baudrate to be inserted into AUX_MU_BAUD
@@ -88,7 +90,7 @@ pub extern "C" fn init_early_uart() {
     }
 }
 
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "orangepi5pro"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn init_early_uart() {}
 
@@ -97,7 +99,9 @@ pub extern "C" fn init_early_uart() {}
 // Raspi: miniuart -- poll LSR bit5 (THRE), then write the IO data register.
 // Virt: PL011 at the fixed PA 0x09000000 -- poll FR bit5 (TXFF), then write
 // DR (offset 0x00).
-#[cfg(not(platform = "virt"))]
+// Orange Pi 5 Pro: DW-APB uart2 at 0xFEB50000 (reg-shift 2) -- poll LSR
+// bit5 (THRE), then write THR.  U-Boot left uart2 running at 1.5 Mbps.
+#[cfg(any(platform = "raspi3b", platform = "raspi4b"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn init_early_uart_putc(b: u8) {
     // SAFETY: the raspi miniuart's fixed MMIO addresses, identity-mapped
@@ -128,10 +132,67 @@ pub extern "C" fn init_early_uart_putc(b: u8) {
     }
 }
 
+#[cfg(platform = "orangepi5pro")]
+#[unsafe(no_mangle)]
+pub extern "C" fn init_early_uart_putc(b: u8) {
+    const UART2_BASE: u32 = 0xFEB5_0000;
+    const UART2_THR: u32 = UART2_BASE;
+    const UART2_LSR: u32 = UART2_BASE + 5 * 4; // reg-shift = 2
+
+    // SAFETY: the RK3588S uart2 registers at the fixed PA 0xFEB5_0000,
+    // identity-mapped pre-MMU; U-Boot already configured the baud/line
+    // settings and the 40-pin uart2 mux.  Volatile MMIO — the early-console
+    // floor (pre-driver, pre-lock).
+    unsafe {
+        while read_volatile(UART2_LSR as *const u32) & (1 << 5) == 0 {
+            core::hint::spin_loop();
+        }
+        write_volatile(UART2_THR as *mut u32, b as u32);
+    }
+}
+
 pub fn putstr(s: &str) {
     for b in s.bytes() {
         init_early_uart_putc(b);
     }
+}
+
+/// Post-MMU early console (orangepi5pro): vminit maps uart2 at
+/// KZERO + 0xFEB5_0000, so this works from the first instruction of main9
+/// before the real console is registered.
+#[cfg(platform = "orangepi5pro")]
+pub fn putstr_post_mmu(s: &str) {
+    const UART2_BASE: usize = crate::param::KZERO + 0xFEB5_0000;
+    const UART2_THR: usize = UART2_BASE;
+    const UART2_LSR: usize = UART2_BASE + 5 * 4;
+    for &b in s.as_bytes() {
+        // SAFETY: vminit mapped this uart2 page as rw_device in the kernel
+        // table; volatile MMIO — the early-console floor.
+        unsafe {
+            while read_volatile(UART2_LSR as *const u32) & (1 << 5) == 0 {
+                core::hint::spin_loop();
+            }
+            write_volatile(UART2_THR as *mut u32, b as u32);
+        }
+    }
+}
+
+#[cfg(platform = "orangepi5pro")]
+pub struct EarlyUart;
+
+#[cfg(platform = "orangepi5pro")]
+impl port::console::Uart for EarlyUart {
+    fn putb(&self, b: u8) {
+        putstr_post_mmu(core::str::from_utf8(&[b]).unwrap_or(""));
+    }
+}
+
+/// Install the mapped uart2 as the console before devcons::init so panics
+/// and early println! calls are visible.
+#[cfg(platform = "orangepi5pro")]
+pub fn install_early_console() {
+    static UART: EarlyUart = EarlyUart;
+    port::console::Console::set_uart(|| Ok(&UART));
 }
 
 pub fn putu64h(v: u64) {
