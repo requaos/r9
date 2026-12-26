@@ -63,29 +63,54 @@ proc sleep_late {} {
 	return [expr {$R9_ACCEL eq "kvm" ? 120 : 133}]
 }
 
+set std_resolve_error ""
+proc std_drv_refs {drv pattern} {
+    set f [open $drv r]
+    set text [read $f]
+    close $f
+    set out {}
+    foreach p [regexp -all -inline {/nix/store/[a-z0-9]+-[^"\s,\[\]]+\.drv} $text] {
+        if {[string match $pattern $p] && [lsearch -exact $out $p] < 0} {
+            lappend out $p
+        }
+    }
+    return $out
+}
 proc std_resolve_base_elf {run_dir} {
+    global std_resolve_error
+    set std_resolve_error ""
     set result ""
     if {[catch {
         set f [open "$run_dir/plan.json" r]
         set pj [read $f]
         close $f
-        if {![regexp {"image":[ \t\r\n]*\{[^\}]*"drv":[ \t\r\n]*"([^"]+)"} $pj -> image_drv]} { error "no image drv" }
-        set refs [exec nix-store -q --references $image_drv]
+        if {![regexp {"image":[ \t\r\n]*\{[^\}]*"drv":[ \t\r\n]*"([^"]+)"} $pj -> image_drv]} { error "no image drv in plan.json" }
+        if {![file isfile $image_drv]} { error "image drv $image_drv is missing" }
         set stage_drv ""
-        foreach r [split $refs "\n"] {
-            if {[string match "*-r9-image-stage-*.drv" $r]} { set stage_drv $r }
-        }
-        if {$stage_drv eq ""} { error "no stage drv" }
-        set srefs [exec nix-store -q --references $stage_drv]
+        foreach r [std_drv_refs $image_drv "*-r9-image-stage-*.drv"] { set stage_drv $r; break }
+        if {$stage_drv eq ""} { error "no stage drv referenced by $image_drv" }
         set base_drv ""
-        foreach r [split $srefs "\n"] {
-            if {[string match "*-r9-base-*-amd64-0.drv" $r]} { set base_drv $r }
-        }
-        if {$base_drv eq ""} { error "no base drv" }
-        set base_out [string trim [exec nix-store -q --outputs $base_drv]]
+        foreach r [std_drv_refs $stage_drv "*-r9-base-*-amd64-0.drv"] { set base_drv $r; break }
+        if {$base_drv eq ""} { error "no base drv referenced by $stage_drv" }
+        set bf [open $base_drv r]
+        set bt [read $bf]
+        close $bf
+        if {![regexp {Derive\(\[\("out","([^"]+)"} $bt -> base_out]} { error "no out path in $base_drv" }
         set elf "$base_out/elfs/elftest.elf"
-        if {[file isfile $elf] && [file size $elf] > 0} { set result $elf } else { error "no elf" }
-    } err]} { return "" }
+        if {[file isfile $elf] && [file size $elf] > 0} {
+            set result $elf
+        } else {
+            error "base ELF $elf is missing or empty"
+        }
+    } err]} {
+        set std_resolve_error $err
+        set candidates [glob -nocomplain /nix/store/*-r9-base-chain-amd64-0/elfs/elftest.elf]
+        if {[llength $candidates] == 1 && [file size [lindex $candidates 0]] > 0} {
+            set result [lindex $candidates 0]
+        } else {
+            return ""
+        }
+    }
     return $result
 }
 
@@ -318,8 +343,12 @@ if {![info exists env(R9_STD_ELF)] || $env(R9_STD_ELF) eq ""} {
     if {$resolved ne ""} { set env(R9_STD_ELF) $resolved }
 }
 if {![info exists env(R9_XTASK)] || ![info exists env(R9_STD_ELF)]} {
-    puts stderr "std-r9-x64: R9_XTASK and R9_STD_ELF unset — the symbolize leg needs the built xtask and the staged ELF"
-    fail symbolize "R9_XTASK and R9_STD_ELF unset"
+    set missing {}
+    if {![info exists env(R9_XTASK)] || $env(R9_XTASK) eq ""} { lappend missing "R9_XTASK unset" }
+    if {![info exists env(R9_STD_ELF)] || $env(R9_STD_ELF) eq ""} { lappend missing "R9_STD_ELF unresolved: $std_resolve_error" }
+    set why "the symbolize leg needs the built xtask and the staged ELF ([join $missing {; }])"
+    puts stderr "std-r9-x64: $why"
+    fail symbolize $why
 }
 if {[catch {exec $env(R9_XTASK) symbolize $env(R9_STD_ELF) pc=$fault_pc} named]} {
     std_fail symbolize "symbolize failed on $env(R9_STD_ELF): $named"
