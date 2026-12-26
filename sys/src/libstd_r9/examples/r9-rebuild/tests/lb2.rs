@@ -159,7 +159,11 @@ fn platform_seed_candidates_resolve_host_root_and_live_devcons_fallback() {
     );
     assert_eq!(
         platform_seed_candidates(Path::new("/")),
-        vec!["/dev/platformseed".to_owned(), "#c/platformseed".to_owned()]
+        vec![
+            "/root/dev/platformseed".to_owned(),
+            "/dev/platformseed".to_owned(),
+            "#c/platformseed".to_owned()
+        ]
     );
 
     let short = dir.join("short");

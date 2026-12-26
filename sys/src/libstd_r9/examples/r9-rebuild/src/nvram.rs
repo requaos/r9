@@ -1155,12 +1155,18 @@ pub fn read_platform_seed_from(path: &str) -> Result<Zeroizing<Vec<u8>>, String>
 }
 
 /// Candidate paths for the hardware platform seed under `root`: host test
-/// roots read `<root>/dev/platformseed`; the live root tries
-/// `/dev/platformseed` and then `#c/platformseed` (visible before init
-/// newns when a root-disk `/dev` shadows the boot device bind).
+/// roots read `<root>/dev/platformseed`; the live root first tries the root
+/// image's staged file through the `/root` mount (still visible after init
+/// newns binds `#c` on `/dev`), then `/dev/platformseed`, then the kernel's
+/// `#c/platformseed` (visible before init newns when a root-disk `/dev`
+/// shadows the boot device bind).
 pub fn platform_seed_candidates(root: &Path) -> Vec<String> {
     if root == Path::new("/") {
-        vec!["/dev/platformseed".to_owned(), "#c/platformseed".to_owned()]
+        vec![
+            "/root/dev/platformseed".to_owned(),
+            "/dev/platformseed".to_owned(),
+            "#c/platformseed".to_owned(),
+        ]
     } else {
         vec![root.join("dev/platformseed").to_string_lossy().into_owned()]
     }
