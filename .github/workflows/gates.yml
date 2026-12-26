@@ -59,7 +59,7 @@ jobs:
   # DEL safety -> init restart).
   boot-r9-smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 90 # TCG scale; the smoke's own per-stage 600 s timeouts localize failures
+    timeout-minutes: 120 # TCG scale; the smoke's own per-stage timeouts localize failures across both legs
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install nix (flakes enabled)

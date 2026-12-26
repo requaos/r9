@@ -38,7 +38,7 @@ proc tail_main {boot} {
 	send -- {fn f {if(~ $#* 0) echo spawn; if not {f $*(2-); f $*(2-)}}}
 	send "\r"
 	stage sweep-fn-def {% }
-	set timeout 900
+	set timeout 2400
 	send -- {f a a a a a a a a a;f a a a a a a a}
 	send "\r"
 	stage sweep-loop {% }
