@@ -658,10 +658,13 @@ fn ns_bind_after() -> R {
     let found = (|| -> R {
         let head = File::open("/dev/null").is_ok();
         let names = listing("/dev")?;
-        // The union's read is the head's listing, then the member's.
+        // The union's read is the head's listing, then the member's entries
+        // that the head did not already name (the union deduplicates names).
         let cons = listing_as_listed("#c")?;
         let mut members = cons.clone();
-        members.extend(listing_as_listed("#e")?);
+        members.extend(
+            listing_as_listed("#e")?.into_iter().filter(|name| !cons.contains(name)),
+        );
         let every = listing_as_listed("/dev")? == members;
         println!(
             "srvtest: /dev with #S bound after it: /dev/sdctl opens: {opened}, and after the unbind: {after}; \
