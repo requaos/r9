@@ -234,6 +234,13 @@ pub fn boot<O: BootOps>(ops: &mut O, options: &Options) -> Result<Plan, String> 
             ops.print("version...");
 
             ops.bind("/root", "/", BootFlags::REPLACE_CREATE)?;
+            // Replacing / hides the device mounts bound onto the bootfs
+            // directories.  Re-attach them to the Fossil root so /dev, /env
+            // and /srv (including the /srv/tmp ramfs posting) stay on the
+            // kernel devices instead of becoming files on the root disk.
+            ops.bind("#c", "/dev", BootFlags { after: false, before: true, create: false })?;
+            ops.bind("#e", "/env", BootFlags::BEFORE_CREATE)?;
+            ops.bind("#s", "/srv", BootFlags::REPLACE_CREATE)?;
             if ops.bind("/root/tmp", "/tmp", BootFlags::REPLACE_CREATE).is_err() {
                 ops.bind("/root", "/tmp", BootFlags::REPLACE_CREATE)?;
             }
@@ -785,9 +792,21 @@ mod tests {
         }));
         assert!(mock.log.iter().any(|line| line == "fossil #S/sdF0/data None 64"));
         assert!(!mock.log.iter().any(|line| line.starts_with("bootfs ")));
-        assert!(mock.log.iter().any(|line| {
-            line == "bind /root / BootFlags { after: false, before: false, create: true }"
-        }));
+        let root_at = mock
+            .log
+            .iter()
+            .position(|line| {
+                line == "bind /root / BootFlags { after: false, before: false, create: true }"
+            })
+            .expect("the Fossil root replaces /");
+        assert_eq!(
+            &mock.log[root_at + 1..root_at + 4],
+            [
+                "bind #c /dev BootFlags { after: false, before: true, create: false }",
+                "bind #e /env BootFlags { after: false, before: true, create: true }",
+                "bind #s /srv BootFlags { after: false, before: false, create: true }",
+            ]
+        );
         assert!(mock.log.iter().any(|line| line == "exec /amd64/init [\"-t\"]"));
         assert_eq!(plan.program, "/amd64/init");
         assert_eq!(mock.printed, vec!["fossil...", "version..."]);
