@@ -5287,6 +5287,15 @@ static SESSION_POLLERS: Lock<Vec<fn(u64)>> = Lock::new("mntpoll", Vec::new());
 /// application is idle.
 static IDLE_CLIENTS: Lock<Vec<Weak<Mnt>>> = Lock::new("mntidle", Vec::new());
 
+/// Kernel-process worker entry for idle session pumping.  The timer tick must
+/// stay allocation-free; this runs `poll_sessions` in ordinary process context.
+pub fn session_poller_entry() -> ! {
+    loop {
+        let _ = poll_sessions(crate::clock::now_ms());
+        let _ = crate::kproc::sleep_ms(1);
+    }
+}
+
 /// Register an idle-pumped mount; `false` when it is already registered.
 pub fn register_idle_mnt(mnt: &Arc<Mnt>) -> bool {
     let node = LockNode::new();

@@ -93,6 +93,12 @@ pub fn spawn_burst_drain_worker() -> Result<u64, &'static str> {
     kproc_create("burst-drain", crate::burst::burst_drain_worker_entry)
 }
 
+/// Spawn the idle-session poller.  It runs `devmnt::poll_sessions` outside the
+/// timer tick so callback and reclaim sweeps never allocate in IRQ context.
+pub fn spawn_session_poller_worker() -> Result<u64, &'static str> {
+    kproc_create("mnt-poll", crate::devmnt::session_poller_entry)
+}
+
 /// PID of the calling process (user or kernel).
 pub fn current_pid() -> Result<u64, &'static str> {
     let h = require_hooks()?;

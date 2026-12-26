@@ -159,9 +159,8 @@ pub fn tick() {
         // polling runs in process context.
         #[cfg(dev_ip)]
         port::devip::stack::tick_check(n + 1);
-        // The sealed-session poll hook (DIST-15): non-blocking and
-        // allocation-free; a session's own deadline closes it.
-        port::devmnt::poll_sessions(n + 1);
+        // Session polling and idle callback pumping run in the mnt-poll
+        // kproc: the tick stays allocation-free.
         // Poll the UART FIFO directly before the wake check
         // — a byte that misses its RX/RT interrupt is collected here
         // within one tick, never lost until the next byte arrives.

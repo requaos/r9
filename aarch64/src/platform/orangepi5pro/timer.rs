@@ -129,7 +129,7 @@ pub fn tick() {
         port::pageout::on_cpu0_tick(n + 1);
         #[cfg(dev_ip)]
         port::devip::stack::tick_check(n + 1);
-        port::devmnt::poll_sessions(n + 1);
+        // Session polling runs in the mnt-poll kproc, not here.
     }
     if cpu0 {
         crate::platform::board::heartbeat();

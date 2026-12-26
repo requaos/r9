@@ -273,9 +273,8 @@ pub fn tick() {
         // stack in process context, never in the timer IRQ.
         #[cfg(dev_ip)]
         port::devip::stack::tick_check(millis());
-        // The sealed-session poll hook (DIST-15): non-blocking and
-        // allocation-free; a session's own deadline closes it.
-        port::devmnt::poll_sessions(millis());
+        // Session polling and idle callback pumping run in the mnt-poll
+        // kproc: the tick stays allocation-free.
     }
     // CPU 0 polls COM1 as a backup for RX interrupts. Exec profiles wake readers
     // for cooked input and echo; the idle profile echoes directly.

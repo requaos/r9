@@ -938,6 +938,8 @@ fn exec_bootstrap(
     proc::activate_first(&mut proc);
     // Start the background kernel pager kproc once pid 1 is claimed (MEM-20/21).
     swap_arch::start_pager();
+    #[cfg(dev_exec)]
+    let _ = port::kproc::spawn_session_poller_worker();
     #[cfg(platform = "raspi4b")]
     platform::board::start_usb_hotplug_kproc();
     #[cfg(platform = "raspi4b")]

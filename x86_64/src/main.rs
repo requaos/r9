@@ -1164,6 +1164,8 @@ fn exec_bootstrap(facts: &mb2::Facts) -> ! {
     proc::activate_first(&mut proc);
     // Start the background kernel pager kproc once pid 1 is claimed (MEM-20/21).
     swap_arch::start_pager();
+    #[cfg(dev_exec)]
+    let _ = port::kproc::spawn_session_poller_worker();
     // SMP-01/SMP-07 (D-26): start the MADT-declared APs only NOW —
     // after the bootstrap proc is built AND claimed (activate_first
     // published it Running).  exec_into enqueued it Ready (the
