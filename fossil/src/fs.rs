@@ -5,6 +5,7 @@
 //! saves the destination before tombstoning the source, so an interruption
 //! between saves leaves both names reachable.
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use ds::tpht::store::{BoxedStore, TphtStore};
@@ -522,6 +523,84 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
         self.save_chain(staged_root, &mut walk)
     }
 
+    /// Create regular-file entries at each destination sharing the bytes of
+    /// an existing source file. Destinations are grouped by parent directory
+    /// so each affected directory is written once for the whole batch.
+    pub fn clone_files(&mut self, entries: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut sources: BTreeMap<Vec<u8>, (Score, u64)> = BTreeMap::new();
+        let mut seen_destination: BTreeSet<Vec<Vec<u8>>> = BTreeSet::new();
+        let mut groups: BTreeMap<Vec<Vec<u8>>, Vec<(Vec<u8>, Score, u64)>> = BTreeMap::new();
+        for (source, destination) in entries {
+            let source_parts = components(source)?;
+            let source_entry = if let Some(entry) = sources.get(source) {
+                *entry
+            } else {
+                let entry = self.walk(&source_parts)?.entry.ok_or(FossilError::NotFound)?;
+                if entry.kind != KIND_FILE {
+                    return Err(FossilError::IsDir);
+                }
+                let value = (entry.score, entry.size);
+                sources.insert(source.clone(), value);
+                value
+            };
+            let destination_parts = components(destination)?;
+            if destination_parts.is_empty() {
+                return Err(FossilError::Exists);
+            }
+            let destination_key: Vec<Vec<u8>> =
+                destination_parts.iter().map(|part| part.to_vec()).collect();
+            if !seen_destination.insert(destination_key) {
+                return Err(FossilError::Exists);
+            }
+            let parent_parts = &destination_parts[..destination_parts.len() - 1];
+            let parent_entry = self.walk(parent_parts)?.entry.ok_or(FossilError::NotFound)?;
+            if parent_entry.kind != KIND_DIR {
+                return Err(FossilError::NotDir);
+            }
+            if self.walk(&destination_parts)?.entry.is_some() {
+                return Err(FossilError::Exists);
+            }
+            let name = destination_parts[destination_parts.len() - 1].to_vec();
+            let parent_key: Vec<Vec<u8>> =
+                parent_parts.iter().map(|part| part.to_vec()).collect();
+            groups.entry(parent_key).or_default().push((name, source_entry.0, source_entry.1));
+        }
+        for (parent_parts, files) in groups {
+            let mut staged_root = self.root.clone();
+            if parent_parts.is_empty() {
+                for (name, score, size) in files {
+                    staged_root.dir.push(&DirEntry::file(name, score, size, self.mtime))?;
+                }
+                save_loaded(&mut self.store, &mut staged_root)?;
+                self.store.set_user_root(&staged_root.score)?;
+                self.root = staged_root;
+                continue;
+            }
+            let parent_refs: Vec<&[u8]> = parent_parts.iter().map(Vec::as_slice).collect();
+            let mut walk = self.walk(&parent_refs)?;
+            let entry = walk.entry.clone().ok_or(FossilError::NotFound)?;
+            if entry.kind != KIND_DIR {
+                return Err(FossilError::NotDir);
+            }
+            let mut loaded = Loaded {
+                dir: self.load_dir(&entry)?,
+                score: entry.score,
+                size: entry.size,
+            };
+            for (name, score, size) in files {
+                loaded.dir.push(&DirEntry::file(name, score, size, self.mtime))?;
+            }
+            let parent_name = parent_parts.last().expect("non-empty parent").clone();
+            walk.chain.push(loaded);
+            walk.names.push(parent_name);
+            self.save_chain(staged_root, &mut walk)?;
+        }
+        Ok(())
+    }
+
     /// Atomically truncate an existing regular file at `path` to zero bytes.
     pub fn truncate_to_zero(&mut self, path: &[u8]) -> Result<()> {
         let parts = components(path)?;
@@ -867,22 +946,23 @@ fn components(path: &[u8]) -> Result<Vec<&[u8]>> {
     Ok(parts)
 }
 
-/// Save one loaded directory: the header's length if it moved, then the
-/// dirty range, or a fresh tree when compaction shrank the file.
+/// Save one loaded directory: a single fresh block when it fits, otherwise
+/// the header's length if it moved, then the dirty range, or a fresh tree when
+/// compaction shrank the file.
 fn save_loaded<D: BlockDevice, S: TphtStore<WORDS>>(
     store: &mut VentiStore<D, S>,
     loaded: &mut Loaded,
 ) -> Result<()> {
     let dirty = loaded.dir.dirty_from();
     let len = loaded.dir.len() as u64;
-    if len < loaded.size {
+    if len == loaded.size && !loaded.dir.header_dirty() && (dirty as u64) >= len {
+        return Ok(());
+    }
+    if len <= venti::tag::BLOCK_SIZE as u64 || len < loaded.size {
         let (score, size) = tree::build(store, loaded.dir.bytes())?;
         loaded.score = score;
         loaded.size = size;
         loaded.dir.mark_saved();
-        return Ok(());
-    }
-    if len == loaded.size && !loaded.dir.header_dirty() && (dirty as u64) >= len {
         return Ok(());
     }
     let mut cur_score = loaded.score;

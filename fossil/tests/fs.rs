@@ -464,6 +464,52 @@ fn a_zero_byte_file_does_not_poison_the_next_created_file() {
 }
 
 #[test]
+fn cloning_files_shares_content_and_rejects_existing_or_missing_paths() {
+    let (mut fs, _log) = new_fs(64 * MIB);
+    fs.mkdir(b"/bin").expect("bin mkdirs");
+    fs.mkdir(b"/bin/sub").expect("sub mkdirs");
+    fs.create(b"/source").expect("source creates");
+    fs.write(b"/source", 0, b"shared bytes").expect("source writes");
+    fs.set_mtime(99);
+
+    let pairs = vec![
+        (b"/source".to_vec(), b"/bin/one".to_vec()),
+        (b"/source".to_vec(), b"/bin/sub/two".to_vec()),
+    ];
+    fs.clone_files(&pairs).expect("the batch clones");
+    let source = fs.lookup(b"/source").expect("source remains");
+    for (path, name) in [(b"/bin/one".as_slice(), b"one".as_slice()), (b"/bin/sub/two", b"two")] {
+        let entry = fs.lookup(path).expect("clone is listed");
+        assert_eq!(entry.kind, KIND_FILE);
+        assert_eq!(entry.name, name);
+        assert_eq!(entry.score, source.score, "clone shares the source's content tree");
+        assert_eq!(entry.size, source.size);
+        assert_eq!(entry.mtime, 99);
+        let mut buf = [0u8; 32];
+        let n = fs.read(path, 0, &mut buf).expect("clone reads");
+        assert_eq!(&buf[..n], b"shared bytes");
+    }
+    assert_eq!(
+        fs.clone_files(&[(b"/source".to_vec(), b"/bin/one".to_vec())]),
+        Err(FossilError::Exists)
+    );
+    assert_eq!(
+        fs.clone_files(&[(b"/missing".to_vec(), b"/bin/missing".to_vec())]),
+        Err(FossilError::NotFound)
+    );
+    assert_eq!(
+        fs.clone_files(&[(b"/source".to_vec(), b"/absent/child".to_vec())]),
+        Err(FossilError::NotFound)
+    );
+
+    let dev = fs.into_store().into_device();
+    let mut reopened: TestFs<_> = Fs::open(dev, options()).expect("the filesystem reopens");
+    let mut buf = [0u8; 32];
+    let n = reopened.read(b"/bin/sub/two", 0, &mut buf).expect("clone survives reopen");
+    assert_eq!(&buf[..n], b"shared bytes");
+}
+
+#[test]
 fn failed_store_write_rolls_back_in_memory_directory_state() {
     let fail_writes = std::rc::Rc::new(std::cell::Cell::new(false));
     let dev = ToggleDev { inner: SparseDevice::new(64 * MIB), fail_writes: fail_writes.clone() };

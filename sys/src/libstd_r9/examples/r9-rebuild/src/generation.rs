@@ -3208,6 +3208,31 @@ fn realize_source_tree_stub(
         .map_err(|e| GenerationError::Io(format!("{}: {e}", path.display())))
 }
 
+#[cfg(target_os = "r9")]
+fn try_clone_package_bins(entries: &[(PathBuf, PathBuf)]) -> Result<bool, GenerationError> {
+    use std::io::Write;
+
+    let mut ctl = match fs::OpenOptions::new().write(true).open("/adm/ctl") {
+        Ok(file) => file,
+        Err(_) => return Ok(false),
+    };
+    for (index, (source, destination)) in entries.iter().enumerate() {
+        let (Some(source), Some(destination)) = (source.to_str(), destination.to_str()) else {
+            return Ok(false);
+        };
+        let line = format!("clone {source} {destination}\n");
+        if let Err(error) = ctl.write_all(line.as_bytes()) {
+            if index == 0 {
+                return Ok(false);
+            }
+            return Err(GenerationError::Io(format!("clone {destination}: {error}")));
+        }
+    }
+    ctl.write_all(b"clone-commit\n")
+        .map_err(|error| GenerationError::Io(format!("clone-commit: {error}")))?;
+    Ok(true)
+}
+
 fn write_package_bin(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(target_os = "r9")]
     {
@@ -3241,22 +3266,51 @@ fn realize_package_tree(
     stub_blobs: bool,
 ) -> Result<(), GenerationError> {
     let sw = staging.join("sw");
-    for write in plan_package_bins(packages)? {
+    let planned = plan_package_bins(packages)?;
+    let mut parents = BTreeSet::new();
+    for write in &planned {
         let destination = sw.join(&write.rel_path);
-        if let Some(parent) = destination.parent() {
+        if let Some(parent) = destination.parent()
+            && parents.insert(parent.to_path_buf())
+        {
             fs::create_dir_all(parent)
                 .map_err(|e| GenerationError::Io(format!("{}: {e}", parent.display())))?;
         }
-        let bytes = package_blob(
-            root,
-            &write.package,
-            &write.version,
-            &write.score_hex,
-            &write.bin,
-            stub_blobs,
-        )?;
-        write_package_bin(&destination, &bytes)
-            .map_err(|e| GenerationError::Io(format!("{}: {e}", destination.display())))?;
+    }
+    #[cfg(target_os = "r9")]
+    let cloned = if stub_blobs {
+        false
+    } else {
+        let mut pairs = Vec::with_capacity(planned.len());
+        for write in &planned {
+            let Some(source) = find_blob(root, &write.score_hex) else {
+                return Err(GenerationError::PackageStore(format!(
+                    "no blob for {} {} bin {}: score {} is in none of \
+                     cfg/r9/pkgs-store, cfg/r9/store, n/venti",
+                    write.package, write.version, write.bin, write.score_hex
+                )));
+            };
+            let destination = sw.join(&write.rel_path);
+            pairs.push((source, destination));
+        }
+        try_clone_package_bins(&pairs)?
+    };
+    #[cfg(not(target_os = "r9"))]
+    let cloned = false;
+    if !cloned {
+        for write in &planned {
+            let destination = sw.join(&write.rel_path);
+            let bytes = package_blob(
+                root,
+                &write.package,
+                &write.version,
+                &write.score_hex,
+                &write.bin,
+                stub_blobs,
+            )?;
+            write_package_bin(&destination, &bytes)
+                .map_err(|e| GenerationError::Io(format!("{}: {e}", destination.display())))?;
+        }
     }
     for package in &packages.source {
         let guest = source_tree_guest_path(&package.name).ok_or_else(|| {

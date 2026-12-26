@@ -175,6 +175,9 @@ pub fn write<D: BlockDevice, S: TphtStore<WORDS>>(
     if data.is_empty() {
         return Ok((*root, size));
     }
+    if offset == 0 && len >= size {
+        return build(store, data);
+    }
     let new_size = size.max(end);
     let old_blocks = blocks_for(size);
     let new_blocks = blocks_for(new_size);

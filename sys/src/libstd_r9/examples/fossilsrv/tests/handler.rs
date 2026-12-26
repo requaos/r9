@@ -780,6 +780,53 @@ fn the_ctl_file_runs_stats_and_snap_commands() {
 }
 
 #[test]
+fn ctl_clone_batches_alias_files_and_accepts_stream_offsets() {
+    let mut handler = fresh();
+    let (outcome, replies) = talk(
+        &mut handler,
+        &[
+            version(NOTAG),
+            attach(1, 0, b"1001"),
+            create(2, 0, b"seed", 0o644, r9_9p::ORDWR),
+            Msg::Twrite { tag: 3, fid: 0, offset: 0, data: b"shared bytes".to_vec() },
+            clunk(4, 0),
+            attach(5, 1, b"1001"),
+            walk(6, 1, 2, &[b"adm", b"ctl"]),
+            open(7, 2, r9_9p::ORDWR),
+            Msg::Twrite { tag: 8, fid: 2, offset: 0, data: b"clone /seed /one\n".to_vec() },
+            Msg::Twrite {
+                tag: 9,
+                fid: 2,
+                offset: 123,
+                data: b"clone /seed /two\nclone-commit\n".to_vec(),
+            },
+            read(10, 2, 0, 4096),
+            attach(11, 3, b"1001"),
+            walk(12, 3, 4, &[b"one"]),
+            open(13, 4, r9_9p::OREAD),
+            read(14, 4, 0, 64),
+            stat(15, 4),
+            attach(16, 5, b"1001"),
+            walk(17, 5, 6, &[b"two"]),
+            open(18, 6, r9_9p::OREAD),
+            read(19, 6, 0, 64),
+        ],
+    );
+    outcome.expect("clean");
+    assert!(matches!(replies[3], Msg::Rwrite { .. }), "{replies:?}");
+    assert!(matches!(replies[8], Msg::Rwrite { .. }), "{replies:?}");
+    assert!(matches!(replies[9], Msg::Rwrite { .. }), "{replies:?}");
+    let ctl = String::from_utf8_lossy(data(&replies[10])).to_string();
+    assert!(ctl.contains("clone queued"), "{ctl}");
+    assert!(ctl.contains("clones 2 ok"), "{ctl}");
+    assert_eq!(data(&replies[14]), b"shared bytes");
+    let one = stat_of(rstat_bytes(&replies[15]));
+    assert_eq!(one.mode, 0o755);
+    assert_eq!(data(&replies[19]), b"shared bytes");
+    assert_eq!(handler.stats().creates, 3, "seed plus two clones");
+}
+
+#[test]
 fn a_deep_control_path_is_synthesized_at_every_level() {
     let fs = Fs::format(SparseDevice::new(64 * MIB), options()).expect("formats");
     let mut handler = FossilHandler::new(fs, options(), b"/a/b/ctl".to_vec(), None);

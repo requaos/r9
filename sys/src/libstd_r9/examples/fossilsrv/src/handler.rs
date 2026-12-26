@@ -125,6 +125,7 @@ pub struct FossilHandler<D: BlockDevice, S: TphtStore<WORDS>> {
     connection: Option<RbacCaller>,
     trust_key: Option<[u8; 32]>,
     stats: Stats,
+    pending_clones: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
@@ -144,6 +145,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
             connection: None,
             trust_key,
             stats: Stats::default(),
+            pending_clones: Vec::new(),
         }
     }
 
@@ -662,6 +664,33 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
                         }
                     }
                 }
+                "clone" => {
+                    let source = parts.next().ok_or("clone needs a source and destination")?;
+                    let destination = parts.next().ok_or("clone needs a source and destination")?;
+                    if parts.next().is_some() {
+                        return Err("clone takes exactly two paths".to_string());
+                    }
+                    self.pending_clones.push((
+                        source.as_bytes().to_vec(),
+                        destination.as_bytes().to_vec(),
+                    ));
+                    self.ctl_output.extend_from_slice(b"clone queued\n");
+                }
+                "clone-commit" => {
+                    if parts.next().is_some() {
+                        return Err("clone-commit takes no arguments".to_string());
+                    }
+                    let pending = core::mem::take(&mut self.pending_clones);
+                    self.touch_mode(0o755);
+                    if let Err(error) = self.fs_mut()?.clone_files(&pending) {
+                        let text = format!("clone-commit failed: {}\n", words(error));
+                        self.ctl_output.extend_from_slice(text.as_bytes());
+                        return Err(words(error));
+                    }
+                    self.stats.creates += pending.len() as u64;
+                    self.ctl_output
+                        .extend_from_slice(format!("clones {} ok\n", pending.len()).as_bytes());
+                }
                 "stats" => {
                     let text = self.stats_text();
                     self.ctl_output.extend_from_slice(text.as_bytes());
@@ -1012,9 +1041,6 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             return Err(FossilError::ReadOnly.to_string());
         }
         if self.is_ctl(&path) {
-            if offset != 0 {
-                return Err("bad offset".to_string());
-            }
             self.run_ctl(principal, data)?;
             self.stats.writes += 1;
             return Ok(data.len() as u32);
@@ -1203,6 +1229,10 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
 
     fn clunked(&mut self, mut fid: Fid<FidState>) {
         let _ = self.flush_pending(&mut fid);
+    }
+
+    fn ended(&mut self) {
+        self.pending_clones.clear();
     }
 }
 
