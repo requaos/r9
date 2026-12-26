@@ -262,3 +262,11 @@ path = "/usr/glenda/lib/profile"
 source = "workspace"
 from = "xtask/fixtures/root/build/x86_64/root-tree/usr/glenda/lib/profile"
 mode = "0644"
+
+# boot(8) mounts ramfs on /tmp before init.
+[[file]]
+path = "/amd64/bin/ramfs"
+source = "rust"
+from = "target/std/x86_64/ramfs.elf"
+replaces = "amd64/bin/ramfs"
+mode = "0755"
