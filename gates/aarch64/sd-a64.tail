@@ -172,6 +172,7 @@ proc tail_main {boot} {
         {platformseed}
         {principal}
         {random}
+        {reboot}
         {sdF0}
         {sdF1}
         {sdF2}

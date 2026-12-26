@@ -211,7 +211,7 @@ std_stage fs-rename {fstest: rename onto /tmp/fstest\.txt: file exists \(os erro
 std_stage fs-canonical {fstest: /tmp/fstest\.d/\.\./fstest\.txt canonicalizes to /tmp/fstest\.txt}
 std_stage fs-mountpoint {fstest: /tmp/\.\. canonicalizes to /tmp/\.\.}
 std_stage fs-device-root {fstest: #c/pid canonicalizes to /pid}
-std_stage fs-dev {fstest: /dev holds: bintime cons consctl hostowner mnt null pid platformseed principal random swap sysname sysstat time urandom user}
+std_stage fs-dev {fstest: /dev holds: bintime cons consctl hostowner mnt null pid platformseed principal random reboot swap sysname sysstat time urandom user}
 std_stage fs-env {fstest: /env/fstest is a file of 8 bytes, modified 0 s after the epoch}
 std_stage fs-terminal {fstest: the standard streams are the console}
 std_stage fs-cwd {fstest: after chdir /tmp/\.\. the working directory is /tmp/\.\.}
