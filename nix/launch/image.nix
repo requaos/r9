@@ -123,6 +123,7 @@ let
             "0000000000000000000000000000000000000000000000000000000000000000";
           system.arch = lib.mkForce ai.nixArch;
           boot.kernelProfile = lib.mkForce kernelProfile;
+          boot.nvram.partition = lib.mkDefault "ram-ephemeral";
         } ];
         specialArgs = {
           pkgs = r9pkgs.pkgs;
@@ -617,6 +618,10 @@ let
   system.pkgIndexPubkey = lib.mkForce "$PUB";
   system.arch = lib.mkForce "${ai.nixArch}";
   boot.kernelProfile = lib.mkForce "${kernelProfile}";
+  # r9Image builds a raw Fossil root with no r9nvram partition or file
+  # unless the node names one explicitly; default to the ephemeral vault
+  # so boot-activate does not try to open a nonexistent /dev/sdC0 path.
+  boot.nvram.partition = lib.mkDefault "ram-ephemeral";
 }
 EOF
         chmod 0644 stage/${s.dest}
@@ -1055,6 +1060,11 @@ PY
       ${pkgs.gnugrep}/bin/grep -Eq \
         'mesh\.join\.rootCaPub = lib\.mkForce "[0-9a-f]{64}"' \
         stage/cfg/r9/configuration.nix
+      ${pkgs.gnugrep}/bin/grep -q \
+        'boot\.nvram\.partition = lib\.mkDefault "ram-ephemeral";' \
+        stage/cfg/r9/configuration.nix
+      ${pkgs.gnugrep}/bin/grep -q 'nvram=ram-ephemeral' \
+        stage/cfg/r9/generations/gen-0001/service.manifest
       if ${pkgs.gnugrep}/bin/grep -q \
         '0000000000000000000000000000000000000000000000000000000000000000' \
         stage/cfg/r9/configuration.nix; then
