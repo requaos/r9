@@ -1791,14 +1791,29 @@ impl SealedTransport for ClientSealed {
     }
 
     fn pump_reliability(&self, now: u64) -> usize {
-        let packets = {
+        // Called from the timer-tick idle pump: every acquisition is a
+        // try-lock so a blocking reader or rekey pump holding the session
+        // lock across I/O can never deadlock the tick.  The cheap feature
+        // check runs first; the write half is held before draining timers so
+        // a contended writer cannot discard due retransmissions.
+        {
             let node = LockNode::new();
-            let mut session = self.session.lock(&node);
+            let Some(session) = self.session.try_lock(&node) else { return 0 };
             if session.features() & FEAT_SACK_NACK == 0 {
                 return 0;
             }
+        }
+        let node = LockNode::new();
+        let Some(raw_w) = self.raw_w.try_lock(&node).map(|guard| Arc::clone(&*guard)) else {
+            return 0;
+        };
+        let write_node = LockNode::new();
+        let Some(mut writer) = raw_w.try_lock(&write_node) else { return 0 };
+        let packets = {
+            let session_node = LockNode::new();
+            let Some(mut session) = self.session.try_lock(&session_node) else { return 0 };
             let route_node = LockNode::new();
-            let mut routes = self.routes.lock(&route_node);
+            let Some(mut routes) = self.routes.try_lock(&route_node) else { return 0 };
             if let Some(table) = routes.as_mut() {
                 let multipath = session.features() & FEAT_MULTIPATH != 0;
                 let timers = match session.poll_timers_detailed(now) {
@@ -1851,13 +1866,6 @@ impl SealedTransport for ClientSealed {
         if packets.is_empty() {
             return 0;
         }
-        let node = LockNode::new();
-        let raw_w = {
-            let guard = self.raw_w.lock(&node);
-            Arc::clone(&*guard)
-        };
-        let write_node = LockNode::new();
-        let mut writer = raw_w.lock(&write_node);
         let mut written = 0usize;
         for packet in &packets {
             if matches!(writer.write_msg(packet), Ok(n) if n as usize == packet.len()) {
