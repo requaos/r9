@@ -874,11 +874,23 @@ impl<H: Handler> Server<H> {
     /// Clunk every fid still open and tell the handler the conversation
     /// ended.
     pub fn close(&mut self, handler: &mut H) {
+        self.reset_session(handler);
+        handler.ended();
+    }
+
+    /// Abort one negotiated session without ending the connection: a new
+    /// `Tversion` resets the dialect, fids, streams and queued callbacks.
+    pub fn reset_session(&mut self, handler: &mut H) {
         self.streams.clear();
         for (_, fid) in std::mem::take(&mut self.fids) {
             handler.clunked(fid);
         }
-        handler.ended();
+        self.pending_callbacks.clear();
+        self.callbacks.clear();
+        self.lease_gens.clear();
+        self.next_cb_tag = CALLBACK_TAG_FIRST;
+        self.extended = false;
+        self.features = 0;
     }
 
     fn next_callback_tag(&mut self) -> u16 {
@@ -1782,6 +1794,21 @@ where
             Ok(None) => break Ok(()),
             Ok(Some(bytes)) => bytes,
         };
+        // A fresh mount over the same connection starts with a classic
+        // Tversion even after the previous session negotiated the extended
+        // dialect.  Treat it as a session restart, not a malformed frame.
+        let classic_tversion = extended
+            && Msg::decode(&bytes).is_some_and(|(message, took)| {
+                took == bytes.len()
+                    && matches!(
+                        message,
+                        Msg::Tversion { .. } | Msg::TversionFeature { .. }
+                    )
+            });
+        if classic_tversion {
+            server.reset_session(handler);
+            extended = false;
+        }
         let (message, frame, request_exts) = if extended {
             let Some((message, frame)) = decode_ext_msg(&bytes) else {
                 break Err(io::Error::new(io::ErrorKind::InvalidData, "a message that is not one"));
@@ -2272,6 +2299,53 @@ mod tests {
 
     fn root() -> Qid {
         Qid::new(Qid::QTDIR, 1, 1)
+    }
+
+    #[test]
+    fn a_new_classic_tversion_restarts_an_extended_connection() {
+        use crate::ext::{decode_ext_msg, encode_ext_msg};
+        use crate::fcall::VERSION_EXTENDED;
+        let version = Msg::Tversion {
+            tag: NOTAG,
+            msize: 8192,
+            version: VERSION_EXTENDED.to_vec(),
+        };
+        let mut stream = wire(&[version.clone()]);
+        stream.extend_from_slice(&encode_ext_msg(&attach(1, 1), &Exts::default()).unwrap());
+        stream.extend_from_slice(&wire(&[version]));
+        stream.extend_from_slice(&encode_ext_msg(&attach(1, 2), &Exts::default()).unwrap());
+        let mut sample = Sample::default();
+        let mut conn = Duplex { inbox: stream, ..Duplex::default() };
+        serve(&mut conn, &mut sample).expect("a restarted conversation is served");
+        let mut rest = conn.outbox.as_slice();
+        let plain = |rest: &[u8]| {
+            let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            (Msg::decode(&rest[..size]).unwrap().0, size)
+        };
+        let extended = |rest: &[u8]| {
+            let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            (decode_ext_msg(&rest[..size]).unwrap().0, size)
+        };
+        let (first, took) = plain(rest);
+        assert!(matches!(first, Msg::Rversion { .. }));
+        rest = &rest[took..];
+        let (reply, took) = extended(rest);
+        assert!(matches!(reply, Msg::Rattach { .. }), "first session attaches: {reply:?}");
+        rest = &rest[took..];
+        let (restarted, took) = plain(rest);
+        assert!(matches!(restarted, Msg::Rversion { .. }), "new Tversion is answered");
+        rest = &rest[took..];
+        let (reply, took) = extended(rest);
+        assert!(
+            matches!(reply, Msg::Rattach { .. }),
+            "the restarted session reuses fid 1: {reply:?}"
+        );
+        assert_eq!(rest.len(), took);
+        assert_eq!(
+            sample.clunked, 2,
+            "both the old session's fid and the final session's fid are clunked"
+        );
+        assert_eq!(sample.ended, 1, "the connection ends only once");
     }
 
     #[test]
