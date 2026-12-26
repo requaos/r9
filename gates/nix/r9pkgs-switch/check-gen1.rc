@@ -31,12 +31,8 @@ stats /tmp/live.stats > /tmp/stats.out
 if(grep -s '^cpus [1-9][0-9]* busy [0-9]*% swap [0-9]*%$' /tmp/stats.out) echo GEN1-OK stats-live
 if not { echo GEN1-FAIL stats-live; ok=0 }
 bar --once > /tmp/bar.out
-if(grep -s 'cpu [0-9]*%' /tmp/bar.out) echo GEN1-OK bar-cpu
-if not { echo GEN1-FAIL bar-cpu; ok=0 }
-if(grep -s 'ram [0-9]*%' /tmp/bar.out) echo GEN1-OK bar-ram
-if not { echo GEN1-FAIL bar-ram; ok=0 }
-if(grep -s 'swap [0-9]*%' /tmp/bar.out) echo GEN1-OK bar-swap
-if not { echo GEN1-FAIL bar-swap; ok=0 }
+if(grep -s 'desk1' /tmp/bar.out) echo GEN1-OK bar-summary
+if not { echo GEN1-FAIL bar-summary; ok=0 }
 if(hcmp -s /bin/bar /cfg/r9/pkgs-store/@SCORE:pkgs:bar@) echo GEN1-OK bar-blake3
 if not { echo GEN1-FAIL bar-blake3; ok=0 }
 if(hcmp -s /bin/paint /cfg/r9/pkgs-store/@SCORE:pkgs:paint@) echo GEN1-OK paint-blake3

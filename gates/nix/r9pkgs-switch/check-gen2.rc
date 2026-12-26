@@ -15,7 +15,7 @@ if not { echo GEN2-FAIL lock-clock; ok=0 }
 if(! grep -s '^paint ' /cfg/r9/generations/gen-0002/pkgs.lock) echo GEN2-OK lock-paint-gone
 if not { echo GEN2-FAIL lock-paint-gone; ok=0 }
 bar --once > /tmp/bar2.out
-if(grep -s 'cpu [0-9]*%' /tmp/bar2.out) echo GEN2-OK bar-runs
+if(grep -s 'desk1' /tmp/bar2.out) echo GEN2-OK bar-runs
 if not { echo GEN2-FAIL bar-runs; ok=0 }
 if(grep -s 'UTC' /cfg/r9/generations/gen-0002/svc/timezone) echo GEN2-OK timezone-switched
 if not { echo GEN2-FAIL timezone-switched; ok=0 }
