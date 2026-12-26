@@ -163,6 +163,15 @@ stage paqfs     {paqfs\.\.\.}
 stage version   {version\.\.\.}
 stage prompt    {% }
 
+# --- 2a. touch untouched data: read elftest's writable-segment pages ---
+# Plan 09-18 moved read-only image pages to the shared-text cache class,
+# and the burst's own writable pages are written at startup; elftest's
+# default leg reads its two initialised data pages without writing them,
+# leaving clean UntouchedData frames cached for the evictor to reclaim.
+send "/amd64/bin/elftest\r"
+stage elftest-pass {elftest: PASS}
+stage elftest-prompt {% }
+
 # --- 2. the BOUNDED pressure burst (2 CPUs: hseq | hsort) -------------
 # hsort's line table and sort recursion need more frames than the pool has
 # free, so alloc_clean reaches the live evictor; the total stays inside
