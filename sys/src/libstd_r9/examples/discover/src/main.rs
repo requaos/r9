@@ -414,8 +414,6 @@ fn open_tcp(endpoint: &Endpoint) -> Result<File, String> {
 const MSIZE: u32 = 8192;
 const VERSION_AEAD: &[u8] = b"9P2000.aead";
 const AFID: u32 = 7;
-/// `Rversion`'s type byte (9P2000 fcall.h).
-const RVERSION: u8 = 101;
 
 /// One plain 9P bootstrap round: the server's cleartext half runs
 /// `Tversion`/`Tauth`/`Twrite`/`Tread` before the sealed session starts
@@ -429,25 +427,19 @@ fn nine_rpc<S: Read + Write>(stream: &mut S, request: Msg, step: &str) -> Result
     decode_reply(&reply).map_err(|e| format!("{step}: {e}"))
 }
 
-/// The only bootstrap tail is `9P2000.aead`'s two-byte Rversion epoch.
+/// The version reply is `Rversion`, or an AEAD `Rversion` extended with an
+/// epoch or feature-mask tail; normalize all three to plain `Rversion`.
 fn decode_reply(reply: &[u8]) -> Result<Msg, String> {
     if let Some((msg, used)) = Msg::decode(reply)
         && used == reply.len()
     {
-        return Ok(msg);
-    }
-    if reply.len() >= 15
-        && reply[4] == RVERSION
-        && u32::from_le_bytes(reply[..4].try_into().expect("size")) as usize == reply.len()
-    {
-        let tag = u16::from_le_bytes([reply[5], reply[6]]);
-        let msize = u32::from_le_bytes([reply[7], reply[8], reply[9], reply[10]]);
-        let len = u16::from_le_bytes([reply[11], reply[12]]) as usize;
-        if let Some(end) = 13usize.checked_add(len)
-            && end == reply.len() - 2
-        {
-            return Ok(Msg::Rversion { tag, msize, version: reply[13..end].to_vec() });
-        }
+        return Ok(match msg {
+            Msg::RversionEpoch { tag, msize, version, .. }
+            | Msg::RversionFeature { tag, msize, version, .. } => {
+                Msg::Rversion { tag, msize, version }
+            }
+            other => other,
+        });
     }
     Err(format!("9p decode: {} bytes {:02x?}", reply.len(), &reply[..reply.len().min(16)]))
 }
@@ -730,24 +722,33 @@ mod tests {
     }
 
     #[test]
-    fn decode_reply_accepts_the_aead_rversion_epoch_tail() {
-        let mut frame = Vec::new();
-        let size = 7 + 4 + 2 + VERSION_AEAD.len() + 2;
-        frame.extend_from_slice(&(size as u32).to_le_bytes());
-        frame.push(RVERSION);
-        frame.extend_from_slice(&NOTAG.to_le_bytes());
-        frame.extend_from_slice(&MSIZE.to_le_bytes());
-        frame.extend_from_slice(&(VERSION_AEAD.len() as u16).to_le_bytes());
-        frame.extend_from_slice(VERSION_AEAD);
-        frame.extend_from_slice(&1u16.to_le_bytes());
-        assert!(
-            Msg::decode(&frame).is_none(),
-            "the strict decoder stops on the unknown epoch tail"
-        );
+    fn decode_reply_accepts_the_aead_rversion_epoch_and_feature_tails() {
+        let epoch = Msg::RversionEpoch {
+            tag: NOTAG,
+            msize: MSIZE,
+            version: VERSION_AEAD.to_vec(),
+            epoch: 1,
+        };
+        let frame = epoch.to_vec().expect("the epoch frame encodes");
+        assert_eq!(Msg::decode(&frame), Some((epoch, frame.len())));
         assert_eq!(
             decode_reply(&frame),
             Ok(Msg::Rversion { tag: NOTAG, msize: MSIZE, version: VERSION_AEAD.to_vec() })
         );
+
+        let feature = Msg::RversionFeature {
+            tag: NOTAG,
+            msize: MSIZE,
+            version: VERSION_AEAD.to_vec(),
+            epoch: 1,
+            feature_mask: 0x1f,
+        };
+        let frame = feature.to_vec().expect("the feature frame encodes");
+        assert_eq!(decode_reply(&frame), Ok(Msg::Rversion {
+            tag: NOTAG,
+            msize: MSIZE,
+            version: VERSION_AEAD.to_vec(),
+        }));
     }
 
     #[test]
