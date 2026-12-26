@@ -1682,8 +1682,10 @@ pub struct Mnt {
     /// Bounded pending callback correlation table (P0.6).
     pending_callbacks: Lock<PendingCallbacks>,
     /// Serializes callback draining so concurrent RPC and idle service cannot
-    /// reorder acknowledgements.
-    callback_pump: Lock<()>,
+    /// reorder acknowledgements.  Entered non-blocking so a pump whose
+    /// acknowledgement send waits on the writer token never holds a spinlock
+    /// across a park.
+    callback_pump: BusyCell<()>,
     /// The negotiated msize (the reply's answer, ≤ the offer) — set once
     /// at negotiation, frozen after (plain shared reads, no guard).
     msize: u32,
@@ -2222,8 +2224,12 @@ impl Mnt {
     /// `Rlease_ack` carrying the callback tag; other callbacks stay queued
     /// for their owner.
     pub fn service_callbacks(&self) -> Result<usize> {
-        let pump_node = LockNode::new();
-        let _pump = self.callback_pump.lock(&pump_node);
+        let _pump = loop {
+            if let Some(guard) = self.callback_pump.enter() {
+                break guard;
+            }
+            contention_wait()?;
+        };
         let mut served = 0usize;
         let mut deferred = VecDeque::new();
         while let Some(callback) = self.take_callback_frame() {
@@ -2709,7 +2715,7 @@ impl Mnt {
             callbacks: Lock::new("mntcallback", VecDeque::new()),
             reply_extensions: Lock::new("mnt-reply-exts", BTreeMap::new()),
             pending_callbacks: Lock::new("mnt-pending-callbacks", PendingCallbacks::new(64)),
-            callback_pump: Lock::new("mnt-callback-pump", ()),
+            callback_pump: BusyCell::new(()),
             msize,
             version,
             rekey: None,
