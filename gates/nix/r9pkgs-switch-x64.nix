@@ -5,6 +5,7 @@
 
   venue = {
     imageBootstrap = true;
+    installerMode = "none";
     r9Config = "/cfg/r9/configuration-gen1.nix";
 
     series = "r9pkgs-switch-r9-x64";
