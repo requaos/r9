@@ -23,15 +23,12 @@ in
   boot.initrd.packages = [ "boot" ];
   boot.nvram.partition = "ram-ephemeral";
   boot.postBootCommands = [ ];
-  # termrc starts a fallback r9-cc before activation; stop that arg-bearing
-  # instance before the configured r9-cc unit starts so the supervisor owns the port.
+  # Expose the #P multiport console at the ccAgent path before units start.
+  # /dev is dev#c, so union a small /tmp directory carrying virtio-ports.
   boot.preActivationCommands = [
-    "/bin/sleep 0.5"
-    "r9cc_old=`{/bin/ps -a | /bin/awk '/r9[-]cc .*virtio-ports.cc/ {print $2}'}"
-    "for(p in $r9cc_old) {"
-    "  /bin/echo kill > /proc/$p/note"
-    "}"
-    "/bin/sleep 0"
+    "/bin/mkdir -p /tmp/vpdir/virtio-ports"
+    "/bin/bind '#P' /tmp/vpdir/virtio-ports"
+    "/bin/bind -a /tmp/vpdir /dev"
   ];
 
   services.ccAgent.enable = "always";
