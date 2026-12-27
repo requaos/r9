@@ -1,7 +1,7 @@
 # gates/minimega/images/nodes/term02.nix — canonical second terminal/desktop node image.
-{ config, ... }:
+{ arch, ... }:
 let
-  isArm = config.system.arch == "aarch64" || config.system.arch == "arm64";
+  isArm = arch == "aarch64" || arch == "arm64";
 in
 {
   boot.kernelProfile = if isArm then "virtmm" else "q35mm";

@@ -1,7 +1,7 @@
 # gates/minimega/images/nodes/cpu02.nix — canonical compute persona node image.
-{ config, ... }:
+{ arch, ... }:
 let
-  isArm = config.system.arch == "aarch64" || config.system.arch == "arm64";
+  isArm = arch == "aarch64" || arch == "arm64";
 in
 {
   boot.kernelProfile = if isArm then "virtmm" else "q35mm";
