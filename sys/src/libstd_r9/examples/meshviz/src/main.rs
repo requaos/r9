@@ -3,7 +3,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meshviz::collector::{Collector, PeerTarget};
 use meshviz::layout::{
@@ -92,6 +92,7 @@ struct LiveOptions {
     aname: String,
     rpc: String,
     repeat: u32,
+    probes: u32,
     wait_file: Option<String>,
     expect_denied: bool,
 }
@@ -107,6 +108,7 @@ impl LiveOptions {
             aname: String::new(),
             rpc: String::from("/mnt/factotum/rpc"),
             repeat: 1,
+            probes: 200,
             wait_file: None,
             expect_denied: false,
         }
@@ -119,6 +121,7 @@ enum RunMode {
     Summary,
     WindowOnce,
     ProbeOnce,
+    ProbeSoak,
 }
 
 fn parse_args() -> Result<(RunMode, LiveOptions), String> {
@@ -131,6 +134,7 @@ fn parse_args() -> Result<(RunMode, LiveOptions), String> {
             "--once" | "--summary" | "--headless" => mode = RunMode::Summary,
             "--window-once" => mode = RunMode::WindowOnce,
             "--probe-once" => mode = RunMode::ProbeOnce,
+            "--probe-soak" => mode = RunMode::ProbeSoak,
             "--live" => {
                 index += 1;
                 live.endpoint = Some(
@@ -184,6 +188,16 @@ fn parse_args() -> Result<(RunMode, LiveOptions), String> {
                 );
             }
             "--expect-denied" => live.expect_denied = true,
+            "--probes" => {
+                index += 1;
+                let value = raw.get(index).ok_or("--probes needs a count")?;
+                live.probes = value
+                    .parse::<u32>()
+                    .map_err(|_| "--probes needs a count".to_string())?;
+                if !(1..=10_000).contains(&live.probes) {
+                    return Err("--probes must be 1..=10000".into());
+                }
+            }
             other => return Err(format!("unknown argument {other}")),
         }
         index += 1;
@@ -195,8 +209,8 @@ fn parse_args() -> Result<(RunMode, LiveOptions), String> {
     } else if live.domain.is_some() {
         return Err("--domain requires --live".into());
     }
-    if mode == RunMode::ProbeOnce && live.endpoint.is_none() {
-        return Err("--probe-once requires --live <endpoint>".into());
+    if matches!(mode, RunMode::ProbeOnce | RunMode::ProbeSoak) && live.endpoint.is_none() {
+        return Err("--probe-once/--probe-soak requires --live <endpoint>".into());
     }
     Ok((mode, live))
 }
@@ -216,6 +230,7 @@ fn main() {
     let result = match mode {
         RunMode::WindowOnce => run_window_once(),
         RunMode::ProbeOnce => run_probe_once(&live),
+        RunMode::ProbeSoak => run_probe_soak(&live),
         RunMode::Gui => run_gui(live),
         RunMode::Summary => Ok(()),
     };
@@ -512,6 +527,111 @@ fn run_probe_once(live: &LiveOptions) -> Result<(), String> {
             result.response_wire_bytes
         );
     }
+    let close_bytes = closer.close();
+    println!("meshviz: probe-close bytes={close_bytes}");
+    Ok(())
+}
+
+fn percentile(sorted: &[u64], p: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let rank = ((p * sorted.len()) + 99) / 100;
+    sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
+}
+
+fn run_probe_soak(live: &LiveOptions) -> Result<(), String> {
+    let endpoint = live
+        .endpoint
+        .clone()
+        .ok_or("--probe-soak requires --live <endpoint>")?;
+    let domain = live.domain.clone().ok_or("--probe-soak requires --domain")?;
+    let mut factory = LiveFactory {
+        domain,
+        node: live.node.clone(),
+        rpc: live.rpc.clone(),
+        uname: live.uname.clone(),
+        aname: live.aname.clone(),
+    };
+    let target = PeerTarget::new(1, 1, (1, 2), live.mount.clone(), endpoint.clone())
+        .with_identity(0, 1000, 1);
+    let mut connection = factory
+        .connect(&target, now_ms())
+        .map_err(|error| format!("probe connect: {error}"))?;
+    let deadline_ns =
+        relative_deadline_ns(1_000).map_err(|error| format!("probe deadline: {error}"))?;
+    let job = ProbeJob {
+        path: live.mount.clone(),
+        offset: 0,
+        count: meshviz::wire::MAX_R9MS_RESPONSE_BYTES as u32,
+        format: meshviz::wire::RecordFormat::R9ms,
+        deadline_ns: Some(deadline_ns),
+    };
+    let closer = connection.closer();
+    let mut latency_ns = Vec::with_capacity(live.probes as usize);
+    let mut wire_bytes = Vec::with_capacity(live.probes as usize);
+    let mut request_bytes = 0u64;
+    let mut response_bytes = 0u64;
+    let mut last_records = 0usize;
+    let mut last_data_bytes = 0usize;
+    let mut last_shaping = 0usize;
+    let mut last_policy_seq = 0u64;
+    let started = Instant::now();
+    for _ in 0..live.probes {
+        let step_started = Instant::now();
+        let result = connection.execute(&job).map_err(|error| {
+            let _ = closer.close();
+            format!("probe soak execute: {error}")
+        })?;
+        latency_ns.push(step_started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        let records = if result.data.is_empty() {
+            Vec::new()
+        } else {
+            meshviz::wire::decode_r9ms_page(&result.data)
+                .map_err(|error| format!("probe soak decode: {error:?}"))?
+        };
+        last_records = records.len();
+        last_data_bytes = result.data.len();
+        last_shaping = records
+            .iter()
+            .filter(|row| row.state_flags.contains(EdgeFlags::RBAC_SHAPING))
+            .count();
+        last_policy_seq = records.first().map_or(0, |row| row.policy_seq);
+        request_bytes = request_bytes.saturating_add(result.request_wire_bytes);
+        response_bytes = response_bytes.saturating_add(result.response_wire_bytes);
+        wire_bytes.push(result.total_wire_bytes());
+    }
+    let total_ns = started.elapsed().as_nanos().max(1) as u64;
+    let probes_per_s = (u64::from(live.probes).saturating_mul(1_000_000_000)) / total_ns;
+    latency_ns.sort_unstable();
+    wire_bytes.sort_unstable();
+    let p50_us = percentile(&latency_ns, 50) / 1_000;
+    let p95_us = percentile(&latency_ns, 95) / 1_000;
+    let p99_us = percentile(&latency_ns, 99) / 1_000;
+    let max_us = latency_ns.last().copied().unwrap_or(0) / 1_000;
+    let bytes_per_probe =
+        request_bytes.saturating_add(response_bytes) / u64::from(live.probes).max(1);
+    println!(
+        "meshviz: probe-soak endpoint={} probes={} ok={} records={} last_bytes={} shaping={} policy_seq={} request_bytes={} response_bytes={} bytes_per_probe={} wire_p50={} wire_p95={} wire_p99={} probes_per_s={} p50_us={} p95_us={} p99_us={} max_us={}",
+        endpoint,
+        live.probes,
+        live.probes,
+        last_records,
+        last_data_bytes,
+        last_shaping,
+        last_policy_seq,
+        request_bytes,
+        response_bytes,
+        bytes_per_probe,
+        percentile(&wire_bytes, 50),
+        percentile(&wire_bytes, 95),
+        percentile(&wire_bytes, 99),
+        probes_per_s,
+        p50_us,
+        p95_us,
+        p99_us,
+        max_us
+    );
     let close_bytes = closer.close();
     println!("meshviz: probe-close bytes={close_bytes}");
     Ok(())

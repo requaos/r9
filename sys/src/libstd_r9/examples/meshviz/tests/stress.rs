@@ -91,12 +91,17 @@ fn collector_sustained_pressure_bounds_state_and_measures_latency_and_wire() {
 
     let worst = worst_case_probe_bytes(RecordFormat::R9ms, 80);
     let mut samples_ns = Vec::with_capacity(1800);
+    let mut wire_samples = Vec::new();
     let mut now = 0u64;
     for _ in 0..1800 {
         let started = Instant::now();
         collector.step(&mut transport, now);
         samples_ns.push(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-        while collector.pop_completion().is_some() {}
+        while let Some(done) = collector.pop_completion() {
+            if matches!(done.result, CollectorOutcome::SnapshotComplete { .. }) {
+                wire_samples.push(done.actual_wire_bytes);
+            }
+        }
         now = now.saturating_add(DEFAULT_POLL_INTERVAL_MS);
     }
     report("collector_step_8rows", &mut samples_ns);
@@ -133,6 +138,19 @@ fn collector_sustained_pressure_bounds_state_and_measures_latency_and_wire() {
         stats.actual_wire_bytes,
         stats.reserved_wire_bytes,
         per_snapshot
+    );
+    assert!(!wire_samples.is_empty(), "completion wire samples recorded");
+    wire_samples.sort_unstable();
+    let wire_p50 = percentile(&wire_samples, 50);
+    let wire_p95 = percentile(&wire_samples, 95);
+    let wire_p99 = percentile(&wire_samples, 99);
+    assert!(
+        wire_p99 <= worst,
+        "p99 per-probe network bytes {wire_p99} exceeds worst reservation {worst}"
+    );
+    eprintln!(
+        "meshviz-stress collector_network_budget: probes={} bytes_p50={wire_p50} bytes_p95={wire_p95} bytes_p99={wire_p99} worst_reservation={worst}",
+        wire_samples.len()
     );
 }
 

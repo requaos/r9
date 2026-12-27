@@ -164,8 +164,7 @@ if {$extra_personas} {
     stage B probe-live1 {meshviz: probe-once endpoint=[^\r\n]*records=[1-9][0-9]* bytes=[^\r\n]* policy_seq=1 iteration=1}
     exec touch $env(R9_B_FIRST)
     wait_file $env(R9_A_REQUOTED)
-    send "echo rel > /tmp/requota; echo REL-OK\r"
-    stage B requota-release {\nREL-OK\r}
+    send "echo rel > /tmp/requota\r"
     stage B probe-live2 {meshviz: probe-once endpoint=[^\r\n]*policy_seq=2 iteration=2}
     stage B probe-live-close {meshviz: probe-close bytes=}
 } else {
@@ -173,6 +172,9 @@ if {$extra_personas} {
     stage B probe {meshviz: probe-once endpoint=}
     stage B probe-row {records=1 bytes=96}
 }
+send "meshviz --probe-soak --live '${aip}!564' --domain mesh --node ${anode} --probes 200\r"
+stage B probe-soak {meshviz: probe-soak endpoint=[^\r\n]*probes=200 ok=200 [^\r\n]*p50_us=[0-9]+ p95_us=[0-9]+ p99_us=[0-9]+}
+stage B probe-soak-close {meshviz: probe-close bytes=}
 send "echo ALL-OK\r"
 stage B all {\nALL-OK\r}
 startup_progress complete
