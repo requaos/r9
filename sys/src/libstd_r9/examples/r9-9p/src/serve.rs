@@ -1211,6 +1211,10 @@ impl<H: Handler> Server<H> {
                 let Some(fid) = self.fids.get_mut(&number) else {
                     return refusal("unknown fid");
                 };
+                if handler.volatility(fid) == VolatilityClass::Volatile {
+                    reply_exts.qid_volatility =
+                        Some(QidVolatility::new(VolatilityClass::Volatile, 0, 0));
+                }
                 if i32::try_from(count).is_err() {
                     return refusal("9P protocol botch");
                 }
@@ -1344,8 +1348,14 @@ impl<H: Handler> Server<H> {
                 }
             }
             Msg::Tcompound { num_ops, op_stream, .. } => {
-                let (num_completed, status, result_stream) =
+                let (num_completed, status, result_stream, compound_exts) =
                     self.handle_compound(num_ops, &op_stream, handler, request_exts);
+                if compound_exts.obinary {
+                    reply_exts.obinary = true;
+                }
+                if compound_exts.qid_volatility.is_some() {
+                    reply_exts.qid_volatility = compound_exts.qid_volatility;
+                }
                 Msg::Rcompound { tag, num_completed, status, result_stream }
             }
             Msg::Tstream { .. } => {
@@ -1399,31 +1409,31 @@ impl<H: Handler> Server<H> {
         op_stream: &[u8],
         handler: &mut H,
         request_exts: &Exts,
-    ) -> (u16, u16, Vec<u8>) {
+    ) -> (u16, u16, Vec<u8>, Exts) {
         if num_ops as usize > MAX_COMPOUND_OPS {
-            return (0, COMPOUND_EINVAL, Vec::new());
+            return (0, COMPOUND_EINVAL, Vec::new(), Exts::default());
         }
         let mut ops = Vec::new();
         let mut rest = op_stream;
         while !rest.is_empty() {
             if rest.len() < 7 {
-                return (0, COMPOUND_EINVAL, Vec::new());
+                return (0, COMPOUND_EINVAL, Vec::new(), Exts::default());
             }
             let size = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
             if size < 7 || size > rest.len() {
-                return (0, COMPOUND_EINVAL, Vec::new());
+                return (0, COMPOUND_EINVAL, Vec::new(), Exts::default());
             }
             let Some((message, took)) = Msg::decode(&rest[..size]) else {
-                return (0, COMPOUND_EINVAL, Vec::new());
+                return (0, COMPOUND_EINVAL, Vec::new(), Exts::default());
             };
             if took != size || !message.kind().is_request() {
-                return (0, COMPOUND_EINVAL, Vec::new());
+                return (0, COMPOUND_EINVAL, Vec::new(), Exts::default());
             }
             ops.push(message);
             rest = &rest[size..];
         }
         if ops.len() != num_ops as usize {
-            return (0, COMPOUND_EINVAL, Vec::new());
+            return (0, COMPOUND_EINVAL, Vec::new(), Exts::default());
         }
         let mut seen_mutator = false;
         let mut trailing = false;
@@ -1442,22 +1452,22 @@ impl<H: Handler> Server<H> {
                 Msg::Tread { fid, .. } | Msg::Tclunk { fid, .. } if *fid == FID_CURRENT
             );
             if !is_prefix && !is_mutator && !is_trailing {
-                return (0, COMPOUND_EINVAL, Vec::new());
+                return (0, COMPOUND_EINVAL, Vec::new(), Exts::default());
             }
             if is_trailing {
                 trailing = true;
                 continue;
             }
             if trailing {
-                return (0, COMPOUND_EINVAL, Vec::new());
+                return (0, COMPOUND_EINVAL, Vec::new(), Exts::default());
             }
             if is_mutator {
                 if seen_mutator {
-                    return (0, COMPOUND_EINVAL, Vec::new());
+                    return (0, COMPOUND_EINVAL, Vec::new(), Exts::default());
                 }
                 seen_mutator = true;
             } else if seen_mutator {
-                return (0, COMPOUND_EINVAL, Vec::new());
+                return (0, COMPOUND_EINVAL, Vec::new(), Exts::default());
             }
         }
         if let Some(fid) = self.fids.remove(&FID_CURRENT) {
@@ -1465,9 +1475,13 @@ impl<H: Handler> Server<H> {
         }
         let mut results = Vec::new();
         let mut completed = 0u16;
+        let mut compound_exts = Exts { obinary: request_exts.obinary, ..Exts::default() };
         let inner_exts = Exts { obinary: request_exts.obinary, ..Exts::default() };
         for message in ops {
-            let (reply, _) = self.step_ext(handler, message, &inner_exts);
+            let (reply, reply_exts) = self.step_ext(handler, message, &inner_exts);
+            if reply_exts.qid_volatility.is_some() {
+                compound_exts.qid_volatility = reply_exts.qid_volatility;
+            }
             if matches!(reply, Msg::Rerror { .. }) {
                 let status = match &reply {
                     Msg::Rerror { ename, .. } => match ename.as_slice() {
@@ -1481,16 +1495,16 @@ impl<H: Handler> Server<H> {
                     _ => COMPOUND_EIO,
                 };
                 self.clunk_current(handler);
-                return (completed, status, results);
+                return (completed, status, results, compound_exts);
             }
             let Some(frame) = reply.to_vec() else {
                 self.clunk_current(handler);
-                return (completed, COMPOUND_EIO, results);
+                return (completed, COMPOUND_EIO, results, compound_exts);
             };
             results.extend_from_slice(&frame);
             completed += 1;
         }
-        (completed, COMPOUND_OK, results)
+        (completed, COMPOUND_OK, results, compound_exts)
     }
 
     fn handle_stream(
@@ -3829,7 +3843,8 @@ mod tests {
             mode: OREAD,
         }));
         let obinary = Exts { obinary: true, ..Exts::default() };
-        let (completed, status, _) = server.handle_compound(2, &walk, &mut handler, &obinary);
+        let (completed, status, _, _) =
+            server.handle_compound(2, &walk, &mut handler, &obinary);
         assert_eq!((completed, status), (2, COMPOUND_OK));
         assert_eq!(server.open_format(FID_CURRENT), Some(OpenFormat::Binary));
         server.handle_extended(Msg::Tclunk { tag: 12, fid: FID_CURRENT }, &mut handler);
@@ -3846,7 +3861,7 @@ mod tests {
             fid: FID_CURRENT,
             mode: OREAD,
         }));
-        let (completed, status, _) =
+        let (completed, status, _, _) =
             server.handle_compound(2, &walk, &mut handler, &Exts::default());
         assert_eq!((completed, status), (2, COMPOUND_OK));
         assert_eq!(server.open_format(FID_CURRENT), Some(OpenFormat::Ascii));
