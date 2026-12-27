@@ -32,7 +32,7 @@ def evaluate_plan(
     namespace_template: str = "mm-{runId}",
     topology: str | None = None,
 ) -> dict[str, Any]:
-    repo = repo or repo_root()
+    repo = (repo or repo_root()).resolve()
     eval_file = repo / "gates/minimega/mm/eval.nix"
     if not eval_file.is_file():
         raise PlanError("plan_backend_missing", str(eval_file))

@@ -153,7 +153,7 @@ in
       cleanup = cleanupPolicy;
       repeatPolicy = repeatPolicy2x;
       benchmarks = [ ];
-      implementation = { status = "defined"; blocker = null; };
+      implementation = { status = "runnable"; blocker = null; };
       definition = "experiments/control/native-cc/experiment.nix";
     }
 

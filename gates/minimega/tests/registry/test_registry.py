@@ -895,7 +895,9 @@ def main():
             status = implementation.get("status")
             check(status in { "defined", "runnable", "green", "blocked" },
                   f"{ctx}: invalid implementation status {status!r}")
-            check(status == "defined", f"{ctx}: M1 implementation status must be 'defined', got {status!r}")
+            allowed_m1_status = { "defined", "runnable" } if exp_id == "control.native-cc" else { "defined" }
+            check(status in allowed_m1_status,
+                  f"{ctx}: M1 implementation status must be {sorted(allowed_m1_status)}, got {status!r}")
             check(implementation.get("blocker") is None,
                   f"{ctx}: M1 implementation blocker must be null, got {implementation.get('blocker')!r}")
             if status == "blocked":
