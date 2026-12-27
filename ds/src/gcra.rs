@@ -419,6 +419,10 @@ impl GcraReservation<'_> {
     pub fn cancel(self, now_ns: u64) {
         self.meter.cancel_reserved(self.delta_ns, now_ns);
     }
+
+    pub const fn delta_ns(&self) -> u64 {
+        self.delta_ns
+    }
 }
 
 /// Lock-free 8-byte GCRA TAT meter. CAS retry is lock-free, not wait-free.
@@ -434,6 +438,15 @@ fn gcras_inc_ns(cost: u64, rate_per_sec: u64) -> u64 {
     let numerator = (cost as u128).saturating_mul(1_000_000_000u128);
     let value = numerator / (rate_per_sec as u128);
     value.max(1).min(u64::MAX as u128) as u64
+}
+
+/// Public wide cost-to-time helper shared with quota reconciliation.
+pub fn gcra_increment_ns(cost: u64, rate_per_sec: u64) -> u64 {
+    if rate_per_sec == 0 || rate_per_sec == u64::MAX {
+        0
+    } else {
+        gcras_inc_ns(cost, rate_per_sec)
+    }
 }
 
 fn gcras_tau_ns(burst: u64, rate_per_sec: u64) -> u64 {
@@ -531,6 +544,11 @@ impl GcraMeter {
                 Err(actual) => prev = actual,
             }
         }
+    }
+
+    /// Explicit rollback for a committed reservation delta (receipt path).
+    pub fn cancel_committed(&self, now_ns: u64, delta_ns: u64) {
+        self.cancel_reserved(delta_ns, now_ns);
     }
 
     fn cancel_reserved(&self, delta_ns: u64, now_ns: u64) {

@@ -92,6 +92,8 @@ pub mod mesh_route;
 #[forbid(unsafe_code)]
 pub mod mesh_stats;
 #[forbid(unsafe_code)]
+pub mod quota_enforcer;
+#[forbid(unsafe_code)]
 pub mod elf;
 #[forbid(unsafe_code)]
 pub mod errstr;
