@@ -105,6 +105,9 @@ impl QuotaProfile {
 
     /// Lattice join (role grant union): most permissive component-wise.
     pub fn join(self, other: Self) -> Self {
+        if self == Self::unlimited() || other == Self::unlimited() {
+            return Self::unlimited();
+        }
         Self {
             sustained_bps: self.sustained_bps.max(other.sustained_bps),
             burst_bytes: self.burst_bytes.max(other.burst_bytes),
@@ -400,7 +403,7 @@ impl QuotaPolicy {
         scope_id: u16,
     ) -> Result<QuotaProfile, QuotaError> {
         let chain = Self::scope_chain(policy, scope_id);
-        let mut derived = QuotaProfile::unlimited();
+        let mut derived: Option<QuotaProfile> = None;
         let mut has_role_quota = false;
         for &role in ctx.active_roles() {
             let mut role_profile = None;
@@ -423,8 +426,12 @@ impl QuotaPolicy {
                 has_role_quota = true;
             }
             let contribution = role_profile.unwrap_or_else(QuotaProfile::unlimited);
-            derived = derived.join(contribution);
+            derived = Some(match derived {
+                Some(existing) => existing.join(contribution),
+                None => contribution,
+            });
         }
+        let mut derived = derived.unwrap_or_else(QuotaProfile::unlimited);
         for binding in self.matching_profiles(|b| {
             b.kind == QuotaBindingKind::ScopeDefault && chain.first() == Some(&b.scope_id)
         }) {

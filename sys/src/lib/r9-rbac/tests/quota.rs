@@ -333,6 +333,40 @@ fn quota_lattice_join_meet_provider_and_anon_ceiling() {
 }
 
 #[test]
+fn single_role_quota_without_scope_default_stays_canonical() {
+    let mut quota = quota_policy();
+    quota.bindings.retain(|binding| binding.kind != QuotaBindingKind::ScopeDefault);
+    quota.validate().unwrap();
+    let bytes = sign(10, &quota);
+    let seed = [7u8; 32];
+    let pubkey = DalekEd25519.pubkey_from_seed(&seed);
+    let policy = decode_and_verify_v2(
+        &DalekEd25519,
+        &bytes,
+        &domain_hash(),
+        10,
+        |_| Some(pubkey),
+    )
+    .unwrap();
+    let member = r9_rbac::ResolvedPrincipalCtx::new(
+        10,
+        0,
+        2000,
+        2000,
+        0,
+        PermMask::ALL_V1,
+        vec![10],
+        Vec::new(),
+    );
+    let eff = policy.effective_permission(&member, 0).unwrap();
+    assert_eq!(eff.quota, *quota.profile(QuotaProfileId(2)).unwrap());
+    assert_eq!(eff.quota_id, QuotaProfileId(2));
+    let active = profile(10_000_000, 2_000_000, 300, 64, 1, 0x01);
+    assert_eq!(QuotaProfile::unlimited().join(active), QuotaProfile::unlimited());
+    assert_eq!(active.join(QuotaProfile::unlimited()), QuotaProfile::unlimited());
+}
+
+#[test]
 fn full_u64_fencing_does_not_alias_across_u32_max_and_2_pow_32() {
     let bytes = sign(u32::MAX as u64, &quota_policy());
     let seed = [7u8; 32];
