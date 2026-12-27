@@ -45,6 +45,7 @@ struct State {
     fids: HashMap<u32, u64>,
     acked: Vec<(u64, u64, u8)>,
     requests: Vec<(u8, u16)>,
+    compound_obinary: bool,
     callback_sent: bool,
     answer_extended: bool,
 }
@@ -83,7 +84,9 @@ impl State {
         let ext_len = header.ext_len as usize;
         let body = &frame[28 + ext_len..header.size as usize];
         let exts = tlv::parse(header.ext_mask, &frame[28..28 + ext_len])?;
-        let _ = exts;
+        if header.typ == wire::TCOMPOUND {
+            self.compound_obinary = exts.obinary;
+        }
         let tag = header.tag;
         self.requests.push((header.typ, tag));
         let message = msg::decode_body(header.typ, body)?;
@@ -162,21 +165,104 @@ impl State {
                 self.push(ext_frame(wire::RSTAT, tag, &Exts::default(), &b));
             }
             Msg::Tcompound { num_ops, op_stream } => {
-                assert_eq!(num_ops, 1);
-                let size = u32::from_le_bytes(op_stream[..4].try_into().unwrap()) as usize;
-                let inner_typ = op_stream[4];
-                let inner_tag = u16::from_le_bytes([op_stream[5], op_stream[6]]);
-                let inner = msg::decode_body(inner_typ, &op_stream[7..size])?;
-                assert!(matches!(inner, Msg::Tstat { .. }));
-                let mut b = Vec::new();
-                msg::encode_body(&Msg::Rstat { stat: vec![0, 0] }, &mut b)?;
-                let result = classic_frame(wire::RSTAT, inner_tag, &b);
+                let mut results = Vec::new();
+                let mut rest = op_stream.as_slice();
+                let mut completed = 0u16;
+                let mut status = 0u16;
+                for _ in 0..num_ops {
+                    if rest.len() < 7 {
+                        status = 22;
+                        break;
+                    }
+                    let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+                    if size < 7 || size > rest.len() {
+                        status = 22;
+                        break;
+                    }
+                    let inner_typ = rest[4];
+                    let inner_tag = u16::from_le_bytes([rest[5], rest[6]]);
+                    let inner = msg::decode_body(inner_typ, &rest[7..size])?;
+                    rest = &rest[size..];
+                    match inner {
+                        Msg::Tstat { .. } => {
+                            let mut b = Vec::new();
+                            msg::encode_body(&Msg::Rstat { stat: vec![0, 0] }, &mut b)?;
+                            results.extend_from_slice(&classic_frame(wire::RSTAT, inner_tag, &b));
+                            completed += 1;
+                        }
+                        Msg::Twalk { fid, newfid, wname, .. } => {
+                            let base = *self.fids.get(&fid).ok_or("test: bad fid")?;
+                            let path = if wname.is_empty() {
+                                base
+                            } else {
+                                match wname[0].as_slice() {
+                                    b"cfg" => 2,
+                                    b"mouse" => 3,
+                                    b"audio" => 4,
+                                    _ => {
+                                        status = 2;
+                                        break;
+                                    }
+                                }
+                            };
+                            self.fids.insert(newfid, path);
+                            let mut b = Vec::new();
+                            let qids = if wname.is_empty() { Vec::new() } else { vec![Self::qid(path)] };
+                            msg::encode_body(&Msg::Rwalk { wqid: qids }, &mut b)?;
+                            results.extend_from_slice(&classic_frame(wire::RWALK, inner_tag, &b));
+                            completed += 1;
+                        }
+                        Msg::Topen { fid, mode, .. } => {
+                            let path = *self.fids.get(&fid).ok_or("test: bad fid")?;
+                            let _ = mode;
+                            let mut b = Vec::new();
+                            msg::encode_body(
+                                &Msg::Ropen { qid: Self::qid(path), iounit: 4096 },
+                                &mut b,
+                            )?;
+                            results.extend_from_slice(&classic_frame(wire::ROPEN, inner_tag, &b));
+                            completed += 1;
+                        }
+                        Msg::Tread { offset, count, .. } => {
+                            let data = if offset == 0 && count >= 2 {
+                                b"ok".to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            let mut b = Vec::new();
+                            msg::encode_body(&Msg::Rread { data }, &mut b)?;
+                            results.extend_from_slice(&classic_frame(wire::RREAD, inner_tag, &b));
+                            completed += 1;
+                        }
+                        Msg::Tclunk { fid } => {
+                            self.fids.remove(&fid);
+                            results.extend_from_slice(&classic_frame(wire::RCLUNK, inner_tag, &[]));
+                            completed += 1;
+                        }
+                        _ => {
+                            status = 22;
+                            break;
+                        }
+                    }
+                }
                 let mut body = Vec::new();
+                let exts = Exts {
+                    qid_volatility: Some(QidVolatility {
+                        class: 0x80,
+                        lease_gen: 1,
+                        granted_mode: 0,
+                    }),
+                    ..Exts::default()
+                };
                 msg::encode_body(
-                    &Msg::Rcompound { num_completed: 1, status: 0, result_stream: result },
+                    &Msg::Rcompound {
+                        num_completed: completed,
+                        status,
+                        result_stream: results,
+                    },
                     &mut body,
                 )?;
-                self.push(ext_frame(wire::RCOMPOUND, tag, &Exts::default(), &body));
+                self.push(ext_frame(wire::RCOMPOUND, tag, &exts, &body));
             }
             Msg::Tstream { stream_id, flags, offset, count, data, .. } => {
                 let mut exts = Exts {
@@ -317,4 +403,32 @@ fn local_extended_offer_falls_back_to_classic_9p2000() {
     let (r, w) = split(state.clone());
     let _mnt = Mnt::negotiate_local(r, w, 8192).expect("classic fallback");
     assert!(!state.borrow().extended);
+}
+
+
+#[test]
+fn compound_probe_read_carries_obinary_volatility_and_byte_counts() {
+    use port::ras::OpenFormat;
+    use port::devmnt::CompoundProbeRead;
+    let state = Rc::new(RefCell::new(State { answer_extended: true, ..State::default() }));
+    let (r, w) = split(state.clone());
+    let mnt = Mnt::negotiate_local(r, w, 8192).expect("local extended negotiation");
+    let (root, _) = mnt.attach(b"glenda", b"").expect("attach");
+    let probe: CompoundProbeRead = mnt
+        .compound_probe_read(
+            root,
+            &[b"mouse".to_vec()],
+            0,
+            OpenFormat::BINARY_V1,
+            0,
+            2,
+            0,
+        )
+        .expect("compound probe read");
+    assert_eq!(probe.qid.path, 3);
+    assert_eq!(probe.data, b"ok");
+    assert_eq!(probe.volatility.unwrap().class, 0x80);
+    assert!(probe.request_bytes > 0);
+    assert!(probe.reply_bytes > 0);
+    assert!(state.borrow().compound_obinary, "outer Tcompound carried EXT_OBINARY");
 }

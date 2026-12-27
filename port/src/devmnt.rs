@@ -1408,6 +1408,21 @@ impl MntIo for LocalExtReadIo {
     }
 }
 
+/// Result of a volatile OBIN `Tcompound(Walk -> Open -> Read -> Clunk)` probe.
+#[derive(Clone, Debug)]
+pub struct CompoundProbeRead {
+    /// Qid returned by the compound open.
+    pub qid: Qid,
+    /// Record bytes returned by the compound read.
+    pub data: Vec<u8>,
+    /// Volatility extension preserved on the compound reply.
+    pub volatility: Option<chan_tlv::QidVolatility>,
+    /// Plain compound request frame bytes (including framing).
+    pub request_bytes: usize,
+    /// Plain compound reply frame bytes (including framing).
+    pub reply_bytes: usize,
+}
+
 /// Result of a checkpoint `Tcompound(Walk -> Create)` client helper.
 #[derive(Clone, Copy, Debug)]
 pub struct CompoundCreate {
@@ -4191,15 +4206,24 @@ impl Mnt {
     /// Run a prefix-atomic `Tcompound` script and return its status and
     /// decoded result frames.
     pub fn compound(&self, ops: &[Msg]) -> Result<(u16, u16, Vec<Msg>)> {
-        let (completed, status, results, _) = self.compound_request(ops, 0)?;
+        let (completed, status, results, _, _, _) =
+            self.compound_exchange(ops, 0, OpenFormat::Ascii)?;
         Ok((completed, status, results))
     }
 
-    fn compound_request(
+    fn compound_exchange(
         &self,
         ops: &[Msg],
         deadline_ms: u64,
-    ) -> Result<(u16, u16, Vec<Msg>, Option<chan_tlv::QidVolatility>)> {
+        format: OpenFormat,
+    ) -> Result<(
+        u16,
+        u16,
+        Vec<Msg>,
+        Option<chan_tlv::QidVolatility>,
+        usize,
+        usize,
+    )> {
         if !self.extended {
             return Err("devmnt: Tcompound on a plain mount");
         }
@@ -4220,7 +4244,8 @@ impl Mnt {
             &mut body,
         )?;
         let request = tmsg(TCOMPOUND, tag, &body);
-        let reply = if deadline_ms == 0 {
+        let request_bytes = request.len();
+        let reply = if deadline_ms == 0 && !format.is_binary() {
             self.rpc(&request, RCOMPOUND, tag)?
         } else {
             let reply = self.transact_raw_inner_opts(
@@ -4229,11 +4254,12 @@ impl Mnt {
                 deadline_ms,
                 true,
                 true,
-                false,
+                format.is_binary(),
             )?;
             Self::check_reply(&reply, RCOMPOUND, tag)?;
             reply
         };
+        let reply_bytes = reply.len();
         let volatility = self.take_reply_extensions(tag).and_then(|wire| {
             wire.parse().ok().and_then(|exts| exts.qid_volatility)
         });
@@ -4257,7 +4283,55 @@ impl Mnt {
             results.push(result);
             rest = &rest[size..];
         }
-        Ok((num_completed, status, results, volatility))
+        Ok((num_completed, status, results, volatility, request_bytes, reply_bytes))
+    }
+
+    /// One prefix-atomic `Walk -> Open(format) -> Read -> Clunk` compound
+    /// returning the read bytes, open qid, volatility metadata, and plain
+    /// request/reply frame byte counts for collector debt accounting.
+    pub fn compound_probe_read(
+        &self,
+        parent_fid: u32,
+        walk: &[Vec<u8>],
+        mode: u8,
+        format: OpenFormat,
+        offset: u64,
+        count: u32,
+        deadline_ms: u64,
+    ) -> Result<CompoundProbeRead> {
+        if walk.len() > msg::MAXWELEM {
+            return Err("devmnt: too many compound walk names");
+        }
+        if walk.iter().any(|comp| comp.is_empty() || comp.contains(&b'/')) {
+            return Err("devmnt: compound walk takes single name components");
+        }
+        let ops = [
+            Msg::Twalk {
+                fid: parent_fid,
+                newfid: crate::chan::FID_CURRENT,
+                wname: walk.to_vec(),
+            },
+            Msg::Topen { fid: crate::chan::FID_CURRENT, mode },
+            Msg::Tread { fid: crate::chan::FID_CURRENT, offset, count },
+            Msg::Tclunk { fid: crate::chan::FID_CURRENT },
+        ];
+        let (completed, status, results, volatility, request_bytes, reply_bytes) =
+            self.compound_exchange(&ops, deadline_ms, format)?;
+        if completed != 4 || status != 0 || results.len() != 4 {
+            return Err("devmnt: compound probe read failed");
+        }
+        let qid = match results[1] {
+            Msg::Ropen { qid, .. } => qid,
+            _ => return Err("devmnt: compound open reply missing"),
+        };
+        let data = match &results[2] {
+            Msg::Rread { data } => data.clone(),
+            _ => return Err("devmnt: compound read reply missing"),
+        };
+        if !matches!(results[3], Msg::Rclunk) {
+            return Err("devmnt: compound clunk reply missing");
+        }
+        Ok(CompoundProbeRead { qid, data, volatility, request_bytes, reply_bytes })
     }
 
     /// Client checkpoint creation helper: one `Tcompound(Twalk -> Tcreate)`
@@ -4328,7 +4402,8 @@ impl Mnt {
             Msg::Twalk { fid: parent_fid, newfid, wname: walk.to_vec() },
             Msg::Tcreate { fid: newfid, name: name.to_vec(), perm, mode },
         ];
-        let (completed, status, results, volatility) = self.compound_request(&ops, deadline_ms)?;
+        let (completed, status, results, volatility, _, _) =
+            self.compound_exchange(&ops, deadline_ms, format)?;
         if completed != 2
             || status != 0
             || results.len() != 2
