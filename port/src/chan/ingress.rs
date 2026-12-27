@@ -61,6 +61,8 @@ pub struct IngressReject {
     pub duplicate: bool,
     /// True only when Stage 1 passed and Stage 2 Payload MAC failed.
     pub payload_mac_failed: bool,
+    /// True only when an authenticated `EXT_DEADLINE` record was already expired.
+    pub deadline_expired: bool,
 }
 
 impl IngressReject {
@@ -73,6 +75,7 @@ impl IngressReject {
             sequence: None,
             duplicate: false,
             payload_mac_failed: false,
+            deadline_expired: false,
         }
     }
 
@@ -92,6 +95,12 @@ impl IngressReject {
     pub const fn payload_mac(mut self) -> IngressReject {
         self.stage = IngressStage::PayloadMac;
         self.payload_mac_failed = true;
+        self
+    }
+
+    /// Mark the rejection as an authenticated expired relative deadline.
+    pub const fn mark_deadline_expired(mut self) -> IngressReject {
+        self.deadline_expired = true;
         self
     }
 }

@@ -19,9 +19,11 @@
 //! `#[forbid(unsafe_code)]`.
 
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crypto::lane::MeshLane;
+use ds::rate_ring::{RateAccumulatorRing, RateRingSnapshot};
 
 use crate::chan::ingress::{self, IngressReject, IngressStage};
 use crate::chan::reliability::{RttEstimator, StreamOutstanding};
@@ -1003,6 +1005,16 @@ impl MeshPeer {
         &self.session
     }
 
+    /// Snapshot authenticated connection telemetry at `now_ms`.
+    pub fn telemetry_snapshot(&self, now_ms: u64) -> RateRingSnapshot {
+        self.session.telemetry_snapshot(now_ms)
+    }
+
+    /// Shared authenticated connection telemetry ring.
+    pub fn telemetry_ring(&self) -> Arc<RateAccumulatorRing> {
+        self.session.telemetry_ring()
+    }
+
     /// The underlying session (mutable; rekey driving and tests).
     pub fn session_mut(&mut self) -> &mut Session {
         &mut self.session
@@ -1047,19 +1059,31 @@ impl MeshPeer {
         datagram: &mut [u8],
         now: u64,
     ) -> core::result::Result<(Option<RouteId>, Vec<u8>), MeshRouteError> {
-        let route = validate_route_header(
+        let route = match validate_route_header(
             self.routes.local_node,
             self.routes.peer_node,
             datagram,
-        )?;
-        let lane =
-            MeshLane::from_u8(route.lane).ok_or(MeshRouteError::Route("mesh_route: bad lane"))?;
+        ) {
+            Ok(route) => route,
+            Err(error) => {
+                self.session.record_security_reject(now);
+                return Err(error);
+            }
+        };
+        let lane = match MeshLane::from_u8(route.lane) {
+            Some(lane) => lane,
+            None => {
+                self.session.record_security_reject(now);
+                return Err(MeshRouteError::Route("mesh_route: bad lane"));
+            }
+        };
         let inner = &mut datagram[MESH_ROUTE_HDR_LEN..];
         let sequence = ingress::attempted_sequence(inner, self.msize);
         let packet = match Unverified::new(inner, self.msize) {
             Ok(packet) => packet,
             Err(_) => {
                 let reject = ingress_reject(lane, sequence, self.session.recv_generation());
+                self.session.record_security_reject(now);
                 self.last_reject = Some(reject);
                 return Err(MeshRouteError::Ingress(reject));
             }

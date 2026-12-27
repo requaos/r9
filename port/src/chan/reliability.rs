@@ -649,6 +649,8 @@ struct RetainedFrame {
 pub struct AckApply {
     /// Retired frame identities, in ascending order.
     pub retired: Vec<TransportIdentity>,
+    /// Sum of exact sealed packet lengths retired by this ACK.
+    pub retired_bytes: usize,
     /// Last RTT sample observed from a non-retransmitted retired frame.
     pub rtt_sample_ms: Option<u64>,
 }
@@ -692,11 +694,13 @@ impl RetainedStore {
         }
     }
 
-    /// Drop every retained frame and ACK cursor.
-    pub fn clear_all(&mut self) {
+    /// Drop every retained frame and ACK cursor, returning the cleared bytes.
+    pub fn clear_all(&mut self) -> usize {
+        let cleared = self.retained_bytes;
         self.frames.clear();
         self.retained_bytes = 0;
         self.cumulative.clear();
+        cleared
     }
 
     /// The configured retained-byte ceiling.
@@ -852,7 +856,9 @@ impl RetainedStore {
         let mut apply = AckApply::default();
         for key in keys {
             let Some(frame) = self.frames.remove(&key) else { continue };
-            self.retained_bytes = self.retained_bytes.saturating_sub(frame.packet.len());
+            let packet_bytes = frame.packet.len();
+            self.retained_bytes = self.retained_bytes.saturating_sub(packet_bytes);
+            apply.retired_bytes = apply.retired_bytes.saturating_add(packet_bytes);
             if frame.transmissions == 1 {
                 let sample = now_ms.saturating_sub(frame.first_tx_ms);
                 self.rtt.observe(sample);
@@ -915,6 +921,7 @@ impl RetainedStore {
 
     fn merge_apply(target: &mut AckApply, mut extra: AckApply) {
         target.retired.append(&mut extra.retired);
+        target.retired_bytes = target.retired_bytes.saturating_add(extra.retired_bytes);
         if extra.rtt_sample_ms.is_some() {
             target.rtt_sample_ms = extra.rtt_sample_ms;
         }
@@ -961,8 +968,9 @@ impl RetainedStore {
         Some(frame.packet.clone())
     }
 
-    /// Drop every retained frame and ACK cursor for a cancelled scope.
-    pub fn clear_scope(&mut self, scope: AckScope) {
+    /// Drop every retained frame and ACK cursor for a cancelled scope,
+    /// returning the cleared exact packet bytes.
+    pub fn clear_scope(&mut self, scope: AckScope) -> usize {
         let keys: Vec<TransportIdentity> = self
             .frames
             .keys()
@@ -973,12 +981,16 @@ impl RetainedStore {
             })
             .copied()
             .collect();
+        let mut cleared = 0usize;
         for key in keys {
             if let Some(frame) = self.frames.remove(&key) {
-                self.retained_bytes = self.retained_bytes.saturating_sub(frame.packet.len());
+                let bytes = frame.packet.len();
+                self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
+                cleared = cleared.saturating_add(bytes);
             }
         }
         self.cumulative.remove(&scope);
+        cleared
     }
 }
 

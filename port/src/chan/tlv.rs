@@ -622,6 +622,12 @@ pub fn parse(mask: u16, area: &[u8]) -> crate::Result<Exts<'_>> {
     Ok(exts)
 }
 
+/// Whether a TLV parse error is an authenticated relative-deadline expiry.
+pub fn is_deadline_expired_error(error: &str) -> bool {
+    error == "chan: tlv deadline is already expired"
+        || error == "chan: tlv deadline expired at this hop"
+}
+
 /// Subtract local residence nanoseconds from a relative `EXT_DEADLINE` record
 /// before a proxy re-seals the frame (RFC §4.5).  Returns `u64::MAX` when the
 /// frame carries no deadline, and refuses a record that would reach zero.

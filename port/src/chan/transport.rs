@@ -40,12 +40,14 @@
 //! acknowledgement closes the session. [`crate::devmnt::poll_sessions`]
 //! passes monotonic milliseconds to registered pollers.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crypto::key::Key;
 use crypto::lane::{self, LaneKeys, MeshLane, ReplayWindow, TransportSemantics};
 use crypto::session::{Direction, DirectionKeys, Transcript};
 use ds::bulk::Layout;
+use ds::rate_ring::{RateAccumulatorRing, RateRingSnapshot};
 
 use crate::dat::Qid;
 use crate::mcslock::{Lock, LockNode};
@@ -581,6 +583,8 @@ struct SendState {
     bulk_paused: bool,
     /// Exact sealed BulkPage retention and ACK/timer state.
     reliable: RetainedStore,
+    /// Connection telemetry shared with [`Session`].
+    telemetry: Arc<RateAccumulatorRing>,
 }
 
 impl SendState {
@@ -597,7 +601,8 @@ impl SendState {
         }
         self.seq = [0; MeshLane::COUNT];
         self.deadline = None;
-        self.reliable.clear_all();
+        let cleared = self.reliable.clear_all();
+        self.telemetry.retire_inflight(cleared);
         self.bulk_paused = false;
         self.closed = true;
     }
@@ -826,9 +831,9 @@ impl SendHalf {
         state.reliable.retained_packet(identity).map(|packet| packet.to_vec())
     }
 
-    fn clear_reliability_scope(&self, scope: AckScope) {
+    fn clear_reliability_scope(&self, scope: AckScope) -> usize {
         let node = LockNode::new();
-        self.state.lock(&node).reliable.clear_scope(scope);
+        self.state.lock(&node).reliable.clear_scope(scope)
     }
 
     fn apply_ack(
@@ -914,7 +919,8 @@ impl SendHalf {
         state.seq = [0; MeshLane::COUNT];
         state.deadline = Some(deadline);
         state.generation = state.generation.saturating_add(1);
-        state.reliable.clear_scope(old_scope);
+        let cleared = state.reliable.clear_scope(old_scope);
+        state.telemetry.retire_inflight(cleared);
         state.bulk_paused = false;
         Ok(packet)
     }
@@ -1294,6 +1300,7 @@ impl Handshake {
             [TransportSemantics::ReliableOrdered; MeshLane::COUNT]
         };
         let send_direction = send_direction_of(self.role);
+        let telemetry = Arc::new(RateAccumulatorRing::new());
         let send = SendHalf {
             msize: self.config.msize,
             authenticated,
@@ -1310,6 +1317,7 @@ impl Handshake {
                     features: self.config.features,
                     bulk_paused: false,
                     reliable: RetainedStore::clamped(self.config.max_retained_bytes),
+                    telemetry: Arc::clone(&telemetry),
                 },
             ),
         };
@@ -1328,6 +1336,7 @@ impl Handshake {
             recv_reliable: ReliableReceiver::new(self.config.ack_delay_ms),
             pending_retransmits: Vec::new(),
             peer_ack_generation: 0,
+            telemetry,
         }
     }
 
@@ -1456,6 +1465,8 @@ pub struct Session {
     /// The newest send generation the peer confirmed accepting our marker for;
     /// old-generation ACK information cannot apply past this point.
     peer_ack_generation: u32,
+    /// Bounded authenticated connection telemetry ring (M3.1).
+    telemetry: Arc<RateAccumulatorRing>,
 }
 
 impl Session {
@@ -1518,6 +1529,26 @@ impl Session {
     /// The effective standalone ACK delay in milliseconds.
     pub fn ack_delay_ms(&self) -> u64 {
         self.recv_reliable.ack_delay_ms()
+    }
+
+    /// Snapshot authenticated connection telemetry at `now_ms`.
+    pub fn telemetry_snapshot(&self, now_ms: u64) -> RateRingSnapshot {
+        self.telemetry.snapshot(now_ms)
+    }
+
+    /// Shared authenticated connection telemetry ring.
+    pub fn telemetry_ring(&self) -> Arc<RateAccumulatorRing> {
+        Arc::clone(&self.telemetry)
+    }
+
+    /// Record one authenticated deadline/loss drop at `now_ms`.
+    pub fn record_authenticated_drop(&self, now_ms: u64) {
+        self.telemetry.record_auth_drop(now_ms);
+    }
+
+    /// Record one rejected/unauthenticated frame at `now_ms`.
+    pub(crate) fn record_security_reject(&self, now_ms: u64) {
+        self.telemetry.record_security_reject(now_ms);
     }
 
     /// Adjust the standalone ACK delay, clamped to 1..=10 ms.
@@ -1674,6 +1705,9 @@ impl Session {
                 if let Some(version) = piggyback_version {
                     self.recv_reliable.commit_piggyback(version);
                 }
+                let track_inflight =
+                    lane == MeshLane::BulkPage && features & FEAT_SACK_NACK != 0;
+                self.telemetry.record_tx(now, packet.len(), track_inflight);
                 Ok(packet)
             }
             Err(SealError::Backpressure) => Err(SealError::Backpressure),
@@ -1710,24 +1744,27 @@ impl Session {
             self.fail();
             return Err(Closed);
         }
-        let mut packets: Vec<TimerPacket> = core::mem::take(&mut self.pending_retransmits)
-            .into_iter()
-            .map(|packet| TimerPacket { kind: TimerPacketKind::NackRetransmit, packet })
-            .collect();
+        let mut packets: Vec<TimerPacket> = Vec::new();
+        for packet in core::mem::take(&mut self.pending_retransmits) {
+            self.telemetry.record_tx(now, packet.len(), false);
+            packets.push(TimerPacket { kind: TimerPacketKind::NackRetransmit, packet });
+        }
         if self.config.features & FEAT_SACK_NACK == 0 {
             return Ok(packets);
         }
         let mut due = self.send.take_due_retransmissions(now);
-        packets.extend(
-            due.drain(..)
-                .map(|packet| TimerPacket { kind: TimerPacketKind::TimeoutRetransmit, packet }),
-        );
+        for packet in due.drain(..) {
+            self.telemetry.record_auth_drop(now);
+            self.telemetry.record_tx(now, packet.len(), false);
+            packets.push(TimerPacket { kind: TimerPacketKind::TimeoutRetransmit, packet });
+        }
         let direction = self.recv_direction();
         let generation = self.recv_generation();
         loop {
             let due = self.recv_reliable.due_standalone(direction, generation, now);
             let Some((ack, _nack)) = due else { break };
             let packet = self.seal_standalone_ack(ack)?;
+            self.telemetry.record_tx(now, packet.len(), false);
             packets.push(TimerPacket { kind: TimerPacketKind::StandaloneAck, packet });
         }
         Ok(packets)
@@ -1776,7 +1813,13 @@ impl Session {
             return Ok(());
         }
         let scope = AckScope::bulk(direction, generation);
-        let _ = self.send.apply_ack(scope, ack, now);
+        if let Ok(applied) = self.send.apply_ack(scope, ack, now) {
+            self.telemetry.retire_inflight(applied.retired_bytes);
+            if let Some(ms) = applied.rtt_sample_ms {
+                let us = ms.saturating_mul(1_000).min(u32::MAX as u64) as u32;
+                self.telemetry.record_rtt_us(now, us);
+            }
+        }
         if ack.nack_seq != u64::MAX {
             if let Ok(identity) = TransportIdentity::bulk(direction, generation, ack.nack_seq) {
                 if let Some(packet) = self.send.nack_retransmit(identity, now) {
@@ -1826,21 +1869,28 @@ impl Session {
     ) -> core::result::Result<Verified<'a>, IngressReject> {
         let generation = self.recv_generation();
         if !self.authenticated {
-            return Err(self.precheck_reject(lane, packet, generation));
+            let reject = self.precheck_reject(lane, packet, generation);
+            self.telemetry.record_security_reject(now);
+            return Err(reject);
         }
         if self.send.is_closed() {
             let reject = self.precheck_reject(lane, packet, generation);
+            self.telemetry.record_security_reject(now);
             self.fail();
             return Err(reject);
         }
         if self.send.deadline_passed(now) {
             let reject = self.precheck_reject(lane, packet, generation);
+            self.telemetry.record_security_reject(now);
             self.fail();
             return Err(reject);
         }
         match self.open_checked_detailed(lane, packet, decrypt_inline, generation, now) {
             Ok(verified) => Ok(verified),
             Err(reject) => {
+                if reject.deadline_expired {
+                    self.telemetry.record_auth_drop(now);
+                }
                 self.fail();
                 Err(reject)
             }
@@ -1875,10 +1925,14 @@ impl Session {
     ) -> core::result::Result<Verified<'a>, IngressReject> {
         let generation = self.recv_generation();
         if !self.authenticated || self.send.is_closed() {
-            return Err(self.precheck_reject(lane, packet, generation));
+            let reject = self.precheck_reject(lane, packet, generation);
+            self.telemetry.record_security_reject(now);
+            return Err(reject);
         }
         if self.send.deadline_passed(now) {
-            return Err(self.precheck_reject(lane, packet, generation));
+            let reject = self.precheck_reject(lane, packet, generation);
+            self.telemetry.record_security_reject(now);
+            return Err(reject);
         }
         if lane == MeshLane::BulkPage && self.config.features & FEAT_SACK_NACK != 0 {
             let rejection = {
@@ -1893,10 +1947,19 @@ impl Session {
             if let Some(reject) = rejection {
                 let buf = packet.take();
                 let _ = self.verify_duplicate_bulk(lane, buf, generation, now);
+                self.telemetry.record_security_reject(now);
                 return Err(reject);
             }
         }
-        self.open_checked_detailed(lane, packet, decrypt_inline, generation, now)
+        match self.open_checked_detailed(lane, packet, decrypt_inline, generation, now) {
+            Ok(verified) => Ok(verified),
+            Err(reject) => {
+                if reject.deadline_expired {
+                    self.telemetry.record_auth_drop(now);
+                }
+                Err(reject)
+            }
+        }
     }
 
     fn is_duplicate_bulk_candidate(&self, lane: MeshLane, buf: &[u8]) -> bool {
@@ -1984,6 +2047,11 @@ impl Session {
         Ok(header)
     }
 
+    fn note_security_reject(&self, now: u64, reject: IngressReject) -> IngressReject {
+        self.telemetry.record_security_reject(now);
+        reject
+    }
+
     fn precheck_reject(
         &self,
         lane: MeshLane,
@@ -2004,35 +2072,44 @@ impl Session {
         now: u64,
     ) -> core::result::Result<Verified<'a>, IngressReject> {
         let buf = packet.take();
+        let frame_bytes = buf.len();
         let (header, ct_start, body_end, layout) =
-            self.stage1_header_detailed(lane, buf, buf.len(), generation)?;
+            match self.stage1_header_detailed(lane, buf, buf.len(), generation) {
+                Ok(parsed) => parsed,
+                Err(reject) => {
+                    if !reject.deadline_expired {
+                        self.telemetry.record_security_reject(now);
+                    }
+                    return Err(reject);
+                }
+            };
         if matches!(header.typ, wire::TACK | wire::RACK) && lane != MeshLane::Metadata {
-            return Err(ingress_reject(
+            return Err(self.note_security_reject(now, ingress_reject(
                 IngressStage::Header,
                 generation,
                 lane,
                 Some(header.seq),
-            ));
+            )));
         }
         let mut expanded = None;
         let flags = header.flags;
         let seq = header.seq;
         if wire::FrameFlags::has_payload(flags) {
             let Some(tag_bytes) = buf.get(body_end..body_end + PAYLOAD_MAC_LEN) else {
-                return Err(ingress_reject(
+                return Err(self.note_security_reject(now, ingress_reject(
                     IngressStage::FrameSize,
                     generation,
                     lane,
                     Some(seq),
-                ));
+                )));
             };
             let Ok(tag) = <[u8; PAYLOAD_MAC_LEN]>::try_from(tag_bytes) else {
-                return Err(ingress_reject(
+                return Err(self.note_security_reject(now, ingress_reject(
                     IngressStage::FrameSize,
                     generation,
                     lane,
                     Some(seq),
-                ));
+                )));
             };
             if self.recv_keys[lane as usize]
                 .verify_payload_mac(&buf[..body_end], &tag)
@@ -2045,39 +2122,39 @@ impl Session {
                         self.recv_reliable.note_payload_failure(identity, now);
                     }
                 }
-                return Err(IngressReject::new(IngressStage::PayloadMac, generation, lane)
+                return Err(self.note_security_reject(now, IngressReject::new(IngressStage::PayloadMac, generation, lane)
                     .with_sequence(seq)
-                    .payload_mac());
+                    .payload_mac()));
             }
             let keys = &self.recv_keys[lane as usize];
             let body = &mut buf[ct_start..body_end];
             if let Some(layout) = layout {
                 if !decrypt_inline {
-                    return Err(ingress_reject(
+                    return Err(self.note_security_reject(now, ingress_reject(
                         IngressStage::Decrypt,
                         generation,
                         lane,
                         Some(seq),
-                    ));
+                    )));
                 }
                 match sparse::open(keys, &header, layout, body) {
                     Ok(bytes) => expanded = Some(bytes),
                     Err(_) => {
-                        return Err(ingress_reject(
+                        return Err(self.note_security_reject(now, ingress_reject(
                             IngressStage::Decrypt,
                             generation,
                             lane,
                             Some(seq),
-                        ));
+                        )));
                     }
                 }
             } else if decrypt_inline && crypt_body(keys, seq, header.typ, body).is_err() {
-                return Err(ingress_reject(
+                return Err(self.note_security_reject(now, ingress_reject(
                     IngressStage::Decrypt,
                     generation,
                     lane,
                     Some(seq),
-                ));
+                )));
             }
         }
         let mut sack_ack = None;
@@ -2088,12 +2165,12 @@ impl Session {
             let exts = match tlv::parse(header.ext_mask, &buf[HEADER_LEN..tlv_end]) {
                 Ok(exts) => exts,
                 Err(_) => {
-                    return Err(ingress_reject(
+                    return Err(self.note_security_reject(now, ingress_reject(
                         IngressStage::Extensions,
                         generation,
                         lane,
                         Some(seq),
-                    ));
+                    )));
                 }
             };
             sack_ack = exts.sack_nack;
@@ -2102,12 +2179,12 @@ impl Session {
         let verified = match Verified::new_verified(header, buf, deferred, expanded) {
             Ok(verified) => verified,
             Err(_) => {
-                return Err(ingress_reject(
+                return Err(self.note_security_reject(now, ingress_reject(
                     IngressStage::Body,
                     generation,
                     lane,
                     Some(seq),
-                ));
+                )));
             }
         };
         if matches!(header.typ, wire::TSTREAM | wire::RSTREAM)
@@ -2134,6 +2211,7 @@ impl Session {
                 let _ = self.apply_incoming_ack(ack, now);
             }
         }
+        self.telemetry.record_rx(now, frame_bytes);
         Ok(verified)
     }
 
@@ -2351,13 +2429,18 @@ impl Session {
         };
         let extensions = match tlv::parse(header.ext_mask, tlv_area) {
             Ok(extensions) => extensions,
-            Err(_) => {
-                return Err(ingress_reject(
+            Err(error) => {
+                let reject = ingress_reject(
                     IngressStage::Extensions,
                     generation,
                     lane,
                     seq,
-                ));
+                );
+                return Err(if tlv::is_deadline_expired_error(error) {
+                    reject.mark_deadline_expired()
+                } else {
+                    reject
+                });
             }
         };
         let has_payload = wire::FrameFlags::has_payload(header.flags);
@@ -2458,6 +2541,8 @@ impl Session {
                 let _ = self.apply_incoming_ack(ack, now);
             }
         }
+        self.telemetry
+            .record_rx(now, control.len() + count.len() + data.len() + trailer.len());
         Ok(VerifiedPage { header: h, generation, count: u32::from_le_bytes(count) })
     }
 
@@ -3043,8 +3128,10 @@ impl Session {
         self.rekey.drain_started_ms = None;
         self.rekey.last_cancelled = Some(candidate);
         self.send.set_bulk_paused(false);
-        self.send
+        let cleared = self
+            .send
             .clear_reliability_scope(AckScope::bulk(self.send_direction, candidate));
+        self.telemetry.retire_inflight(cleared);
         self.recv_reliable.clear_generation(candidate);
         Ok(())
     }
