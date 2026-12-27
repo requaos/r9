@@ -848,12 +848,21 @@ fn kill_only(cmd: &Command) -> bool {
         && cmd.conn_test.is_none()
 }
 
-fn kills_tracked<E: NativeExecutor>(inner: &NativeInner<E>, pid: i64) -> bool {
-    if pid <= 0 || pid > u32::MAX as i64 {
-        return false;
+fn kills_tracked<E: NativeExecutor>(inner: &NativeInner<E>, cmd: &Command) -> bool {
+    if cmd.pid == -1 {
+        return true;
     }
     let state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    state.processes.contains_key(&(pid as u32))
+    if cmd.pid > 0 && cmd.pid <= u32::MAX as i64 {
+        return state.processes.contains_key(&(cmd.pid as u32));
+    }
+    if !cmd.kill_all.is_empty() {
+        return state
+            .processes
+            .values()
+            .any(|entry| entry.command.join(" ").contains(&cmd.kill_all));
+    }
+    false
 }
 
 fn dispatch_commands<E: NativeExecutor + 'static>(
@@ -869,7 +878,7 @@ fn dispatch_commands<E: NativeExecutor + 'static>(
         if copies.contains(&id) {
             continue;
         }
-        if kill_only(&cmd) && (!started || kills_tracked(inner, cmd.pid)) {
+        if kill_only(&cmd) && (!started || kills_tracked(inner, &cmd)) {
             process_command(inner, session, cmd);
         } else {
             queued.push(cmd);
@@ -1067,6 +1076,13 @@ fn spawn_reader(mut reader: Box<dyn Read + Send>) -> thread::JoinHandle<(Vec<u8>
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.raw_os_error() == Some(5) =>
+                {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
                 Err(_) => break,
             }
         }
