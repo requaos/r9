@@ -5263,6 +5263,11 @@ pub trait FactotumRpcChan {
     fn cap_token(&mut self) -> Option<[u8; 32]> {
         None
     }
+    /// The authenticated server-side capability grant when the exchange
+    /// carried the extended `done` identity tail.
+    fn cap_grant(&mut self) -> Option<crypto::noise_ik::CapGrant> {
+        None
+    }
 }
 
 /// Handle one peer re-key marker on a sealed mount.

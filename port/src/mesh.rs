@@ -27,13 +27,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use crypto::cert::DalekEd25519;
 use crypto::key::Key;
+use crypto::noise_ik::CapGrant;
 use ds::gcra::CachedFeedbackCell;
 use ds::rate_ring::{RateAccumulatorRing, RateRingSnapshot};
 use ds::roaring::RoaringBitmap;
 use r9_rbac::{
     ANON_UID, DecodedPolicy, DecodedPolicyV2, FEDERATED_UID_HIGH_BIT, PermMask, PolicyScopeIndex,
-    ResolvedPrincipalCtx,
+    RBAC_HEADER_LEN, ResolvedPrincipalCtx, decode_and_verify_v2,
 };
 
 use crate::chan::transport::Role;
@@ -232,6 +234,135 @@ pub fn set_stats_policy(policy: Option<RbacPolicyHandle>) {
 fn stats_policy_handle() -> Option<RbacPolicyHandle> {
     let node = LockNode::new();
     STATS_POLICY.lock(&node).clone()
+}
+
+/// Maximum signed RBAC policy image accepted from a live `#m/ctl` load.
+pub const MAX_LIVE_POLICY_BYTES: usize = 1 << 20;
+const POLICY_DOMAIN_HASH_AT: usize = 32;
+
+/// Verify and decode a signed v1/v2 RBAC policy image against `trust_key`
+/// and the active monotonic sequence floor.
+pub fn decode_live_policy(
+    raw: &[u8],
+    trust_key: [u8; 32],
+    min_seq: u64,
+) -> core::result::Result<DecodedPolicyV2, &'static str> {
+    if raw.len() < RBAC_HEADER_LEN || raw.len() > MAX_LIVE_POLICY_BYTES {
+        return Err("mesh: policy image length out of range");
+    }
+    let domain: [u8; 16] = raw[POLICY_DOMAIN_HASH_AT..POLICY_DOMAIN_HASH_AT + 16]
+        .try_into()
+        .map_err(|_| "mesh: policy missing domain hash")?;
+    decode_and_verify_v2(&DalekEd25519, raw, &domain, min_seq, |_| Some(trust_key))
+        .map_err(|_| "mesh: policy refused")
+}
+
+fn stats_policy_floor() -> u64 {
+    let Some(handle) = stats_policy_handle() else { return 0 };
+    let node = LockNode::new();
+    handle.lock(&node).header.policy_seq
+}
+
+fn install_live_policy(policy: DecodedPolicyV2) -> u64 {
+    let seq = policy.header.policy_seq;
+    let handle = Arc::new(Lock::new("mesh-live-policy", policy));
+    set_stats_policy(Some(Arc::clone(&handle)));
+    let peers: Vec<Arc<Lock<ExportSession>>> = {
+        let node = LockNode::new();
+        PEER_SESSIONS.lock(&node).values().cloned().collect()
+    };
+    for peer in peers {
+        let node = LockNode::new();
+        peer.lock(&node).set_rbac_policy(Arc::clone(&handle));
+    }
+    note("policy", "rbac policy loaded");
+    seq
+}
+
+fn parse_live_key(text: &str) -> Result<[u8; 32]> {
+    if text.len() != 64 {
+        return Err("mesh: policy key must be 64 hex characters");
+    }
+    let mut key = [0u8; 32];
+    for (index, slot) in key.iter_mut().enumerate() {
+        let hi = hex_nibble(text.as_bytes()[index * 2])?;
+        let lo = hex_nibble(text.as_bytes()[index * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(key)
+}
+
+fn read_ns_file(path: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let mut chan = ChanGuard::new(open_ns(path, OREAD)?);
+    let mut bytes = Vec::new();
+    loop {
+        let offset = bytes.len();
+        let want = (limit + 1 - offset).min(4096);
+        if want == 0 {
+            return Err("mesh: policy file too large");
+        }
+        let mut chunk = alloc::vec![0u8; want];
+        let got = crate::namec::pread(chan.get_mut(), &mut chunk, offset as u64)? as usize;
+        if got > want || offset + got > limit {
+            return Err("mesh: policy file too large");
+        }
+        bytes.extend_from_slice(&chunk[..got]);
+        if got == 0 {
+            return Ok(bytes);
+        }
+    }
+}
+
+fn decode_hex_file(text: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut high: Option<u8> = None;
+    for byte in text.iter().copied() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        let nibble = hex_nibble(byte)?;
+        match high {
+            Some(hi) => {
+                out.push((hi << 4) | nibble);
+                high = None;
+            }
+            None => high = Some(nibble),
+        }
+        if out.len() > MAX_LIVE_POLICY_BYTES {
+            return Err("mesh: policy file too large");
+        }
+    }
+    if high.is_some() {
+        return Err("mesh: odd-length policy hex");
+    }
+    Ok(out)
+}
+
+fn load_live_policy(path: &[u8], key_text: &str, encoded_hex: bool) -> Result<u64> {
+    let key = parse_live_key(key_text)?;
+    let raw = if encoded_hex {
+        let limit = MAX_LIVE_POLICY_BYTES.saturating_mul(2).saturating_add(4096);
+        decode_hex_file(&read_ns_file(path, limit)?)?
+    } else {
+        read_ns_file(path, MAX_LIVE_POLICY_BYTES)?
+    };
+    let policy = decode_live_policy(&raw, key, stats_policy_floor())?;
+    Ok(install_live_policy(policy))
+}
+
+fn cap_grant_identity(grant: &CapGrant) -> Option<VerifiedIdentity> {
+    let uid = u32::from_le_bytes(grant.principal_uid_le);
+    let claims = u64::from_le_bytes(grant.groups_mask_le);
+    if uid == ANON_UID {
+        return Some(VerifiedIdentity::anonymous(0, 0));
+    }
+    if uid == 0 {
+        return Some(VerifiedIdentity::system_pool(0));
+    }
+    if uid >= FEDERATED_UID_HIGH_BIT {
+        return Some(VerifiedIdentity::federated(0, uid, uid, 0).with_claims(claims));
+    }
+    Some(VerifiedIdentity::domain_member(0, uid, uid, 0).with_claims(claims))
 }
 
 fn stats_device_context() -> Result<(RbacPolicyHandle, MeshStatsCaller)> {
@@ -1571,6 +1702,14 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                 rebind_connection(id, &ip, port)?;
             }
         }
+        "rbac" | "rbac-hex" => {
+            let path = words.next().ok_or("mesh: rbac needs a policy path")?;
+            let key = words.next().ok_or("mesh: rbac needs a trust key")?;
+            if words.next().is_some() {
+                return Err("mesh: rbac takes only a path and trust key");
+            }
+            load_live_policy(path.as_bytes(), key, verb == "rbac-hex")?;
+        }
         "health" => {
             let replica: u32 = words
                 .next()
@@ -2205,6 +2344,7 @@ struct FactotumRpc {
     secret: Option<Key>,
     peer_node: Option<[u8; 16]>,
     cap_token: Option<[u8; 32]>,
+    cap_grant: Option<CapGrant>,
 }
 
 impl FactotumRpc {
@@ -2217,6 +2357,7 @@ impl FactotumRpc {
             secret: None,
             peer_node: None,
             cap_token: None,
+            cap_grant: None,
         })
     }
 
@@ -2229,6 +2370,7 @@ impl FactotumRpc {
             secret: None,
             peer_node: None,
             cap_token: None,
+            cap_grant: None,
         })
     }
 
@@ -2270,17 +2412,37 @@ fn strip_prefix<'a>(reply: &'a [u8], prefix: &[u8]) -> Result<&'a [u8]> {
     reply.strip_prefix(prefix).ok_or("mesh: factotum reply shape")
 }
 
-/// The `done` tail: the session secret, the capability token and the
-/// authenticated peer node (`[secret 32][cap 32][node 16]`).
-fn done_parts(reply: &[u8]) -> Result<(Key, [u8; 32], [u8; 16])> {
+struct DoneParts {
+    secret: Key,
+    cap: [u8; 32],
+    peer: [u8; 16],
+    grant: Option<CapGrant>,
+}
+
+/// The `done` tail: the session secret, the capability token, the
+/// authenticated peer node (`[secret 32][cap 32][node 16]`), and the
+/// optional extended verified identity tail written by factotum's
+/// `noise_ik` responder (`principal[4] serial[4] parent_serial[4]
+/// parent_uid[4] groups[8] epoch[2] flags[1]`).
+fn done_parts(reply: &[u8]) -> Result<DoneParts> {
     let payload = strip_prefix(reply, b"ok done ")?;
-    if payload.len() < 80 {
+    if payload.len() < 80 || (payload.len() > 80 && payload.len() < 107) {
         return Err("mesh: short factotum done");
     }
     let secret = Key::from_bytes(payload[..32].try_into().map_err(|_| "mesh: done secret")?);
-    let cap = payload[32..64].try_into().map_err(|_| "mesh: done cap")?;
+    let cap: [u8; 32] = payload[32..64].try_into().map_err(|_| "mesh: done cap")?;
     let peer = payload[64..80].try_into().map_err(|_| "mesh: done peer")?;
-    Ok((secret, cap, peer))
+    let grant = if payload.len() >= 107 {
+        Some(CapGrant {
+            cap_token: cap,
+            principal_uid_le: payload[80..84].try_into().map_err(|_| "mesh: done uid")?,
+            cert_serial_le: payload[84..88].try_into().map_err(|_| "mesh: done serial")?,
+            groups_mask_le: payload[96..104].try_into().map_err(|_| "mesh: done groups")?,
+        })
+    } else {
+        None
+    };
+    Ok(DoneParts { secret, cap, peer, grant })
 }
 
 impl FactotumRpcChan for FactotumRpc {
@@ -2317,10 +2479,11 @@ impl FactotumRpcChan for FactotumRpc {
         }
         let reply = self.req(b"read").map_err(|_| MntAuthError::Protocol)?;
         if self.role == Role::Client {
-            let (secret, cap, peer) = done_parts(&reply).map_err(|_| MntAuthError::Protocol)?;
-            self.secret = Some(secret);
-            self.cap_token = Some(cap);
-            self.peer_node = Some(peer);
+            let parts = done_parts(&reply).map_err(|_| MntAuthError::Protocol)?;
+            self.secret = Some(parts.secret);
+            self.cap_token = Some(parts.cap);
+            self.peer_node = Some(parts.peer);
+            self.cap_grant = parts.grant;
             Ok(Vec::new())
         } else {
             Ok(strip_prefix(&reply, b"ok write ")
@@ -2335,11 +2498,12 @@ impl FactotumRpcChan for FactotumRpc {
         }
         if self.role == Role::Server {
             let reply = self.req(b"read").map_err(|_| MntAuthError::Protocol)?;
-            let (secret, cap, peer) = done_parts(&reply).map_err(|_| MntAuthError::Protocol)?;
-            self.secret = Some(secret.clone());
-            self.cap_token = Some(cap);
-            self.peer_node = Some(peer);
-            return Ok(secret);
+            let parts = done_parts(&reply).map_err(|_| MntAuthError::Protocol)?;
+            self.secret = Some(parts.secret.clone());
+            self.cap_token = Some(parts.cap);
+            self.peer_node = Some(parts.peer);
+            self.cap_grant = parts.grant;
+            return Ok(parts.secret);
         }
         Err(MntAuthError::NoSecret)
     }
@@ -2350,6 +2514,10 @@ impl FactotumRpcChan for FactotumRpc {
 
     fn cap_token(&mut self) -> Option<[u8; 32]> {
         self.cap_token
+    }
+
+    fn cap_grant(&mut self) -> Option<CapGrant> {
+        self.cap_grant
     }
 }
 
@@ -2447,8 +2615,15 @@ fn serve_with(
             crate::exportfs::stage(11);
             let Some(session) = session else { continue };
             let mut session = *session;
+            if let Some(grant) = factotum.cap_grant() {
+                session.set_cap_grant(&grant);
+                if let Some(identity) = cap_grant_identity(&grant) {
+                    let _ = session.set_verified_identity(identity);
+                }
+            }
             let peer = factotum.peer_node().filter(|peer| *peer != [0u8; 16]);
             let cap = factotum.cap_token();
+            session.set_peer(peer, cap);
             let session = if let Some(peer) = peer {
                 let node = LockNode::new();
                 let mut peers = PEER_SESSIONS.lock(&node);
@@ -2457,7 +2632,6 @@ fn serve_with(
                     existing.lock(&node).adopt_transport(session)?;
                     existing
                 } else {
-                    session.set_peer(Some(peer), cap);
                     let session = Arc::new(Lock::new("mesh-export", session));
                     peers.insert(peer, Arc::clone(&session));
                     session
@@ -2465,6 +2639,13 @@ fn serve_with(
             } else {
                 Arc::new(Lock::new("mesh-export", session))
             };
+            if let Some(policy) = stats_policy_handle() {
+                let node = LockNode::new();
+                let mut guard = session.lock(&node);
+                if !guard.rbac_policy_matches(&policy) {
+                    guard.set_rbac_policy(policy);
+                }
+            }
             let io_w = Arc::new(Lock::new("mesh-io-w", io_w));
             let hub = lease_hub()?;
             let control = Arc::new(SessionControl::new(
@@ -2516,6 +2697,11 @@ fn serve_with(
                 let replies = {
                     let node = LockNode::new();
                     let mut session = session.lock(&node);
+                    if let Some(policy) = stats_policy_handle()
+                        && !session.rbac_policy_matches(&policy)
+                    {
+                        session.set_rbac_policy(policy);
+                    }
                     session
                         .handle_packet(&mut packet, &mut vfs, now, factotum)
                         .map_err(|_| "mesh: sealed handler failed")?
@@ -3506,6 +3692,185 @@ fn record_mount(mnt: Arc<Mnt>, root_fid: u32, auth: AuthMode, ip: &str, port: u1
 mod tests {
     use super::*;
     use crate::dat::{DEV_MNT, Qid};
+    use crypto::cert::{Ed25519Signer, hash_auth_domain};
+    use r9_rbac::{
+        ANON_ROLE_ID, PolicyTables, PrincipalRecord, ProviderRecord, ScopeMode, ScopeRecord,
+        ScopeRuleEntry, SigningParams, encode_signed_policy_v2,
+    };
+
+    fn signed_live_policy(seq: u64, seed: [u8; 32]) -> (Vec<u8>, [u8; 32]) {
+        let domain_hash = hash_auth_domain("mesh");
+        let allow = PermMask::WALK.union(PermMask::READ).union(PermMask::STAT);
+        let tables = PolicyTables {
+            domain_hash,
+            anon_perm_ceiling: allow,
+            providers: vec![ProviderRecord {
+                provider_slot: 0,
+                enabled: true,
+                crl_fail_closed: true,
+                provider_domain_hash: domain_hash,
+                allowed_groups64_ceiling: u64::MAX,
+                allowed_perm_ceiling: PermMask::ALL_V1,
+                default_roles: Vec::new(),
+                max_crl_staleness_sec: 0,
+            }],
+            claim_maps: Vec::new(),
+            scopes: vec![
+                ScopeRecord {
+                    scope_id: 0,
+                    parent_scope_id: 0,
+                    canon_path: "/".to_string(),
+                    path_hash64: 1,
+                    scope_mode: ScopeMode::LegacyGroups64,
+                    stateless_epoch: 1,
+                    flags: 0,
+                },
+                ScopeRecord {
+                    scope_id: 1,
+                    parent_scope_id: 0,
+                    canon_path: "/net/mesh".to_string(),
+                    path_hash64: 2,
+                    scope_mode: ScopeMode::ExplicitAcl,
+                    stateless_epoch: 1,
+                    flags: 0,
+                },
+            ],
+            scope_role_rules: vec![
+                ScopeRuleEntry {
+                    scope_id: 0,
+                    role_id: ANON_ROLE_ID,
+                    allow,
+                    guard_deny: PermMask::EMPTY,
+                },
+                ScopeRuleEntry {
+                    scope_id: 1,
+                    role_id: ANON_ROLE_ID,
+                    allow,
+                    guard_deny: PermMask::EMPTY,
+                },
+            ],
+            principals: vec![PrincipalRecord {
+                provider_slot: 0,
+                flags: 1,
+                principal_uid: 1001,
+                mapped_local_uid: 1001,
+                projected_groups64: 0,
+                active_roles: Vec::new(),
+                overrides: Vec::new(),
+            }],
+        };
+        let bytes = encode_signed_policy_v2(
+            &DalekEd25519,
+            &seed,
+            &tables,
+            &r9_rbac::QuotaPolicy::default_v1(),
+            &SigningParams {
+                issuer_kid: 1,
+                flags: 0,
+                policy_seq: seq,
+                issued_epoch: 1,
+                min_valid_epoch: 1,
+            },
+        )
+        .expect("signed live policy");
+        (bytes, DalekEd25519.pubkey_from_seed(&seed))
+    }
+
+    #[test]
+    fn live_policy_decode_is_signed_and_monotonic() {
+        let seed = [0x42u8; 32];
+        let (bytes, key) = signed_live_policy(7, seed);
+        let policy = decode_live_policy(&bytes, key, 7).expect("verified policy");
+        assert_eq!(policy.header.policy_seq, 7);
+        assert_eq!(policy.header.version, 2);
+        assert_eq!(
+            decode_live_policy(&bytes, [0x11u8; 32], 0).err(),
+            Some("mesh: policy refused")
+        );
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert_eq!(
+            decode_live_policy(&tampered, key, 0).err(),
+            Some("mesh: policy refused")
+        );
+        assert_eq!(
+            decode_live_policy(&bytes, key, 8).err(),
+            Some("mesh: policy refused")
+        );
+        assert_eq!(
+            decode_live_policy(&bytes[..RBAC_HEADER_LEN - 1], key, 0).err(),
+            Some("mesh: policy image length out of range")
+        );
+        let (next, _) = signed_live_policy(8, seed);
+        assert_eq!(decode_live_policy(&next, key, 8).unwrap().header.policy_seq, 8);
+    }
+
+    #[test]
+    fn live_policy_install_updates_the_stats_seam_without_rollback() {
+        let seed = [0x43u8; 32];
+        let (bytes, key) = signed_live_policy(11, seed);
+        let policy = decode_live_policy(&bytes, key, 0).expect("verified");
+        assert_eq!(install_live_policy(policy), 11);
+        assert_eq!(stats_policy_floor(), 11);
+        let (older, _) = signed_live_policy(10, seed);
+        let err = decode_live_policy(&older, key, stats_policy_floor()).err();
+        assert_eq!(err, Some("mesh: policy refused"));
+        set_stats_policy(None);
+        assert_eq!(stats_policy_floor(), 0);
+    }
+
+    #[test]
+    fn live_cap_grant_identity_maps_verified_realms() {
+        let make = |uid: u32, groups: u64| CapGrant {
+            cap_token: [0x55; 32],
+            principal_uid_le: uid.to_le_bytes(),
+            cert_serial_le: 9u32.to_le_bytes(),
+            groups_mask_le: groups.to_le_bytes(),
+        };
+        let member = cap_grant_identity(&make(1001, 0x4)).expect("member");
+        assert_eq!(member.principal_uid, 1001);
+        assert_eq!(member.mapped_local_uid, 1001);
+        assert_eq!(member.auth_tier, 2);
+        assert_eq!(member.claims_mask, 0x4);
+        let fed = cap_grant_identity(&make(FEDERATED_UID_HIGH_BIT | 7, 0)).expect("federated");
+        assert_eq!(fed.auth_tier, 1);
+        let system = cap_grant_identity(&make(0, 0)).expect("system");
+        assert_eq!(system.auth_tier, SYSTEM_AUTH_TIER);
+        let anon = cap_grant_identity(&make(ANON_UID, 0)).expect("anon");
+        assert!(anon.is_anonymous());
+    }
+
+    #[test]
+    fn factotum_done_parses_extended_verified_identity_tail() {
+        let mut payload = vec![0u8; 32];
+        payload.extend_from_slice(&[0x22u8; 32]);
+        payload.extend_from_slice(&[0x33u8; 16]);
+        payload.extend_from_slice(&1001u32.to_le_bytes());
+        payload.extend_from_slice(&42u32.to_le_bytes());
+        payload.extend_from_slice(&7u32.to_le_bytes());
+        payload.extend_from_slice(&8u32.to_le_bytes());
+        payload.extend_from_slice(&0x10u64.to_le_bytes());
+        payload.extend_from_slice(&1u16.to_le_bytes());
+        payload.push(3);
+        let mut reply = b"ok done ".to_vec();
+        reply.extend_from_slice(&payload);
+        let parts = done_parts(&reply).expect("extended done");
+        assert_eq!(parts.cap, [0x22; 32]);
+        assert_eq!(parts.peer, [0x33; 16]);
+        let grant = parts.grant.expect("grant tail");
+        assert_eq!(u32::from_le_bytes(grant.principal_uid_le), 1001);
+        assert_eq!(u32::from_le_bytes(grant.cert_serial_le), 42);
+        assert_eq!(u64::from_le_bytes(grant.groups_mask_le), 0x10);
+        assert_eq!(grant.cap_token, [0x22; 32]);
+
+        let mut legacy = b"ok done ".to_vec();
+        legacy.extend_from_slice(&payload[..80]);
+        assert!(done_parts(&legacy).expect("legacy done").grant.is_none());
+        let mut truncated = b"ok done ".to_vec();
+        truncated.extend_from_slice(&payload[..90]);
+        assert_eq!(done_parts(&truncated).err(), Some("mesh: short factotum done"));
+    }
 
     struct NullMeshIo;
 

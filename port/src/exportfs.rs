@@ -1466,11 +1466,26 @@ impl ExportSession {
         if self.certified.is_some() || other.certified.is_some() {
             return Err("exportfs: v2 requires a fresh authenticated attach");
         }
-        let ExportSession { mut session, msize, negotiated_features, .. } = other;
+        let ExportSession {
+            mut session,
+            msize,
+            negotiated_features,
+            peer_node,
+            cap_token,
+            principal_uid,
+            claims_mask,
+            verified_identity,
+            ..
+        } = other;
         session.set_features(negotiated_features);
         self.session = session;
         self.msize = msize;
         self.negotiated_features = negotiated_features;
+        self.peer_node = peer_node;
+        self.cap_token = cap_token;
+        self.principal_uid = principal_uid;
+        self.claims_mask = claims_mask;
+        self.verified_identity = verified_identity;
         self.streams.ceiling = msize.min(self.streams.base_ceiling);
         self.generation = 0;
         self.cancel_all_deferred(Self::quota_now_ns(crate::clock::now_ms()));
@@ -1607,6 +1622,11 @@ impl ExportSession {
         }
         let now_ns = Self::quota_now_ns(crate::clock::now_ms());
         self.cancel_all_deferred(now_ns);
+    }
+
+    /// Whether this session already uses the exact shared policy handle.
+    pub fn rbac_policy_matches(&self, policy: &RbacPolicyHandle) -> bool {
+        self.rbac.as_ref().is_some_and(|active| Arc::ptr_eq(active, policy))
     }
 
     /// Share a bounded quota meter table with this session (M4.1/M4.2 seam).
