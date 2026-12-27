@@ -55,6 +55,7 @@ fn artifacts_for(path: &str) -> &'static [Artifact] {
         "services.desktop.input.scroll.wheel.enable" => &[Artifact::File("desktop.cfg")],
         "services.desktop.theme.window.bevel.enable" => &[Artifact::File("desktop.cfg")],
         "services.desktop.theme.menu.itemBevel.enable" => &[Artifact::File("desktop.cfg")],
+        "services.desktop.ornaments.enable" => &[Artifact::File("desktop.cfg")],
         "services.audio.enable" => &[Artifact::Unit("audiomux"), Artifact::Unit("beacon.audio")],
         "services.audio.mux.enable" => &[Artifact::Unit("audiomux")],
         "services.r9sl.enable" => &[Artifact::Unit("r9sl"), Artifact::File("r9sl.cfg")],

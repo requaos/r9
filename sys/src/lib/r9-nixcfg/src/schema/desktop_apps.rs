@@ -158,9 +158,19 @@ const DESKTOP_SCROLL: OptionNode = group(&[
 
 const DESKTOP_INPUT: OptionNode = group(&[("mouse", DESKTOP_MOUSE), ("scroll", DESKTOP_SCROLL)]);
 
+const DESKTOP_ORNAMENTS: OptionNode = group(&[
+    ("enable", bool_leaf(false)),
+    ("dwellDelayMs", int(10000)),
+    ("growthTickMs", int(125)),
+    ("defaultTheme", str_leaf("by-label")),
+    ("pillarLedges", str_leaf("windows")),
+    ("pillarFade", str_leaf("bayer-dither")),
+    ("vineSway", bool_leaf(false)),
+]);
+
 /// Customization groups whose keys are closed: unknown keys are rejected.
 pub const DESKTOP_CUSTOMIZATION_GROUPS: &[&str] =
-    &["background", "theme", "effects", "shell", "input"];
+    &["background", "theme", "effects", "shell", "input", "ornaments"];
 
 pub(super) const DESKTOP: OptionNode = group(&[
     ("enable", leaf(LeafType::Bool, DefaultRule::Bool(false))),
@@ -177,6 +187,7 @@ pub(super) const DESKTOP: OptionNode = group(&[
     ("effects", DESKTOP_EFFECTS),
     ("shell", DESKTOP_SHELL),
     ("input", DESKTOP_INPUT),
+    ("ornaments", DESKTOP_ORNAMENTS),
 ]);
 
 const AUDIO_MUX: OptionNode = group(&[
@@ -440,6 +451,13 @@ pub fn desktop_customization_leaves(raw: &RawDesktopSettings) -> Vec<(String, Ni
         ("input.scroll.invert".to_owned(), NixValue::Bool(raw.scroll_invert)),
         ("input.scroll.followsPointer".to_owned(), NixValue::Bool(raw.scroll_follows_pointer)),
         ("input.scroll.wheel.enable".to_owned(), NixValue::Bool(raw.scroll_wheel_enable)),
+        ("ornaments.enable".to_owned(), NixValue::Bool(raw.ornaments_enable)),
+        ("ornaments.dwellDelayMs".to_owned(), int(raw.ornaments_dwell_delay_ms)),
+        ("ornaments.growthTickMs".to_owned(), int(raw.ornaments_growth_tick_ms)),
+        ("ornaments.defaultTheme".to_owned(), s(&raw.ornaments_default_theme)),
+        ("ornaments.pillarLedges".to_owned(), s(&raw.ornaments_pillar_ledges)),
+        ("ornaments.pillarFade".to_owned(), s(&raw.ornaments_pillar_fade)),
+        ("ornaments.vineSway".to_owned(), NixValue::Bool(raw.ornaments_vine_sway)),
     ]);
     leaves
 }
@@ -947,6 +965,17 @@ pub fn project_desktop_settings(
         scroll_follows_pointer: d
             .boolean("input.scroll.followsPointer", def.scroll_follows_pointer)?,
         scroll_wheel_enable: d.boolean("input.scroll.wheel.enable", def.scroll_wheel_enable)?,
+        ornaments_enable: d.boolean("ornaments.enable", def.ornaments_enable)?,
+        ornaments_dwell_delay_ms: d
+            .int("ornaments.dwellDelayMs", def.ornaments_dwell_delay_ms)?,
+        ornaments_growth_tick_ms: d
+            .int("ornaments.growthTickMs", def.ornaments_growth_tick_ms)?,
+        ornaments_default_theme: d
+            .string("ornaments.defaultTheme", &def.ornaments_default_theme)?,
+        ornaments_pillar_ledges: d
+            .string("ornaments.pillarLedges", &def.ornaments_pillar_ledges)?,
+        ornaments_pillar_fade: d.string("ornaments.pillarFade", &def.ornaments_pillar_fade)?,
+        ornaments_vine_sway: d.boolean("ornaments.vineSway", def.ornaments_vine_sway)?,
     })
 }
 

@@ -2,7 +2,7 @@
 
 Generated mechanically from `OPTION_ROOT` in `sys/src/lib/r9-nixcfg/src/schema/` and the option declarations in `nix/modules/r9-node-options.nix` and `nix/modules/r9/*.nix`.
 
-Total leaf options: **450** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
+Total leaf options: **457** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
 
 | Domain | Leaf options |
 | :--- | ---: |
@@ -14,7 +14,7 @@ Total leaf options: **450** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `time` | 3 |
 | `mesh` | 22 |
 | `security` | 10 |
-| `services` | 184 |
+| `services` | 191 |
 | `programs` | 141 |
 | `users` | 2 |
 
@@ -181,7 +181,7 @@ Total leaf options: **450** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `security.rbac.policyPath` | null or str | null | [E_RBAC_POLICY_REQUIRED], [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec/digest; security policy input. |
 | `security.rbac.trustKeyPath` | null or str | null | [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec/digest; security policy input. |
 
-## services (184)
+## services (191)
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
@@ -244,6 +244,13 @@ Total leaf options: **450** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `services.desktop.input.scroll.invert` | bool | false | — | Projected into canonical spec and generation digest. |
 | `services.desktop.input.scroll.linesPerStep` | int or str | 1 | [E_DESKTOP_SCROLL] | Projected into canonical spec and generation digest. |
 | `services.desktop.input.scroll.wheel.enable` | bool | true | — | Projected into canonical spec and generation digest. |
+| `services.desktop.ornaments.defaultTheme` | str | "by-label" | [E_DESKTOP_ORNAMENT_THEME] | Written to svc/desktop.cfg as ornaments.<key> when non-default. |
+| `services.desktop.ornaments.dwellDelayMs` | int | 10000 | [E_DESKTOP_ORNAMENT_TIMING] | Written to svc/desktop.cfg as ornaments.<key> when non-default. |
+| `services.desktop.ornaments.enable` | bool | false | — | Encoded as ornaments.enable in svc/desktop.cfg when non-default; opts into living window ornaments. |
+| `services.desktop.ornaments.growthTickMs` | int | 125 | [E_DESKTOP_ORNAMENT_TIMING] | Written to svc/desktop.cfg as ornaments.<key> when non-default. |
+| `services.desktop.ornaments.pillarFade` | str | "bayer-dither" | [E_DESKTOP_ORNAMENT_PILLAR] | Written to svc/desktop.cfg as ornaments.<key> when non-default. |
+| `services.desktop.ornaments.pillarLedges` | str | "windows" | [E_DESKTOP_ORNAMENT_PILLAR] | Written to svc/desktop.cfg as ornaments.<key> when non-default. |
+| `services.desktop.ornaments.vineSway` | bool | false | — | Written to svc/desktop.cfg as ornaments.<key> when non-default. |
 | `services.desktop.plumber.enable` | bool | services.desktop.enable | — | Emits plumber unit and svc/plumbing. |
 | `services.desktop.plumber.enableR9Enroll` | bool | true | — | Written to svc/plumbing. |
 | `services.desktop.plumber.extraRules` | list of str | [  ] | — | Written to svc/plumbing. |
