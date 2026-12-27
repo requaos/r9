@@ -22,6 +22,7 @@ use alloc::format;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use ds::rate_ring::RateRingSnapshot;
 use ds::roaring::RoaringBitmap;
 use ds::tpht::flattened::FlattenedTphtShard;
 use ds::tpht::store::TphtStore;
@@ -35,6 +36,62 @@ use crate::smp::LockRank;
 
 /// The pinned 32-byte route entry.
 pub const UNION_ROUTE_LEN: usize = 32;
+/// Minimum effective bandwidth in the route cost model.
+pub const ROUTE_SCORE_MIN_BPS: u64 = 131_072;
+/// Cold-link optimistic RTT prior in microseconds.
+pub const ROUTE_SCORE_COLD_SRTT_US: u64 = 1_000;
+/// Per-recent-authenticated-drop penalty in microseconds.
+pub const ROUTE_SCORE_DROP_PENALTY_US: u64 = 25_000;
+/// Fixed penalty while RBAC shaping is active (no exact Q8 in a ring snapshot).
+pub const ROUTE_SCORE_SHAPING_PENALTY_US: u64 = 100_000;
+/// Deferred degraded-route cost so healthy routes win while it stays eligible.
+pub const ROUTE_SCORE_DEGRADED_US: u64 = u64::MAX / 4;
+/// Normalized snapshot flag bits used by the cost estimator.
+pub const ROUTE_SCORE_FLAG_DEGRADED: u32 = 0x0010;
+pub const ROUTE_SCORE_FLAG_SHAPING: u32 = 0x0080;
+
+/// Expected request completion cost in microseconds: lower is better.
+///
+/// Combines propagation RTT, queueing jitter (`2 * rttvar`), queue drain from
+/// observed throughput and inflight bytes, recent authenticated drops (the
+/// 960 ms rate-ring window, so old loss decays out), and shaping/degraded
+/// flags. Explicit union priorities and checkpoint selection are unaffected:
+/// callers compare scores only within the same explicit priority group.
+pub fn score_connection_cost_us(
+    snap: &RateRingSnapshot,
+    expected_transfer_bytes: u64,
+    nominal_floor_bps: u64,
+) -> u64 {
+    if snap.flags & ROUTE_SCORE_FLAG_DEGRADED != 0 {
+        return ROUTE_SCORE_DEGRADED_US;
+    }
+    let rtt_base_us = if snap.srtt_us == 0 {
+        ROUTE_SCORE_COLD_SRTT_US
+    } else {
+        u64::from(snap.srtt_us).saturating_add(u64::from(snap.rttvar_us).saturating_mul(2))
+    };
+    let effective_bps = snap
+        .rx_bytes_per_sec
+        .max(snap.tx_bytes_per_sec)
+        .max(nominal_floor_bps)
+        .max(ROUTE_SCORE_MIN_BPS);
+    let queued = expected_transfer_bytes.saturating_add(u64::from(snap.inflight_bytes));
+    let drain_us = u64::try_from(
+        u128::from(queued).saturating_mul(1_000_000) / u128::from(effective_bps),
+    )
+    .unwrap_or(u64::MAX);
+    let drop_penalty_us = u64::from(snap.recent_auth_drops)
+        .saturating_mul(ROUTE_SCORE_DROP_PENALTY_US);
+    let shaping_penalty_us = if snap.flags & ROUTE_SCORE_FLAG_SHAPING != 0 {
+        ROUTE_SCORE_SHAPING_PENALTY_US
+    } else {
+        0
+    };
+    rtt_base_us
+        .saturating_add(drain_us)
+        .saturating_add(drop_penalty_us)
+        .saturating_add(shaping_penalty_us)
+}
 /// The soft-mount mount flag (`MNT_MESH_SOFT`, RFC §8).
 pub const MNT_MESH_SOFT: u32 = 0x0020;
 

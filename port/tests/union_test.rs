@@ -5,10 +5,14 @@
 //! the boxed TPHT store keeps the route cache in the same shape as the
 //! frame-backed one.
 
+use ds::rate_ring::RateRingSnapshot;
 use ds::tpht::store::BoxedStore;
 use port::dat::Qid;
 use port::union::{
-    ProbeAnswer, UnionError, UnionLayer, UnionProbe, UnionTable, UNION_ROUTE_LEN,
+    ProbeAnswer, ROUTE_SCORE_COLD_SRTT_US, ROUTE_SCORE_DEGRADED_US,
+    ROUTE_SCORE_DROP_PENALTY_US, ROUTE_SCORE_FLAG_DEGRADED, ROUTE_SCORE_FLAG_SHAPING,
+    ROUTE_SCORE_SHAPING_PENALTY_US, UnionError, UnionLayer, UnionProbe, UnionTable,
+    UNION_ROUTE_LEN, score_connection_cost_us,
 };
 
 type Table = UnionTable<BoxedStore<4>>;
@@ -156,4 +160,62 @@ fn a_cached_route_avoids_the_probe_entirely() {
     let mut second = ScriptedProbe::new(Vec::new());
     assert_eq!(table.resolve(1, b"x", &mut second, 0).expect("cached").path, 8);
     assert_eq!(second.calls, 0, "the route cache answers without a probe");
+}
+
+
+#[test]
+fn route_cost_uses_cold_prior_headroom_recent_drops_and_normalized_flags() {
+    let cold = RateRingSnapshot::default();
+    assert_eq!(
+        score_connection_cost_us(&cold, 512, 12_500_000),
+        ROUTE_SCORE_COLD_SRTT_US + 40,
+        "cold prior 1 ms plus 512 B at 12.5 Mbps"
+    );
+
+    let mut sampled = RateRingSnapshot {
+        srtt_us: 2_000,
+        rttvar_us: 250,
+        rx_bytes_per_sec: 100_000_000,
+        ..RateRingSnapshot::default()
+    };
+    let baseline = score_connection_cost_us(&sampled, 65_536, 12_500_000);
+    sampled.inflight_bytes = 65_536;
+    let loaded = score_connection_cost_us(&sampled, 65_536, 12_500_000);
+    assert!(loaded > baseline, "inflight headroom increases serialization cost");
+
+    let mut dropped = RateRingSnapshot { recent_auth_drops: 2, ..baseline_snapshot() };
+    let penalized = score_connection_cost_us(&dropped, 512, 12_500_000);
+    assert_eq!(
+        penalized,
+        baseline_of(512) + 2 * ROUTE_SCORE_DROP_PENALTY_US,
+        "recent authenticated drops add a bounded penalty"
+    );
+    dropped.recent_auth_drops = 0;
+    assert_eq!(
+        score_connection_cost_us(&dropped, 512, 12_500_000),
+        baseline_of(512),
+        "old drops age out of the recent window and stop poisoning the route"
+    );
+
+    let shaped = RateRingSnapshot {
+        flags: ROUTE_SCORE_FLAG_SHAPING,
+        ..RateRingSnapshot::default()
+    };
+    assert_eq!(
+        score_connection_cost_us(&shaped, 512, 12_500_000),
+        ROUTE_SCORE_COLD_SRTT_US + 40 + ROUTE_SCORE_SHAPING_PENALTY_US
+    );
+    let degraded = RateRingSnapshot {
+        flags: ROUTE_SCORE_FLAG_DEGRADED,
+        ..RateRingSnapshot::default()
+    };
+    assert_eq!(score_connection_cost_us(&degraded, 512, 12_500_000), ROUTE_SCORE_DEGRADED_US);
+}
+
+fn baseline_snapshot() -> RateRingSnapshot {
+    RateRingSnapshot::default()
+}
+
+fn baseline_of(bytes: u64) -> u64 {
+    score_connection_cost_us(&RateRingSnapshot::default(), bytes, 12_500_000)
 }

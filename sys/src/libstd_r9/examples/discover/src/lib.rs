@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod route;
+
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
@@ -14,6 +16,7 @@ use beacon::{addr_from_net, MeshBeaconV1, WireError};
 use crypto::cert::{
     hash_auth_domain, CertFlags, DalekEd25519, MeshCert, RoaringCrl, RoaringSet,
 };
+use route::{DEFAULT_COLD_PRIOR_BPS, RouteMetrics, RouteSelector, TransferClass};
 
 pub const DISCOVERY_PORT: u16 = 9999;
 pub const SILENCE_UNHEALTHY_MS: u64 = 30_000;
@@ -73,7 +76,7 @@ impl Policy {
 }
 
 /// One peer's dialing endpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Endpoint {
     pub addr: [u8; 16],
     pub port: u16,
@@ -328,6 +331,7 @@ pub struct Peer {
     pub auth_generation: u32,
     pub cap_grant: [u8; 32],
     pub next_probe_ms: u64,
+    pub routes: RouteSelector,
 }
 
 impl Drop for Peer {
@@ -466,6 +470,7 @@ impl Discovery {
             peer.cert_serial = beacon.cert_serial;
             if !peer.channel_open {
                 peer.endpoint = endpoint;
+                peer.routes.set_active_endpoint(endpoint, None, now_ms);
                 actions.push(Action::Dial {
                     key,
                     srv_name: peer.srv_name.clone(),
@@ -477,6 +482,7 @@ impl Discovery {
             }
             if endpoint_changed {
                 peer.endpoint = endpoint;
+                peer.routes.set_active_endpoint(endpoint, None, now_ms);
                 peer.auth_generation = peer.auth_generation.wrapping_add(1);
                 actions.push(Action::Rebind {
                     key: key.clone(),
@@ -519,6 +525,11 @@ impl Discovery {
             auth_generation: 0,
             cap_grant: [0; 32],
             next_probe_ms: now_ms.saturating_add((self.policy.unhealthy_ms / 2).max(1)),
+            routes: {
+                let mut routes = RouteSelector::new();
+                routes.set_active_endpoint(endpoint, None, now_ms);
+                routes
+            },
         };
         self.peers.insert(key.clone(), peer);
         actions.push(Action::Dial {
@@ -529,6 +540,56 @@ impl Discovery {
             cert_serial: beacon.cert_serial,
         });
         actions
+    }
+
+    /// Feed one authenticated route-telemetry sample into this peer's
+    /// bounded scorer and return a real `Rebind`/`Project` action when a
+    /// better route wins after explicit priority, isolation, dwell, and
+    /// hysteresis checks.
+    pub fn report_route_metrics(
+        &mut self,
+        key: &PeerKey,
+        metrics: RouteMetrics,
+        transfer: TransferClass,
+        now_ms: u64,
+    ) -> Vec<Action> {
+        let mount_id = self.mount_id;
+        let isolation = metrics.isolation;
+        let Some(peer) = self.peers.get_mut(key) else {
+            return Vec::new();
+        };
+        if peer.routes.observe(metrics, transfer, now_ms).is_err() {
+            return Vec::new();
+        }
+        if !peer.channel_open {
+            return Vec::new();
+        }
+        let Some(choice) = peer.routes.select(
+            transfer,
+            DEFAULT_COLD_PRIOR_BPS,
+            now_ms,
+            isolation,
+        ) else {
+            return Vec::new();
+        };
+        if !choice.switched || choice.endpoint == peer.endpoint {
+            return Vec::new();
+        }
+        peer.endpoint = choice.endpoint;
+        peer.auth_generation = peer.auth_generation.wrapping_add(1);
+        vec![
+            Action::Rebind {
+                key: key.clone(),
+                mount_id,
+                endpoint: choice.endpoint,
+                srv_name: peer.srv_name.clone(),
+                project_path: peer.project_path.clone(),
+            },
+            Action::Project {
+                path: peer.project_path.clone(),
+                text: project_text(peer),
+            },
+        ]
     }
 
     /// The shell's successful 1-RTT Noise dial.
@@ -545,6 +606,8 @@ impl Discovery {
         peer.channel_open = true;
         peer.last_seen_ms = now_ms;
         peer.cap_grant = cap_grant;
+        peer.routes
+            .set_active_endpoint(peer.endpoint, None, now_ms);
         vec![
             Action::Status {
                 srv_name: peer.srv_name.clone(),
@@ -1248,4 +1311,52 @@ fe80::5254:ff:fe09:2                          1 6u
         assert!(pruned.iter().any(|a| matches!(a, Action::PruneSrv { .. })));
         assert!(d.peer(&peer_key).is_none());
     }
+    #[test]
+    fn test_mesh_route_scoring_drives_real_rebind_action_with_recovery() {
+        use route::{RouteMetrics, TransferClass};
+        let (mut d, _auth, key) = discovery_with_peer(0);
+        let active_endpoint = d.peer(&key).unwrap().endpoint;
+        let mut alternate = active_endpoint;
+        alternate.addr[15] = 77;
+        alternate.port = 564;
+
+        let mut alt_metrics = RouteMetrics::cold(alternate, 0, None);
+        alt_metrics.srtt_us = 100;
+        alt_metrics.rttvar_us = 10;
+        let actions = d.report_route_metrics(&key, alt_metrics.clone(), TransferClass::Metadata, 3_000);
+        let rebind = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Rebind { endpoint, mount_id, .. } => Some((*endpoint, *mount_id)),
+                _ => None,
+            })
+            .expect("better route emits the real rebind action");
+        assert_eq!(rebind.0, alternate);
+        assert_eq!(rebind.1, 1);
+        assert!(actions.iter().any(|action| matches!(action, Action::Project { .. })));
+        let peer = d.peer(&key).unwrap();
+        assert_eq!(peer.endpoint, alternate);
+        assert_eq!(peer.auth_generation, 1);
+
+        // A marginal challenger does not flap back immediately.
+        let mut marginal = RouteMetrics::cold(active_endpoint, 0, None);
+        marginal.srtt_us = 900;
+        let calm = d.report_route_metrics(&key, marginal, TransferClass::Metadata, 3_001);
+        assert!(calm_is_empty(&calm), "{calm:?}");
+
+        // After the dwell and decay, a clearly better route recovers.
+        let mut recovered = RouteMetrics::cold(active_endpoint, 0, None);
+        recovered.srtt_us = 50;
+        let back = d.report_route_metrics(&key, recovered, TransferClass::Metadata, 6_000);
+        assert!(back.iter().any(|action| matches!(
+            action,
+            Action::Rebind { endpoint, .. } if *endpoint == active_endpoint
+        )), "{back:?}");
+        assert_eq!(d.peer(&key).unwrap().endpoint, active_endpoint);
+    }
+
+    fn calm_is_empty(actions: &[Action]) -> bool {
+        actions.is_empty()
+    }
+
 }
