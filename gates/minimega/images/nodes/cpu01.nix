@@ -26,6 +26,7 @@ in
   # Expose the #P multiport console at the ccAgent path before units start.
   # /dev is dev#c, so union a small /tmp directory carrying virtio-ports.
   boot.preActivationCommands = [
+    "/bin/echo -n cpu01 > /dev/sysname"
     "/bin/mkdir -p /tmp/vpdir/virtio-ports"
     "/bin/bind '#P' /tmp/vpdir/virtio-ports"
     "/bin/bind -a /tmp/vpdir /dev"
