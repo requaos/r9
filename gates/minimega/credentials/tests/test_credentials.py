@@ -448,6 +448,7 @@ class CredentialTests(unittest.TestCase):
             "!priv=",
             "!psk=",
             "relay-a-peer",
+            "relay-listeners-egress",
             "device ",
             "BOOTCHECK1 SUMMARY",
         ]:
