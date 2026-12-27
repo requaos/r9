@@ -677,18 +677,30 @@ fn open_listener(
         .map_err(|e| format!("/net/udp/{id}/data: {e}"))
 }
 
+const UDP_HEADER_LEN: usize = 52;
+const RAW_BEACON_LEN: usize = 208;
+const SHIMMED_BEACON_LEN: usize = 248;
+
+/// Strip the 40-byte UDP pseudo-header plus the 12-byte protocol header read
+/// in `headers` mode. Accept both the raw 208-byte beacon and the 248-byte
+/// `RouteShim || MeshBeaconV1` relayed datagram.
+fn extract_udp_frame(packet: &[u8]) -> Option<&[u8]> {
+    let payload = packet.get(UDP_HEADER_LEN..)?;
+    matches!(payload.len(), RAW_BEACON_LEN | SHIMMED_BEACON_LEN).then_some(payload)
+}
+
 fn spawn_reader(mut data: File, tx: Sender<Vec<u8>>) {
     std::thread::spawn(move || {
-        let mut buf = [0u8; 52 + 512];
+        let mut buf = [0u8; UDP_HEADER_LEN + SHIMMED_BEACON_LEN];
         loop {
             match data.read(&mut buf) {
-                Ok(n) if n >= 52 + 208 => {
-                    let frame = buf[52..52 + 208].to_vec();
-                    if tx.send(frame).is_err() {
+                Ok(n) => {
+                    if let Some(frame) = extract_udp_frame(&buf[..n])
+                        && tx.send(frame.to_vec()).is_err()
+                    {
                         break;
                     }
                 }
-                Ok(_) => {}
                 Err(_) => break,
             }
         }
@@ -822,6 +834,25 @@ mod tests {
             msize: MSIZE,
             version: VERSION_AEAD.to_vec(),
         }));
+    }
+
+    #[test]
+    fn udp_reader_preserves_raw_and_shimmed_datagrams() {
+        let mut raw = vec![0u8; 52];
+        raw.extend_from_slice(&[0xAA; 208]);
+        assert_eq!(extract_udp_frame(&raw), Some(&raw[52..]));
+
+        let mut shimmed = vec![0u8; 52];
+        shimmed.extend_from_slice(&[0xBB; 40]);
+        shimmed.extend_from_slice(&[0xCC; 208]);
+        assert_eq!(extract_udp_frame(&shimmed), Some(&shimmed[52..]));
+
+        let mut short = vec![0u8; 52];
+        short.extend_from_slice(&[0u8; 207]);
+        assert_eq!(extract_udp_frame(&short), None);
+        let mut long = vec![0u8; 52];
+        long.extend_from_slice(&[0u8; 249]);
+        assert_eq!(extract_udp_frame(&long), None);
     }
 
     #[test]
