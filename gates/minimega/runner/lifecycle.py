@@ -494,6 +494,12 @@ def materialize(
             for disk in disks:
                 if disk["node"] == name:
                     venue.copy_to(image_srcs[name], disk["path"])
+                    _shell_checked(
+                        venue,
+                        f"chmod u+w {shlex.quote(disk['path'])}",
+                        name="disk_chmod_failed",
+                        timeout=timeout,
+                    )
             venue.copy_to(kernel_src, paths["kernel"])
             venue.copy_to(initrd_src, paths["initrd"])
             boot_string = "" if node.get("bootString") is None else str(node.get("bootString", ""))
@@ -502,6 +508,7 @@ def materialize(
                 end_hex = format(0x48000000 + initrd_size, "x")
                 patch_script = (
                     "set -eu\n"
+                    f"chmod u+w {shlex.quote(paths['dtb'])}\n"
                     f"fdtput -t s {shlex.quote(paths['dtb'])} /chosen bootargs {shlex.quote(boot_string)}\n"
                     f"fdtput -t x {shlex.quote(paths['dtb'])} /chosen linux,initrd-start 0 48000000\n"
                     f"fdtput -t x {shlex.quote(paths['dtb'])} /chosen linux,initrd-end 0 {shlex.quote(end_hex)}\n"
