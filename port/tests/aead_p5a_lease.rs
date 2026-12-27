@@ -314,6 +314,48 @@ fn open_file(
     )
 }
 
+fn volatile_vfs() -> SimpleVfs {
+    let mut vfs = SimpleVfs::new();
+    let file = vfs.add_file(b"file", b"hello");
+    assert_eq!(file.path, FILE_PATH);
+    vfs.set_volatility(FILE_PATH, VolatilityClass::Volatile);
+    vfs
+}
+
+#[test]
+fn volatile_open_and_read_report_mode_zero_with_lease_attached() {
+    let _serial = serial();
+    let policy = ServerFeaturePolicy { supported: 0 };
+    let (mut server, mut client) = feature_exchange(policy, 0, 8192);
+    let hub = Arc::new(Hub::new(Table::new(64).expect("lease table")));
+    server.set_lease(hub, 1, test_clock);
+    let mut vfs = volatile_vfs();
+
+    let root = attach(&mut client, &mut server, &mut vfs, 1_000);
+    let handle = walk_file(&mut client, &mut server, &mut vfs, root, 2, 2, 1_000);
+    let open = open_file(&mut client, &mut server, &mut vfs, 2, handle, 0, 3, 1_000);
+    assert!(matches!(open.msg, Msg::Ropen { .. }));
+    let open_vol = open.volatility.expect("Ropen carries volatility");
+    assert_eq!(open_vol.class, 0x80);
+    assert_eq!(open_vol.lease_gen, 0);
+    assert_eq!(open_vol.granted_mode, 0);
+    let read = rpc_on(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TREAD,
+        4,
+        handle,
+        &Exts::default(),
+        &Msg::Tread { fid: 2, offset: 0, count: 5 },
+        1_000,
+    );
+    assert!(matches!(read.msg, Msg::Rread { .. }));
+    let read_vol = read.volatility.expect("Rread carries volatility");
+    assert_eq!((read_vol.class, read_vol.lease_gen, read_vol.granted_mode), (0x80, 0, 0));
+    assert_eq!(server.fid_lease_info(2), Some((0, 0, 1)));
+}
+
 fn leased_vfs() -> SimpleVfs {
     let mut vfs = SimpleVfs::new();
     let file = vfs.add_file(b"file", b"hello");

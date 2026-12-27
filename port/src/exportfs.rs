@@ -1076,7 +1076,7 @@ impl ServerBootstrapDriver {
                 self.session = Some(finished);
                 let mut session = self.session.take().map(|session| {
                     alloc::boxed::Box::new(ExportSession {
-                        session,
+                        session: alloc::boxed::Box::new(session),
                         msize: self.msize,
                         fids: BTreeMap::new(),
                         fid_meta: BTreeMap::new(),
@@ -1219,7 +1219,7 @@ enum QuotaAdmission {
 /// One sealed server session.
 pub struct ExportSession {
     certified: Option<certified::Scope>,
-    session: Session,
+    session: alloc::boxed::Box<Session>,
     msize: u32,
     fids: BTreeMap<u32, Qid>,
     fid_meta: BTreeMap<u32, FidMeta>,
@@ -1538,9 +1538,13 @@ impl ExportSession {
         fid: u32,
         mode: u8,
         now: u64,
+        vfs: &dyn ExportVfs,
     ) -> core::result::Result<Option<(u32, u64, ReclaimLeaseMode, u64)>, &'static str> {
         let Some(lease) = self.lease.clone() else { return Ok(None) };
         let Some(qid) = self.fids.get(&fid).copied() else { return Ok(None) };
+        if vfs.volatility(&qid) == VolatilityClass::Volatile {
+            return Ok(None);
+        }
         let write = open_perms(mode).contains(PermMask::WRITE);
         let generation = if write {
             match lease.request_write(qid.path, self.client_id, now) {
@@ -2820,11 +2824,10 @@ impl ExportSession {
                 if let Some(qid) = self.fids.get(fid).copied() {
                     let class = vfs.volatility(&qid);
                     if class == VolatilityClass::Volatile {
-                        let meta = self.fid_meta.get(fid);
                         volatile = Some(QidVolatility {
                             class: class.as_byte(),
-                            lease_gen: meta.map_or(0, |meta| meta.lease_generation),
-                            granted_mode: meta.map_or(0, |meta| meta.lease_mode),
+                            lease_gen: 0,
+                            granted_mode: 0,
                         });
                     }
                 }
@@ -2885,7 +2888,7 @@ impl ExportSession {
                         self.sync_fid(fid, vfs);
                     }
                     if let Some((fid, mode)) = lease_open {
-                        match self.acquire_open_lease(fid, mode, now) {
+                        match self.acquire_open_lease(fid, mode, now, vfs) {
                             Ok(Some((fid, qid_path, lease_mode, generation))) => {
                                 self.record_lease(fid, qid_path, lease_mode, generation, self.client_id);
                             }
@@ -3700,7 +3703,7 @@ impl ExportSession {
             }
         };
         let pending_lease = match lease_open {
-            Some((fid, mode)) => match self.acquire_open_lease(fid, mode, now) {
+            Some((fid, mode)) => match self.acquire_open_lease(fid, mode, now, vfs) {
                 Ok(lease) => lease,
                 Err(_) => {
                     if let Some(receipt) = quota_charge {
@@ -3780,8 +3783,8 @@ impl ExportSession {
         if read_volatile {
             exts.qid_volatility = Some(QidVolatility {
                 class: VolatilityClass::Volatile.as_byte(),
-                lease_gen: lease_info.map_or(0, |info| info.0),
-                granted_mode: lease_info.map_or(0, |info| info.1),
+                lease_gen: 0,
+                granted_mode: 0,
             });
         }
         exts.page_manifest = manifest;
@@ -4010,11 +4013,13 @@ pub(crate) fn reply_volatility<'a>(
         reply,
         Msg::Rwalk { .. } | Msg::Ropen { .. } | Msg::Rcreate { .. } | Msg::Rattach { .. }
     );
+    let class = qid.map(|qid| vfs.volatility(qid));
+    let lease = lease.filter(|_| class != Some(VolatilityClass::Volatile));
     let (lease_gen, granted_mode) = lease.unwrap_or((0, 0));
     Exts {
         cap_token: named.then_some(cap_token),
-        qid_volatility: qid.map(|qid| QidVolatility {
-            class: vfs.volatility(qid).as_byte(),
+        qid_volatility: qid.map(|_| QidVolatility {
+            class: class.unwrap_or(VolatilityClass::Immutable).as_byte(),
             lease_gen,
             granted_mode,
         }),

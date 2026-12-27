@@ -463,18 +463,25 @@ impl Drop for SlotGuard<'_> {
 }
 
 pub struct PrincipalMeterTable {
-    shards: [[MeterSlot; SLOTS_PER_SHARD]; SHARD_COUNT],
+    shards: alloc::boxed::Box<[MeterSlot]>,
     anon_parent: MeterSlot,
 }
 
 impl PrincipalMeterTable {
     pub fn new() -> Self {
+        let mut shards = alloc::vec::Vec::with_capacity(TOTAL_SLOTS);
+        for _ in 0..TOTAL_SLOTS {
+            shards.push(MeterSlot::new());
+        }
         Self {
-            shards: core::array::from_fn(|_| {
-                core::array::from_fn(|_| MeterSlot::new())
-            }),
+            shards: shards.into_boxed_slice(),
             anon_parent: MeterSlot::with_owner(ANON_PARENT_KEY),
         }
+    }
+
+    fn shard(&self, shard_idx: usize) -> &[MeterSlot] {
+        let base = shard_idx * SLOTS_PER_SHARD;
+        &self.shards[base..base + SLOTS_PER_SHARD]
     }
 
     fn with_existing<R>(
@@ -483,7 +490,7 @@ impl PrincipalMeterTable {
         f: impl FnOnce(&MeterSlot) -> R,
     ) -> Option<R> {
         let (shard_idx, start) = hash_shard(key);
-        let shard = &self.shards[shard_idx];
+        let shard = self.shard(shard_idx);
         for offset in 0..SLOTS_PER_SHARD {
             let slot = &shard[(start + offset) & (SLOTS_PER_SHARD - 1)];
             let _guard = slot.lock_slot();
@@ -503,7 +510,7 @@ impl PrincipalMeterTable {
     ) -> Result<R, QuotaRejectReason> {
         for attempt in 0..2 {
             let (shard_idx, start) = hash_shard(key);
-            let shard = &self.shards[shard_idx];
+            let shard = self.shard(shard_idx);
             for offset in 0..SLOTS_PER_SHARD {
                 let slot = &shard[(start + offset) & (SLOTS_PER_SHARD - 1)];
                 let _guard = slot.lock_slot();
@@ -542,22 +549,20 @@ impl PrincipalMeterTable {
     /// Reclaims idle slots whose meters have no outstanding debt and no open fids.
     pub fn reclaim_idle(&self, now_ns: u64, now_ms: u64) -> usize {
         let mut reclaimed = 0usize;
-        for shard in &self.shards {
-            for slot in shard {
-                let _guard = slot.lock_slot();
-                if slot.owner_key.load(Ordering::Relaxed) == 0 {
-                    continue;
-                }
-                if slot.open_fids.load(Ordering::Relaxed) != 0 {
-                    continue;
-                }
-                if slot.byte_meter.reset_if_idle(now_ns)
-                    && slot.iops_meter.reset_if_idle(now_ns)
-                {
-                    slot.owner_key.store(0, Ordering::Release);
-                    slot.clear_metadata(now_ms);
-                    reclaimed += 1;
-                }
+        for slot in self.shards.iter() {
+            let _guard = slot.lock_slot();
+            if slot.owner_key.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            if slot.open_fids.load(Ordering::Relaxed) != 0 {
+                continue;
+            }
+            if slot.byte_meter.reset_if_idle(now_ns)
+                && slot.iops_meter.reset_if_idle(now_ns)
+            {
+                slot.owner_key.store(0, Ordering::Release);
+                slot.clear_metadata(now_ms);
+                reclaimed += 1;
             }
         }
         reclaimed
@@ -565,12 +570,10 @@ impl PrincipalMeterTable {
 
     pub fn active_slots(&self) -> usize {
         let mut count = 0usize;
-        for shard in &self.shards {
-            for slot in shard {
-                let _guard = slot.lock_slot();
-                if slot.owner_key.load(Ordering::Relaxed) != 0 {
-                    count += 1;
-                }
+        for slot in self.shards.iter() {
+            let _guard = slot.lock_slot();
+            if slot.owner_key.load(Ordering::Relaxed) != 0 {
+                count += 1;
             }
         }
         count
