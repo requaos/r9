@@ -1,6 +1,6 @@
 # Mesh Telemetry, RBAC, R9MS, and Meshviz
 
-**Status:** M0 contracts frozen; host-tested primitives, M3.1 route telemetry, M3.2/M3.4 identity/quota administration, M4.1 deferred export enforcement, M4.2 live R9MS/feedback mesh namespace, compound probe/relay transport, fixture meshviz/collector, and scoped inference guardrails landed; live probe/collector/userland integration and physical gates pending. See [VERIFICATION.md](VERIFICATION.md).
+**Status:** M0 contracts frozen; host-tested primitives, M3.1 route telemetry, M3.2/M3.4 identity/quota administration, M4.1 deferred export enforcement, M4.2 live R9MS/feedback mesh namespace, compound probe/relay transport, M4.3 sealed probe/live collector and authenticated inference principal-capability bridge, fixture meshviz/collector, and scoped inference guardrails landed; production meshviz/userland integration and physical gates pending. See [VERIFICATION.md](VERIFICATION.md).
 
 This folder contains one coordinated program for lock-free mesh telemetry, RBAC feedback/congestion control, the R9MS record and four-class inspector, and native `meshviz`.
 
