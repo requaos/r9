@@ -42,9 +42,19 @@ const ANON_UID: u32 = 0xFFFF_FFFF;
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 static TEST_NOW_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
 static RELAY_CLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+static CHAIN_RELAY1_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+static CHAIN_RELAY2_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
 
 fn relay_clock() -> u64 {
     RELAY_CLOCK_MS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn chain_relay1_clock() -> u64 {
+    CHAIN_RELAY1_MS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn chain_relay2_clock() -> u64 {
+    CHAIN_RELAY2_MS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn serial() -> MutexGuard<'static, ()> {
@@ -1226,5 +1236,111 @@ fn relay_forwards_deducted_deadline_and_drops_expired_requests() {
     assert_eq!(
         setup.state.lock().unwrap().vfs.deadlines.last().copied(),
         Some(None)
+    );
+}
+
+
+struct ChainState {
+    server: ExportSession,
+    relay: ForwardVfs,
+    now_ms: u64,
+    closed: bool,
+}
+
+struct ChainLink {
+    state: Arc<Mutex<ChainState>>,
+}
+
+impl UpstreamLink for ChainLink {
+    fn exchange(&mut self, packet: &mut [u8]) -> core::result::Result<Vec<Vec<u8>>, &'static str> {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Err("forwarding: chain session closed");
+        }
+        let now = state.now_ms;
+        let mut factotum = MockFactotum;
+        let ChainState { server, relay, .. } = &mut *state;
+        server
+            .handle_packet(packet, relay, now, &mut factotum)
+            .map_err(|_| "forwarding: chain protocol error")
+    }
+
+    fn server_identity(&self) -> Option<ForwardIdentity> {
+        let state = self.state.lock().unwrap();
+        if !state.server.is_transport_authenticated() {
+            return None;
+        }
+        Some(ForwardIdentity {
+            principal_uid: state.server.principal_uid(),
+            peer_node: state.server.peer_node()?,
+            cap_token: state.server.cap_token(),
+            client_id: state.server.client_id(),
+        })
+    }
+}
+
+#[test]
+fn relay_chain_deducts_each_hop_and_drops_expired_before_origin() {
+    let _serial = serial();
+    CHAIN_RELAY1_MS.store(1_000, std::sync::atomic::Ordering::Relaxed);
+    CHAIN_RELAY2_MS.store(1_000, std::sync::atomic::Ordering::Relaxed);
+    let id = identity(8110, 0xe2, 0xf2, 14);
+    let (origin_state, origin_session, _origin_hub) = fixture_parts(id, b"data");
+    let origin_upstream = make_upstream(Arc::clone(&origin_state), origin_session, id);
+    let mut relay2 =
+        ForwardVfs::new(id, origin_upstream, ForwardConfig::new()).expect("second relay");
+    relay2.set_relay_clock(chain_relay2_clock);
+    let hub2 = Arc::new(Hub::new(Table::new(64).expect("chain lease table")));
+    let (mut server2, session2_client) = feature_exchange(
+        ServerFeaturePolicy { supported: FEAT_BURST_FENCED_WRITES },
+        FEAT_BURST_FENCED_WRITES,
+        8192,
+    );
+    server2.set_lease(hub2, id.client_id, test_clock);
+    server2.set_peer(Some(id.peer_node), Some(id.cap_token));
+    server2.set_principal_uid(id.principal_uid);
+    let chain_state = Arc::new(Mutex::new(ChainState {
+        server: server2,
+        relay: relay2,
+        now_ms: 1_200,
+        closed: false,
+    }));
+    let upstream1 = UpstreamExportClient::new(
+        session2_client,
+        8192,
+        id,
+        Box::new(ChainLink { state: Arc::clone(&chain_state) }),
+    )
+    .expect("first relay upstream");
+    let mut relay1 =
+        ForwardVfs::new(id, upstream1, ForwardConfig::new()).expect("first relay");
+    relay1.set_relay_clock(chain_relay1_clock);
+    let root = relay1.root_qid();
+    let file = relay1.walk(&root, b"file").expect("chain walk");
+    relay1.open(&file, 1, OpenFormat::Ascii).expect("chain open");
+    origin_state.lock().unwrap().vfs.deadlines.clear();
+
+    // 1000 ms budget arrives at relay1@1000; relay1 forwards at 1200 (200 ms
+    // residence), relay2 arrives at 1200 and forwards at 1500 (300 ms more):
+    // the origin sees 500 ms remaining after two live relay hops.
+    CHAIN_RELAY1_MS.store(1_200, std::sync::atomic::Ordering::Relaxed);
+    CHAIN_RELAY2_MS.store(1_500, std::sync::atomic::Ordering::Relaxed);
+    relay1.set_request_deadline(Some(1_000_000_000), 1_000);
+    assert_eq!(relay1.read(&file, 0, 4).expect("chain read"), b"data");
+    assert_eq!(
+        origin_state.lock().unwrap().vfs.deadlines.last().copied(),
+        Some(Some(500_000_000)),
+        "both relays deducted their residence before the origin exchange"
+    );
+
+    // 800 ms budget: relay1 leaves 600 ms, relay2 expires before origin.
+    origin_state.lock().unwrap().vfs.deadlines.clear();
+    CHAIN_RELAY1_MS.store(1_200, std::sync::atomic::Ordering::Relaxed);
+    CHAIN_RELAY2_MS.store(1_900, std::sync::atomic::Ordering::Relaxed);
+    relay1.set_request_deadline(Some(800_000_000), 1_000);
+    assert!(relay1.read(&file, 0, 4).is_err(), "second hop drops expired request");
+    assert!(
+        origin_state.lock().unwrap().vfs.deadlines.is_empty(),
+        "expired multi-hop request never reaches the origin VFS"
     );
 }
