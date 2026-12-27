@@ -2557,3 +2557,19 @@ the existing crate/module `#![forbid(unsafe_code)]` boundaries, with explicit
 little-endian codecs and safe atomics/slices only. QEMU evidence is recorded
 in `docs/mesh-telemetry/VERIFICATION.md` §10; it proves aarch64 HVF guest
 integration only, not physical hardware or display correctness.
+
+
+## Mesh telemetry/RBAC M4.3/M5/M6.2 follow-up (2026-12-27)
+
+The follow-up adds **zero** new `unsafe` blocks, `unsafe fn`, `impl` blocks,
+extern blocks, traits, attributes, or function-pointer types. Changed Rust
+stays safe under existing crate/module `#![forbid(unsafe_code)]` boundaries:
+`port/src/{devmnt,aead_loop}.rs` (reclaim-token refresh and Noise rebind),
+`port/tests/exportfs_rbac_reclaim.rs` (adoption/fresh-token regression),
+`sys/src/libstd_r9/examples/discover/src/main.rs` (single mount-ctl write),
+`sys/src/libstd_r9/examples/r9-infer/tests/vfs.rs` (production serve CLI
+capability/scope/fail-closed tests), and
+`sys/src/libstd_r9/examples/meshviz/{src/main.rs,tests/stress.rs}` (probe
+soak and network-overhead percentile budgeting). QEMU evidence in
+`docs/mesh-telemetry/VERIFICATION.md` §11 proves aarch64 HVF integration only;
+no physical, x86_64 QEMU, or fleet safety claim is made.

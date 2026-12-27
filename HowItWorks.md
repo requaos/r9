@@ -2202,3 +2202,33 @@ captures, host stress p50/p95/p99 measurements, and limits. The desktop
 `meshviz` `--summary`/`--window-once` checks are wired into the desktop a64
 gate (`A2-MESHVIZ`/`A2-MESHVIZ-WINDOW`). No new unsafe sites were added;
 physical/fleet claims remain separate and pending.
+
+
+## Mesh telemetry/RBAC M4.3/M5/M6.2 follow-up (2026-12-27)
+
+The follow-up closes the live route-rebind path and adds downstream and
+sustained-load evidence. `ExportSession::adopt_transport` binds the fresh
+Noise `done` capability token, so `port/src/aead_loop.rs` now captures
+`factotum.cap_token()` during the rebind exchange, refreshes every live fid's
+reclaim token through `Mnt::refresh_reclaim_tokens`/`SealedHandles::refresh_tokens`,
+and only then replays `Treclaim`; stale or foreign tokens still fail closed.
+`discover` now writes the mount control exactly once per action (it no longer
+replays a failed one-shot `rebind` on the alternate alias). The aarch64 HVF
+two-guest discovery gate (`nix/gates/mesh-discovery-a64.sh`) passes twice end
+to end: authenticated endpoint change drives `Action::Rebind`, the guest
+preserves `/n/remote` and `/srv`, revokes the old serial, and reaches
+`ALL-OK`. `port/tests/aead_p6c_forward.rs` proves two-hop relay chains deduct
+200+300 ms of residence (1000 ms budget → 500 ms at origin) and drop an
+expired 800 ms budget at the second hop before the origin VFS.
+`r9-infer --serve --demo` production CLI tests attach a real RemoteLlm
+capability, create a session over 9P, reject ExportedGpu scope, and fail
+closed on missing, tampered, or wrong-key capabilities. The telemetry QEMU
+gate now runs a 1000-probe `meshviz --probe-soak` after live policy reload and
+records latency/wire percentiles; host stress tests assert and report
+per-probe network overhead (`bytes_p50/p95/p99=1384`, worst reservation
+`7988`). All changed Rust remains safe under existing `#![forbid(unsafe_code)]`
+boundaries. x86_64 QEMU, optional fleet/minimega, throttled
+shaping/security-flood/quiescence, desktop A2 execution, and M7 physical/scope
+evidence remain separate pending gates; Mali stays fail-closed and Raspberry
+Pi/V3D remains scope-pending. Exact commits, commands, captures, measurements,
+and limits are recorded in `docs/mesh-telemetry/VERIFICATION.md` §11.
