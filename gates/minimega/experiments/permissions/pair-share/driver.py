@@ -292,7 +292,7 @@ if(/bin/test -x /bin/domctl){{
         key=$work/sign.key
         pbin=$work/pair_share.policy
         gen_ok=0
-        if(/bin/domctl gen-node out=$key > $work/gen-node.log >[2=1])
+        if(/bin/domctl gen-node 'out='^$key > $work/gen-node.log >[2=1])
             gen_ok=1
         if(~ $gen_ok 1){{
             if(/bin/domctl rbac compile --dom {domain} --nix {policy_guest_path} --key $key --out $pbin > $work/compile.log >[2=1])
