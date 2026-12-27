@@ -22,6 +22,7 @@ use r9_cc::{CcDaemon, DEFAULT_CC_PORT, DEFAULT_STAGE_ROOT};
 
 const RECONNECT_DELAY: Duration = Duration::from_millis(250);
 const DETECT_WINDOW: Duration = Duration::from_millis(450);
+const PORT_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProtocolMode {
@@ -225,7 +226,7 @@ impl Read for PortReader {
         self.pending.clear();
         self.pending_pos = 0;
         loop {
-            match self.rx.recv() {
+            match self.rx.recv_timeout(PORT_READ_TIMEOUT) {
                 Ok(StreamEvent::Data(data)) => {
                     if data.is_empty() {
                         continue;
@@ -240,7 +241,10 @@ impl Read for PortReader {
                 }
                 Ok(StreamEvent::Eof) => return Ok(0),
                 Ok(StreamEvent::Error(e)) => return Err(e),
-                Err(_) => return Ok(0),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(io::Error::new(ErrorKind::TimedOut, "cc port read timed out"))
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
             }
         }
     }
