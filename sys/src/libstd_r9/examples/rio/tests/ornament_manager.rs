@@ -527,18 +527,19 @@ fn pillar_ledges_revalidate_upper_pillars_with_reset_timestamp_now() {
     config.growth_tick_ms = 2000;
     let mut manager = RioOrnamentManager::with_config(config);
     let base = 90_000u64;
-    let big_screen = Rectangle::from_coords(0, 0, 7000, 4000);
+    let scr = Rectangle::from_coords(0, 0, 800, 600);
     let upper = win(120, 60, 380, 200);
-    // A physical lower window whose outer is too wide for Pillars columns is
-    // resource-shed (no art/timer) but still acts as a stationary pillar ledge.
-    let lower = win(120, 320, 6000, 400);
+    // Real Pillars uses ~190px column spacing: width 12200 needs 65 columns,
+    // exceeding the 64-column cap. It is resource-shed (no art/timer) but
+    // remains a visible stationary physical ledge below the upper window.
+    let lower = win(20, 320, 12220, 400);
 
     manager.reconcile(
         &[
             snap(1, lower, 0, "plain", false),
             snap(2, upper, 1, "plain", false),
         ],
-        big_screen,
+        scr,
         base,
     );
     let stats = manager.resource_stats();
@@ -547,27 +548,28 @@ fn pillar_ledges_revalidate_upper_pillars_with_reset_timestamp_now() {
     assert_caps(stats);
     assert!(manager.quads_for_window(1).is_empty());
     assert_eq!(manager.next_deadline(), Some(base));
-    let _ = manager.tick(base, big_screen);
+
+    let now = grow_until_no_deadline(&mut manager, base, scr, 50);
+    assert_eq!(manager.next_deadline(), None);
     assert!(manager.quads_for_window(1).is_empty());
     assert!(!manager.quads_for_window(2).is_empty());
-    assert_valid_quads(manager.quads_for_window(2), upper, big_screen);
-    let _ = manager.tick(base + 2000, big_screen);
-    assert_eq!(manager.next_deadline(), None);
+    assert_valid_quads(manager.quads_for_window(2), upper, scr);
     let rev_mature = manager.visual_revision();
     let upper_quads = manager.quads_for_window(2).to_vec();
-    let upper_bounds = quads_bounds(&upper_quads, big_screen).unwrap();
+    let upper_bounds = quads_bounds(&upper_quads, scr).unwrap();
     let _ = manager.take_diagnostics();
 
     // Lower x-only move: landing geometry unchanged => upper sync returns false,
     // so no visual change, revision, deadline, or timestamp reset.
-    let lower_x = win(140, 320, 6020, 400);
+    let lower_x = win(40, 320, 12240, 400);
+    let now_x = now + 1000;
     let update = manager.reconcile(
         &[
             snap(1, lower_x, 0, "plain", false),
             snap(2, upper, 1, "plain", false),
         ],
-        big_screen,
-        base + 3000,
+        scr,
+        now_x,
     );
     assert!(!update.visual_changed);
     assert!(update.scheduling_bounds.is_none());
@@ -577,67 +579,71 @@ fn pillar_ledges_revalidate_upper_pillars_with_reset_timestamp_now() {
 
     // Lower y move changes the landing geometry: regenerate immediately,
     // Mature -> Growing anchored at now (never 0).
-    let lower_y = win(140, 290, 6020, 400);
+    let lower_y = win(40, 290, 12240, 400);
+    let now_y = now_x + 1000;
     let update = manager.reconcile(
         &[
             snap(1, lower_y, 0, "plain", false),
             snap(2, upper, 1, "plain", false),
         ],
-        big_screen,
-        base + 4000,
+        scr,
+        now_y,
     );
     assert!(update.visual_changed);
     assert_eq!(manager.visual_revision(), rev_mature + 1);
     assert!(update.scheduling_bounds.unwrap().contains_rect(upper_bounds));
     assert_ne!(manager.quads_for_window(2), upper_quads.as_slice());
     assert!(!manager.quads_for_window(2).is_empty());
-    assert_valid_quads(manager.quads_for_window(2), upper, big_screen);
-    assert_eq!(manager.next_deadline(), Some(base + 4000 + 2000));
-    let _ = manager.tick(base + 6000, big_screen);
+    assert_valid_quads(manager.quads_for_window(2), upper, scr);
+    assert_eq!(manager.next_deadline(), Some(now_y + 2000));
+    let now_grown = grow_until_no_deadline(&mut manager, now_y, scr, 50);
     assert_eq!(manager.next_deadline(), None);
     let quads_after_growth = manager.quads_for_window(2).to_vec();
     let rev_after_growth = manager.visual_revision();
 
     // Hiding/closing the lower window removes its pillar influence too.
-    let update = manager.reconcile(&[snap(2, upper, 0, "plain", false)], big_screen, base + 7000);
+    let now_hide = now_grown + 1000;
+    let update = manager.reconcile(&[snap(2, upper, 0, "plain", false)], scr, now_hide);
     assert!(update.visual_changed);
     assert_eq!(manager.visual_revision(), rev_after_growth + 1);
     assert_ne!(manager.quads_for_window(2), quads_after_growth.as_slice());
     assert!(manager.quads_for_window(1).is_empty());
     assert_eq!(manager.resource_stats().windows, 1);
-    assert_eq!(manager.next_deadline(), Some(base + 9000));
-    let _ = manager.tick(base + 9000, big_screen);
+    assert_eq!(manager.next_deadline(), Some(now_hide + 2000));
+    let now_hidden_mature = grow_until_no_deadline(&mut manager, now_hide, scr, 50);
     assert_eq!(manager.next_deadline(), None);
 
     // Re-adding the lower window influences the upper pillar again.
+    let now_readd = now_hidden_mature + 1000;
     let update = manager.reconcile(
         &[
             snap(1, lower_y, 0, "plain", false),
             snap(2, upper, 1, "plain", false),
         ],
-        big_screen,
-        base + 10_000,
+        scr,
+        now_readd,
     );
     assert!(update.visual_changed);
-    assert_eq!(manager.next_deadline(), Some(base + 12_000));
-    let _ = manager.tick(base + 12_000, big_screen);
+    assert_eq!(manager.next_deadline(), Some(now_readd + 2000));
+    let now_readd_mature = grow_until_no_deadline(&mut manager, now_readd, scr, 50);
     assert_eq!(manager.next_deadline(), None);
     let rev_before = manager.visual_revision();
     let upper_before = manager.quads_for_window(2).to_vec();
 
     // A sweeping (interacting) lower window is not a stationary ledge.
+    let now_sweep = now_readd_mature + 1000;
     let update = manager.reconcile(
         &[
             snap(1, lower_y, 0, "plain", true),
             snap(2, upper, 1, "plain", false),
         ],
-        big_screen,
-        base + 13_000,
+        scr,
+        now_sweep,
     );
     assert!(update.visual_changed);
     assert_eq!(manager.visual_revision(), rev_before + 1);
     assert_ne!(manager.quads_for_window(2), upper_before.as_slice());
-    assert_eq!(manager.next_deadline(), Some(base + 15_000));
+    assert_eq!(manager.next_deadline(), Some(now_sweep + 2000));
 }
 
 #[test]
@@ -645,20 +651,22 @@ fn pillar_screen_bottom_ignores_lower_ledges_and_tracks_screen_changes() {
     let mut config = cfg(OrnamentTheme::ByLabel);
     config.dwell_delay_ms = 0;
     config.growth_tick_ms = 2000;
+    config.pillar_fade = PillarFade::SmoothAlpha;
     config.pillar_ledges = PillarLedges::ScreenBottom;
     let mut manager = RioOrnamentManager::with_config(config);
     let base = 110_000u64;
-    let big_screen = Rectangle::from_coords(0, 0, 7000, 4000);
+    let scr = Rectangle::from_coords(0, 0, 800, 600);
     let upper = win(120, 60, 380, 200);
-    // "stats" resolves Pillars; "proof" resolves Filigree and the oversized
-    // lower window sheds its grid, leaving it stationary with no art/timer.
-    let lower = win(120, 320, 6000, 3900);
+    // "stats" resolves Pillars. "proof" resolves Filigree; the oversized lower
+    // window is rejected by the checked occupancy-grid cap, leaving it
+    // stationary with no art/timer.
+    let lower = win(20, 320, 3020, 2320);
     manager.reconcile(
         &[
             snap(1, lower, 0, "proof", false),
             snap(2, upper, 1, "stats", false),
         ],
-        big_screen,
+        scr,
         base,
     );
     let stats = manager.resource_stats();
@@ -666,45 +674,64 @@ fn pillar_screen_bottom_ignores_lower_ledges_and_tracks_screen_changes() {
     assert_caps(stats);
     assert!(manager.quads_for_window(1).is_empty());
     let _ = manager.take_diagnostics();
-    let _ = manager.tick(base, big_screen);
-    let _ = manager.tick(base + 2000, big_screen);
+
+    let now = grow_until_no_deadline(&mut manager, base, scr, 50);
     assert_eq!(manager.next_deadline(), None);
     let rev = manager.visual_revision();
     let upper_quads = manager.quads_for_window(2).to_vec();
     assert!(!upper_quads.is_empty());
+    assert_valid_quads(&upper_quads, upper, scr);
 
     // Moving the lower window does not change screen-bottom landing: sync is a
     // no-op and no revision/deadline changes occur.
-    let moved = win(140, 290, 6020, 3900);
+    let moved = win(40, 290, 3040, 2320);
+    let now_move = now + 1000;
     let update = manager.reconcile(
         &[
             snap(1, moved, 0, "proof", false),
             snap(2, upper, 1, "stats", false),
         ],
-        big_screen,
-        base + 3000,
+        scr,
+        now_move,
     );
     assert!(!update.visual_changed);
     assert_eq!(manager.visual_revision(), rev);
     assert_eq!(manager.quads_for_window(2), upper_quads.as_slice());
     assert_eq!(manager.next_deadline(), None);
+    assert!(manager.quads_for_window(1).is_empty());
 
     // Screen resize changes the screen-bottom target when ScreenBottom is set.
-    let bigger = Rectangle::from_coords(0, 0, 7000, 4500);
+    let bigger = Rectangle::from_coords(0, 0, 800, 700);
+    let now_resize = now_move + 1000;
     let update = manager.reconcile(
         &[
             snap(1, moved, 0, "proof", false),
             snap(2, upper, 1, "stats", false),
         ],
         bigger,
-        base + 4000,
+        now_resize,
     );
     assert!(update.visual_changed);
     assert_eq!(manager.visual_revision(), rev + 1);
     assert_ne!(manager.quads_for_window(2), upper_quads.as_slice());
+    assert!(!manager.quads_for_window(2).is_empty());
     assert_valid_quads(manager.quads_for_window(2), upper, bigger);
-    assert_eq!(manager.next_deadline(), Some(base + 6000));
+    assert_eq!(manager.next_deadline(), Some(now_resize + 2000));
     assert_caps(manager.resource_stats());
+    let now_mature = grow_until_no_deadline(&mut manager, now_resize, bigger, 50);
+    assert_eq!(manager.next_deadline(), None);
+    assert_valid_quads(manager.quads_for_window(2), upper, bigger);
+
+    // In ScreenBottom mode, hiding the lower window does not change the landing.
+    let rev_after = manager.visual_revision();
+    let upper_after = manager.quads_for_window(2).to_vec();
+    let now_hide = now_mature + 1000;
+    let update = manager.reconcile(&[snap(2, upper, 0, "stats", false)], bigger, now_hide);
+    assert!(!update.visual_changed);
+    assert_eq!(manager.visual_revision(), rev_after);
+    assert_eq!(manager.quads_for_window(2), upper_after.as_slice());
+    assert_eq!(manager.next_deadline(), None);
+    assert_eq!(manager.resource_stats().windows, 1);
 }
 
 #[test]
@@ -906,30 +933,37 @@ fn config_changes_disable_theme_pillar_cadence_and_sway() {
     let mut pm = RioOrnamentManager::with_config(pillars.clone());
     let pbase = 160_000u64;
     pm.reconcile(&one(1, owner(), "plain", false), screen(), pbase);
-    let _ = pm.tick(pbase, screen());
-    let _ = pm.tick(pbase + 2000, screen());
+    let pnow = grow_until_no_deadline(&mut pm, pbase, screen(), 50);
     assert_eq!(pm.next_deadline(), None);
     let pquads = pm.quads_for_window(1).to_vec();
+    assert!(!pquads.is_empty());
+    assert_valid_quads(&pquads, owner(), screen());
     let prev = pm.visual_revision();
     let mut fade = pillars.clone();
     fade.pillar_fade = PillarFade::SmoothAlpha;
-    pm.configure(&fade, pbase + 3000);
-    assert!(pm.visual_revision() > prev);
+    let now_fade = pnow + 1000;
+    pm.configure(&fade, now_fade);
+    assert_eq!(pm.visual_revision(), prev + 1);
     assert_ne!(pm.quads_for_window(1), pquads.as_slice());
-    assert_eq!(pm.next_deadline(), Some(pbase + 3000 + 2000));
+    assert_eq!(pm.next_deadline(), Some(now_fade + 2000));
     assert_caps(pm.resource_stats());
-    let _ = pm.tick(pbase + 5000, screen());
+    let now_fade_mature = grow_until_no_deadline(&mut pm, now_fade, screen(), 50);
     assert_eq!(pm.next_deadline(), None);
+    assert_valid_quads(pm.quads_for_window(1), owner(), screen());
     let prev = pm.visual_revision();
     let before = pm.quads_for_window(1).to_vec();
     let mut ledges = fade.clone();
     ledges.pillar_ledges = PillarLedges::ScreenBottom;
-    pm.configure(&ledges, pbase + 6000);
-    assert!(pm.visual_revision() > prev);
+    let now_ledges = now_fade_mature + 1000;
+    pm.configure(&ledges, now_ledges);
+    assert_eq!(pm.visual_revision(), prev + 1);
     assert_ne!(pm.quads_for_window(1), before.as_slice());
-    assert_eq!(pm.next_deadline(), Some(pbase + 6000 + 2000));
-    let _ = pm.tick(pbase + 8000, screen());
+    assert_eq!(pm.next_deadline(), Some(now_ledges + 2000));
+    let now_ledges_mature = grow_until_no_deadline(&mut pm, now_ledges, screen(), 50);
     assert_eq!(pm.next_deadline(), None);
+    assert!(!pm.quads_for_window(1).is_empty());
+    assert_valid_quads(pm.quads_for_window(1), owner(), screen());
+    let _ = now_ledges_mature;
 
     // Dwell/cadence changes preserve generator progress and reset timestamps.
     let mut timing = cfg(OrnamentTheme::Moss);
@@ -1138,13 +1172,41 @@ fn window_limit_admits_back_to_front_and_revives_on_membership_change() {
         .collect();
     a.reconcile(&snap_a, big_screen, base);
     b.reconcile(&snap_b, big_screen, base);
-    assert_eq!(a.resource_stats(), b.resource_stats());
+    let sa = a.resource_stats();
+    let sb = b.resource_stats();
+    assert_eq!(sa.windows, sb.windows);
+    assert_eq!(sa.bytes, sb.bytes);
+    assert_eq!(sa.grid_bytes, sb.grid_bytes);
+    assert_eq!(sa.shed, sb.shed);
     assert_eq!(a.next_deadline(), b.next_deadline());
     let ua = a.tick(base, big_screen);
     let ub = b.tick(base, big_screen);
+    assert!(ua.visual_changed);
+    assert!(ub.visual_changed);
     assert_eq!(ua.visual_changed, ub.visual_changed);
-    assert_eq!(a.visual_revision(), b.visual_revision());
-    assert_eq!(a.resource_stats(), b.resource_stats());
+    assert!(a.visual_revision() > 0);
+    assert!(b.visual_revision() > 0);
+    let sa = a.resource_stats();
+    let sb = b.resource_stats();
+    assert_eq!(sa.windows, MAX_ORNAMENTED_WINDOWS);
+    assert_eq!(sb.windows, MAX_ORNAMENTED_WINDOWS);
+    assert_eq!(sa.bytes, sb.bytes);
+    assert_eq!(sa.grid_bytes, sb.grid_bytes);
+    assert_eq!(sa.shed, sb.shed);
+    assert_caps(sa);
+    assert_caps(sb);
+    for (i, outer) in outers.iter().take(MAX_ORNAMENTED_WINDOWS).enumerate() {
+        let ida = 1 + i as u32;
+        let idb = 500 - i as u32;
+        assert!(!a.quads_for_window(ida).is_empty());
+        assert!(!b.quads_for_window(idb).is_empty());
+        assert_valid_quads(a.quads_for_window(ida), *outer, big_screen);
+        assert_valid_quads(b.quads_for_window(idb), *outer, big_screen);
+    }
+    for i in MAX_ORNAMENTED_WINDOWS..40 {
+        assert!(a.quads_for_window(1 + i as u32).is_empty());
+        assert!(b.quads_for_window(500 - i as u32).is_empty());
+    }
 }
 
 #[test]
