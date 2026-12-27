@@ -38,9 +38,24 @@ Every node deliberately declares:
   `boot.initrd.packages = [ "boot" ]`, `boot.nvram.partition =
   "ram-ephemeral"`, `system.stateVersion = "2026.12"`,
   `system.pkgIndex = "/cfg/r9/pkgs.idx"`;
-- `networking = { sysname = "<node>"; domain = "lab.r9"; }`,
-  `mesh.join.enable = true` with the placeholder 64-zero `rootCaPub` (the
-  `r9Image` wrapper injects the real publisher key at build time);
+- `networking = { sysname = "<node>"; domain = "lab.r9"; }`, a pre-activation
+  `/bin/echo -n <node> > /dev/sysname` write, `mesh.join.enable = true` with
+  the placeholder 64-zero `rootCaPub` (the `r9Image` wrapper injects the real
+  publisher key at build time);
+- declarative `networking.interfaces` on `fossil01` and `cpu01`..`cpu05`
+  compiled into the `r9-network` activation hook:
+  - pair-share VLAN 120: `fossil01` ether1 `10.120.0.10/24` (ether0 storage
+    `ipv4 = "none"`), `cpu01` `10.120.0.11/24`, `cpu02` `10.120.0.12/24`,
+    `cpu03` `10.120.0.13/24`, `cpu05` `10.120.0.15/24`;
+  - relay-4: `cpu01` ether0 `10.121.0.1/24`; `cpu02` ether0
+    `10.121.0.2/24` and ether1 `10.122.0.2/24`; `cpu03` ether0
+    `10.122.0.3/24` and ether1 `10.123.0.3/24`; `cpu04` ether0
+    `10.123.0.4/24`.
+  Shared `ether0` interfaces list the relay address first (space-separated
+  CIDRs configure multiple addresses on one bound `ipifc` conversation in
+  order) so discovery/beacon primary-address selection uses the relay
+  endpoint when the node runs relay-4. No L2 shortcuts or probe-local `/net`
+  binds are used.
 - minimal services disabled as in `gates/nix/mesh-a64-node.nix`:
   `services.crlsync.enable = false`, `mesh.discover.enable = false`,
   `services.cpu.migration.enable = false`, `programs.git.enable = false`,
@@ -134,11 +149,15 @@ one supervisor-owned `/bin/r9-cc` and the pre-activation `#P` union bind; see
 `docs/minimega-experiments/VERIFICATION.md` for exact evidence paths.
 
 Known gaps/limitations at this phase:
-- x86_64-native images were not built or live-tested because this host is
-  aarch64 and has no x86_64 venue (`venue_missing:x86_64-native`).
-- Boot activation does not yet write `networking.sysname` into `/dev/sysname`
-  on the node images; the `perm.pair-share` probe observed
-  `node-identity-mismatch` on all five nodes. The probe still fails closed on
-  missing mesh/9P prerequisites and makes no PASS claim.
+- x86_64-native images were not live-tested because this host is aarch64 and
+  has no x86_64 venue (`venue_missing:x86_64-native`); host configuration
+  evaluation covers both architectures.
+- The previous `df6263a6` images predate the sysname pre-activation write,
+  auxtools inclusion, and network activation. Fresh images from this tree
+  must be built and the serial live acceptance runs run later; live boot
+  acceptance for the new network contract has not been run yet. The scenario
+  drivers still need to adopt the shared provisioning helpers; until then the
+  M2.2/M2.3 probes continue to fail closed on their named missing
+  prerequisites with no PASS claim.
 - `control.native-cc` final evidence is commit `df6263a6`; docs updates after it
   do not change code or image inputs.

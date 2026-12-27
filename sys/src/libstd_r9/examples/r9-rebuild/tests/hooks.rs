@@ -155,6 +155,50 @@ fn networking_interfaces_compile_a_generated_network_hook() {
 }
 
 #[test]
+fn networking_interfaces_compile_multiple_addresses_on_one_interface() {
+    let body = r#"
+      networking = {
+        interfaces = {
+          ether0.ipv4 = { address = "10.121.0.1/24 10.120.0.11/24"; };
+          ether1 = { ipv4 = { address = "10.122.0.2/24,10.120.0.12/24"; }; ipv6LinkLocal = false; };
+          ether2 = { ipv4 = { address = "10.123.0.3/24"; }; };
+        };
+      };
+    "#;
+    let evaluated = evaluate(body);
+    let hooks = compile_hooks(&evaluated.spec);
+    let text = &hooks
+        .iter()
+        .find(|hook| hook.hook.name.as_deref() == Some("r9-network"))
+        .expect("generated network hook")
+        .text;
+    for needle in [
+        "r9ifc=`{/bin/cat /net/ipifc/clone}",
+        "/bin/echo bind ether /net/ether0 > /net/ipifc/$r9ifc/ctl || echo 'r9-network: ether0 configure failed'",
+        "/bin/echo add \"10.121.0.1\" \"255.255.255.0\" > /net/ipifc/$r9ifc/ctl || echo 'r9-network: ether0 configure failed'",
+        "/bin/echo add \"10.120.0.11\" \"255.255.255.0\" > /net/ipifc/$r9ifc/ctl || echo 'r9-network: ether0 configure failed'",
+        "/bin/echo ra6 recvra 1 > /net/ipifc/$r9ifc/ctl || echo 'r9-network: ether0 ipv6 failed'",
+        "/bin/echo bind ether /net/ether1 > /net/ipifc/$r9ifc/ctl || echo 'r9-network: ether1 configure failed'",
+        "/bin/echo add \"10.122.0.2\" \"255.255.255.0\" > /net/ipifc/$r9ifc/ctl || echo 'r9-network: ether1 configure failed'",
+        "/bin/echo add \"10.120.0.12\" \"255.255.255.0\" > /net/ipifc/$r9ifc/ctl || echo 'r9-network: ether1 configure failed'",
+        "/bin/ipconfig -6 -h hook01 ether /net/ether2 add \"10.123.0.3\" \"24\" || echo 'r9-network: ether2 configure failed'",
+    ] {
+        assert!(text.contains(needle), "network hook missing {needle:?}\n{text}");
+    }
+    let ether0 = text.find("add \"10.121.0.1\"").expect("first ether0 address");
+    let ether0_pair = text.find("add \"10.120.0.11\"").expect("pair-share ether0 address");
+    assert!(ether0 < ether0_pair, "relay address must precede pair-share address\n{text}");
+    assert!(!text.contains("ether1 ipv6 failed"), "ipv6LinkLocal=false disables ether1 ra6\n{text}");
+    assert!(!text.contains("ether0 >/tmp/ipconfig"), "multi-address ether0 binds one ipifc conv\n{text}");
+    let multi = compile_hooks(
+        &evaluate(r#"networking = { interfaces.ether0.ipv4 = { address = "10.0.0.1/24 10.0.0.2/33"; }; };"#)
+            .spec,
+    );
+    let text = &multi[0].text;
+    assert!(text.contains("invalid ipv4 config for ether0"), "{text}");
+}
+
+#[test]
 fn a_generation_writes_its_hooks_and_a_manifest_that_reads_back() {
     let root = temp_root("disk");
     let evaluated = evaluate(HOOKS);

@@ -61,7 +61,7 @@ let
       address = mkOption {
         type = types.str;
         example = "10.20.0.2/24";
-        description = "IPv4 CIDR address.";
+        description = "IPv4 CIDR address; space- or comma-separated CIDRs configure multiple addresses on one interface.";
       };
       gateway = mkOption {
         type = types.nullOr types.str;
