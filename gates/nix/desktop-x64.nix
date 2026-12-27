@@ -24,6 +24,7 @@
     sound = true;
 
     imageBootstrap = true;
+    installerMode = "none";
     baseManifest = "desktop-base";
     persistRoot = true;
     boots = 2;
