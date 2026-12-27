@@ -35,6 +35,9 @@ pub const PORT_TESTS: &[&str] = &[
     "aead_p6c_forward",
     "mesh_stats",
     "quota_enforcer",
+    "mesh_route_telemetry",
+    "local_ext_test",
+    "exportfs_rbac_reclaim",
 ];
 
 /// The `crypto` test targets the step runs, one `--test NAME` per entry.
@@ -256,7 +259,7 @@ mod tests {
     fn test9p_command_specs_name_every_listed_file() {
         let cargo = Path::new("/usr/bin/cargo");
         let specs = command_specs(cargo);
-        assert_eq!(specs.len(), 56, "twenty-eight legs, each with a scalar twin: {specs:?}");
+        assert_eq!(specs.len(), 66, "thirty-three legs, each with a scalar twin: {specs:?}");
 
         // Crypto library filters precede integration tests; each scalar run
         // immediately follows its default counterpart.
@@ -288,11 +291,11 @@ mod tests {
     fn test9p_runs_one_leg_per_listed_port_file() {
         let cargo = Path::new("/usr/bin/cargo");
         let specs = command_specs(cargo);
-        assert_eq!(specs.len(), 56, "twenty-eight legs, each with a scalar twin: {specs:?}");
+        assert_eq!(specs.len(), 66, "thirty-three legs, each with a scalar twin: {specs:?}");
 
         // The default legs are every other spec, starting at the first.
         let defaults: Vec<&CommandSpec> = specs.iter().step_by(2).collect();
-        assert_eq!(defaults.len(), 28, "one leg per listed file, plus the six crypto pins");
+        assert_eq!(defaults.len(), 33, "one leg per listed file, plus the six crypto pins");
 
         assert_eq!(defaults[0].args, ["test", "--package", "crypto", "--lib", "session"]);
         assert_eq!(defaults[1].args, ["test", "--package", "crypto", "--lib", "noise_ik"]);
@@ -344,9 +347,14 @@ mod tests {
                 "aead_p5a_lease",
                 "aead_p5b_burst",
                 "aead_p6a_sharding",
-                "aead_p6c_forward"
+                "aead_p6c_forward",
+                "mesh_stats",
+                "quota_enforcer",
+                "mesh_route_telemetry",
+                "local_ext_test",
+                "exportfs_rbac_reclaim",
             ][..],
-            "the step runs exactly the twenty-two wire pin files"
+            "the step runs exactly the registered port wire and mesh-telemetry files"
         );
 
         let cargo = Path::new("/usr/bin/cargo");
@@ -371,7 +379,7 @@ mod tests {
         let specs = command_specs(cargo);
         assert!(!specs.is_empty(), "the step has legs to run");
         assert_eq!(specs.len() % 2, 0, "legs come in default/twin pairs: {specs:?}");
-        assert_eq!(specs.len() / 2, 28, "twenty-eight default/twin pairs: {specs:?}");
+        assert_eq!(specs.len() / 2, 33, "thirty-three default/twin pairs: {specs:?}");
 
         for pair in specs.chunks(2) {
             let default = &pair[0];
@@ -519,7 +527,7 @@ mod tests {
     fn test9p_uses_the_program_it_is_given() {
         let cargo = PathBuf::from("/nix/store/abc-cargo/bin/cargo");
         let specs = command_specs(&cargo);
-        assert_eq!(specs.len(), 56, "checks all fifty-six specs: {specs:?}");
+        assert_eq!(specs.len(), 66, "checks all sixty-six specs: {specs:?}");
         for spec in specs {
             assert_eq!(spec.program, cargo, "every spec runs the cargo it is given");
         }
