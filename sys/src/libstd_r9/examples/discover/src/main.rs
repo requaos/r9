@@ -542,10 +542,11 @@ fn write_mnt_ctl(text: &str) -> Result<(), String> {
     let mut last = "no /dev/mnt/ctl".to_string();
     for path in MNT_CTL {
         match OpenOptions::new().write(true).open(path) {
-            Ok(mut ctl) => match ctl.write_all(format!("{text}\n").as_bytes()) {
-                Ok(()) => return Ok(()),
-                Err(e) => last = format!("{path}: {e}"),
-            },
+            Ok(mut ctl) => {
+                return ctl
+                    .write_all(format!("{text}\n").as_bytes())
+                    .map_err(|e| format!("{path}: {e}"));
+            }
             Err(e) => last = format!("{path}: {e}"),
         }
     }
