@@ -1578,6 +1578,9 @@ pub trait SealedHandles: Send + Sync {
     fn set_handle(&self, fid: u32, handle: [u8; 8]);
     /// Record the reclaim token the server issued for the fid.
     fn set_token(&self, fid: u32, token: [u8; 32]);
+    /// Replace every live fid's reclaim token after a fresh handshake minted
+    /// a new capability token for the adopted transport.
+    fn refresh_tokens(&self, token: [u8; 32]);
     /// Every fid with a live server handle (the reclaim replay set).
     fn active_fids(&self) -> Vec<u32>;
     /// Forget a fid's handle/token after its `Tclunk` succeeded.
@@ -3675,6 +3678,12 @@ impl Mnt {
         self.sealed_handles.as_ref()?.handle(fid)
     }
 
+    /// Test seam: the reclaim token the sealed adapter currently holds.
+    #[doc(hidden)]
+    pub fn sealed_token_for_test(&self, fid: u32) -> Option<[u8; 32]> {
+        self.sealed_handles.as_ref()?.token(fid)
+    }
+
     /// Pop the oldest server-pushed callback, if any.
     pub fn take_callback(&self) -> Option<Vec<u8>> {
         self.take_callback_frame().map(|frame| frame.frame)
@@ -3779,6 +3788,14 @@ impl Mnt {
             .as_ref()
             .map(|transport| transport.route_epoch())
             .unwrap_or(0)
+    }
+
+    /// Replace every live fid's reclaim token from a fresh Noise handshake.
+    pub fn refresh_reclaim_tokens(&self, token: [u8; 32]) -> usize {
+        let Some(handles) = &self.sealed_handles else { return 0 };
+        let count = handles.active_fids().len();
+        handles.refresh_tokens(token);
+        count
     }
 
     /// Replay `Treclaim` for every active handle at `target_epoch`; a plain

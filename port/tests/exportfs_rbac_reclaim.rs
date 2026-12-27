@@ -149,6 +149,22 @@ impl FactotumRpcChan for MockFactotum {
     }
 }
 
+struct CapFactotum {
+    cap: [u8; 32],
+}
+
+impl FactotumRpcChan for CapFactotum {
+    fn rpc(&mut self, _request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+        Ok(b"server exchange bytes".to_vec())
+    }
+    fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
+        Ok(Key::from_bytes(SECRET))
+    }
+    fn cap_token(&mut self) -> Option<[u8; 32]> {
+        Some(self.cap)
+    }
+}
+
 fn body(message: &Msg) -> Vec<u8> {
     let mut out = Vec::new();
     msg::encode_body(message, &mut out).expect("the message encodes");
@@ -166,7 +182,7 @@ fn frame(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
 
 fn plain_exchange(
     server: &mut ServerBootstrapDriver,
-    factotum: &mut MockFactotum,
+    factotum: &mut dyn FactotumRpcChan,
     mut client: ClientBootstrapDriver,
 ) -> (ExportSession, Session) {
     let tversion = frame(
@@ -213,6 +229,13 @@ fn plain_exchange(
 fn new_session() -> (ExportSession, Session) {
     let mut server = ServerBootstrapDriver::new(9, TransportConfig::default());
     let mut factotum = MockFactotum;
+    let client = ClientBootstrapDriver::new(Role::Client, TransportConfig::default());
+    plain_exchange(&mut server, &mut factotum, client)
+}
+
+fn new_session_with(epoch: u16, cap: [u8; 32]) -> (ExportSession, Session) {
+    let mut server = ServerBootstrapDriver::new(epoch, TransportConfig::default());
+    let mut factotum = CapFactotum { cap };
     let client = ClientBootstrapDriver::new(Role::Client, TransportConfig::default());
     plain_exchange(&mut server, &mut factotum, client)
 }
@@ -2002,4 +2025,86 @@ fn quota_deferred_stream_read_replies_once_after_due() {
     ));
     assert_eq!(server.deferred_len(), 0);
     assert!(server.poll_deferred(&mut vfs, 40).unwrap().is_empty());
+}
+
+
+
+#[test]
+fn plain_reclaim_after_adoption_requires_the_fresh_capability_token() {
+    let (mut server, mut client) = new_session_with(8, [0x11; 32]);
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"file", b"contents");
+    let mut attach = client
+        .seal(
+            wire::TATTACH,
+            1,
+            [0u8; 8],
+            &Exts::default(),
+            &body(&Msg::Tattach {
+                fid: 1,
+                afid: 0,
+                uname: b"glenda".to_vec(),
+                aname: Vec::new(),
+            }),
+            0,
+        )
+        .expect("client seals attach");
+    let mut replies =
+        server.handle_packet(&mut attach, &mut vfs, 0, &mut MockFactotum).expect("attach handled");
+    let mut reply = replies.pop().expect("attach reply");
+    let verified = client
+        .open(Unverified::new(&mut reply, 8192).expect("attach reply frames"), 0)
+        .expect("attach reply opens");
+    let old_handle = verified.header().fid_handle;
+    assert_eq!(
+        StatefulHandle::from_wire(&old_handle).expect("stateful handle").epoch,
+        8,
+        "the original handle carries the original epoch"
+    );
+    assert_eq!(server.cap_token(), [0x11; 32]);
+
+    let (fresh_server, mut fresh_client) = new_session_with(9, [0x22; 32]);
+    server.adopt_transport(fresh_server).expect("adopted transport");
+    assert_eq!(server.cap_token(), [0x22; 32], "adoption binds the fresh handshake token");
+
+    let mut reclaim = |client: &mut Session,
+                   server: &mut ExportSession,
+                   token: [u8; 32],
+                   tag: u16|
+     -> Msg {
+        let mut body = Vec::with_capacity(42);
+        body.extend_from_slice(&old_handle);
+        body.extend_from_slice(&9u16.to_le_bytes());
+        body.extend_from_slice(&token);
+        let mut packet = client
+            .seal(wire::TRECLAIM, tag, [0u8; 8], &Exts::default(), &body, 0)
+            .expect("client seals reclaim");
+        let mut replies = server
+            .handle_packet(&mut packet, &mut vfs, 0, &mut MockFactotum)
+            .expect("reclaim handled");
+        let mut reply = replies.pop().expect("reclaim reply");
+        let verified = client
+            .open(Unverified::new(&mut reply, 8192).expect("reclaim reply frames"), 0)
+            .expect("reclaim reply opens");
+        assert_eq!(verified.header().typ, wire::RRECLAIM);
+        msg::decode_body(wire::RRECLAIM, verified.body()).expect("reclaim reply decodes")
+    };
+
+    match reclaim(&mut fresh_client, &mut server, [0x11; 32], 2) {
+        Msg::Rreclaim { recovery_status, .. } => {
+            assert_eq!(recovery_status, 1, "the pre-adoption token is refused")
+        }
+        other => panic!("expected Rreclaim, got {other:?}"),
+    }
+    match reclaim(&mut fresh_client, &mut server, [0x22; 32], 3) {
+        Msg::Rreclaim { new_handle, recovery_status } => {
+            assert_eq!(recovery_status, 0, "the fresh handshake token reclaims the fid");
+            assert_eq!(
+                StatefulHandle::from_wire(&new_handle).expect("reclaimed handle").epoch,
+                9,
+                "the reclaimed handle carries the new epoch"
+            );
+        }
+        other => panic!("expected Rreclaim, got {other:?}"),
+    }
 }

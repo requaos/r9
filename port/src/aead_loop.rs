@@ -1936,6 +1936,22 @@ impl SealedHandles for ClientSealed {
         ClientSealed::set_token(self, fid, token);
     }
 
+    fn refresh_tokens(&self, token: [u8; 32]) {
+        let fids: Vec<u32> = {
+            let node = LockNode::new();
+            self.handles.lock(&node).iter().map(|(fid, _)| *fid).collect()
+        };
+        let node = LockNode::new();
+        let mut tokens = self.tokens.lock(&node);
+        for fid in fids {
+            if let Some(slot) = tokens.iter_mut().find(|(key, _)| *key == fid) {
+                slot.1 = token;
+            } else {
+                tokens.push((fid, token));
+            }
+        }
+    }
+
     fn active_fids(&self) -> Vec<u32> {
         let node = LockNode::new();
         self.handles.lock(&node).iter().map(|(fid, _)| *fid).collect()
@@ -2646,6 +2662,7 @@ pub(crate) fn rebind_mount_noise(
     let msg2 = rread_data(&rread)?;
     factotum.exchange(&msg2).map_err(|_| "aead: factotum exchange refused")?;
     let secret = factotum.session_secret().map_err(|_| "aead: factotum secret refused")?;
+    let cap_token = factotum.cap_token();
     let session = handshake.finish(secret);
     let raw_w = Arc::new(Lock::new("aeadloop-rebind-raw-w", raw_w));
     let raw_r = Arc::new(Lock::new("aeadloop-rebind-raw-r", raw_r));
@@ -2654,6 +2671,9 @@ pub(crate) fn rebind_mount_noise(
     let sealed_r = transport.sealed_reader(Arc::clone(&raw_r));
     let sealed_w = transport.sealed_writer(Arc::clone(&raw_w));
     mnt.rebind(sealed_r, sealed_w)?;
+    if let Some(token) = cap_token {
+        mnt.refresh_reclaim_tokens(token);
+    }
     mnt.reclaim_all(epoch)?;
     mnt.reopen_streams()?;
     Ok(())
@@ -3319,6 +3339,70 @@ mod tests {
         );
         assert_eq!(mnt.stream_committed(file_fid, id), full.len() as u64);
         mnt.stream_fin(file_fid, id).expect("finish the resumed stream");
+        drop(loopback);
+        reset_global();
+    }
+
+    #[test]
+    fn aead_loop_noise_rebind_without_capability_token_preserves_reclaim_tokens() {
+        use core::sync::atomic::Ordering::SeqCst;
+        let _g = global_guard();
+        reset_global();
+        let table = Arc::new(FidTable::synthetic(domain_key(), 1));
+        let loopback = build_with(test_secret(), Arc::clone(&table), CLIENT_ID)
+            .expect("the first loopback mounts");
+        let mnt = loopback.root.mnt.clone().expect("the root is a mounted chan");
+        let root_fid = **loopback.root.mnt_fid.as_ref().expect("the root carries a fid");
+        let (data_fid, _) = mnt.walk(root_fid, b"data0").expect("walk data0");
+        let old_handle = mnt.sealed_handle_for_test(data_fid).expect("data handle");
+        let old_token = mnt.sealed_token_for_test(data_fid).expect("data reclaim token");
+
+        table.set_epoch(2);
+        let (io_r, io_w) = rebind_link(&table);
+        let (factotum, begins, _dropped) = fake_factotum();
+        rebind_mount_noise(&mnt, io_r, io_w, 0, factotum).expect("the Noise transport rebinds");
+        assert_eq!(begins.load(SeqCst), 1, "one fresh Noise exchange");
+        assert_eq!(
+            mnt.sealed_token_for_test(data_fid),
+            Some(old_token),
+            "a handshake with no capability token leaves the reclaim tokens intact"
+        );
+        assert_ne!(
+            mnt.sealed_handle_for_test(data_fid).expect("reclaimed handle"),
+            old_handle,
+            "reclaim moves the handle to the new epoch"
+        );
+        assert_eq!(
+            mnt.read(data_fid, 0, 8).expect("read after Noise rebind"),
+            expected_file(0)[..8]
+        );
+        drop(loopback);
+        reset_global();
+    }
+
+    #[test]
+    fn sealed_handles_refresh_reclaim_tokens_updates_only_live_fids() {
+        let _g = global_guard();
+        reset_global();
+        let table = Arc::new(FidTable::synthetic(domain_key(), 1));
+        let loopback = build_with(test_secret(), Arc::clone(&table), CLIENT_ID)
+            .expect("loopback mounts");
+        let mnt = loopback.root.mnt.clone().expect("the root is a mounted chan");
+        let root_fid = **loopback.root.mnt_fid.as_ref().expect("the root carries a fid");
+        let (data_fid, _) = mnt.walk(root_fid, b"data0").expect("walk data0");
+        let root_handle = mnt.sealed_handle_for_test(root_fid).expect("root handle");
+        let data_handle = mnt.sealed_handle_for_test(data_fid).expect("data handle");
+        mnt.set_sealed_handle_for_test(root_fid, root_handle, [0x11; 32]);
+        mnt.set_sealed_handle_for_test(data_fid, data_handle, [0x11; 32]);
+        let (gone_fid, _) = mnt.walk(root_fid, b"data1").expect("walk data1");
+        mnt.clunk(gone_fid).expect("clunk data1");
+
+        assert_eq!(mnt.refresh_reclaim_tokens([0x44; 32]), 2);
+        assert_eq!(mnt.sealed_token_for_test(root_fid), Some([0x44; 32]));
+        assert_eq!(mnt.sealed_token_for_test(data_fid), Some([0x44; 32]));
+        assert_eq!(mnt.sealed_token_for_test(gone_fid), None, "clunked fid is not revived");
+        assert_eq!(mnt.sealed_handle_for_test(root_fid), Some(root_handle));
+        assert_eq!(mnt.sealed_handle_for_test(data_fid), Some(data_handle));
         drop(loopback);
         reset_global();
     }
