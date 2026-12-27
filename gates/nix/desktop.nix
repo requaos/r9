@@ -104,6 +104,7 @@
       "ipconfig"
       "ls"
       "migctl"
+      "meshviz"
       "migd"
       "mount"
       "nettools"

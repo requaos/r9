@@ -54,6 +54,7 @@ fn catalog_has_required_names_and_guitools_aliases() {
         "r9-git",
         "r9-starship",
         "gfx05",
+        "meshviz",
         "stats",
         "bar",
         "paint",
@@ -82,6 +83,14 @@ fn catalog_has_required_names_and_guitools_aliases() {
     assert_eq!(gfx05.binary_crate, Some("gfx05"));
     assert_eq!(gfx05.allowed_layers, &["system"]);
     assert_eq!(gfx05.bins, &["/<objtype>/bin/gfx05"]);
+    let meshviz = pkgs::lookup("meshviz").unwrap();
+    assert_eq!(meshviz.binary_crate, Some("meshviz"));
+    assert_eq!(meshviz.allowed_layers, &["system"]);
+    assert_eq!(meshviz.bins, &["/<objtype>/bin/meshviz"]);
+    assert!(pkgs::DESKTOP_SYSTEM_PACKAGES.contains(&"meshviz"));
+    let meshviz_app = pkgs::lookup_auto_start_app("app.meshviz").unwrap();
+    assert_eq!(meshviz_app.command, "meshviz");
+    assert_eq!(meshviz_app.package, "meshviz");
     let nerd_fonts = pkgs::lookup("r9-nerd-fonts").unwrap();
     assert_eq!(nerd_fonts.binary_crate, None);
     assert_eq!(nerd_fonts.allowed_layers, &["source"]);
@@ -491,7 +500,7 @@ fn desktop_configuration_provides_every_desktop_bin_on_both_arches() {
             "acme", "audiomux", "aux/samterm", "auxtools", "bar", "bind", "cat", "clock",
             "coreutils", "cp", "cpu", "cpusrv", "crlsync", "domctl", "echo", "exportfs",
             "factotum", "fbcons", "games/catclock", "git", "grep", "guitools", "import",
-            "ip/ipconfig", "ipconfig", "ls", "migctl", "migd", "mkdir", "mount", "mv", "netmgr",
+            "ip/ipconfig", "ipconfig", "ls", "meshviz", "migctl", "migd", "mkdir", "mount", "mv", "netmgr",
             "nettools", "newns", "paint", "ping", "plumb", "plumber", "ps", "r9-git",
             "r9-starship", "ramfs", "rc", "rio", "rm", "sam", "session", "starship", "stats",
             "vwhois", "wc", "webfs",
@@ -499,7 +508,7 @@ fn desktop_configuration_provides_every_desktop_bin_on_both_arches() {
             let full = format!("/{objtype}/bin/{required}");
             assert!(provided.contains(&full), "{node}: missing catalog bin {full}");
         }
-        assert_eq!(provided.len(), 285, "{node}: expected 285 desktop catalog bins");
+        assert_eq!(provided.len(), 286, "{node}: expected 286 desktop catalog bins");
     }
 }
 

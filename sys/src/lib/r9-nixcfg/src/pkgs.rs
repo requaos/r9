@@ -345,6 +345,7 @@ pub const CATALOG: &[PackageRecord] = &[
     sys_pkg!("audiomux"),
     sys_pkg!("r9sl"),
     sys_pkg!("r9-infer"),
+    sys_pkg!("meshviz"),
     pkg(
         "r9-git",
         Some("r9-git"),
@@ -483,7 +484,7 @@ pub const BASE_SYSTEM_PACKAGES: &[&str] =
 
 pub const DESKTOP_SYSTEM_PACKAGES: &[&str] = &[
     "rio", "acme", "sam", "plumber", "plumb", "stats", "clock", "winwatch", "colors", "bar",
-    "paint", "netmgr", "vwhois", "webfs",
+    "paint", "meshviz", "netmgr", "vwhois", "webfs",
 ];
 
 pub const DESKTOP_SOURCE_TREES: &[&str] = &["r9-fonts"];
@@ -1396,6 +1397,13 @@ pub const CONTRIBUTORS: &[ContributorRecord] = &[
     auto_start_contributor("app.vwhois", "Whois", &["vwhois"], &["vwhois"], "Whois lookup window."),
     auto_start_contributor("app.netmgr", "Netmgr", &["netmgr"], &["netmgr"], "Network manager window."),
     auto_start_contributor("app.paint", "Paint", &["paint"], &["paint"], "Paint canvas."),
+    auto_start_contributor(
+        "app.meshviz",
+        "Meshviz",
+        &["meshviz"],
+        &["meshviz"],
+        "Mesh telemetry visualizer.",
+    ),
 ];
 
 const fn auto_start_contributor(
@@ -1508,6 +1516,13 @@ pub const AUTO_START_APPS: &[AutoStartAppRecord] = &[
         command: "paint",
         package: "paint",
         description: "Paint canvas.",
+    },
+    AutoStartAppRecord {
+        id: "app.meshviz",
+        display_name: "Meshviz",
+        command: "meshviz",
+        package: "meshviz",
+        description: "Mesh telemetry visualizer.",
     },
 ];
 
