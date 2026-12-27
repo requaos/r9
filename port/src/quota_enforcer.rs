@@ -75,6 +75,7 @@ pub struct VerifiedIdentity {
     pub principal_uid: u32,
     pub mapped_local_uid: u32,
     pub auth_tier: u8,
+    pub claims_mask: u64,
     pub policy_seq: u64,
     /// Connection-derived anonymous fairness bucket (masked to 32 children).
     pub anon_child_bucket: u32,
@@ -92,9 +93,20 @@ impl VerifiedIdentity {
             principal_uid,
             mapped_local_uid,
             auth_tier: 2,
+            claims_mask: 0,
             policy_seq,
             anon_child_bucket: 0,
         }
+    }
+
+    pub const fn with_claims(mut self, claims_mask: u64) -> Self {
+        self.claims_mask = claims_mask;
+        self
+    }
+
+    pub const fn with_policy_seq(mut self, policy_seq: u64) -> Self {
+        self.policy_seq = policy_seq;
+        self
     }
 
     pub const fn federated(
@@ -108,6 +120,7 @@ impl VerifiedIdentity {
             principal_uid,
             mapped_local_uid,
             auth_tier: 1,
+            claims_mask: 0,
             policy_seq,
             anon_child_bucket: 0,
         }
@@ -119,6 +132,7 @@ impl VerifiedIdentity {
             principal_uid: ANON_UID,
             mapped_local_uid: ANON_UID,
             auth_tier: 0,
+            claims_mask: 0,
             policy_seq,
             anon_child_bucket: child_bucket & (MAX_ANON_CHILDREN - 1),
         }
@@ -130,6 +144,7 @@ impl VerifiedIdentity {
             principal_uid: 0,
             mapped_local_uid: 0,
             auth_tier: SYSTEM_AUTH_TIER,
+            claims_mask: 0,
             policy_seq,
             anon_child_bucket: 0,
         }

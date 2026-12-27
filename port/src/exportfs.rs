@@ -26,7 +26,8 @@ use crypto::key::Key;
 use crypto::lane::MeshLane;
 use ds::clientset::ClientSet;
 use r9_rbac::{
-    ANON_UID, DecodedPolicy, PermMask, PolicyScopeIndex, ResolvedPrincipalCtx,
+    ANON_UID, DecodedPolicy, DecodedPolicyV2, PermMask,
+    PolicyScopeIndex, QuotaPolicy, QuotaProfileId, ResolvedPrincipalCtx,
     resolve_child_scope_on_walk,
 };
 
@@ -54,6 +55,7 @@ use crate::migration_wire::{R9_TRECLAIM_MAGIC, RECLAIM_FLAG_LIVE_SWAP};
 use crate::mesh_route::{
     AffinityKey, Endpoint, RouteId, RouteInfo, RouteTable, RoutedDatagram,
 };
+use crate::quota_enforcer::VerifiedIdentity;
 use crate::reclaim_batch::{
     FidSnapshot, LeaseMode as ReclaimLeaseMode, ReclaimCallerCtx, ReclaimStore,
     process_live_swap_batch,
@@ -72,10 +74,17 @@ fn production_now() -> u64 {
     crate::clock::now_ms()
 }
 
-/// A shared, hot-swappable `R9RBAC01` policy.  The session re-reads the
-/// policy sequence on every protected transaction, so an in-place swap
-/// demotes an already-open fid on its next operation without a reconnect.
-pub type RbacPolicyHandle = Arc<Lock<DecodedPolicy>>;
+/// A shared, hot-swappable `R9RBAC01`/`R9RBAC02` policy.  The session
+/// re-reads the policy sequence on every protected transaction, so an
+/// in-place swap demotes an already-open fid on its next operation without a
+/// reconnect.  Version-1 policies wrap the default unlimited/anon quota table
+/// and stay on the unlimited quota profile.
+pub type RbacPolicyHandle = Arc<Lock<DecodedPolicyV2>>;
+
+/// Wrap a decoded v1 policy in the v2 quota-capable handle.
+pub fn rbac_v1_policy(policy: DecodedPolicy) -> DecodedPolicyV2 {
+    DecodedPolicyV2 { base: policy, quota: QuotaPolicy::default_v1() }
+}
 
 /// The CRL view a live-swap batch validates against.
 pub type ReclaimCrl = Arc<dyn CrlChecker + Send + Sync>;
@@ -87,8 +96,11 @@ struct FidMeta {
     open_req_perms: PermMask,
     validated_policy_seq: u64,
     validated_perms: PermMask,
+    validated_quota_id: QuotaProfileId,
     opened: bool,
     principal_uid: u32,
+    claims_mask: u64,
+    verified_identity: Option<VerifiedIdentity>,
     owner_client_id: u32,
     qid: Qid,
     volatility: VolatilityClass,
@@ -115,9 +127,18 @@ enum FidAction {
         open_req_perms: PermMask,
         seq: u64,
         perms: PermMask,
+        quota_id: QuotaProfileId,
         principal_uid: u32,
+        claims_mask: u64,
+        verified_identity: Option<VerifiedIdentity>,
     },
-    Open { fid: u32, perms: PermMask, seq: u64, validated: PermMask },
+    Open {
+        fid: u32,
+        perms: PermMask,
+        seq: u64,
+        validated: PermMask,
+        quota_id: QuotaProfileId,
+    },
     Create {
         fid: u32,
         path: Vec<u8>,
@@ -125,9 +146,12 @@ enum FidAction {
         open_req_perms: PermMask,
         seq: u64,
         validated: PermMask,
+        quota_id: QuotaProfileId,
         principal_uid: u32,
+        claims_mask: u64,
+        verified_identity: Option<VerifiedIdentity>,
     },
-    Touch { fid: u32, seq: u64, validated: PermMask },
+    Touch { fid: u32, seq: u64, validated: PermMask, quota_id: QuotaProfileId },
     Remove { fid: u32 },
 }
 
@@ -166,19 +190,60 @@ fn open_perms(mode: u8) -> PermMask {
     perms
 }
 
-fn resolve_principal_ctx(policy: &DecodedPolicy, uid: u32) -> Option<ResolvedPrincipalCtx> {
+fn resolve_principal_ctx(
+    policy: &DecodedPolicy,
+    verified_identity: Option<VerifiedIdentity>,
+    uid: u32,
+    claims_mask: u64,
+) -> Option<ResolvedPrincipalCtx> {
+    if let Some(identity) = verified_identity {
+        if identity.principal_uid != uid || identity.validate().is_err() {
+            return None;
+        }
+        if identity.is_anonymous() {
+            return Some(policy.resolve_anonymous());
+        }
+        let mut ctx = policy.resolve_principal(
+            identity.provider_slot,
+            identity.principal_uid,
+            identity.claims_mask,
+        )?;
+        ctx.validated_policy_seq = policy.header.policy_seq;
+        ctx.mapped_local_uid = identity.mapped_local_uid;
+        return Some(ctx);
+    }
     if uid == ANON_UID {
         return Some(policy.resolve_anonymous());
     }
     for principal in &policy.principals {
         if principal.principal_uid == uid || principal.mapped_local_uid == uid {
-            return policy.resolve_principal(principal.provider_slot, principal.principal_uid, 0);
+            return policy.resolve_principal(
+                principal.provider_slot,
+                principal.principal_uid,
+                claims_mask,
+            );
         }
     }
-    policy
-        .providers
-        .first()
-        .and_then(|provider| policy.resolve_principal(provider.provider_slot, uid, 0))
+    None
+}
+
+fn eval_policy_permission(
+    policy: &DecodedPolicyV2,
+    verified_identity: Option<VerifiedIdentity>,
+    uid: u32,
+    claims_mask: u64,
+    scope_id: u16,
+) -> Option<(PermMask, QuotaProfileId)> {
+    let ctx = resolve_principal_ctx(&policy.base, verified_identity, uid, claims_mask)?;
+    if policy.header.version < 2 {
+        let index = PolicyScopeIndex::new(&policy.base);
+        return Some((ctx.evaluate_scope(&index, scope_id), QuotaProfileId::UNLIMITED));
+    }
+    let effective = policy.effective_permission(&ctx, scope_id).ok()?;
+    if effective.quota_id == QuotaProfileId::INVALID {
+        return None;
+    }
+    Some((effective.perm_mask, effective.quota_id))
 }
 
 /// Bound compound operations and interpret them iteratively on the kernel stack.
@@ -979,6 +1044,8 @@ impl ServerBootstrapDriver {
                         lease_now: production_now,
                         rbac: None,
                         principal_uid: ANON_UID,
+                        claims_mask: 0,
+                        verified_identity: None,
                         certified: None,
                         leases: BTreeMap::new(),
                         reclaim_caller: None,
@@ -1023,6 +1090,8 @@ pub struct ExportSession {
     lease_now: fn() -> u64,
     rbac: Option<RbacPolicyHandle>,
     principal_uid: u32,
+    claims_mask: u64,
+    verified_identity: Option<VerifiedIdentity>,
     leases: BTreeMap<u64, SessionLease>,
     reclaim_caller: Option<ReclaimCallerCtx>,
     reclaim_crl: ReclaimCrl,
@@ -1394,19 +1463,71 @@ impl ExportSession {
     }
 
     /// Bind the authenticated principal this session acts for.  Unknown or
-    /// unauthenticated peers stay [`ANON_UID`].
+    /// unauthenticated peers stay [`ANON_UID`].  This legacy setter preserves
+    /// UID-only lookup for v1 compatibility; quota enforcement uses
+    /// [`Self::set_verified_identity`] with an explicit provider slot.
     #[doc(hidden)]
     pub fn set_principal_uid(&mut self, principal_uid: u32) {
         if self.principal_uid != principal_uid && !self.fid_meta.is_empty() {
             self.session.disable_lz4_bulk();
         }
         self.principal_uid = principal_uid;
+        self.claims_mask = 0;
+        self.verified_identity = None;
     }
 
-    /// Bind the principal carried by the Noise `CapGrant`.
+    /// Bind a verified provider/principal/claims/tier identity for quota
+    /// evaluation and session metadata.
+    #[doc(hidden)]
+    pub fn set_verified_identity(
+        &mut self,
+        identity: VerifiedIdentity,
+    ) -> core::result::Result<(), &'static str> {
+        identity.validate().map_err(|_| "invalid verified identity")?;
+        if self.principal_uid != identity.principal_uid && !self.fid_meta.is_empty() {
+            self.session.disable_lz4_bulk();
+        }
+        self.principal_uid = identity.principal_uid;
+        self.claims_mask = identity.claims_mask;
+        self.verified_identity = Some(identity);
+        Ok(())
+    }
+
+    /// The currently bound verified identity, with the active policy sequence.
+    #[doc(hidden)]
+    pub fn verified_identity(&self) -> Option<VerifiedIdentity> {
+        let mut identity = self.verified_identity?;
+        if let Some(handle) = &self.rbac {
+            let node = LockNode::new();
+            identity.policy_seq = handle.lock(&node).header.policy_seq;
+        }
+        Some(identity)
+    }
+
+    /// The raw authenticated group/volume claims mask bound to this session.
+    #[doc(hidden)]
+    pub fn claims_mask(&self) -> u64 {
+        self.claims_mask
+    }
+
+    /// Bind the principal/claims/certificate serial carried by the Noise
+    /// `CapGrant`.  A verified identity established by the transport is kept
+    /// when the principal matches and its claims are refreshed.
     #[doc(hidden)]
     pub fn set_cap_grant(&mut self, grant: &crypto::noise_ik::CapGrant) {
-        self.set_principal_uid(u32::from_le_bytes(grant.principal_uid_le));
+        let uid = u32::from_le_bytes(grant.principal_uid_le);
+        let claims = u64::from_le_bytes(grant.groups_mask_le);
+        if self.principal_uid != uid && !self.fid_meta.is_empty() {
+            self.session.disable_lz4_bulk();
+        }
+        self.principal_uid = uid;
+        self.claims_mask = claims;
+        self.verified_identity = match self.verified_identity {
+            Some(identity) if identity.principal_uid == uid => {
+                Some(VerifiedIdentity { claims_mask: claims, ..identity })
+            }
+            _ => None,
+        };
     }
 
     /// Attach the authenticated caller context for `Treclaim(LIVE_SWAP)`.
@@ -1438,6 +1559,18 @@ impl ExportSession {
     #[doc(hidden)]
     pub fn fid_handle(&self, fid: u32) -> Option<StatefulHandle> {
         self.fid_meta.get(&fid).map(|meta| meta.handle)
+    }
+
+    /// The cached server-side quota profile id for a validated fid.
+    #[doc(hidden)]
+    pub fn fid_quota_id(&self, fid: u32) -> Option<QuotaProfileId> {
+        self.fid_meta.get(&fid).map(|meta| meta.validated_quota_id)
+    }
+
+    /// The verified identity cached on a fid, if the transport bound one.
+    #[doc(hidden)]
+    pub fn fid_verified_identity(&self, fid: u32) -> Option<VerifiedIdentity> {
+        self.fid_meta.get(&fid).and_then(|meta| meta.verified_identity)
     }
 
     /// The pooled connection that currently owns `fid`.
@@ -1490,8 +1623,11 @@ impl ExportSession {
             open_req_perms: PermMask::EMPTY,
             validated_policy_seq: 0,
             validated_perms: PermMask::EMPTY,
+            validated_quota_id: QuotaProfileId::UNLIMITED,
             opened: false,
             principal_uid: self.principal_uid,
+            claims_mask: self.claims_mask,
+            verified_identity: self.verified_identity,
             owner_client_id: self.client_id,
             qid,
             volatility: VolatilityClass::Immutable,
@@ -1505,35 +1641,58 @@ impl ExportSession {
         &self,
         base: &FidMeta,
         required: PermMask,
-    ) -> core::result::Result<(u64, PermMask), &'static str> {
+    ) -> core::result::Result<(u64, PermMask, QuotaProfileId), &'static str> {
         let Some(handle) = &self.rbac else {
-            return Ok((base.validated_policy_seq, base.validated_perms));
+            return Ok((
+                base.validated_policy_seq,
+                base.validated_perms,
+                base.validated_quota_id,
+            ));
         };
         let node = LockNode::new();
         let policy = handle.lock(&node);
         let seq = policy.header.policy_seq;
         if base.opened && base.validated_policy_seq == seq && !base.validated_perms.is_empty() {
             return if base.validated_perms.contains(required) {
-                Ok((seq, base.validated_perms))
+                Ok((seq, base.validated_perms, base.validated_quota_id))
             } else {
                 Err("permission denied")
             };
         }
-        let ctx = resolve_principal_ctx(&policy, base.principal_uid).ok_or("permission denied")?;
-        let index = PolicyScopeIndex::new(&policy);
-        let perms = ctx.evaluate_scope(&index, base.scope_id);
+        let (perms, quota_id) = eval_policy_permission(
+            &policy,
+            base.verified_identity,
+            base.principal_uid,
+            base.claims_mask,
+            base.scope_id,
+        )
+        .ok_or("permission denied")?;
         if !perms.contains(required) {
             return Err("permission denied");
         }
-        Ok((seq, perms))
+        Ok((seq, perms, quota_id))
     }
 
     fn child_scope(&self, parent: u16, name: &[u8]) -> u16 {
         let Some(handle) = &self.rbac else { return parent };
         let node = LockNode::new();
         let policy = handle.lock(&node);
-        let index = PolicyScopeIndex::new(&policy);
+        let index = PolicyScopeIndex::new(&policy.base);
         resolve_child_scope_on_walk(&index, parent, name)
+    }
+
+    fn scope_quota(&self, base: &FidMeta, scope_id: u16) -> Option<QuotaProfileId> {
+        let Some(handle) = &self.rbac else { return Some(QuotaProfileId::UNLIMITED) };
+        let node = LockNode::new();
+        let policy = handle.lock(&node);
+        eval_policy_permission(
+            &policy,
+            base.verified_identity,
+            base.principal_uid,
+            base.claims_mask,
+            scope_id,
+        )
+        .map(|(_, quota_id)| quota_id)
     }
 
     fn rbac_action(&self, message: &Msg) -> core::result::Result<FidAction, &'static str> {
@@ -1549,16 +1708,24 @@ impl ExportSession {
                 let mut scope_id = base.scope_id;
                 let mut seq = base.validated_policy_seq;
                 let mut perms = base.validated_perms;
+                let mut quota_id = base.validated_quota_id;
                 if let Some(handle) = &self.rbac {
                     let node = LockNode::new();
                     let policy = handle.lock(&node);
                     seq = policy.header.policy_seq;
-                    let ctx = resolve_principal_ctx(&policy, base.principal_uid)
-                        .ok_or("permission denied")?;
-                    let index = PolicyScopeIndex::new(&policy);
+                    let index = PolicyScopeIndex::new(&policy.base);
                     for name in wname {
                         let next = resolve_child_scope_on_walk(&index, scope_id, name);
-                        perms = ctx.evaluate_scope(&index, next);
+                        let (next_perms, next_quota) = eval_policy_permission(
+                            &policy,
+                            base.verified_identity,
+                            base.principal_uid,
+                            base.claims_mask,
+                            next,
+                        )
+                        .ok_or("permission denied")?;
+                        perms = next_perms;
+                        quota_id = next_quota;
                         if !perms.contains(PermMask::WALK) {
                             return Err("permission denied");
                         }
@@ -1580,29 +1747,37 @@ impl ExportSession {
                     open_req_perms,
                     seq,
                     perms,
+                    quota_id,
                     principal_uid: base.principal_uid,
+                    claims_mask: base.claims_mask,
+                    verified_identity: base.verified_identity,
                 })
             }
             Msg::Topen { fid, mode } => {
                 let base = self.base_fid(*fid);
                 let perms = open_perms(*mode);
-                let (seq, validated) = self.check_fid_perm(&base, perms)?;
-                Ok(FidAction::Open { fid: *fid, perms, seq, validated })
+                let (seq, validated, quota_id) = self.check_fid_perm(&base, perms)?;
+                Ok(FidAction::Open { fid: *fid, perms, seq, validated, quota_id })
             }
             Msg::Tcreate { fid, name, mode, .. } => {
                 let base = self.base_fid(*fid);
                 let open_req_perms = open_perms(*mode);
-                let (seq, validated) = self.check_fid_perm(&base, PermMask::CREATE)?;
+                let (seq, validated, _) = self.check_fid_perm(&base, PermMask::CREATE)?;
                 let mut path = base.path.clone();
                 push_path(&mut path, name);
+                let scope_id = self.child_scope(base.scope_id, name);
+                let quota_id = self.scope_quota(&base, scope_id).ok_or("permission denied")?;
                 Ok(FidAction::Create {
                     fid: *fid,
                     path,
-                    scope_id: self.child_scope(base.scope_id, name),
+                    scope_id,
                     open_req_perms,
                     seq,
                     validated,
+                    quota_id,
                     principal_uid: base.principal_uid,
+                    claims_mask: base.claims_mask,
+                    verified_identity: base.verified_identity,
                 })
             }
             Msg::Tread { fid, .. } => {
@@ -1614,8 +1789,8 @@ impl ExportSession {
                     return Err("permission denied");
                 }
                 let required = base.open_req_perms.union(PermMask::READ);
-                let (seq, validated) = self.check_fid_perm(&base, required)?;
-                Ok(FidAction::Touch { fid: *fid, seq, validated })
+                let (seq, validated, quota_id) = self.check_fid_perm(&base, required)?;
+                Ok(FidAction::Touch { fid: *fid, seq, validated, quota_id })
             }
             Msg::Twrite { fid, .. } => {
                 let base = self.base_fid(*fid);
@@ -1626,8 +1801,8 @@ impl ExportSession {
                     return Err("permission denied");
                 }
                 let required = base.open_req_perms.union(PermMask::WRITE);
-                let (seq, validated) = self.check_fid_perm(&base, required)?;
-                Ok(FidAction::Touch { fid: *fid, seq, validated })
+                let (seq, validated, quota_id) = self.check_fid_perm(&base, required)?;
+                Ok(FidAction::Touch { fid: *fid, seq, validated, quota_id })
             }
             Msg::Tremove { fid } => {
                 let base = self.base_fid(*fid);
@@ -1649,8 +1824,11 @@ impl ExportSession {
                     open_req_perms: PermMask::EMPTY,
                     validated_policy_seq: 0,
                     validated_perms: PermMask::EMPTY,
+                    validated_quota_id: QuotaProfileId::UNLIMITED,
                     opened: false,
                     principal_uid: self.principal_uid,
+                    claims_mask: self.claims_mask,
+                    verified_identity: self.verified_identity,
                     owner_client_id: self.client_id,
                     qid,
                     volatility: VolatilityClass::Immutable,
@@ -1668,31 +1846,45 @@ impl ExportSession {
                 open_req_perms,
                 seq,
                 perms,
+                quota_id,
                 principal_uid,
+                claims_mask,
+                verified_identity,
             } => {
                 let Some(qid) = self.fids.get(&newfid).copied() else { return };
                 let previous = if newfid == fid { self.fid_meta.get(&fid).cloned() } else { None };
                 let mut opened = false;
-                let (handle, owner_client_id, lease_mode, lease_generation, principal) =
-                    match &previous {
-                        Some(meta) => {
-                            opened = meta.opened;
-                            (
-                                meta.handle,
-                                meta.owner_client_id,
-                                meta.lease_mode,
-                                meta.lease_generation,
-                                meta.principal_uid,
-                            )
-                        }
-                        None => (
-                            self.peek_handle(newfid),
-                            self.client_id,
-                            0,
-                            0,
-                            principal_uid,
-                        ),
-                    };
+                let (
+                    handle,
+                    owner_client_id,
+                    lease_mode,
+                    lease_generation,
+                    principal,
+                    claims,
+                    verified,
+                ) = match &previous {
+                    Some(meta) => {
+                        opened = meta.opened;
+                        (
+                            meta.handle,
+                            meta.owner_client_id,
+                            meta.lease_mode,
+                            meta.lease_generation,
+                            meta.principal_uid,
+                            meta.claims_mask,
+                            meta.verified_identity,
+                        )
+                    }
+                    None => (
+                        self.peek_handle(newfid),
+                        self.client_id,
+                        0,
+                        0,
+                        principal_uid,
+                        claims_mask,
+                        verified_identity,
+                    ),
+                };
                 self.fid_meta.insert(
                     newfid,
                     FidMeta {
@@ -1701,8 +1893,11 @@ impl ExportSession {
                         open_req_perms,
                         validated_policy_seq: seq,
                         validated_perms: perms,
+                        validated_quota_id: quota_id,
                         opened,
                         principal_uid: principal,
+                        claims_mask: claims,
+                        verified_identity: verified,
                         owner_client_id,
                         qid,
                         volatility: VolatilityClass::Immutable,
@@ -1712,7 +1907,7 @@ impl ExportSession {
                     },
                 );
             }
-            FidAction::Open { fid, perms, seq, validated } => {
+            FidAction::Open { fid, perms, seq, validated, quota_id } => {
                 let Some(qid) = self.fids.get(&fid).copied() else { return };
                 if let Some(meta) = self.fid_meta.get_mut(&fid) {
                     meta.qid = qid;
@@ -1720,6 +1915,7 @@ impl ExportSession {
                     meta.open_req_perms = perms;
                     meta.validated_policy_seq = seq;
                     meta.validated_perms = validated;
+                    meta.validated_quota_id = quota_id;
                 }
             }
             FidAction::Create {
@@ -1729,7 +1925,10 @@ impl ExportSession {
                 open_req_perms,
                 seq,
                 validated,
+                quota_id,
                 principal_uid,
+                claims_mask,
+                verified_identity,
             } => {
                 let Some(qid) = self.fids.get(&fid).copied() else { return };
                 let handle = self.peek_handle(fid);
@@ -1741,8 +1940,11 @@ impl ExportSession {
                         open_req_perms,
                         validated_policy_seq: seq,
                         validated_perms: validated,
+                        validated_quota_id: quota_id,
                         opened: true,
                         principal_uid,
+                        claims_mask,
+                        verified_identity,
                         owner_client_id: self.client_id,
                         qid,
                         volatility: VolatilityClass::Immutable,
@@ -1752,10 +1954,11 @@ impl ExportSession {
                     },
                 );
             }
-            FidAction::Touch { fid, seq, validated } => {
+            FidAction::Touch { fid, seq, validated, quota_id } => {
                 if let Some(meta) = self.fid_meta.get_mut(&fid) {
                     meta.validated_policy_seq = seq;
                     meta.validated_perms = validated;
+                    meta.validated_quota_id = quota_id;
                 }
             }
             FidAction::Remove { fid } => self.retire_fid(fid),
@@ -3598,8 +3801,11 @@ mod tests {
             open_req_perms: PermMask::EMPTY,
             validated_policy_seq: 0,
             validated_perms: PermMask::EMPTY,
+            validated_quota_id: QuotaProfileId::UNLIMITED,
             opened: true,
             principal_uid: 0,
+            claims_mask: 0,
+            verified_identity: None,
             owner_client_id: 1,
             qid: Qid { path: qid_path, vers: 0, typ: 0 },
             volatility: VolatilityClass::Immutable,

@@ -350,7 +350,10 @@ fn exportfs_failed_open_and_failed_remove_clean_up_fid_and_lease_state() {
     let lease = Arc::new(TrackingLease::default());
     server.set_lease(lease.clone(), 42, || 0);
     server.set_principal_uid(100);
-    server.set_rbac_policy(Arc::new(Lock::new("rbac-test", full_policy())));
+    server.set_rbac_policy(Arc::new(Lock::new(
+        "rbac-test",
+        port::exportfs::rbac_v1_policy(full_policy()),
+    )));
 
     let mut inner = SimpleVfs::new();
     inner.add_file(b"f1", b"abc");

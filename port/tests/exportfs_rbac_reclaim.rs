@@ -423,7 +423,7 @@ fn rbac_policy(seq: u64, demoted: bool) -> DecodedPolicy {
 }
 
 fn policy_handle(policy: DecodedPolicy) -> RbacPolicyHandle {
-    Arc::new(Lock::new("rbac-policy", policy))
+    Arc::new(Lock::new("rbac-policy", port::exportfs::rbac_v1_policy(policy)))
 }
 
 #[test]
@@ -500,7 +500,7 @@ fn rbac_full_u64_policy_sequence_does_not_alias_across_2_pow_32() {
         ));
         {
             let node = LockNode::new();
-            *policy.lock(&node) = rbac_policy(new_seq, true);
+            *policy.lock(&node) = port::exportfs::rbac_v1_policy(rbac_policy(new_seq, true));
         }
         assert_permission_denied(one_rpc(
             &mut client,
@@ -564,7 +564,7 @@ fn rbac_hot_reload_demotes_an_open_fid_without_a_reconnect() {
 
     {
         let node = LockNode::new();
-        *policy.lock(&node) = rbac_policy(8, true);
+        *policy.lock(&node) = port::exportfs::rbac_v1_policy(rbac_policy(8, true));
     }
 
     assert_permission_denied(one_rpc(
@@ -1022,4 +1022,172 @@ fn plain_treclaim_reclaims_a_known_handle_and_refuses_an_unknown_one() {
         }
         other => panic!("an unknown plain Treclaim is refused, got {other:?}"),
     }
+}
+
+fn quota_v2_policy(seq: u64, override_quota: r9_rbac::QuotaProfileId) -> r9_rbac::DecodedPolicyV2 {
+    let mut base = rbac_policy(seq, false);
+    base.scope_role_rules.push(ScopeRuleEntry {
+        scope_id: 0,
+        role_id: ANON_ROLE_ID,
+        allow: PermMask::WALK.union(PermMask::READ),
+        guard_deny: PermMask::EMPTY,
+    });
+    base.scope_role_rules.push(ScopeRuleEntry {
+        scope_id: 1,
+        role_id: ANON_ROLE_ID,
+        allow: PermMask::WALK.union(PermMask::READ),
+        guard_deny: PermMask::EMPTY,
+    });
+    base.scope_role_rules.sort_by_key(|r| ((r.scope_id as u32) << 16) | r.role_id as u32);
+    base.header.rule_count = base.scope_role_rules.len() as u32;
+    base.header.version = 2;
+    let custom = r9_rbac::QuotaProfile {
+        sustained_bps: 4 * 1024 * 1024,
+        burst_bytes: 256 * 1024,
+        max_iops: 80,
+        max_stateful_fids: 12,
+        qos_class: 1,
+        flags: 0,
+    };
+    let quota = r9_rbac::QuotaPolicy {
+        profiles: vec![
+            r9_rbac::QuotaProfile::unlimited(),
+            r9_rbac::QuotaProfile::default_anon(),
+            custom,
+        ],
+        bindings: vec![r9_rbac::QuotaBinding {
+            kind: r9_rbac::QuotaBindingKind::PrincipalOverride,
+            scope_id: 1,
+            provider_slot: 0,
+            subject_id: 0,
+            principal_uid: 1001,
+            quota_id: override_quota,
+        }],
+    };
+    quota.validate().expect("quota tables validate");
+    r9_rbac::DecodedPolicyV2 { base, quota }
+}
+
+fn quota_v2_policy_handle(seq: u64) -> RbacPolicyHandle {
+    Arc::new(Lock::new(
+        "rbac-v2-policy",
+        quota_v2_policy(seq, r9_rbac::QuotaProfileId(2)),
+    ))
+}
+
+#[test]
+fn rbac_v2_policy_caches_quota_metadata_with_verified_identity() {
+    let (mut server, mut client) = new_session();
+    let policy = quota_v2_policy_handle(7);
+    server.set_rbac_policy(Arc::clone(&policy));
+    let identity = port::quota_enforcer::VerifiedIdentity::domain_member(0, 1001, 1001, 7)
+        .with_claims(0x00FF);
+    server.set_verified_identity(identity).expect("verified domain identity");
+    let mut bad = identity;
+    bad.mapped_local_uid = r9_rbac::ANON_UID;
+    assert!(server.set_verified_identity(bad).is_err());
+    assert_eq!(server.verified_identity().unwrap().claims_mask, 0x00FF);
+    assert_eq!(server.claims_mask(), 0x00FF);
+
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"hello", b"quota payload");
+    attach(&mut client, &mut server, &mut vfs);
+    assert!(matches!(
+        walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"hello"),
+        Msg::Rwalk { .. }
+    ));
+    assert_eq!(server.fid_quota_id(2), Some(r9_rbac::QuotaProfileId(2)));
+    assert_eq!(
+        server.fid_verified_identity(2).unwrap().mapped_local_uid,
+        1001
+    );
+    assert!(matches!(
+        open(&mut client, &mut server, &mut vfs, 3, 2, OREAD as u8),
+        Msg::Ropen { .. }
+    ));
+    assert_eq!(server.fid_quota_id(2), Some(r9_rbac::QuotaProfileId(2)));
+    match one_rpc(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TREAD,
+        4,
+        &Msg::Tread { fid: 2, offset: 0, count: 64 },
+    ) {
+        Msg::Rread { data } => assert_eq!(data, b"quota payload"),
+        other => panic!("expected Rread, got {other:?}"),
+    }
+    assert_eq!(server.fid_quota_id(2), Some(r9_rbac::QuotaProfileId(2)));
+    assert_eq!(
+        server.fid_verified_identity(2).unwrap().claims_mask,
+        0x00FF
+    );
+    {
+        let node = LockNode::new();
+        *policy.lock(&node) =
+            quota_v2_policy(8, r9_rbac::QuotaProfileId::DEFAULT_ANON);
+    }
+    match one_rpc(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TREAD,
+        5,
+        &Msg::Tread { fid: 2, offset: 0, count: 64 },
+    ) {
+        Msg::Rread { data } => assert_eq!(data, b"quota payload"),
+        other => panic!("expected Rread after live quota swap, got {other:?}"),
+    }
+    assert_eq!(
+        server.fid_quota_id(2),
+        Some(r9_rbac::QuotaProfileId::DEFAULT_ANON)
+    );
+}
+
+#[test]
+fn rbac_anonymous_v2_uses_default_anon_while_v1_stays_unlimited() {
+    let (mut server, mut client) = new_session();
+    server.set_rbac_policy(quota_v2_policy_handle(7));
+    server.set_principal_uid(ANON_UID);
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"pub", b"anon");
+    attach(&mut client, &mut server, &mut vfs);
+    assert!(matches!(
+        walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"pub"),
+        Msg::Rwalk { .. }
+    ));
+    assert_eq!(
+        server.fid_quota_id(2),
+        Some(r9_rbac::QuotaProfileId::DEFAULT_ANON)
+    );
+
+    let (mut v1_server, mut v1_client) = new_session();
+    let mut v1_base = rbac_policy(7, false);
+    v1_base.scope_role_rules.push(ScopeRuleEntry {
+        scope_id: 0,
+        role_id: ANON_ROLE_ID,
+        allow: PermMask::WALK.union(PermMask::READ),
+        guard_deny: PermMask::EMPTY,
+    });
+    v1_base.scope_role_rules.push(ScopeRuleEntry {
+        scope_id: 1,
+        role_id: ANON_ROLE_ID,
+        allow: PermMask::WALK.union(PermMask::READ),
+        guard_deny: PermMask::EMPTY,
+    });
+    v1_base.scope_role_rules.sort_by_key(|r| ((r.scope_id as u32) << 16) | r.role_id as u32);
+    v1_base.header.rule_count = v1_base.scope_role_rules.len() as u32;
+    v1_server.set_rbac_policy(policy_handle(v1_base));
+    v1_server.set_principal_uid(ANON_UID);
+    let mut v1_vfs = SimpleVfs::new();
+    v1_vfs.add_file(b"pub", b"anon");
+    attach(&mut v1_client, &mut v1_server, &mut v1_vfs);
+    assert!(matches!(
+        walk(&mut v1_client, &mut v1_server, &mut v1_vfs, 2, 1, 2, b"pub"),
+        Msg::Rwalk { .. }
+    ));
+    assert_eq!(
+        v1_server.fid_quota_id(2),
+        Some(r9_rbac::QuotaProfileId::UNLIMITED)
+    );
 }
