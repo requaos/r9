@@ -390,8 +390,6 @@ def run_single_attempt(
                 evidence.log("driver exception:\n" + traceback.format_exc())
                 ctx.assertion("runner.driver_exception", False, detail)
                 ctx.leg("driver", "fail", detail)
-            if materialized is not None:
-                lifecycle.collect_artifacts(venue, materialized, evidence)
             result = ctx.finalize(default_namespace=namespace)
             if materialized is not None:
                 disks = [
@@ -453,6 +451,10 @@ def run_single_attempt(
             )
         finally:
             if materialized is not None:
+                try:
+                    lifecycle.collect_artifacts(venue, materialized, evidence)
+                except Exception as exc:  # noqa: BLE001
+                    evidence.log(f"artifact collection failed: {type(exc).__name__}: {exc}")
                 try:
                     cleanup_report = lifecycle.cleanup(venue, materialized)
                 except Exception as exc:  # noqa: BLE001
