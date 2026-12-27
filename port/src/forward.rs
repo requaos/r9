@@ -767,6 +767,8 @@ pub struct UpstreamExportClient {
     volatility: BTreeMap<u64, VolatilityClass>,
     bound_lease: BTreeMap<u64, LeaseIdentity>,
     last_tier: Option<CompletionTier>,
+    relay_deadline: Option<(u64, u64)>,
+    relay_clock: fn() -> u64,
 }
 
 impl UpstreamExportClient {
@@ -815,6 +817,8 @@ impl UpstreamExportClient {
             volatility: BTreeMap::new(),
             bound_lease: BTreeMap::new(),
             last_tier: None,
+            relay_deadline: None,
+            relay_clock: crate::clock::now_ms,
         };
         client.attach_root()?;
         Ok(client)
@@ -850,6 +854,44 @@ impl UpstreamExportClient {
     /// The attached root qid.
     pub fn root(&self) -> Qid {
         self.root_qid
+    }
+
+    /// Install or clear the relay hop's arrival timestamp and relative
+    /// deadline budget applied to each forwarded upstream request.
+    pub fn set_relay_deadline(&mut self, deadline_ns: Option<u64>, arrived_ms: u64) {
+        self.relay_deadline = deadline_ns.map(|budget| (arrived_ms, budget));
+    }
+
+    /// Replace the relay residence clock (host pins use a deterministic one).
+    pub fn set_relay_clock(&mut self, now: fn() -> u64) {
+        self.relay_clock = now;
+    }
+
+    fn seal_forward_request(
+        &mut self,
+        lane: MeshLane,
+        typ: u8,
+        tag: u16,
+        handle: [u8; 8],
+        exts: &Exts<'_>,
+        body: &[u8],
+    ) -> Result<Vec<u8>, &'static str> {
+        let Some((arrived_ms, budget_ns)) = self.relay_deadline else {
+            return self
+                .session
+                .seal_lane(lane, typ, tag, handle, exts, body, 0)
+                .map_err(|_| "forwarding: upstream seal failed");
+        };
+        let mut area = Vec::new();
+        let mut relayed = *exts;
+        relayed.deadline = Some(budget_ns);
+        tlv::encode(&relayed, &mut area);
+        let mask = relayed.mask();
+        relay_deadline(&mut area, mask, arrived_ms, (self.relay_clock)())?;
+        let parsed = tlv::parse(mask, &area).map_err(|_| ERR_DEADLINE_MALFORMED)?;
+        self.session
+            .seal_lane(lane, typ, tag, handle, &parsed, body, 0)
+            .map_err(|_| "forwarding: upstream seal failed")
     }
 
     fn alloc_tag(&mut self) -> u16 {
@@ -934,10 +976,7 @@ impl UpstreamExportClient {
         let mut body = Vec::new();
         msg::encode_body(message, &mut body)
             .map_err(|_| "forwarding: upstream request encode failed")?;
-        let mut packet = self
-            .session
-            .seal_lane(lane, typ, tag, handle, exts, &body, 0)
-            .map_err(|_| "forwarding: upstream seal failed")?;
+        let mut packet = self.seal_forward_request(lane, typ, tag, handle, exts, &body)?;
         let replies = self.link.exchange(&mut packet)?;
         let mut raw = replies
             .into_iter()
@@ -1454,6 +1493,11 @@ impl ForwardVfs {
         self.lease = lease;
     }
 
+    /// Replace the relay residence clock (host pins use a deterministic one).
+    pub fn set_relay_clock(&mut self, now: fn() -> u64) {
+        self.upstream.set_relay_clock(now);
+    }
+
     /// The proxy's authenticated identity.
     pub fn identity(&self) -> ForwardIdentity {
         self.identity
@@ -1651,6 +1695,7 @@ impl ForwardVfs {
     /// Deterministically perform one bounded forwarding step: a revoke
     /// barrier first, otherwise the next FIFO batch.
     pub fn step(&mut self) -> Result<ForwardStepOutcome, &'static str> {
+        self.upstream.set_relay_deadline(None, 0);
         if self.sticky_fatal {
             return Err(self.sticky.unwrap_or("forwarding: sticky failure"));
         }
@@ -2049,6 +2094,10 @@ impl ExportVfs for ForwardVfs {
             .copied()
             .ok_or("lease fence required")?;
         self.write_with_lease(qid.path, offset, data, lease)
+    }
+
+    fn set_request_deadline(&mut self, deadline_ns: Option<u64>, arrived_ms: u64) {
+        self.upstream.set_relay_deadline(deadline_ns, arrived_ms);
     }
 
     fn create(

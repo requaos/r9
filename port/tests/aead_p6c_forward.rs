@@ -41,6 +41,11 @@ const ANON_UID: u32 = 0xFFFF_FFFF;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 static TEST_NOW_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+static RELAY_CLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+
+fn relay_clock() -> u64 {
+    RELAY_CLOCK_MS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 fn serial() -> MutexGuard<'static, ()> {
     let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -153,6 +158,7 @@ struct FixtureVfs {
     fail_write: bool,
     fail_sync: bool,
     write_log: Vec<(u64, u64, Vec<u8>)>,
+    deadlines: Vec<Option<u64>>,
     sync_count: u64,
 }
 
@@ -166,6 +172,7 @@ impl FixtureVfs {
             fail_write: false,
             fail_sync: false,
             write_log: Vec::new(),
+            deadlines: Vec::new(),
             sync_count: 0,
         }
     }
@@ -324,6 +331,10 @@ impl ExportVfs for FixtureVfs {
             return Err("durable sync failed");
         }
         Ok(())
+    }
+
+    fn set_request_deadline(&mut self, deadline_ns: Option<u64>, _arrived_ms: u64) {
+        self.deadlines.push(deadline_ns);
     }
 }
 
@@ -1173,3 +1184,47 @@ fn aead_forwarding_proxy_restart_preserves_identity_and_ordering() {
     assert_eq!(live.proxy.last_sync_tier(), Some(CompletionTier::DurableCommit));
 }
 
+
+#[test]
+fn relay_forwards_deducted_deadline_and_drops_expired_requests() {
+    let _serial = serial();
+    RELAY_CLOCK_MS.store(1_000, std::sync::atomic::Ordering::Relaxed);
+    let id = identity(8101, 0xe1, 0xf1, 13);
+    let mut setup = setup_proxy(id, b"data");
+    setup.state.lock().unwrap().vfs.deadlines.clear();
+    setup.proxy.set_relay_clock(relay_clock);
+
+    // Arrived at 1000 ms with a 1 s budget; forwarded at 1250 ms leaves
+    // 750 ms of relative deadline on the upstream request TLV.
+    RELAY_CLOCK_MS.store(1_250, std::sync::atomic::Ordering::Relaxed);
+    setup.proxy.set_request_deadline(Some(1_000_000_000), 1_000);
+    assert_eq!(setup.proxy.read(&setup.file, 0, 4).expect("live read"), b"data");
+    assert_eq!(
+        setup.state.lock().unwrap().vfs.deadlines.last().copied(),
+        Some(Some(750_000_000)),
+        "the relay deducted its 250 ms residence time"
+    );
+
+    // A request arriving before the deadline but forwarded after it expires
+    // is dropped locally before any upstream exchange.
+    let before = setup.state.lock().unwrap().vfs.deadlines.len();
+    RELAY_CLOCK_MS.store(2_500, std::sync::atomic::Ordering::Relaxed);
+    setup.proxy.set_request_deadline(Some(1_000_000_000), 1_000);
+    assert_eq!(
+        setup.proxy.read(&setup.file, 0, 4),
+        Err(port::forward::ERR_DEADLINE_EXPIRED)
+    );
+    assert_eq!(
+        setup.state.lock().unwrap().vfs.deadlines.len(),
+        before,
+        "an expired forwarded request never reaches upstream"
+    );
+
+    // Clearing the deadline restores an ordinary forwarded request.
+    setup.proxy.set_request_deadline(None, 0);
+    assert_eq!(setup.proxy.read(&setup.file, 0, 4).expect("no deadline"), b"data");
+    assert_eq!(
+        setup.state.lock().unwrap().vfs.deadlines.last().copied(),
+        Some(None)
+    );
+}

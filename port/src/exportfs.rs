@@ -716,6 +716,9 @@ pub trait ExportVfs {
     }
     /// Write `data` at `offset`, returning the byte count.
     fn write(&mut self, qid: &Qid, offset: u64, data: &[u8]) -> core::result::Result<u32, &'static str>;
+    /// Forwarding relay hook: the request's relative `EXT_DEADLINE` budget
+    /// and the relay's arrival timestamp in milliseconds.
+    fn set_request_deadline(&mut self, _deadline_ns: Option<u64>, _arrived_ms: u64) {}
     /// Create `name` under `from`.  The default refuses.
     fn create(&mut self, _from: &Qid, _name: &[u8], _mode: u8) -> core::result::Result<Qid, &'static str> {
         Err("exportfs: create unsupported")
@@ -2466,6 +2469,7 @@ impl ExportSession {
             return Err(MntAuthError::Protocol);
         };
         self.check_certified(message).map_err(|_| MntAuthError::Protocol)?;
+        vfs.set_request_deadline(exts.deadline, now);
         let mut stream_meta: Option<FidMeta> = None;
         let mut stream_fid: Option<u32> = None;
         let qid = if header_handle == [0; 8] && self.fids.is_empty() && self.rbac.is_none() {
@@ -3409,6 +3413,12 @@ impl ExportSession {
             _ => false,
         };
         if let Msg::Tcompound { num_ops, op_stream } = &message {
+            let deadline_ns = if ext_mask == 0 {
+                None
+            } else {
+                tlv::parse(ext_mask, &tlvs).ok().and_then(|exts| exts.deadline)
+            };
+            vfs.set_request_deadline(deadline_ns, now);
             let outcome =
                 self.handle_compound_at(*num_ops, op_stream, vfs, now, request_format);
             let volatile = outcome.volatile;
@@ -3566,6 +3576,7 @@ impl ExportSession {
         now: u64,
         vfs: &mut dyn ExportVfs,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        vfs.set_request_deadline(deadline_ns, now);
         let lease_open = match &message {
             Msg::Topen { fid, mode } | Msg::Tcreate { fid, mode, .. } => Some((*fid, *mode)),
             _ => None,
@@ -3956,6 +3967,7 @@ impl ExportSession {
         if let Err(ename) = self.validate_fence_meta(&meta, fence, false) {
             return self.seal_error(tag, handle, ename, now);
         }
+        vfs.set_request_deadline(None, now);
         match vfs.sync_fenced(&meta.qid, lease_generation) {
             Ok(()) => self
                 .session
