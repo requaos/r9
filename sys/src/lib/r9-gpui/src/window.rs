@@ -8,6 +8,7 @@ use std::rc::Rc;
 use r9_draw::Rectangle;
 use r9_draw::scroll::{DEV_SCROLL, ScrollLines, read_scroll};
 
+use crate::atlas::SharedGlyphAtlas;
 use crate::display::R9Display;
 use crate::event::{EventLoop, PlatformEvent};
 use crate::frame::PrepaintFrame;
@@ -290,6 +291,10 @@ impl R9Window {
 
     pub fn uses_gpu(&self) -> bool {
         self.presenter.borrow().uses_gpu()
+    }
+
+    pub fn shared_atlas(&self) -> Option<SharedGlyphAtlas> {
+        self.presenter.borrow().shared_atlas()
     }
 
     pub fn last_frame(&self) -> Option<PresentedFrame> {
