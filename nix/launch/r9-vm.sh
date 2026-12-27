@@ -578,6 +578,21 @@ if [ "$has_domain" = true ]; then
 		fi
 	done < <(jq -c '.domain.nodes[]' <<<"$plan_json")
 
+	# A feed that asks for peer signing must have a signing public key on
+	# every named peer; fail generation instead of silently dropping sign=.
+	while IFS= read -r fentry; do
+		fn=$(jq -r '.key' <<<"$fentry")
+		fcfg=$(jq -c '.value' <<<"$fentry")
+		if [ "$(jq -r '.peerSign // false' <<<"$fcfg")" = true ]; then
+			while IFS= read -r p; do
+				[ -n "$p" ] || continue
+				if [ ! -s "$keys_dir/$p.sign" ]; then
+					err "peerSign=true in feed $fn requires signPub=true for peer $p"
+				fi
+			done < <(jq -r '(.peers // [])[]' <<<"$fcfg")
+		fi
+	done < <(jq -c '.domain.feeds | to_entries[]' <<<"$plan_json")
+
 	while IFS= read -r fentry; do
 		fn=$(jq -r '.key' <<<"$fentry")
 		fcfg=$(jq -c '.value' <<<"$fentry")

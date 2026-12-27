@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use beacon::{hex16, node_id_from_ctl};
 use discover::{
-    parse_linkgen, parse_selftab, status_path, Action, Auth, Discovery, Endpoint, PeerKey, Policy,
-    Verifier, DISCOVERY_PORT,
+    encode_relay_datagram, parse_linkgen, parse_selftab, parse_selftab_all, status_path, Action,
+    Auth, Discovery, Endpoint, PeerKey, Policy, Verifier, DISCOVERY_PORT,
 };
 use r9_9p::{read_message, write_message, Msg, NOTAG};
 
@@ -87,7 +87,8 @@ fn run() -> Result<(), String> {
     let args = parse_args(&raw)?;
     let meshscale = beacon::parse_meshscale(fs::read_to_string("/env/meshscale").ok().as_deref());
     let ctl = read_ctl(CTL);
-    let local_node = node_id_from_ctl(&args.dom, &ctl).unwrap_or([0u8; 16]);
+    let local_node = node_id_from_ctl(&args.dom, &ctl)
+        .ok_or_else(|| format!("no certified mesh_id for dom {} in {CTL}", args.dom))?;
     let policy = Policy::new(&args.dom, local_node, args.groups, meshscale);
     let mut discovery = Discovery::new(policy);
     discovery.set_mount_id(args.mount_id);
@@ -114,10 +115,40 @@ fn run() -> Result<(), String> {
     loop {
         while let Ok(frame) = rx.try_recv() {
             let now = now_ms();
+            let before = shell.discovery.relay_counters();
             let actions = {
                 let Shell { discovery, verifier, .. } = &mut shell;
                 discovery.on_datagram(&frame, now, verifier)
             };
+            let after = shell.discovery.relay_counters();
+            if after.duplicate > before.duplicate {
+                println!(
+                    "discover: drop reason=duplicate node={} count={}",
+                    hex16(&local_node),
+                    after.duplicate
+                );
+            }
+            if after.hop_limit > before.hop_limit {
+                println!(
+                    "discover: drop reason=hop_limit node={} count={}",
+                    hex16(&local_node),
+                    after.hop_limit
+                );
+            }
+            if after.malformed_shim > before.malformed_shim {
+                println!(
+                    "discover: drop reason=malformed_shim node={} count={}",
+                    hex16(&local_node),
+                    after.malformed_shim
+                );
+            }
+            if after.replay > before.replay {
+                println!(
+                    "discover: drop reason=replay node={} count={}",
+                    hex16(&local_node),
+                    after.replay
+                );
+            }
             shell.apply(actions, now);
         }
         let now = now_ms();
@@ -352,9 +383,31 @@ impl Shell {
                         endpoint.dial_text().unwrap_or_default()
                     );
                 }
-                Action::Relay { wire, hop_left } => {
-                    println!("discover: relay hop_left={hop_left}");
-                    relay(&wire);
+                Action::Relay {
+                    wire,
+                    src_node,
+                    dst_node,
+                    path_epoch,
+                    lane,
+                    hop_left,
+                } => {
+                    let datagram = encode_relay_datagram(
+                        src_node,
+                        dst_node,
+                        path_epoch,
+                        lane,
+                        hop_left,
+                        &wire,
+                    );
+                    println!(
+                        "discover: relay src={} dst={} lane={} hop_left={} bytes={}",
+                        hex16(&src_node),
+                        hex16(&dst_node),
+                        lane,
+                        hop_left,
+                        datagram.len()
+                    );
+                    relay(&datagram);
                 }
                 Action::CloseChannel { node_id } => {
                     let before = self.channels.len();
@@ -555,19 +608,25 @@ fn write_mnt_ctl(text: &str) -> Result<(), String> {
 
 fn open_listeners(port: u16, tx: &Sender<Vec<u8>>) -> Result<(), String> {
     let selftab = fs::read_to_string(SELFTAB).unwrap_or_default();
-    let (v4, v6) = parse_selftab(&selftab);
+    let ips = parse_selftab_all(&selftab);
     let mut opened = 0usize;
-    if let Some(ip) = v4
-        && let Ok(listener) = open_listener(Some(ip), port, "239.9.9.9", Some(ip))
-    {
-        spawn_reader(listener, tx.clone());
-        opened += 1;
+    for ip in ips {
+        let group = if ip.is_ipv6() { "ff02::9:9" } else { "239.9.9.9" };
+        if let Ok(listener) = open_listener(Some(ip), port, group, Some(ip)) {
+            spawn_reader(listener, tx.clone());
+            opened += 1;
+        }
     }
-    if let Some(ip) = v6
-        && let Ok(listener) = open_listener(Some(ip), port, "ff02::9:9", Some(ip))
-    {
-        spawn_reader(listener, tx.clone());
-        opened += 1;
+    if opened == 0 {
+        let (v4, v6) = parse_selftab(&selftab);
+        for (ip, group) in [(v4, "239.9.9.9"), (v6, "ff02::9:9")] {
+            if let Some(ip) = ip
+                && let Ok(listener) = open_listener(Some(ip), port, group, Some(ip))
+            {
+                spawn_reader(listener, tx.clone());
+                opened += 1;
+            }
+        }
     }
     if opened == 0
         && let Ok(listener) = open_listener(None, port, "239.9.9.9", None)
@@ -637,7 +696,7 @@ fn spawn_reader(mut data: File, tx: Sender<Vec<u8>>) {
 }
 
 
-fn open_udp_sender(target: &str) -> Result<File, String> {
+fn open_udp_sender(target: &str, local: Option<IpAddr>) -> Result<File, String> {
     let mut clone = OpenOptions::new()
         .read(true)
         .write(true)
@@ -649,7 +708,11 @@ fn open_udp_sender(target: &str) -> Result<File, String> {
     let ctl_path = format!("/net/udp/{id}/ctl");
     let mut ctl =
         OpenOptions::new().write(true).open(&ctl_path).map_err(|e| format!("{ctl_path}: {e}"))?;
-    ctl.write_all(format!("connect {target}\n").as_bytes())
+    let connect = match local {
+        Some(ip) => format!("connect {target} {ip}!0\n"),
+        None => format!("connect {target}\n"),
+    };
+    ctl.write_all(connect.as_bytes())
         .map_err(|e| format!("connect {target}: {e}"))?;
     let _ = ctl.write_all(b"ttl 2\n");
     drop(ctl);
@@ -659,10 +722,19 @@ fn open_udp_sender(target: &str) -> Result<File, String> {
         .map_err(|e| format!("/net/udp/{id}/data: {e}"))
 }
 
-fn relay(wire: &[u8; 208]) {
-    for target in ["ff02::9:9!9999", "239.9.9.9!9999", "ff05::9:9!9999"] {
-        if let Ok(mut sender) = open_udp_sender(target) {
-            let _ = sender.write_all(wire);
+fn relay(datagram: &[u8]) {
+    let selftab = fs::read_to_string(SELFTAB).unwrap_or_default();
+    let locals = parse_selftab_all(&selftab);
+    let locals: Vec<Option<IpAddr>> = if locals.is_empty() {
+        vec![None]
+    } else {
+        locals.into_iter().map(Some).collect()
+    };
+    for local in locals {
+        for target in ["239.9.9.9!9999", "ff02::9:9!9999", "ff05::9:9!9999"] {
+            if let Ok(mut sender) = open_udp_sender(target, local) {
+                let _ = sender.write_all(datagram);
+            }
         }
     }
 }
