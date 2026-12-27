@@ -2,7 +2,7 @@
 
 use crate::binding::MouseBinding;
 use crate::color::{ColorRole, Rgba};
-use crate::settings::{DesktopSettings, Fit, FontSource, FontWeight, Preset, ScrollStep};
+use crate::settings::{DesktopSettings, Fit, FontSource, FontWeight, Ornaments, Preset, ScrollStep};
 
 /// Fully resolved palette, indexed by `ColorRole as usize`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +126,7 @@ pub struct ResolvedDesktop {
     pub font: FontSpec,
     pub true_color: bool,
     pub input: InputSpec,
+    pub ornaments: Ornaments,
 }
 
 impl Default for ResolvedDesktop {
@@ -223,6 +224,7 @@ pub fn resolve(settings: &DesktopSettings) -> ResolvedDesktop {
             follows_pointer: settings.scroll.follows_pointer,
             wheel_enable: settings.scroll.wheel_enable,
         },
+        ornaments: settings.ornaments.clone(),
     }
 }
 

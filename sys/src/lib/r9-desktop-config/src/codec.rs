@@ -84,8 +84,8 @@ impl fmt::Display for CodecError {
 impl std::error::Error for CodecError {}
 
 /// Dotted wire keys of the fixed scalar leaves, bytewise sorted, and whether
-/// each may be omitted (null, or the 2026-12-17 optional key at its default).
-const FIXED_KEYS: [(&str, bool); 40] = [
+/// each may be omitted (null, or optional keys at their defaults).
+const FIXED_KEYS: [(&str, bool); 47] = [
     ("background.color", true),
     ("background.fit", false),
     ("background.image", true),
@@ -104,6 +104,13 @@ const FIXED_KEYS: [(&str, bool); 40] = [
     ("input.scroll.invert", false),
     ("input.scroll.linesPerStep", false),
     ("input.scroll.wheel.enable", true),
+    ("ornaments.defaultTheme", true),
+    ("ornaments.dwellDelayMs", true),
+    ("ornaments.enable", true),
+    ("ornaments.growthTickMs", true),
+    ("ornaments.pillarFade", true),
+    ("ornaments.pillarLedges", true),
+    ("ornaments.vineSway", true),
     ("shell.font.antialias", false),
     ("shell.font.family", false),
     ("shell.font.lineSpacing", false),
@@ -299,6 +306,27 @@ fn scalars(r: &RawDesktopSettings, settings: &DesktopSettings) -> Vec<(&'static 
     }
     if !settings.shell.true_color {
         out.push(("shell.trueColor", Bool(false)));
+    }
+    if r.ornaments_default_theme != "by-label" {
+        out.push(("ornaments.defaultTheme", Str(r.ornaments_default_theme.clone())));
+    }
+    if r.ornaments_dwell_delay_ms != 10000 {
+        out.push(("ornaments.dwellDelayMs", Int(r.ornaments_dwell_delay_ms)));
+    }
+    if r.ornaments_enable {
+        out.push(("ornaments.enable", Bool(true)));
+    }
+    if r.ornaments_growth_tick_ms != 125 {
+        out.push(("ornaments.growthTickMs", Int(r.ornaments_growth_tick_ms)));
+    }
+    if r.ornaments_pillar_fade != "bayer-dither" {
+        out.push(("ornaments.pillarFade", Str(r.ornaments_pillar_fade.clone())));
+    }
+    if r.ornaments_pillar_ledges != "windows" {
+        out.push(("ornaments.pillarLedges", Str(r.ornaments_pillar_ledges.clone())));
+    }
+    if r.ornaments_vine_sway {
+        out.push(("ornaments.vineSway", Bool(true)));
     }
     if r.theme_window_corner_radius != 0 {
         out.push(("theme.window.cornerRadius", Int(r.theme_window_corner_radius)));
@@ -527,6 +555,13 @@ fn apply(
             }
         }
         "input.scroll.wheel.enable" => r.scroll_wheel_enable = boolean()?,
+        "ornaments.defaultTheme" => r.ornaments_default_theme = string()?,
+        "ornaments.dwellDelayMs" => r.ornaments_dwell_delay_ms = int()?,
+        "ornaments.enable" => r.ornaments_enable = boolean()?,
+        "ornaments.growthTickMs" => r.ornaments_growth_tick_ms = int()?,
+        "ornaments.pillarFade" => r.ornaments_pillar_fade = string()?,
+        "ornaments.pillarLedges" => r.ornaments_pillar_ledges = string()?,
+        "ornaments.vineSway" => r.ornaments_vine_sway = boolean()?,
         "shell.font.antialias" => r.font_antialias = boolean()?,
         "shell.font.family" => r.font_family = string()?,
         "shell.font.lineSpacing" => r.font_line_spacing = int()?,

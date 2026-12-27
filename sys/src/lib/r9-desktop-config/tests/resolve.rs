@@ -1,6 +1,7 @@
 use r9_desktop_config::{
-    ColorRole, Fit, FontSpec, FontWeight, Palette, Preset, RawDesktopSettings, RawScrollStep,
-    ResolvedDesktop, Rgba, ScrollStep, ShadowSpec, WallpaperSpec, resolve, validate,
+    ColorRole, Fit, FontSpec, FontWeight, OrnamentTheme, Ornaments, Palette, PillarFade,
+    PillarLedges, Preset, RawDesktopSettings, RawScrollStep, ResolvedDesktop, Rgba, ScrollStep,
+    ShadowSpec, WallpaperSpec, resolve, validate,
 };
 
 // Verbatim rows of the design §2 palette table.
@@ -95,6 +96,14 @@ fn default_resolved_is_classic() {
     assert_eq!((d.input.chord_window_ms, d.input.chord_slop_px), (55, 4));
     assert_eq!(d.input.lines_per_step, ScrollStep::Lines(1));
     assert!(!d.input.invert && d.input.follows_pointer && d.input.wheel_enable);
+    assert_eq!(d.ornaments, Ornaments::default());
+    assert!(!d.ornaments.enable);
+    assert_eq!(d.ornaments.dwell_delay_ms, 10000);
+    assert_eq!(d.ornaments.growth_tick_ms, 125);
+    assert_eq!(d.ornaments.default_theme, OrnamentTheme::ByLabel);
+    assert_eq!(d.ornaments.pillar_ledges, PillarLedges::Windows);
+    assert_eq!(d.ornaments.pillar_fade, PillarFade::BayerDither);
+    assert!(!d.ornaments.vine_sway);
 }
 
 #[test]
@@ -307,6 +316,36 @@ fn menu_item_bg_inherits_resolved_menu_bg_and_overrides_independently() {
         });
         assert_eq!(d.palette.get(ColorRole::MenuItemBg), Rgba::from_rgb24(0x445566), "{name}");
     }
+}
+
+#[test]
+fn ornaments_resolve_verbatim() {
+    let raw = RawDesktopSettings {
+        ornaments_enable: true,
+        ornaments_dwell_delay_ms: 3600000,
+        ornaments_growth_tick_ms: 2000,
+        ornaments_default_theme: "filigree".into(),
+        ornaments_pillar_ledges: "screen-bottom".into(),
+        ornaments_pillar_fade: "smooth-alpha".into(),
+        ornaments_vine_sway: true,
+        ..Default::default()
+    };
+    let settings = validate(&raw).unwrap();
+    let d = resolve(&settings);
+    assert_eq!(
+        d.ornaments,
+        Ornaments {
+            enable: true,
+            dwell_delay_ms: 3_600_000,
+            growth_tick_ms: 2000,
+            default_theme: OrnamentTheme::Filigree,
+            pillar_ledges: PillarLedges::ScreenBottom,
+            pillar_fade: PillarFade::SmoothAlpha,
+            vine_sway: true,
+        }
+    );
+    assert_eq!(d.ornaments, settings.ornaments);
+    assert_eq!(d, resolve(&settings));
 }
 
 #[test]

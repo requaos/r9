@@ -1,6 +1,7 @@
 use r9_desktop_config::{
     CodecError, ColorRole, DesktopFile, DesktopSettings, ErrorCode, LaunchMeta, MAX_FILE_BYTES,
-    RawDesktopSettings, RawScrollStep, Trigger, decode, encode, validate,
+    OrnamentTheme, Ornaments, PillarFade, PillarLedges, RawDesktopSettings, RawScrollStep,
+    Trigger, decode, encode, validate,
 };
 
 const CLASSIC: &[u8] = include_bytes!("../fixtures/classic-default.cfg");
@@ -8,6 +9,8 @@ const EXAMPLE: &[u8] = include_bytes!("../fixtures/example-dark.cfg");
 const LEGACY: &[u8] = include_bytes!("../fixtures/legacy.cfg");
 const MODERN: &[u8] = include_bytes!("../fixtures/example-modern.cfg");
 const MODERN_3D: &[u8] = include_bytes!("../fixtures/example-modern-3d.cfg");
+const GEN_INSTALLER: &[u8] = include_bytes!("../fixtures/gen-0000-installer.cfg");
+const ORNAMENTS: &[u8] = include_bytes!("../fixtures/ornaments-enabled.cfg");
 
 fn launch() -> LaunchMeta {
     LaunchMeta {
@@ -114,6 +117,13 @@ fn every_key_raw() -> RawDesktopSettings {
         scroll_invert: true,
         scroll_follows_pointer: false,
         scroll_wheel_enable: false,
+        ornaments_enable: true,
+        ornaments_dwell_delay_ms: 3_600_000,
+        ornaments_growth_tick_ms: 2000,
+        ornaments_default_theme: "filigree".into(),
+        ornaments_pillar_ledges: "screen-bottom".into(),
+        ornaments_pillar_fade: "smooth-alpha".into(),
+        ornaments_vine_sway: true,
         ..Default::default()
     };
     for (i, role) in ColorRole::ALL.iter().enumerate() {
@@ -189,12 +199,19 @@ fn every_key_non_default() {
     let bytes = roundtrip(&f);
     let s = String::from_utf8(bytes).unwrap();
     let lines: Vec<&str> = s.lines().collect();
-    assert_eq!(lines.len(), 1 + 2 + 3 + 40 + 30 + 112 + 2);
+    assert_eq!(lines.len(), 1 + 2 + 3 + 47 + 30 + 112 + 2);
     assert!(s.contains("\ninput.scroll.linesPerStep=9223372036854775807\n"));
     assert!(s.contains("\neffects.dropShadow.offsetX=-128\n"));
     assert!(s.contains("\nworkspaces=4294967295\n"));
     assert!(s.contains("\ninput.scroll.wheel.enable=false\n"));
     assert!(s.contains("\nshell.trueColor=false\n"));
+    assert!(s.contains("\nornaments.defaultTheme=filigree\n"));
+    assert!(s.contains("\nornaments.dwellDelayMs=3600000\n"));
+    assert!(s.contains("\nornaments.enable=true\n"));
+    assert!(s.contains("\nornaments.growthTickMs=2000\n"));
+    assert!(s.contains("\nornaments.pillarFade=smooth-alpha\n"));
+    assert!(s.contains("\nornaments.pillarLedges=screen-bottom\n"));
+    assert!(s.contains("\nornaments.vineSway=true\n"));
     assert!(s.contains("\ntheme.window.cornerRadius=256\n"));
     assert!(s.contains("\ntheme.window.bevel.enable=true\n"));
     assert!(s.contains("\ntheme.menu.cornerRadius=64\n"));
@@ -207,16 +224,27 @@ fn every_key_non_default() {
     assert!(s.contains("\ntheme.scrollbar.thumbCornerRadius=32\n"));
     assert!(s.contains("\nautolaunch=\n"));
     assert!(s.contains("\nautolaunch=a=b\n"));
-    let keys: Vec<&str> = lines[6..6 + 70].iter().map(|l| l.split_once('=').unwrap().0).collect();
+    let keys: Vec<&str> = lines[6..6 + 77].iter().map(|l| l.split_once('=').unwrap().0).collect();
     let mut sorted = keys.clone();
     sorted.sort();
     assert_eq!(keys, sorted);
     assert!(keys.contains(&"shell.trueColor"));
+    for ornament_key in [
+        "ornaments.defaultTheme",
+        "ornaments.dwellDelayMs",
+        "ornaments.enable",
+        "ornaments.growthTickMs",
+        "ornaments.pillarFade",
+        "ornaments.pillarLedges",
+        "ornaments.vineSway",
+    ] {
+        assert!(keys.contains(&ornament_key), "{ornament_key}");
+    }
     assert!(
-        lines[76..76 + 112].iter().all(|l| l.starts_with("input.mouse.bindings="))
+        lines[83..83 + 112].iter().all(|l| l.starts_with("input.mouse.bindings="))
     );
     assert_eq!(
-        &lines[188..],
+        &lines[195..],
         [
             "shell.font.fallbackPaths=/lib/font/fallback-a.ttf",
             "shell.font.fallbackPaths=/lib/font/fallback-b.otf"
@@ -780,6 +808,367 @@ fn modern_3d_raw() -> RawDesktopSettings {
         r.theme_colors.insert(role, value.into());
     }
     r
+}
+
+#[test]
+fn all_old_fixtures_remain_byte_identical() {
+    for (name, bytes) in [
+        ("classic-default", CLASSIC),
+        ("example-dark", EXAMPLE),
+        ("example-modern", MODERN),
+        ("example-modern-3d", MODERN_3D),
+        ("gen-0000-installer", GEN_INSTALLER),
+        ("legacy", LEGACY),
+    ] {
+        let decoded = decode(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(decoded.settings.ornaments, Ornaments::default(), "{name}");
+        let encoded = encode(&decoded).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            encoded,
+            bytes,
+            "{name}: {}",
+            String::from_utf8_lossy(&encoded)
+        );
+    }
+}
+
+#[test]
+fn ornaments_fixture_matches_encoder_and_wire_order() {
+    let raw = RawDesktopSettings {
+        ornaments_enable: true,
+        ornaments_dwell_delay_ms: 15000,
+        ornaments_growth_tick_ms: 150,
+        ornaments_default_theme: "filigree".into(),
+        ornaments_pillar_ledges: "screen-bottom".into(),
+        ornaments_pillar_fade: "smooth-alpha".into(),
+        ornaments_vine_sway: true,
+        ..Default::default()
+    };
+    let f = file(validate(&raw).unwrap());
+    let bytes = roundtrip(&f);
+    assert_eq!(bytes, ORNAMENTS);
+    let decoded = decode(ORNAMENTS).unwrap();
+    assert_eq!(decoded, f);
+    assert_eq!(decoded.settings.ornaments, f.settings.ornaments);
+    assert_eq!(
+        decoded.settings.ornaments,
+        Ornaments {
+            enable: true,
+            dwell_delay_ms: 15000,
+            growth_tick_ms: 150,
+            default_theme: OrnamentTheme::Filigree,
+            pillar_ledges: PillarLedges::ScreenBottom,
+            pillar_fade: PillarFade::SmoothAlpha,
+            vine_sway: true,
+        }
+    );
+    let text = String::from_utf8(ORNAMENTS.to_vec()).unwrap();
+    let expected_block = "\
+input.scroll.linesPerStep=1
+ornaments.defaultTheme=filigree
+ornaments.dwellDelayMs=15000
+ornaments.enable=true
+ornaments.growthTickMs=150
+ornaments.pillarFade=smooth-alpha
+ornaments.pillarLedges=screen-bottom
+ornaments.vineSway=true
+shell.font.antialias=false
+";
+    assert!(text.contains(expected_block), "{text}");
+    let mut last = 0;
+    for key in [
+        "ornaments.defaultTheme",
+        "ornaments.dwellDelayMs",
+        "ornaments.enable",
+        "ornaments.growthTickMs",
+        "ornaments.pillarFade",
+        "ornaments.pillarLedges",
+        "ornaments.vineSway",
+    ] {
+        let pos = text.find(&format!("\n{key}=")).unwrap();
+        assert!(pos > last, "{key}");
+        last = pos;
+    }
+}
+
+#[test]
+fn ornament_defaults_omit_and_dormant_settings_encode() {
+    let classic = decode(CLASSIC).unwrap();
+    assert_eq!(classic.settings.ornaments, Ornaments::default());
+    let classic_text = String::from_utf8(encode(&classic).unwrap()).unwrap();
+    assert!(!classic_text.contains("ornament"));
+
+    let dormant_raw = RawDesktopSettings {
+        ornaments_enable: false,
+        ornaments_dwell_delay_ms: 15000,
+        ..Default::default()
+    };
+    let dormant = file(validate(&dormant_raw).unwrap());
+    let bytes = roundtrip(&dormant);
+    let text = String::from_utf8(bytes).unwrap();
+    assert_eq!(text.matches("\nornaments.").count(), 1);
+    assert!(text.contains("\nornaments.dwellDelayMs=15000\n"));
+    assert!(!text.contains("ornaments.enable"));
+    let back = decode(text.as_bytes()).unwrap();
+    assert!(!back.settings.ornaments.enable);
+    assert_eq!(back.settings.ornaments.dwell_delay_ms, 15000);
+
+    let raw = RawDesktopSettings {
+        ornaments_default_theme: "moss".into(),
+        ornaments_growth_tick_ms: 10,
+        ornaments_pillar_ledges: "screen-bottom".into(),
+        ornaments_pillar_fade: "smooth-alpha".into(),
+        ornaments_vine_sway: true,
+        ..Default::default()
+    };
+    let f = file(validate(&raw).unwrap());
+    let text = String::from_utf8(roundtrip(&f)).unwrap();
+    assert!(!text.contains("ornaments.enable"));
+    assert!(!text.contains("ornaments.dwellDelayMs"));
+    assert!(text.contains("\nornaments.defaultTheme=moss\n"));
+    assert!(text.contains("\nornaments.growthTickMs=10\n"));
+    assert!(text.contains("\nornaments.pillarFade=smooth-alpha\n"));
+    assert!(text.contains("\nornaments.pillarLedges=screen-bottom\n"));
+    assert!(text.contains("\nornaments.vineSway=true\n"));
+
+    let boundary_raw = RawDesktopSettings {
+        ornaments_enable: true,
+        ornaments_dwell_delay_ms: 0,
+        ornaments_growth_tick_ms: 10,
+        ornaments_default_theme: "moss".into(),
+        ornaments_pillar_ledges: "screen-bottom".into(),
+        ornaments_pillar_fade: "smooth-alpha".into(),
+        ornaments_vine_sway: true,
+        ..Default::default()
+    };
+    let boundary = file(validate(&boundary_raw).unwrap());
+    let text = String::from_utf8(roundtrip(&boundary)).unwrap();
+    assert!(text.contains("\nornaments.dwellDelayMs=0\n"));
+    assert!(text.contains("\nornaments.growthTickMs=10\n"));
+}
+
+#[test]
+fn ornament_explicit_defaults_reencode_as_omission() {
+    let classic = decode(CLASSIC).unwrap();
+    let defaults = [
+        ("ornaments.defaultTheme", "by-label"),
+        ("ornaments.dwellDelayMs", "10000"),
+        ("ornaments.enable", "false"),
+        ("ornaments.growthTickMs", "125"),
+        ("ornaments.pillarFade", "bayer-dither"),
+        ("ornaments.pillarLedges", "windows"),
+        ("ornaments.vineSway", "false"),
+    ];
+    for (key, value) in defaults {
+        let explicit = classic_with(
+            "theme.preset=plan9-classic\n",
+            &format!("theme.preset=plan9-classic\n{key}={value}\n"),
+        );
+        let decoded = decode(&explicit).unwrap();
+        assert_eq!(decoded, classic, "{key}={value}");
+        assert_eq!(encode(&decoded).unwrap(), CLASSIC, "{key}={value}");
+    }
+    let all_lines = defaults
+        .iter()
+        .map(|(k, v)| format!("{k}={v}\n"))
+        .collect::<String>();
+    let explicit = classic_with(
+        "theme.preset=plan9-classic\n",
+        &format!("theme.preset=plan9-classic\n{all_lines}"),
+    );
+    let decoded = decode(&explicit).unwrap();
+    assert_eq!(decoded, classic);
+    assert_eq!(encode(&decoded).unwrap(), CLASSIC);
+}
+
+#[test]
+fn ornament_key_errors() {
+    let k = |s: &str| s.to_string();
+    let valid = [
+        ("ornaments.defaultTheme", "moss"),
+        ("ornaments.dwellDelayMs", "15000"),
+        ("ornaments.enable", "true"),
+        ("ornaments.growthTickMs", "150"),
+        ("ornaments.pillarFade", "smooth-alpha"),
+        ("ornaments.pillarLedges", "screen-bottom"),
+        ("ornaments.vineSway", "true"),
+    ];
+    for (key, value) in valid {
+        let twice = classic_with(
+            "theme.preset=plan9-classic\n",
+            &format!("theme.preset=plan9-classic\n{key}={value}\n{key}={value}\n"),
+        );
+        assert_eq!(
+            decode(&twice),
+            Err(CodecError::DuplicateKey { line: 31, key: k(key) }),
+            "{key}"
+        );
+    }
+    let malformed = [
+        ("ornaments.dwellDelayMs", "abc"),
+        ("ornaments.dwellDelayMs", "-0"),
+        ("ornaments.dwellDelayMs", "+1"),
+        ("ornaments.dwellDelayMs", ""),
+        ("ornaments.dwellDelayMs", "99999999999999999999"),
+        ("ornaments.growthTickMs", "1.5"),
+        ("ornaments.growthTickMs", "1e3"),
+        ("ornaments.enable", "yes"),
+        ("ornaments.enable", "1"),
+        ("ornaments.vineSway", "TRUE"),
+    ];
+    for (key, value) in malformed {
+        let bytes = classic_with(
+            "theme.preset=plan9-classic\n",
+            &format!("theme.preset=plan9-classic\n{key}={value}\n"),
+        );
+        assert_eq!(
+            decode(&bytes),
+            Err(CodecError::BadValue { line: 30, key: k(key) }),
+            "{key}={value}"
+        );
+    }
+    let bad_escape = classic_with(
+        "theme.preset=plan9-classic\n",
+        "theme.preset=plan9-classic\nornaments.defaultTheme=%\n",
+    );
+    assert_eq!(decode(&bad_escape), Err(CodecError::BadEscape { line: 30 }));
+    let bad_escape_lower = classic_with(
+        "theme.preset=plan9-classic\n",
+        "theme.preset=plan9-classic\nornaments.pillarFade=smooth%2dal%70ha\n",
+    );
+    assert_eq!(decode(&bad_escape_lower), Err(CodecError::BadEscape { line: 30 }));
+    let control = classic_with(
+        "theme.preset=plan9-classic\n",
+        "theme.preset=plan9-classic\nornaments.pillarLedges=win\tdows\n",
+    );
+    assert_eq!(
+        decode(&control),
+        Err(CodecError::BadValue { line: 30, key: k("ornaments.pillarLedges") })
+    );
+    for (key, value) in [
+        ("ornaments.unknown", "true"),
+        ("ornaments.enableExtra", "true"),
+        ("ornaments", "true"),
+        ("ornament.enable", "true"),
+    ] {
+        let bytes = classic_with(
+            "theme.preset=plan9-classic\n",
+            &format!("theme.preset=plan9-classic\n{key}={value}\n"),
+        );
+        assert_eq!(
+            decode(&bytes),
+            Err(CodecError::UnknownKey { line: 30, key: k(key) }),
+            "{key}"
+        );
+    }
+
+    let invalid = |key: &str, value: &str, code: ErrorCode, path: &str| {
+        let bytes = classic_with(
+            "theme.preset=plan9-classic\n",
+            &format!("theme.preset=plan9-classic\n{key}={value}\n"),
+        );
+        match decode(&bytes) {
+            Err(CodecError::Invalid(e)) => {
+                assert_eq!((e.code, e.path.as_str()), (code, path), "{key}={value}")
+            }
+            other => panic!("{key}={value}: {other:?}"),
+        }
+    };
+    invalid(
+        "ornaments.dwellDelayMs",
+        "-1",
+        ErrorCode::OrnamentTiming,
+        "ornaments.dwellDelayMs",
+    );
+    invalid(
+        "ornaments.dwellDelayMs",
+        "3600001",
+        ErrorCode::OrnamentTiming,
+        "ornaments.dwellDelayMs",
+    );
+    invalid(
+        "ornaments.growthTickMs",
+        "9",
+        ErrorCode::OrnamentTiming,
+        "ornaments.growthTickMs",
+    );
+    invalid(
+        "ornaments.growthTickMs",
+        "2001",
+        ErrorCode::OrnamentTiming,
+        "ornaments.growthTickMs",
+    );
+    invalid(
+        "ornaments.defaultTheme",
+        "bogus",
+        ErrorCode::OrnamentTheme,
+        "ornaments.defaultTheme",
+    );
+    invalid(
+        "ornaments.defaultTheme",
+        "Moss",
+        ErrorCode::OrnamentTheme,
+        "ornaments.defaultTheme",
+    );
+    invalid(
+        "ornaments.pillarLedges",
+        "bogus",
+        ErrorCode::OrnamentPillar,
+        "ornaments.pillarLedges",
+    );
+    invalid(
+        "ornaments.pillarFade",
+        "bogus",
+        ErrorCode::OrnamentPillar,
+        "ornaments.pillarFade",
+    );
+
+    let multi = classic_with(
+        "theme.preset=plan9-classic\n",
+        "theme.preset=plan9-classic\nornaments.growthTickMs=9\nornaments.defaultTheme=bogus\nornaments.pillarLedges=bogus\nornaments.pillarFade=bogus\nornaments.dwellDelayMs=-1\n",
+    );
+    match decode(&multi) {
+        Err(CodecError::Invalid(e)) => {
+            assert_eq!(
+                (e.code, e.path.as_str()),
+                (ErrorCode::OrnamentTiming, "ornaments.dwellDelayMs")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn ornament_keys_are_rejected_in_legacy_files() {
+    let cases = [
+        ("ornaments.defaultTheme", "by-label"),
+        ("ornaments.dwellDelayMs", "10000"),
+        ("ornaments.enable", "false"),
+        ("ornaments.growthTickMs", "125"),
+        ("ornaments.pillarFade", "bayer-dither"),
+        ("ornaments.pillarLedges", "windows"),
+        ("ornaments.vineSway", "false"),
+    ];
+    for (key, value) in cases {
+        let text = format!("vdbar=true\nworkspaces=4\n{key}={value}\n");
+        assert_eq!(
+            decode(text.as_bytes()),
+            Err(CodecError::UnknownKey { line: 3, key: key.to_string() }),
+            "{key}"
+        );
+    }
+    let enabled = file(validate(&RawDesktopSettings {
+        ornaments_enable: true,
+        ..Default::default()
+    }).unwrap());
+    let legacy_enabled = DesktopFile { legacy: true, ..enabled };
+    assert_eq!(encode(&legacy_enabled), Err(CodecError::LegacyCustomized));
+    let dormant = file(validate(&RawDesktopSettings {
+        ornaments_dwell_delay_ms: 15000,
+        ..Default::default()
+    }).unwrap());
+    let legacy_dormant = DesktopFile { legacy: true, ..dormant };
+    assert_eq!(encode(&legacy_dormant), Err(CodecError::LegacyCustomized));
 }
 
 #[test]

@@ -21,6 +21,9 @@ pub enum ErrorCode {
     BindingConflict,
     ChordTiming,
     Scroll,
+    OrnamentTiming,
+    OrnamentTheme,
+    OrnamentPillar,
     StartupWindow,
 }
 
@@ -44,6 +47,9 @@ impl ErrorCode {
             ErrorCode::BindingConflict => "E_DESKTOP_BINDING_CONFLICT",
             ErrorCode::ChordTiming => "E_DESKTOP_CHORD_TIMING",
             ErrorCode::Scroll => "E_DESKTOP_SCROLL",
+            ErrorCode::OrnamentTiming => "E_DESKTOP_ORNAMENT_TIMING",
+            ErrorCode::OrnamentTheme => "E_DESKTOP_ORNAMENT_THEME",
+            ErrorCode::OrnamentPillar => "E_DESKTOP_ORNAMENT_PILLAR",
             ErrorCode::StartupWindow => "E_DESKTOP_STARTUP_WINDOW",
         }
     }

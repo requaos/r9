@@ -63,6 +63,13 @@ pub struct RawDesktopSettings {
     pub scroll_invert: bool,
     pub scroll_follows_pointer: bool,
     pub scroll_wheel_enable: bool,
+    pub ornaments_enable: bool,
+    pub ornaments_dwell_delay_ms: i64,
+    pub ornaments_growth_tick_ms: i64,
+    pub ornaments_default_theme: String,
+    pub ornaments_pillar_ledges: String,
+    pub ornaments_pillar_fade: String,
+    pub ornaments_vine_sway: bool,
 }
 
 impl Default for RawDesktopSettings {
@@ -113,6 +120,13 @@ impl Default for RawDesktopSettings {
             scroll_invert: false,
             scroll_follows_pointer: true,
             scroll_wheel_enable: true,
+            ornaments_enable: false,
+            ornaments_dwell_delay_ms: 10000,
+            ornaments_growth_tick_ms: 125,
+            ornaments_default_theme: "by-label".into(),
+            ornaments_pillar_ledges: "windows".into(),
+            ornaments_pillar_fade: "bayer-dither".into(),
+            ornaments_vine_sway: false,
         }
     }
 }
@@ -295,6 +309,109 @@ pub struct Scroll {
     pub wheel_enable: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum OrnamentTheme {
+    Moss,
+    Pillars,
+    Serifs,
+    Filigree,
+    #[default]
+    ByLabel,
+}
+
+impl OrnamentTheme {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "moss" => OrnamentTheme::Moss,
+            "pillars" => OrnamentTheme::Pillars,
+            "serifs" => OrnamentTheme::Serifs,
+            "filigree" => OrnamentTheme::Filigree,
+            "by-label" => OrnamentTheme::ByLabel,
+            _ => return None,
+        })
+    }
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            OrnamentTheme::Moss => "moss",
+            OrnamentTheme::Pillars => "pillars",
+            OrnamentTheme::Serifs => "serifs",
+            OrnamentTheme::Filigree => "filigree",
+            OrnamentTheme::ByLabel => "by-label",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum PillarLedges {
+    #[default]
+    Windows,
+    ScreenBottom,
+}
+
+impl PillarLedges {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "windows" => Some(PillarLedges::Windows),
+            "screen-bottom" => Some(PillarLedges::ScreenBottom),
+            _ => None,
+        }
+    }
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PillarLedges::Windows => "windows",
+            PillarLedges::ScreenBottom => "screen-bottom",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum PillarFade {
+    #[default]
+    BayerDither,
+    SmoothAlpha,
+}
+
+impl PillarFade {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "bayer-dither" => Some(PillarFade::BayerDither),
+            "smooth-alpha" => Some(PillarFade::SmoothAlpha),
+            _ => None,
+        }
+    }
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PillarFade::BayerDither => "bayer-dither",
+            PillarFade::SmoothAlpha => "smooth-alpha",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ornaments {
+    pub enable: bool,
+    pub dwell_delay_ms: u32,
+    pub growth_tick_ms: u32,
+    pub default_theme: OrnamentTheme,
+    pub pillar_ledges: PillarLedges,
+    pub pillar_fade: PillarFade,
+    pub vine_sway: bool,
+}
+
+impl Default for Ornaments {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            dwell_delay_ms: 10000,
+            growth_tick_ms: 125,
+            default_theme: OrnamentTheme::ByLabel,
+            pillar_ledges: PillarLedges::Windows,
+            pillar_fade: PillarFade::BayerDither,
+            vine_sway: false,
+        }
+    }
+}
+
 /// Validated customization.  `Default` equals `validate(&Raw::default())`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopSettings {
@@ -304,6 +421,7 @@ pub struct DesktopSettings {
     pub shell: Shell,
     pub mouse: MouseInput,
     pub scroll: Scroll,
+    pub ornaments: Ornaments,
 }
 
 impl Default for DesktopSettings {
@@ -367,6 +485,13 @@ impl DesktopSettings {
             scroll_invert: self.scroll.invert,
             scroll_follows_pointer: self.scroll.follows_pointer,
             scroll_wheel_enable: self.scroll.wheel_enable,
+            ornaments_enable: self.ornaments.enable,
+            ornaments_dwell_delay_ms: self.ornaments.dwell_delay_ms.into(),
+            ornaments_growth_tick_ms: self.ornaments.growth_tick_ms.into(),
+            ornaments_default_theme: self.ornaments.default_theme.as_str().into(),
+            ornaments_pillar_ledges: self.ornaments.pillar_ledges.as_str().into(),
+            ornaments_pillar_fade: self.ornaments.pillar_fade.as_str().into(),
+            ornaments_vine_sway: self.ornaments.vine_sway,
         }
     }
 }
@@ -648,6 +773,41 @@ pub fn validate(raw: &RawDesktopSettings) -> Result<DesktopSettings, DesktopErro
             ));
         }
     };
+    let dwell_delay_ms = ranged(
+        raw.ornaments_dwell_delay_ms,
+        0,
+        3_600_000,
+        E::OrnamentTiming,
+        "ornaments.dwellDelayMs",
+    )? as u32;
+    let growth_tick_ms = ranged(
+        raw.ornaments_growth_tick_ms,
+        10,
+        2000,
+        E::OrnamentTiming,
+        "ornaments.growthTickMs",
+    )? as u32;
+    let default_theme = OrnamentTheme::parse(&raw.ornaments_default_theme).ok_or_else(|| {
+        fail(
+            E::OrnamentTheme,
+            "ornaments.defaultTheme",
+            format!("unknown ornament theme {:?}", raw.ornaments_default_theme),
+        )
+    })?;
+    let pillar_ledges = PillarLedges::parse(&raw.ornaments_pillar_ledges).ok_or_else(|| {
+        fail(
+            E::OrnamentPillar,
+            "ornaments.pillarLedges",
+            format!("unknown pillar ledges {:?}", raw.ornaments_pillar_ledges),
+        )
+    })?;
+    let pillar_fade = PillarFade::parse(&raw.ornaments_pillar_fade).ok_or_else(|| {
+        fail(
+            E::OrnamentPillar,
+            "ornaments.pillarFade",
+            format!("unknown pillar fade {:?}", raw.ornaments_pillar_fade),
+        )
+    })?;
 
     Ok(DesktopSettings {
         background: Background { image: raw.background_image.clone(), fit, color: bg_color },
@@ -700,6 +860,15 @@ pub fn validate(raw: &RawDesktopSettings) -> Result<DesktopSettings, DesktopErro
             invert: raw.scroll_invert,
             follows_pointer: raw.scroll_follows_pointer,
             wheel_enable: raw.scroll_wheel_enable,
+        },
+        ornaments: Ornaments {
+            enable: raw.ornaments_enable,
+            dwell_delay_ms,
+            growth_tick_ms,
+            default_theme,
+            pillar_ledges,
+            pillar_fade,
+            vine_sway: raw.ornaments_vine_sway,
         },
     })
 }

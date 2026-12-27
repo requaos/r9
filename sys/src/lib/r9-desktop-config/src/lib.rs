@@ -27,8 +27,8 @@ pub use resolve::{
 };
 pub use settings::{
     Background, ColorValue, DesktopSettings, DropShadow, Effects, Fit, FontSource, FontWeight,
-    MouseInput, Preset, RawDesktopSettings, RawScrollStep, Scroll, ScrollStep, Shell, ShellFont,
-    Theme, validate, validate_guest_path,
+    MouseInput, OrnamentTheme, Ornaments, PillarFade, PillarLedges, Preset, RawDesktopSettings,
+    RawScrollStep, Scroll, ScrollStep, Shell, ShellFont, Theme, validate, validate_guest_path,
 };
 pub use startup::{
     GeometryValue, MAX_GEOMETRY_OFFSET, MAX_STARTUP_COMMAND_BYTES, MAX_STARTUP_LABEL_BYTES,

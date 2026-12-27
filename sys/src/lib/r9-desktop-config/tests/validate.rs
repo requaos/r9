@@ -1,6 +1,7 @@
 use r9_desktop_config::{
     ColorRole, ColorValue, DesktopSettings, ErrorCode, ErrorCode as C, Fit, FontSource, FontWeight,
-    Preset, RawDesktopSettings, RawScrollStep, Rgba, ScrollStep, validate, validate_guest_path,
+    OrnamentTheme, Ornaments, PillarFade, PillarLedges, Preset, RawDesktopSettings, RawScrollStep,
+    Rgba, ScrollStep, validate, validate_guest_path,
 };
 
 type Breaker = (fn(&mut RawDesktopSettings), ErrorCode, &'static str, &'static str);
@@ -147,6 +148,43 @@ fn tail() -> Vec<Breaker> {
             "input.scroll.linesPerStep",
             "",
         ),
+        (|r| r.ornaments_dwell_delay_ms = -1, C::OrnamentTiming, "ornaments.dwellDelayMs", ""),
+        (
+            |r| r.ornaments_dwell_delay_ms = 3_600_001,
+            C::OrnamentTiming,
+            "ornaments.dwellDelayMs",
+            "",
+        ),
+        (
+            |r| r.ornaments_growth_tick_ms = 9,
+            C::OrnamentTiming,
+            "ornaments.growthTickMs",
+            "",
+        ),
+        (
+            |r| r.ornaments_growth_tick_ms = 2001,
+            C::OrnamentTiming,
+            "ornaments.growthTickMs",
+            "",
+        ),
+        (
+            |r| r.ornaments_default_theme = "bogus".into(),
+            C::OrnamentTheme,
+            "ornaments.defaultTheme",
+            "",
+        ),
+        (
+            |r| r.ornaments_pillar_ledges = "bogus".into(),
+            C::OrnamentPillar,
+            "ornaments.pillarLedges",
+            "",
+        ),
+        (
+            |r| r.ornaments_pillar_fade = "bogus".into(),
+            C::OrnamentPillar,
+            "ornaments.pillarFade",
+            "",
+        ),
     ]
 }
 
@@ -213,6 +251,14 @@ fn defaults_are_valid_and_match_design() {
     assert_eq!((s.mouse.chord_window_ms, s.mouse.chord_slop_px), (55, 4));
     assert_eq!(s.scroll.lines_per_step, ScrollStep::Lines(1));
     assert!(!s.scroll.invert && s.scroll.follows_pointer && s.scroll.wheel_enable);
+    assert_eq!(s.ornaments, Ornaments::default());
+    assert!(!s.ornaments.enable);
+    assert_eq!(s.ornaments.dwell_delay_ms, 10000);
+    assert_eq!(s.ornaments.growth_tick_ms, 125);
+    assert_eq!(s.ornaments.default_theme, OrnamentTheme::ByLabel);
+    assert_eq!(s.ornaments.pillar_ledges, PillarLedges::Windows);
+    assert_eq!(s.ornaments.pillar_fade, PillarFade::BayerDither);
+    assert!(!s.ornaments.vine_sway);
     assert_eq!(s.to_raw(), RawDesktopSettings::default());
 }
 
@@ -231,7 +277,7 @@ fn every_error_code_with_its_path() {
         );
         codes.insert(code.as_str());
     }
-    assert_eq!(codes.len(), 17);
+    assert_eq!(codes.len(), 20);
 }
 
 #[test]
@@ -346,6 +392,8 @@ fn range_boundaries() {
         (|r, v| r.font_padding = v, 0, 32),
         (|r, v| r.chord_window_ms = v, 0, 250),
         (|r, v| r.chord_slop_px = v, 0, 32),
+        (|r, v| r.ornaments_dwell_delay_ms = v, 0, 3_600_000),
+        (|r, v| r.ornaments_growth_tick_ms = v, 10, 2000),
     ];
     for (i, (set, lo, hi)) in cases.iter().enumerate() {
         for (v, ok) in [
@@ -526,6 +574,144 @@ fn window_bevel_requires_two_pixel_border() {
     assert_eq!(s.theme.border_width, 2);
     let raw = RawDesktopSettings { theme_border_width: 1, ..Default::default() };
     assert!(!validate(&raw).unwrap().theme.window_bevel);
+}
+
+#[test]
+fn ornament_enums_defaults_parse_and_roundtrip() {
+    let themes = [
+        (OrnamentTheme::Moss, "moss"),
+        (OrnamentTheme::Pillars, "pillars"),
+        (OrnamentTheme::Serifs, "serifs"),
+        (OrnamentTheme::Filigree, "filigree"),
+        (OrnamentTheme::ByLabel, "by-label"),
+    ];
+    for (value, text) in themes {
+        assert_eq!(OrnamentTheme::parse(text), Some(value));
+        assert_eq!(value.as_str(), text);
+        let raw = RawDesktopSettings { ornaments_default_theme: text.into(), ..Default::default() };
+        let s = validate(&raw).unwrap();
+        assert_eq!(s.ornaments.default_theme, value);
+        assert_eq!(s.to_raw(), raw);
+    }
+    for bad in ["", "Moss", "moss ", "by_label", "Serifs", "pillar"] {
+        assert_eq!(OrnamentTheme::parse(bad), None, "{bad:?}");
+    }
+    assert_eq!(OrnamentTheme::default(), OrnamentTheme::ByLabel);
+
+    let ledges = [
+        (PillarLedges::Windows, "windows"),
+        (PillarLedges::ScreenBottom, "screen-bottom"),
+    ];
+    for (value, text) in ledges {
+        assert_eq!(PillarLedges::parse(text), Some(value));
+        assert_eq!(value.as_str(), text);
+        let raw = RawDesktopSettings { ornaments_pillar_ledges: text.into(), ..Default::default() };
+        let s = validate(&raw).unwrap();
+        assert_eq!(s.ornaments.pillar_ledges, value);
+        assert_eq!(s.to_raw(), raw);
+    }
+    for bad in ["", "Windows", "screen_bottom", "screen bottom", "bottom"] {
+        assert_eq!(PillarLedges::parse(bad), None, "{bad:?}");
+    }
+    assert_eq!(PillarLedges::default(), PillarLedges::Windows);
+
+    let fades = [(PillarFade::BayerDither, "bayer-dither"), (PillarFade::SmoothAlpha, "smooth-alpha")];
+    for (value, text) in fades {
+        assert_eq!(PillarFade::parse(text), Some(value));
+        assert_eq!(value.as_str(), text);
+        let raw = RawDesktopSettings { ornaments_pillar_fade: text.into(), ..Default::default() };
+        let s = validate(&raw).unwrap();
+        assert_eq!(s.ornaments.pillar_fade, value);
+        assert_eq!(s.to_raw(), raw);
+    }
+    for bad in ["", "BayerDither", "bayer_dither", "smooth alpha", "smooth"] {
+        assert_eq!(PillarFade::parse(bad), None, "{bad:?}");
+    }
+    assert_eq!(PillarFade::default(), PillarFade::BayerDither);
+}
+
+#[test]
+fn ornament_boundaries_and_dormant_settings_roundtrip() {
+    for (dwell, tick) in [(0, 10), (3_600_000, 2000), (10_000, 125)] {
+        let raw = RawDesktopSettings {
+            ornaments_enable: true,
+            ornaments_dwell_delay_ms: dwell,
+            ornaments_growth_tick_ms: tick,
+            ornaments_default_theme: "serifs".into(),
+            ornaments_pillar_ledges: "screen-bottom".into(),
+            ornaments_pillar_fade: "smooth-alpha".into(),
+            ornaments_vine_sway: true,
+            ..Default::default()
+        };
+        let s = validate(&raw).unwrap();
+        assert_eq!(s.ornaments.dwell_delay_ms, dwell as u32);
+        assert_eq!(s.ornaments.growth_tick_ms, tick as u32);
+        assert_eq!(s.to_raw(), raw);
+    }
+    // Disabled is the default, but non-default dormant settings remain valid.
+    let v = validate(&RawDesktopSettings::default()).unwrap();
+    assert_eq!(v.ornaments, Ornaments::default());
+    let raw = RawDesktopSettings {
+        ornaments_enable: false,
+        ornaments_dwell_delay_ms: 15000,
+        ornaments_growth_tick_ms: 150,
+        ..Default::default()
+    };
+    let s = validate(&raw).unwrap();
+    assert!(!s.ornaments.enable);
+    assert_eq!(s.ornaments.dwell_delay_ms, 15000);
+    assert_eq!(s.ornaments.growth_tick_ms, 150);
+    assert_eq!(s.to_raw(), raw);
+}
+
+#[test]
+fn ornament_validation_order_and_booleans() {
+    let mut raw = RawDesktopSettings {
+        ornaments_dwell_delay_ms: 3_600_001,
+        ornaments_growth_tick_ms: 9,
+        ornaments_default_theme: "bogus".into(),
+        ornaments_pillar_ledges: "bogus".into(),
+        ornaments_pillar_fade: "bogus".into(),
+        ..Default::default()
+    };
+    let err = validate(&raw).unwrap_err();
+    assert_eq!((err.code, err.path.as_str()), (C::OrnamentTiming, "ornaments.dwellDelayMs"));
+    raw.ornaments_dwell_delay_ms = 10000;
+    let err = validate(&raw).unwrap_err();
+    assert_eq!((err.code, err.path.as_str()), (C::OrnamentTiming, "ornaments.growthTickMs"));
+    raw.ornaments_growth_tick_ms = 125;
+    let err = validate(&raw).unwrap_err();
+    assert_eq!((err.code, err.path.as_str()), (C::OrnamentTheme, "ornaments.defaultTheme"));
+    raw.ornaments_default_theme = "by-label".into();
+    let err = validate(&raw).unwrap_err();
+    assert_eq!((err.code, err.path.as_str()), (C::OrnamentPillar, "ornaments.pillarLedges"));
+    raw.ornaments_pillar_ledges = "windows".into();
+    let err = validate(&raw).unwrap_err();
+    assert_eq!((err.code, err.path.as_str()), (C::OrnamentPillar, "ornaments.pillarFade"));
+    raw.ornaments_pillar_fade = "bayer-dither".into();
+    let ok = validate(&raw).unwrap();
+    assert_eq!(ok.ornaments, Ornaments::default());
+
+    // Error codes sit after scroll validation and before startup windows.
+    let mut ordering = RawDesktopSettings {
+        scroll_lines_per_step: RawScrollStep::Int(0),
+        ornaments_dwell_delay_ms: -1,
+        ..Default::default()
+    };
+    assert_eq!(validate(&ordering).unwrap_err().code, C::Scroll);
+    ordering.scroll_lines_per_step = RawScrollStep::Int(1);
+    assert_eq!(validate(&ordering).unwrap_err().code, C::OrnamentTiming);
+
+    // Booleans cannot fail semantic validation.
+    for (enable, sway) in [(true, true), (true, false), (false, true), (false, false)] {
+        let raw = RawDesktopSettings {
+            ornaments_enable: enable,
+            ornaments_vine_sway: sway,
+            ..Default::default()
+        };
+        let s = validate(&raw).unwrap();
+        assert_eq!((s.ornaments.enable, s.ornaments.vine_sway), (enable, sway));
+    }
 }
 
 #[test]
