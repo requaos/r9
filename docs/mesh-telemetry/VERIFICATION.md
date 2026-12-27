@@ -1,7 +1,7 @@
 # Mesh Telemetry, RBAC, R9MS, and Meshviz — Verification Ledger
 
-**Current status:** planning package; implementation not started
-**Code status:** no rate ring, GCRA, quota profile, R9MS service, collector, or meshviz exists in the baseline
+**Current status:** M0 contracts frozen; M1/M2 primitives, bounded quota meter core, fixture meshviz/collector, and scoped inference guardrails landed on the integration branch. Live mesh R9MS service, export enforcement/deferred pacing, sealed probe client, production meshviz, route scoring, symmetric QEMU, and physical gates remain pending.
+**Code status:** host-tested rate ring, shared feedback/coherent cache/GCRA, R9RBAC02 quota policy/lattice/u64 fencing, strict R9CS/R9MS/R9CF codecs, fixed-capacity quota meter core, meshviz fixture shell/coverage oracle/collector, and authenticated inference guardrails exist; see §9 for exact commits and scope boundaries.
 **Physical status:** no program-specific QEMU, fleet, network-hardware, or display-hardware evidence exists
 
 This is an execution ledger, not a completion claim. Record exact commits, commands, results, measurements, and limitations after every integrated phase.
@@ -22,22 +22,22 @@ Never promote H, D, Q, or F evidence to P. Mali remains fail-closed without a re
 
 | Gate | Required scenarios | Minimum evidence | Status |
 |---|---|---|---|
-| **G0 baseline/contracts** | Current OBIN, RBAC, mesh/QID, transport, full-scene and active-worktree maps; owner-approved policy/coherent-record direction; RED vertical slices | H + recorded baseline | Not started |
-| **G1 rate ring** | Exact 960 ms math; warm-up; independent RX/TX active fallback; idle/backward time; paused-writer ABA; rotation stress; exact inflight retirement; recent authenticated drops; minimum-RTT epoch; fixed size/alignment/memory | H + targeted Miri-scale interleavings | Not started |
-| **G2 wire ABI** | 64/96 golden vectors; typed flag conversion; Q8 nearest values; system `0xFF`/real anonymous identity; checked policy seq; every truncation; bad magic/pad/flags/enum; exact table length; text parity and resumable reads | H + D golden vectors | Not started |
-| **G3 compound transport** | Compound OBIN remains binary; ASCII control; trailing-clunk volatility; soft-mount/deadline bytes; relay deduction/expiry; real clocks; actual wire-byte accounting; existing OBIN regressions | H + D | Not started |
-| **G4 RBAC/config/admin** | R9RBAC01 compatibility; versioned quota vectors; malformed sections; five-tier lattice; provider/anon ceilings; deterministic interning/signing; canonical nixcfg parity; lossless domctl CST/explain; full-u64 live fencing across `u32::MAX` and `2^32` without stale-generation acceptance | H + real `nix eval` parity | Not started |
-| **G5 feedback/GCRA** | Independent model; oversize/zero/unlimited; cold authenticated drop; Q/J/BDP boundaries including jitter gap; wide ratios; coherent two-tick publication; stale-writer rejection; cancellation/debt rebase; Q8 quantization without exact-inverse claims | H | Not started |
-| **G6 identity/enforcement** | Verified provider identity; eight-byte wire handle unchanged; full-u64 FidMeta/FidAction/lease/cache generations; stable debt; anonymous parent ceiling; byte/IOPS/FID rollback; short reads; early admission; deferred exact-once pace/flush/teardown; control progress; replacement credit agreement; zero-credit wakeup | H + D | Not started |
-| **G7 R9MS namespace** | Nonconflicting QIDs; owner/auditor/deny/provider/anon/system rows; no unauthorized directory leak; one policy generation per snapshot; volatile unpadded fresh reads; stable aligned pagination; current shaping; slot exhaustion | H + D; Q at M6 | Not started |
-| **G8 collector** | First-probe and resume budgets; actual-byte debt; single flight; strict >80-record pagination; multi-link/drop history; per-target denial; dynamic add/remove; queued invalidation plus active in-flight close with retransmission/timer suppression; zero telemetry emissions after cancellation acknowledgement within 250 ms; no resume burst; bounded channels/history/state | H + D/Q | Not started |
-| **G9 meshviz/inspector** | Coverage sprite clips/order/pixels/atlas lifetime; shaping/degraded transitions; four base/elastic values; Member metadata immunity; regime/policy/Q8/provenance; empty graph chrome; stale-node removal; deterministic scene oracle; idle skip; one draw/present | H + D/mock backends; Q at M6 | Not started |
+| **G0 baseline/contracts** | Current OBIN, RBAC, mesh/QID, transport, full-scene and active-worktree maps; owner-approved policy/coherent-record direction; RED vertical slices | H + recorded baseline | Contracts/baseline landed (`fdf21c01`); formal owner sign-off in final stop report |
+| **G1 rate ring** | Exact 960 ms math; warm-up; independent RX/TX active fallback; idle/backward time; paused-writer ABA; rotation stress; exact inflight retirement; recent authenticated drops; minimum-RTT epoch; fixed size/alignment/memory | H + targeted Miri-scale interleavings | H pass (9 tests; `61e41eab`, `d3813853`); Miri-scale interleavings pending |
+| **G2 wire ABI** | 64/96 golden vectors; typed flag conversion; Q8 nearest values; system `0xFF`/real anonymous identity; checked policy seq; every truncation; bad magic/pad/flags/enum; exact table length; text parity and resumable reads | H + D golden vectors | H+D pass (port `mesh_stats` 8 tests; meshviz wire 12 tests; `df019aa3`, `2a0ad085`) |
+| **G3 compound transport** | Compound OBIN remains binary; ASCII control; trailing-clunk volatility; soft-mount/deadline bytes; relay deduction/expiry; real clocks; actual wire-byte accounting; existing OBIN regressions | H + D | Partial: kernel ExportSession compound OBIN/volatility and r9-9p server inheritance landed (`625958ad`, `e229932c`); userland/sealed probe client, real clocks, relay deadline parity pending |
+| **G4 RBAC/config/admin** | R9RBAC01 compatibility; versioned quota vectors; malformed sections; five-tier lattice; provider/anon ceilings; deterministic interning/signing; canonical nixcfg parity; lossless domctl CST/explain; full-u64 live fencing across `u32::MAX` and `2^32` without stale-generation acceptance | H + real `nix eval` parity | Partial: R9RBAC02 codec/lattice/u64 fencing + canonical `mesh.rbac` schema and 120-positive/338-negative real Nix parity green (`f28a6404`, `a3979ca1`); domctl quota CST/explain/compiler and port FidMeta full-u64 migration pending |
+| **G5 feedback/GCRA** | Independent model; oversize/zero/unlimited; cold authenticated drop; Q/J/BDP boundaries including jitter gap; wide ratios; coherent two-tick publication; stale-writer rejection; cancellation/debt rebase; Q8 quantization without exact-inverse claims | H | H core pass (`465abd80`, `d3813853`; GCRA 8 tests); separate independent u128 model file pending |
+| **G6 identity/enforcement** | Verified provider identity; eight-byte wire handle unchanged; full-u64 FidMeta/FidAction/lease/cache generations; stable debt; anonymous parent ceiling; byte/IOPS/FID rollback; short reads; early admission; deferred exact-once pace/flush/teardown; control progress; replacement credit agreement; zero-credit wakeup | H + D | Partial: bounded quota core + verified identity + rollback/short-read/anonymous parent pass (7 tests; `20ead83e`); export enforcement, deferred pacing/flush, replacement credit, port FidMeta/FidAction full-u64 migration pending |
+| **G7 R9MS namespace** | Nonconflicting QIDs; owner/auditor/deny/provider/anon/system rows; no unauthorized directory leak; one policy generation per snapshot; volatile unpadded fresh reads; stable aligned pagination; current shaping; slot exhaustion | H + D; Q at M6 | Not started in `port/src/mesh.rs`; codecs/pagination helpers ready |
+| **G8 collector** | First-probe and resume budgets; actual-byte debt; single flight; strict >80-record pagination; multi-link/drop history; per-target denial; dynamic add/remove; queued invalidation plus active in-flight close with retransmission/timer suppression; zero telemetry emissions after cancellation acknowledgement within 250 ms; no resume burst; bounded channels/history/state | H + D/Q | Partial: fixture collector/wire tests pass (21 tests; `2a0ad085`); live sealed transport integration pending |
+| **G9 meshviz/inspector** | Coverage sprite clips/order/pixels/atlas lifetime; shaping/degraded transitions; four base/elastic values; Member metadata immunity; regime/policy/Q8/provenance; empty graph chrome; stale-node removal; deterministic scene oracle; idle skip; one draw/present | H + D/mock backends; Q at M6 | Partial: fixture shell/oracle/view/layout/coverage/atlas accessor tests pass (50 tests incl. r9-gpui window_atlas; `918cd862`, `365de519`, `2a0ad085`); production interactive shell/live window wiring pending |
 | **G10 routing** | Cold priors; inflight/jitter; recent-drop recovery; degraded/shaping translation; anti-flap; real rebind; explicit union priority/checkpoint isolation preserved | H + D/Q | Not started |
-| **G11 scoped inference** | Authenticated principal-capability bridge from sealed transport; unauthenticated `uname` cannot select identity; anonymous cannot load/reset/enumerate foreign sessions; bounded sessions/prompt/output/tokens/admission; remote `/mnt/llm` and exported GPU scopes; local GPUI/display unchanged; synthetic fixtures only | H + D/Q where applicable | Not started |
-| **G12 symmetric integration** | Two-node telemetry and filtering; three-persona shaping at `Q >= 2.2` or authenticated drop; live re-quota without reconnect/reissue; security-flood isolation; collector budget/quiescence; meshviz full scene | Q on x86_64 and aarch64 | Not started |
-| **G13 sustained load** | Ring/cache/meter/slot/atlas/collector pressure; malformed floods; reset/fallback/recovery; bounded memory/queues; network overhead; p50/p95/p99 timings; repeat checks | H + Q; F when authorized | Not started |
+| **G11 scoped inference** | Authenticated principal-capability bridge from sealed transport; unauthenticated `uname` cannot select identity; anonymous cannot load/reset/enumerate foreign sessions; bounded sessions/prompt/output/tokens/admission; remote `/mnt/llm` and exported GPU scopes; local GPUI/display unchanged; synthetic fixtures only | H + D/Q where applicable | Partial: authenticated guardrail module/tests pass (5 tests; `a6afc2da`); M4.3 sealed transport bridge and vfs guardrail wiring pending |
+| **G12 symmetric integration** | Two-node telemetry and filtering; three-persona shaping at `Q >= 2.2` or authenticated drop; live re-quota without reconnect/reissue; security-flood isolation; collector budget/quiescence; meshviz full scene | Q on x86_64 and aarch64 | Not started (QEMU gates pending) |
+| **G13 sustained load** | Ring/cache/meter/slot/atlas/collector pressure; malformed floods; reset/fallback/recovery; bounded memory/queues; network overhead; p50/p95/p99 timings; repeat checks | H + Q; F when authorized | Partial host boundedness/concurrency tests only; network/perf percentiles and QEMU pressure pending |
 | **G14 physical** | Authorized network/SMP; Orange Pi CPU/VOP2; real/fail-closed Mali; scope-gated V3D; optional second-board/fleet/Venus evidence | P for named authorized venues | Pending venue/scope |
-| **G15 hygiene** | All named tests registered; affected checks twice; native builds; docs/evidence accurate; zero unsafe additions; worktrees/logs bounded and pruned | H/P as applicable | Not started |
+| **G15 hygiene** | All named tests registered; affected checks twice; native builds; docs/evidence accurate; zero unsafe additions; worktrees/logs bounded and pruned | H/P as applicable | Partial: port tests and meshviz/r9-infer suites registered; affected host set rerun twice; native builds/full-gate registration and worktree pruning pending |
 
 ## 3. Mandatory negative and adversarial tests
 
@@ -156,18 +156,71 @@ RK3588S has no VideoCore/V3D path. Raspberry Pi is out of scope without explicit
 
 | Phase | Integration commits | Evidence and results | Status |
 |---|---|---|---|
-| M0 contracts | TBD | TBD | Not started |
-| M1 scaffolding/primitives/fixtures | TBD | TBD | Not started |
-| M2 feedback/transport/config/UI fixtures | TBD | TBD | Not started |
-| M3 instrumentation/quota/admin/collector | TBD | TBD | Not started |
-| M4 enforcement/service/live probe | TBD | TBD | Not started |
-| M5 production UI/routing/inference/registration | TBD | TBD | Not started |
-| M6 symmetric/stress/repeat checks | TBD | TBD | Not started |
-| M7 authorized physical | TBD | TBD | Pending venue/scope |
+| M0 contracts | `fdf21c01`, `6a737424`, `47360bde` | Frozen baseline/policy/telemetry/concurrency/meshviz decisions, amended RBAC spec, golden fixtures, RED vertical slices | Contract package landed; formal owner sign-off in final report |
+| M1 scaffolding/primitives/fixtures | `713f7721`, `c445d081`, `e1add6aa`, `b40c601b` | Compile-only module roots/stubs, standalone meshviz crate, test registrations | Landed |
+| M1.1 rate ring | `61e41eab` | `cargo test -p ds --test rate_ring`: 9 passed | Landed |
+| M1.2 RBAC quota/lattice/fencing | `f28a6404` | r9-rbac lib 13 + membership 7 + quota 6 passed; R9RBAC01 unchanged; u64 fencing across `u32::MAX`/`2^32` | Landed |
+| M1.3 strict wire codecs | `df019aa3` | `cargo test -p port --test mesh_stats`: 8 passed; golden R9CS/R9MS/R9CF malformed/identity/Q8/pagination vectors | Landed |
+| M1.4 meshviz fixture shell/oracle | `918cd862` | meshviz layout/view/coverage_oracle 25 passed | Landed |
+| M2.1 shared feedback/GCRA/cache | `465abd80`, `d3813853` | `cargo test -p ds --test gcra`: 8 passed; Q8 vectors, jitter gap, cold drops, wide/oversize/zero, cancel/rebase, coherent publication | Landed |
+| M2.3 nixcfg quota schema/parity | `a3979ca1` | `cargo test --manifest-path sys/src/lib/r9-nixcfg/Cargo.toml`: 171+32+13+6+16+1 passed; `cargo run --manifest-path tools/nixcfg-parity/Cargo.toml`: 120 positive, 338 negative, 10 fleet nodes, 16 traps, flake check green | Rust/Nix schema + positive fixture landed; domctl quota CST/explain pending |
+| M2.4 GPUI atlas accessor | `365de519` | `cargo test --manifest-path sys/src/lib/r9-gpui/Cargo.toml --test window_atlas`: 2 passed | Landed |
+| M2.5/M2.6 compound OBIN/volatility | `625958ad`, `e229932c` | `cargo test -p port --test aead_semantics`: 15 passed; r9-9p lib 103 passed; compound outer OBIN reaches inner opens; trailing-clunk volatility preserved | Partial: sealed probe client + real production clocks + deadline relay still pending |
+| M3.3 bounded quota meter core | `20ead83e`, `85d6abc6` | `cargo test -p port --test quota_enforcer`: 7 passed; anonymous parent, stable debt, rollback, short-read refund, throttle window, table reclaim | Landed (pure core) |
+| M3.5 fixture collector/wire | `2a0ad085` | meshviz wire 12 + collector 9 + coverage_atlas 2 + existing fixture 32 = 48 passed | Fixture landed; live transport pending |
+| M5.3 scoped inference guardrails | `a6afc2da`, `3de4cf79` | `cargo test --manifest-path .../r9-infer/Cargo.toml --test guardrail.rs` 5 passed; full r9-infer suite passed; integration suite registered in test-user | Host guardrail landed; M4.3 sealed transport/vfs wiring pending |
+| M2/M3/M4/M5/M6/M7 remainder | — | — | Pending: live R9MS mesh service, export enforcement/pacing/credit, sealed probe/live collector, production meshviz, route scoring, domctl quota CST/explain, native/full-gate registration, symmetric QEMU, stress/perf, physical/scope gates |
 
 ## 8. Current planning validation
 
 - Three read-only codebase mappings were used to align the package with actual current paths and APIs.
-- No implementation, build, QEMU, fleet, physical test, or model download was run for this planning package.
+- Baseline planning used no implementation/QEMU/fleet/physical runs; post-M0 host evidence is recorded in §9.
 - Existing full-scene host evidence is a reusable baseline only; it is not meshviz evidence.
 - Existing unrelated dirty files and worktrees are outside this program and must not be cleaned or committed incidentally.
+
+## 9. Landed host evidence (2026-12-26)
+
+All results below are host evidence (H) unless noted; packet/golden vectors are D-capable fixture checks. No QEMU, fleet, or physical run was performed.
+
+Commands and results (integration branch, host):
+
+```text
+cargo test -p ds --lib                        147 passed, 3 ignored
+cargo test -p ds --test rate_ring             9 passed
+cargo test -p ds --test gcra                  8 passed
+cargo test -p port --test mesh_stats          8 passed (D golden fixtures)
+cargo test -p port --test quota_enforcer       7 passed
+cargo test -p port --test aead_semantics      15 passed
+cargo test -p port --test aead_exportfs        6 passed
+cargo test -p port --test local_ext_test       2 passed
+cargo test --manifest-path sys/src/lib/r9-rbac/Cargo.toml
+  lib 13, membership 7, quota 6 passed
+cargo test --manifest-path sys/src/lib/r9-nixcfg/Cargo.toml
+  171 + 32 + 13 + 6 + 16 + 1 passed
+cargo test --manifest-path tools/nixcfg-parity/Cargo.toml
+  parity 7 passed; cargo run reports 120 positive, 338 negative, 10 fleet nodes, 16 fleet traps, flake check green
+cargo test --manifest-path sys/src/lib/r9-gpui/Cargo.toml --test window_atlas
+  2 passed
+cargo test --manifest-path sys/src/libstd_r9/examples/meshviz/Cargo.toml
+  48 passed (wire 12, collector 9, coverage_atlas 2, coverage_oracle 7, layout 7, view 11)
+cargo test --manifest-path sys/src/libstd_r9/examples/r9-infer/Cargo.toml
+  full manifest passed (guardrail 5; existing vfs/model/pipeline/etc passed)
+cargo test --manifest-path sys/src/libstd_r9/examples/r9-9p/Cargo.toml --lib
+  103 passed
+cargo test --manifest-path sys/src/libstd_r9/examples/domctl/Cargo.toml
+  lib 25 + integration suites 7/2 passed
+cargo test -p xtask --lib testuser
+  11 passed
+git diff --check
+  clean
+```
+
+Scope and limitations:
+
+- Zero new unsafe blocks/sites; all new modules are `#![forbid(unsafe_code)]` or existing safe modules. Raw struct transmutation, new syscalls, 9P envelope changes, and new dependencies beyond the existing path crates were not introduced. `r9-rbac` was added as a path dependency of `r9-nixcfg` and `r9-infer` for the shared quantity parser/capability types.
+- `port/src/exportfs.rs` diff shown at owner stop: compound inner `Topen`/`Tcreate` inherit the outer `TCompound` `EXT_OBINARY` format; `Rcompound` preserves `EXT_QID_VOLATILITY` from a volatile `Tread` even when a trailing `Tclunk` removes the reply fid; `SimpleVfs` records opened formats for the regression oracle. Existing `O_BINARY`/`OpenFormat` remains the only open-format mechanism; no `OMODE_BINARY` was added.
+- `fossil/src/rbac.rs` and `HandlePermit.validated_policy_seq` migrated to full `u64`; `port/src/exportfs.rs` `FidMeta`/`FidAction` low-32-bit fields still await the M3.2 export-identity migration.
+- No p50/p95/p99 performance, network-byte budget, memory-footprint measurement, QEMU boot, native `xtask std` build, or full gate was run in this slice. Static capacities are documented in code/decisions and test assertions; measured resource/performance evidence remains required by G13/G15.
+- Repeat verification: the full host affected command set was run twice after final integration with identical pass results (round 1 and round 2), including Rust/Nix parity (120 positive / 338 negative / 10 fleet nodes / 16 fleet traps, flake check green). Raw logs were kept under `target/gates/mesh-telemetry/repeat/round{1,2}.log` (ignored build output outside the committed tree).
+- Worktree state: three execution worktrees were created within budget (integration, kernel, meshviz); kernel and meshviz commits are reachable from the integration branch and the completed worker worktrees were pruned after their merged branches remained intact. Branches are retained pending owner acceptance.
+- Pending work remains: M2.2/M2.5/M2.6 full transport/clock/relay assignment, M2.3 domctl quota CST/explain, M3.1 instrumentation, M3.2 export identity/FidMeta full-u64, M3.4 domctl quota compiler, M4.1 deferred export enforcement/credit, M4.2 live R9MS mesh service, M4.3 sealed probe/live collector/bridge, M5.1 production interactive meshviz, M5.2 route scoring, M5.4/M5.5 packaging/gate registration/native builds, M6 symmetric/stress/perf/repeat verification, and M7 authorized physical evidence. Physical/scope gates remain pending; Mali remains fail-closed and Raspberry Pi/V3D remains scope-pending.

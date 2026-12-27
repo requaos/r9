@@ -2109,3 +2109,68 @@ pixel-for-pixel.
   gates remain pending; V3D physical validation is scope-pending because
   Raspberry Pi hardware is out of project scope (RK3588S has no VideoCore/V3D
   path). No new unsafe code sites were added.
+
+
+## Mesh telemetry, RBAC quotas, R9MS codecs, meshviz, and scoped inference (2026-12-26)
+
+The mesh-telemetry program landed its frozen M0 contracts and host-tested
+foundations in an isolated integration worktree while leaving live transport
+and physical acceptance pending. Decisions are frozen under
+`docs/mesh-telemetry/decisions/` and golden vectors under
+`docs/mesh-telemetry/fixtures/`.
+
+- **Telemetry ring and feedback (`ds/src/rate_ring.rs`, `ds/src/gcra.rs`):**
+  16 cache-line-aligned 64 ms buckets use a CAS writer claim that validates the
+  tick under the claim (preventing delayed-writer ABA into a recycled bucket)
+  and bounded seqlock readers. Snapshots report a coherent completed window
+  with warm-up and independent RX/TX active fallback, saturating totals,
+  separate authenticated deadline drops vs security rejections, packed
+  EWMA RTT and 16 s minimum-RTT epochs. Shared fixed-point curves cover cold
+  drops, the 0.25..0.35 jitter gap without elastic borrowing, heavy floors, and
+  Q8 nearest/ties-up encoding. `CachedFeedbackCell` publishes one coherent
+  generation with two slots, stale-writer rejection, and stalled-refresh
+  fallback. `GcraMeter` uses wide checked arithmetic, explicit oversize/zero/
+  unlimited handling, reservation commit/cancel, debt rebasing, and idle reset.
+- **RBAC and configuration (`sys/src/lib/r9-rbac/`, `r9-nixcfg`, Nix):**
+  `R9RBAC01` remains decodable. `R9RBAC02` adds the `R9QE0001` extension
+  header, 24-byte profiles in Section 6 and 16-byte bindings in Section 7
+  before the occupied Section 5 IndexArena, five-tier lattice evaluation,
+  canonical `mesh.rbac` schema/extraction/emission, and the shared
+  overflow-checked quantity parser. `HandlePermit.validated_policy_seq` is full
+  `u64` with boundary tests across `u32::MAX` and `2^32`; the eight-byte wire
+  `StatefulHandle` is unchanged. A registered positive quota fixture is
+  bit-exact between Rust and real `nix eval`.
+- **Strict wire and quota meter (`port/src/mesh_stats.rs`,
+  `port/src/quota_enforcer.rs`, `port/src/exportfs.rs`):** Explicit LE codecs
+  for 64-byte `R9CS0001`, 96-byte `R9MS` (owner sentinels, typed flags, checked
+  `u32` policy sequence), and 144-byte `R9CF0001`; record-aligned strict
+  pagination. The pure quota core uses fixed-capacity cache-line slots with
+  safe idle reclaim, verified principal identity, one aggregate anonymous
+  parent with 32 fairness buckets, stable debt across profile changes,
+  byte/IOPS/FID rollback, short-read refunds, and throttle-window snapshots.
+  `Tcompound` inner opens inherit outer `EXT_OBINARY`, and `Rcompound` carries
+  volatile `EXT_QID_VOLATILITY` across a trailing `Tclunk`; `r9-9p` server
+  compound opens receive the same outer format marker. Live R9MS namespace
+  service and deferred export enforcement remain pending.
+- **Meshviz and collector (`sys/src/libstd_r9/examples/meshviz/`,
+  `r9-gpui`):** Fixture-driven deterministic layout, bounded quadratic
+  flattening and monochrome capsule coverage atlas (1 MiB budget, 256 tiles,
+  4096 segments, current-frame pinning), complete ordered scene model with
+  empty-graph chrome, degraded-over-shaping precedence, inspector provenance,
+  idle skip/single presentation, strict R9MS/R9CF decoders, and a bounded
+  single-flight budgeted collector with generation checks and active
+  cancellation accounting. `R9Window::shared_atlas` gives one narrow
+  accessor to the active presenter's atlas. Production interactive window
+  presentation and live sealed transport remain pending.
+- **Scoped inference (`r9-infer/src/guardrail.rs`):** Authenticated
+  MAC-verified principal capabilities from a sealed transport bridge enforce
+  full-u64 policy generations, principal-owned sessions, bounded total/
+  per-principal sessions, prompt/output/token limits, model-control
+  `DELEGATE` permission (anonymous/system pool get no implicit permission),
+  and `RemoteLlm`/`ExportedGpu` scope admission without touching GPUI or
+  display state. Live vfs/bridge wiring remains pending.
+- **Evidence and safety:** Host tests cover the modules above and are recorded
+  in `docs/mesh-telemetry/VERIFICATION.md` §9. No new unsafe blocks, syscalls,
+  9P envelope changes, model downloads, or physical claims were introduced.
+  Mali stays fail-closed, RK3588S has no V3D path, Raspberry Pi/V3D remains
+  scope-pending, and no physical/QEMU completion is claimed.

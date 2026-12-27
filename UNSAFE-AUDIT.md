@@ -2539,3 +2539,8 @@ the edits in `drivers/src/display/*` (VOP2/present/SimpleFB), `aarch64/src/platf
 changes to existing audited paths. `port/src/devgpu.rs` and `port/src/devdraw.rs`
 were not modified. Full-scene claims, host mocks, packet oracles, and pending
 physical gates are recorded in `docs/rio-gpui-full-scene/VERIFICATION.md`.
+
+
+## Mesh telemetry / RBAC quotas / meshviz delta (2026-12-26)
+
+The mesh-telemetry M0–M3/M5 host slice adds **zero** new `unsafe` blocks, `unsafe fn`, `impl` blocks, extern blocks, or raw transmutations. New modules `ds/src/rate_ring.rs`, `ds/src/gcra.rs`, `port/src/mesh_stats.rs`, `port/src/quota_enforcer.rs`, `sys/src/lib/r9-rbac/src/quota.rs`, and the meshviz/r9-infer additions carry `#![forbid(unsafe_code)]` (or inherit the crate/module forbid), using only safe atomics, slices, and explicit little-endian byte codecs. The `port/src/exportfs.rs` change is safe code only (compound format propagation, volatility capture, and `SimpleVfs` test format recording); `fossil/src/rbac.rs` and `r9-rbac` full-u64 policy sequence changes are safe code only. Live mesh service, export pacing enforcement, sealed probe transport, production meshviz presentation, QEMU, and physical display/network gates are not implemented in this slice and carry no safety claims.
