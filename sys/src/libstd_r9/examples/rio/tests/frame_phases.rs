@@ -6,7 +6,14 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use r9_desktop_config::{OrnamentTheme, Ornaments, ResolvedDesktop};
+use r9_draw::fontfile::StdFontSource;
 use r9_draw::{Color, Point, Rectangle};
+use rio::desktop::{
+    FullScenePresenter, GuiMode, SceneRenderer, SoftSurface, SurfaceOp, WindowedDesktop,
+    prepare_style,
+};
+use rio::wallpaper::FsAssets;
 use r9_gpui::composition::{
     CompositionModel, CompositionTracker, CursorImage, DamagePolicy, SoftwareCursor, SweepOverlay,
 };
@@ -301,4 +308,82 @@ fn rio_scene_presenter_render_model_runs_phases_and_skips_idle() {
             PhaseEntry { sequence: 3, phase: FramePhase::Paint },
         ]
     );
+}
+
+#[test]
+fn ornament_growth_frame_runs_phases_once_and_idle_runs_none() {
+    let screen = Rectangle::from_coords(0, 0, 640, 480);
+    let resolved = ResolvedDesktop {
+        ornaments: Ornaments {
+            enable: true,
+            dwell_delay_ms: 100,
+            growth_tick_ms: 125,
+            default_theme: OrnamentTheme::Moss,
+            pillar_ledges: r9_desktop_config::PillarLedges::Windows,
+            pillar_fade: r9_desktop_config::PillarFade::BayerDither,
+            vine_sway: false,
+        },
+        ..ResolvedDesktop::default()
+    };
+    let prepared = prepare_style(&resolved, &StdFontSource);
+    let (mut desk, win) = WindowedDesktop::with_style(screen, prepared.style);
+    desk.wm.set_geometry(win, Rectangle::from_coords(140, 100, 420, 280));
+    let mut renderer = SceneRenderer::new(FsAssets, prepared.font, &desk.style.theme);
+    let mut surface = SoftSurface::new(screen);
+    let mut presenter = FullScenePresenter::new(GuiMode::Composite);
+    let at = Point::new(600, 400);
+    let base = 10_000u64;
+    desk.sync_ornaments(base);
+    presenter.present(&mut surface, &mut renderer, &desk, at).unwrap();
+    assert_eq!(
+        presenter.phase_counts(),
+        PhaseCounts { layout_phases: 1, prepaint_phases: 1, paint_phases: 1 }
+    );
+
+    let mut now = base + 100;
+    let mut update = desk.sync_ornaments(now);
+    let mut steps = 0;
+    while !update.visual_changed && steps < 400 {
+        let Some(deadline) = desk.next_ornament_deadline() else { break };
+        now = deadline;
+        update = desk.sync_ornaments(now);
+        steps += 1;
+    }
+    assert!(update.visual_changed, "ornament growth must schedule a frame");
+    if let Some(rect) = update.scheduling_bounds {
+        presenter.invalidate(rect);
+    }
+    surface.log.clear();
+    presenter.present(&mut surface, &mut renderer, &desk, at).unwrap();
+    assert_eq!(
+        presenter.phase_counts(),
+        PhaseCounts { layout_phases: 2, prepaint_phases: 2, paint_phases: 2 }
+    );
+    assert_eq!(
+        &presenter.phase_log()[3..],
+        &[
+            PhaseEntry { sequence: 2, phase: FramePhase::Layout },
+            PhaseEntry { sequence: 2, phase: FramePhase::Prepaint },
+            PhaseEntry { sequence: 2, phase: FramePhase::Paint },
+        ]
+    );
+    let uploads = surface
+        .log
+        .iter()
+        .filter(|op| matches!(op, SurfaceOp::Upload { rect, blend: false } if *rect == screen))
+        .count();
+    let shows = surface
+        .log
+        .iter()
+        .filter(|op| matches!(op, SurfaceOp::Show(rect) if *rect == screen))
+        .count();
+    assert_eq!((uploads, shows), (1, 1), "one complete upload and show: {:?}", surface.log);
+
+    surface.log.clear();
+    presenter.present(&mut surface, &mut renderer, &desk, at).unwrap();
+    assert_eq!(
+        presenter.phase_counts(),
+        PhaseCounts { layout_phases: 2, prepaint_phases: 2, paint_phases: 2 }
+    );
+    assert!(surface.log.is_empty(), "idle after ornament frame emits no ops: {:?}", surface.log);
 }

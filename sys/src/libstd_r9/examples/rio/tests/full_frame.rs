@@ -10,17 +10,21 @@ use std::rc::Rc;
 
 use guitools::pixel::Image;
 use guitools::pixel::Rgba as Px;
-use r9_desktop_config::{Palette, Preset, ResolvedDesktop, Rgba, ShadowSpec, decode, resolve};
+use r9_desktop_config::{
+    OrnamentTheme, Ornaments, Palette, PillarFade, PillarLedges, Preset, ResolvedDesktop, Rgba,
+    ShadowSpec, decode, resolve,
+};
 use r9_draw::fontfile::StdFontSource;
 use r9_draw::geom::{Point, Rectangle};
 use r9_draw::input::MouseEvent;
 use r9_gpui::{FrameScheduler, Scene, SoftwareSurface as GpuiSurface, WindowRenderPath};
 use rio::desktop::{
-    FullScenePresenter, GuiMode, SceneRenderer, SoftSurface, SurfaceOp, WindowedDesktop,
-    prepare_style,
+    DragMode, FullScenePresenter, GuiMode, ResizeCorner, SceneRenderer, SoftSurface, SurfaceOp,
+    WindowedDesktop, prepare_style,
 };
 use rio::frame_phases::{FramePhase, PhaseCounts, PhaseEntry};
 use rio::gpui_compositor::{RioPresenterState, RioScenePresenter};
+use rio::ornament::{OrnamentQuad, OrnamentUpdate};
 use rio::wallpaper::FsAssets;
 use rio::windev::{CURSOR_BYTES, WinCursor};
 use rio::window::WinId;
@@ -88,6 +92,7 @@ struct OracleLive {
     presenter: FullScenePresenter,
     resolved: ResolvedDesktop,
     screen: Rectangle,
+    now: u64,
 }
 
 impl OracleLive {
@@ -102,8 +107,61 @@ impl OracleLive {
             presenter: FullScenePresenter::new(GuiMode::Composite),
             resolved,
             screen: SCREEN,
+            now: 0,
         };
         (live, startup)
+    }
+
+    /// Sync ornaments at `now`, feeding scheduling-bounds hints like Native.
+    fn sync_ornaments(&mut self, now: u64) -> OrnamentUpdate {
+        self.now = now;
+        let update = self.desk.sync_ornaments(now);
+        if update.visual_changed
+            && let Some(rect) = update.scheduling_bounds
+        {
+            self.presenter.invalidate(rect);
+        }
+        update
+    }
+
+    /// Sync ornaments without explicit presenter invalidation hints.
+    fn sync_ornaments_no_hint(&mut self, now: u64) -> OrnamentUpdate {
+        self.now = now;
+        self.desk.sync_ornaments(now)
+    }
+
+    fn ornament_deadline(&self) -> Option<u64> {
+        self.desk.next_ornament_deadline()
+    }
+
+    fn quads(&self, id: WinId) -> &[OrnamentQuad] {
+        self.desk.ornaments.quads_for_window(id)
+    }
+
+    fn has_ornament_art(&self) -> bool {
+        self.desk
+            .wm
+            .visible_windows()
+            .into_iter()
+            .any(|id| !self.desk.ornaments.quads_for_window(id).is_empty())
+    }
+
+    fn advance_until_art(&mut self, mut now: u64, max_steps: usize) -> (u64, OrnamentUpdate) {
+        let mut last = OrnamentUpdate::default();
+        for step in 0..=max_steps {
+            if self.has_ornament_art() {
+                return (now, last);
+            }
+            if step > 0 {
+                let Some(deadline) = self.ornament_deadline() else { break };
+                now = deadline.max(now);
+            }
+            last = self.sync_ornaments(now);
+            if self.has_ornament_art() {
+                return (now, last);
+            }
+        }
+        panic!("ornament art did not appear within {max_steps} steps");
     }
 
     /// Mark `id` as a live GUI window whose client published `image`.
@@ -179,6 +237,14 @@ impl OracleLive {
         self.desk.set_style(prepared.style);
         self.renderer.set_font(prepared.font);
         self.resolved = resolved;
+    }
+
+    fn set_style_at(&mut self, resolved: ResolvedDesktop, now: u64) {
+        let prepared = prepare_style(&resolved, &StdFontSource);
+        self.desk.set_style_at(prepared.style, now);
+        self.renderer.set_font(prepared.font);
+        self.resolved = resolved;
+        self.now = now;
     }
 
     fn at(&self, x: i32, y: i32) -> Px {
@@ -698,4 +764,797 @@ fn p5_full_scene_presenter_runs_explicit_phases_and_skips_idle() {
             PhaseEntry { sequence: 3, phase: FramePhase::Paint },
         ]
     );
+}
+
+// ---- O3 ornament full-frame integration (host mock; physical-hardware gate pending) ----
+
+fn ornaments_cfg(theme: OrnamentTheme, dwell: u32, tick: u32) -> Ornaments {
+    Ornaments {
+        enable: true,
+        dwell_delay_ms: dwell,
+        growth_tick_ms: tick,
+        default_theme: theme,
+        pillar_ledges: PillarLedges::Windows,
+        pillar_fade: PillarFade::BayerDither,
+        vine_sway: false,
+    }
+}
+
+fn with_ornaments(ornaments: Ornaments, base: ResolvedDesktop) -> ResolvedDesktop {
+    ResolvedDesktop { ornaments, ..base }
+}
+
+fn assert_quads_exterior_ff(
+    quads: &[OrnamentQuad],
+    owner: Rectangle,
+    screen: Rectangle,
+) {
+    let owner = owner.canonical();
+    let screen = screen.canonical();
+    assert!(!quads.is_empty(), "expected ornament quads");
+    for q in quads {
+        assert!(!q.rect.is_empty(), "empty quad {q:?}");
+        assert!(
+            q.rect.intersect(owner).is_none(),
+            "quad {:?} intrudes into owner {:?}",
+            q.rect,
+            owner
+        );
+        assert!(
+            screen.contains_rect(q.rect),
+            "quad {:?} escapes screen {:?}",
+            q.rect,
+            screen
+        );
+    }
+}
+
+fn assert_full_base_and_show(log: &[SurfaceOp], screen: Rectangle, what: &str) {
+    let base_uploads = log
+        .iter()
+        .filter(|op| matches!(op, SurfaceOp::Upload { blend: false, .. }))
+        .count();
+    assert_eq!(base_uploads, 1, "{what}: one complete base upload; ops {log:?}");
+    let shows: Vec<&SurfaceOp> =
+        log.iter().filter(|op| matches!(op, SurfaceOp::Show(_))).collect();
+    assert_eq!(shows.len(), 1, "{what}: one complete show; ops {log:?}");
+    assert_eq!(shows[0], &SurfaceOp::Show(screen), "{what}: full-screen show");
+    assert!(
+        log.iter().all(|op| !matches!(
+            op,
+            SurfaceOp::Upload { rect, .. } | SurfaceOp::Show(rect) if *rect != screen
+        )),
+        "{what}: partial upload/show op in {log:?}"
+    );
+}
+
+#[test]
+fn disabled_ornaments_match_classic_control_and_idle_frames_emit_nothing() {
+    let base = 2_000u64;
+    let custom_disabled = Ornaments {
+        enable: false,
+        dwell_delay_ms: 0,
+        growth_tick_ms: 10,
+        default_theme: OrnamentTheme::Filigree,
+        pillar_ledges: PillarLedges::ScreenBottom,
+        pillar_fade: PillarFade::SmoothAlpha,
+        vine_sway: true,
+    };
+    for ornaments in [Ornaments::default(), custom_disabled] {
+        let (mut control, control_id) = OracleLive::new(classic());
+        let (mut live, live_id) =
+            OracleLive::new(with_ornaments(ornaments, classic()));
+        let rect = Rectangle::from_coords(180, 150, 580, 430);
+        for (desk, id) in [(&mut control.desk, control_id), (&mut live.desk, live_id)] {
+            desk.wm.set_geometry(id, rect);
+            desk.apply_shell_output(id, "term% disabled\n");
+        }
+        for t in [base, base + 10_000, base + 1_000_000] {
+            let update = live.sync_ornaments(t);
+            assert_eq!(update, OrnamentUpdate::default());
+            assert_eq!(live.ornament_deadline(), None);
+            control.sync_ornaments(t);
+            live.step(&format!("disabled at {t}"), FAR);
+            control.step("disabled control", FAR);
+            assert_eq!(live.surface.screen.pixels, control.surface.screen.pixels);
+            assert_eq!(live.surface.retained.pixels, control.surface.retained.pixels);
+        }
+        let before = live.presenter.phase_counts();
+        live.surface.log.clear();
+        live.present(FAR);
+        assert_idle_frame(&live.surface.log, "disabled idle");
+        assert_eq!(live.presenter.phase_counts(), before);
+    }
+}
+
+#[test]
+fn ornament_dwell_and_growth_transitions_match_fresh_full_frame_oracle() {
+    let orn = ornaments_cfg(OrnamentTheme::Moss, 500, 125);
+    let (mut live, id) = OracleLive::new(with_ornaments(orn, classic()));
+    let rect = Rectangle::from_coords(180, 160, 560, 420);
+    live.desk.wm.set_geometry(id, rect);
+    live.desk.apply_shell_output(id, "term% ornaments\n");
+    let base = 50_000u64;
+
+    live.surface.log.clear();
+    let update = live.sync_ornaments(base);
+    assert!(!update.visual_changed);
+    assert!(live.quads(id).is_empty());
+    assert_eq!(live.ornament_deadline(), Some(base + 500));
+    live.step("initial before dwell", FAR);
+    assert_scheduled_full_scene(&live.surface.log, SCREEN, "initial frame");
+    let idle_counts = live.presenter.phase_counts();
+    live.surface.log.clear();
+    live.present(FAR);
+    assert_idle_frame(&live.surface.log, "idle before dwell");
+    assert_eq!(live.presenter.phase_counts(), idle_counts);
+
+    let update = live.sync_ornaments(base + 499);
+    assert!(!update.visual_changed, "no timer frame before dwell expiry");
+    assert_eq!(live.ornament_deadline(), Some(base + 500));
+    live.surface.log.clear();
+    live.present(FAR);
+    assert_idle_frame(&live.surface.log, "still before dwell");
+
+    let update = live.sync_ornaments(base + 500);
+    assert_eq!(
+        live.ornament_deadline(),
+        Some(base + 500 + 125),
+        "dwell expiry schedules first growth deadline without artificial progress"
+    );
+    let mut now = base + 500;
+    let mut first_visual = update.visual_changed;
+    for _ in 0..2000 {
+        if first_visual {
+            break;
+        }
+        let deadline = live.ornament_deadline().expect("growing deadline");
+        now = deadline;
+        let update = live.sync_ornaments(now);
+        first_visual = update.visual_changed;
+    }
+    assert!(first_visual, "dwell/growth must produce ornament art");
+    assert!(live.has_ornament_art());
+    live.surface.log.clear();
+    live.step("dwell/growth visual transition", FAR);
+    assert_scheduled_full_scene(&live.surface.log, SCREEN, "ornament visual frame");
+
+    let disabled = with_ornaments(Ornaments::default(), classic());
+    let (mut control, control_id) = OracleLive::new(disabled);
+    control.desk.wm.set_geometry(control_id, rect);
+    control.desk.apply_shell_output(control_id, "term% ornaments\n");
+    control.sync_ornaments(now);
+    control.step("disabled control", FAR);
+    let width = SCREEN.dx() as usize;
+    let mut changed = 0usize;
+    for y in 0..SCREEN.dy() {
+        for x in 0..SCREEN.dx() {
+            let index = y as usize * width + x as usize;
+            if live.surface.screen.pixels[index] != control.surface.screen.pixels[index] {
+                changed += 1;
+                assert!(
+                    !rect.contains(Point::new(x, y)),
+                    "ornament changed pixel inside owner at ({x},{y})"
+                );
+            }
+        }
+    }
+    assert!(changed > 0, "enabled ornaments must change exterior pixels");
+
+    let counts = live.presenter.phase_counts();
+    live.surface.log.clear();
+    live.present(FAR);
+    assert_idle_frame(&live.surface.log, "idle after ornament frame");
+    assert_eq!(live.presenter.phase_counts(), counts);
+
+    // Advance to a later growth transition. Sync without explicit presenter
+    // invalidation: the ornament revision alone must schedule a complete frame.
+    let before_rev = live.desk.ornament_visual_revision();
+    let mut grew = None;
+    for _ in 0..2000 {
+        let Some(deadline) = live.ornament_deadline() else { break };
+        now = deadline.max(now + 1);
+        let update = live.sync_ornaments_no_hint(now);
+        if update.visual_changed {
+            grew = Some(update);
+            break;
+        }
+    }
+    let grew = grew.expect("growth transition must occur before static maturity");
+    assert!(grew.scheduling_bounds.is_some());
+    assert!(live.desk.ornament_visual_revision() > before_rev);
+    live.surface.log.clear();
+    live.step("growth transition without explicit hint", FAR);
+    assert_scheduled_full_scene(&live.surface.log, SCREEN, "revision-scheduled growth frame");
+}
+
+#[test]
+fn ornament_move_resize_and_sweep_shed_art_and_match_fresh_oracle() {
+    let orn = ornaments_cfg(OrnamentTheme::Moss, 200, 125);
+    let (mut live, id) = OracleLive::new(with_ornaments(orn, classic()));
+    let rect = Rectangle::from_coords(200, 160, 520, 380);
+    live.desk.wm.set_geometry(id, rect);
+    live.desk.apply_shell_output(id, "term% shed\n");
+    let base = 60_000u64;
+    live.sync_ornaments(base);
+    let (now, _) = live.advance_until_art(base, 400);
+    live.step("art present", FAR);
+
+    let moved = Rectangle::from_coords(160, 130, 480, 350);
+    live.desk.wm.set_geometry(id, moved);
+    let t = now + 1;
+    let update = live.sync_ornaments(t);
+    assert!(update.visual_changed);
+    assert!(update.scheduling_bounds.is_some());
+    assert!(live.quads(id).is_empty());
+    assert_eq!(live.ornament_deadline(), Some(t + 200));
+    live.surface.log.clear();
+    live.step("after move", FAR);
+    assert_scheduled_full_scene(&live.surface.log, SCREEN, "move shed frame");
+
+    let (t2, _) = live.advance_until_art(t, 400);
+    let resized = Rectangle::from_coords(160, 130, 520, 410);
+    live.desk.wm.set_geometry(id, resized);
+    let t3 = t2 + 1;
+    let update = live.sync_ornaments(t3);
+    assert!(update.visual_changed);
+    assert!(update.scheduling_bounds.is_some());
+    assert!(live.quads(id).is_empty());
+    assert_eq!(live.ornament_deadline(), Some(t3 + 200));
+    live.surface.log.clear();
+    live.step("after resize", FAR);
+    assert_scheduled_full_scene(&live.surface.log, SCREEN, "resize shed frame");
+
+    let (t4, _) = live.advance_until_art(t3, 400);
+    live.desk.drag = DragMode::Resizing {
+        id,
+        corner: ResizeCorner::SE,
+        anchor: resized.min,
+        orig: resized,
+    };
+    let t5 = t4 + 1;
+    let update = live.sync_ornaments(t5);
+    assert!(update.visual_changed);
+    assert!(live.quads(id).is_empty());
+    assert_eq!(live.ornament_deadline(), None);
+    live.surface.log.clear();
+    live.step("after sweep start", FAR);
+    assert_scheduled_full_scene(&live.surface.log, SCREEN, "sweep shed frame");
+
+    let dragged = Rectangle::from_coords(160, 130, 560, 430);
+    live.desk.wm.set_geometry(id, dragged);
+    let update = live.sync_ornaments(t5 + 1);
+    assert!(!update.visual_changed);
+    live.step("during sweep geometry change", FAR);
+
+    live.desk.drag = DragMode::None;
+    let t6 = t5 + 2;
+    let update = live.sync_ornaments(t6);
+    assert!(!update.visual_changed);
+    assert_eq!(live.ornament_deadline(), Some(t6 + 200));
+    live.step("after sweep release", FAR);
+    let (mut t7, _) = live.advance_until_art(t6, 400);
+    live.step("re-grown after sweep", FAR);
+
+    let quads = live.quads(id).to_vec();
+    let rev = live.desk.ornament_visual_revision();
+    let deadline = live.ornament_deadline();
+    live.desk.drag = DragMode::SweepNew {
+        start: Some(Point::new(1, 1)),
+        current: Point::new(9, 9),
+        button: 1,
+    };
+    let update = live.sync_ornaments(t7);
+    assert!(!update.visual_changed);
+    assert_eq!(live.quads(id), quads.as_slice());
+    assert_eq!(live.desk.ornament_visual_revision(), rev);
+    assert_eq!(live.ornament_deadline(), deadline);
+    let _ = &mut t7;
+}
+
+#[test]
+fn ornament_hide_close_and_workspace_changes_remove_art_and_match_fresh_oracle() {
+    let orn = ornaments_cfg(OrnamentTheme::Moss, 200, 125);
+    let (mut live, id) = OracleLive::new(with_ornaments(orn, classic()));
+    let rect = Rectangle::from_coords(200, 160, 520, 380);
+    live.desk.wm.set_geometry(id, rect);
+    live.desk.apply_shell_output(id, "term% hide\n");
+    let base = 70_000u64;
+    live.sync_ornaments(base);
+    let (now, _) = live.advance_until_art(base, 400);
+    live.step("art", FAR);
+
+    live.desk.wm.hide_window(id);
+    let t = now + 1;
+    let update = live.sync_ornaments(t);
+    assert!(update.visual_changed);
+    assert!(live.quads(id).is_empty());
+    assert_eq!(live.ornament_deadline(), None);
+    assert_eq!(live.desk.ornaments.resource_stats().windows, 0);
+    live.surface.log.clear();
+    live.step("hidden", FAR);
+    assert_scheduled_full_scene(&live.surface.log, SCREEN, "hide removal frame");
+
+    live.desk.wm.unhide_window(id);
+    let t2 = t + 1;
+    let update = live.sync_ornaments(t2);
+    assert!(!update.visual_changed);
+    assert_eq!(live.ornament_deadline(), Some(t2 + 200));
+    live.step("unhidden", FAR);
+    let (t3, _) = live.advance_until_art(t2, 400);
+    live.step("re-grown", FAR);
+
+    live.desk.wm.execute_vdesk_script("new local desk2\nfocus 2\n").unwrap();
+    let t4 = t3 + 1;
+    let update = live.sync_ornaments(t4);
+    assert!(update.visual_changed);
+    assert!(live.quads(id).is_empty());
+    assert_eq!(live.ornament_deadline(), None);
+    live.surface.log.clear();
+    live.step("off workspace", FAR);
+    assert_scheduled_full_scene(&live.surface.log, SCREEN, "workspace removal frame");
+
+    live.desk.wm.execute_vdesk_script("focus 1\n").unwrap();
+    let t5 = t4 + 1;
+    let update = live.sync_ornaments(t5);
+    assert!(!update.visual_changed);
+    assert_eq!(live.ornament_deadline(), Some(t5 + 200));
+    live.step("back on workspace", FAR);
+    let (t6, _) = live.advance_until_art(t5, 400);
+    live.step("workspace art", FAR);
+
+    live.desk.remove_window(id);
+    let t7 = t6 + 1;
+    let update = live.sync_ornaments(t7);
+    assert!(update.visual_changed);
+    assert!(live.quads(id).is_empty());
+    assert_eq!(live.ornament_deadline(), None);
+    live.surface.log.clear();
+    live.step("closed", FAR);
+    assert_scheduled_full_scene(&live.surface.log, SCREEN, "close removal frame");
+}
+
+#[test]
+fn focus_content_cursor_and_restack_preserve_ornament_state() {
+    let orn = ornaments_cfg(OrnamentTheme::Moss, 200, 125);
+    let (mut live, a) = OracleLive::new(with_ornaments(orn, classic()));
+    live.desk.wm.set_geometry(a, Rectangle::from_coords(120, 100, 420, 300));
+    let b = live.desk.alloc_term_window(Some(Rectangle::from_coords(520, 380, 860, 640)));
+    live.desk.apply_shell_output(a, "term% a\n");
+    live.desk.apply_shell_output(b, "term% b\n");
+    let base = 80_000u64;
+    live.sync_ornaments(base);
+    let (mut now, _) = live.advance_until_art(base, 400);
+    for _ in 0..400 {
+        if !live.quads(a).is_empty() && !live.quads(b).is_empty() {
+            break;
+        }
+        let deadline = live.ornament_deadline().expect("growing deadline");
+        now = deadline;
+        live.sync_ornaments(now);
+    }
+    assert!(!live.quads(a).is_empty());
+    assert!(!live.quads(b).is_empty());
+    live.step("two windows art", FAR);
+    let qa = live.quads(a).to_vec();
+    let qb = live.quads(b).to_vec();
+    let rev = live.desk.ornament_visual_revision();
+    let deadline = live.ornament_deadline();
+
+    live.desk.wm.focus_and_raise(a);
+    let update = live.sync_ornaments(now);
+    assert_eq!(update, OrnamentUpdate::default());
+    assert_eq!(live.desk.ornament_visual_revision(), rev);
+    assert_eq!(live.quads(a), qa.as_slice());
+    assert_eq!(live.quads(b), qb.as_slice());
+    assert_eq!(live.ornament_deadline(), deadline);
+    live.step("focus changed", FAR);
+
+    live.desk.apply_shell_output(b, "term% b changed content\n");
+    let update = live.sync_ornaments(now);
+    assert_eq!(update, OrnamentUpdate::default());
+    assert_eq!(live.desk.ornament_visual_revision(), rev);
+    assert_eq!(live.quads(a), qa.as_slice());
+    assert_eq!(live.quads(b), qb.as_slice());
+    assert_eq!(live.ornament_deadline(), deadline);
+    live.step("content changed", FAR);
+
+    let mut bytes = vec![0u8; CURSOR_BYTES];
+    bytes[..4].copy_from_slice(&(-2i32).to_be_bytes());
+    bytes[4..8].copy_from_slice(&(-2i32).to_be_bytes());
+    bytes[40] = 0x80;
+    live.desk.terms.get_mut(&a).unwrap().cursor = WinCursor::parse(&bytes);
+    let inside = live.desk.wm.window(a).unwrap().rect.min + Point::new(40, 40);
+    let update = live.sync_ornaments(now);
+    assert_eq!(update, OrnamentUpdate::default());
+    assert_eq!(live.desk.ornament_visual_revision(), rev);
+    assert_eq!(live.quads(a), qa.as_slice());
+    assert_eq!(live.quads(b), qb.as_slice());
+    assert_eq!(live.ornament_deadline(), deadline);
+    live.step("cursor changed", inside);
+
+    live.desk.wm.lower(a);
+    let update = live.sync_ornaments(now);
+    assert_eq!(update, OrnamentUpdate::default());
+    assert_eq!(live.desk.ornament_visual_revision(), rev);
+    assert_eq!(live.quads(a), qa.as_slice());
+    assert_eq!(live.quads(b), qb.as_slice());
+    assert_eq!(live.ornament_deadline(), deadline);
+    live.step("restacked", FAR);
+}
+
+#[test]
+fn label_driven_theme_change_starts_new_dwell_and_same_resolved_theme_preserves() {
+    let orn = ornaments_cfg(OrnamentTheme::ByLabel, 300, 125);
+    let (mut live, id) = OracleLive::new(with_ornaments(orn, classic()));
+    live.desk.wm.set_geometry(id, Rectangle::from_coords(200, 160, 520, 380));
+    live.desk.wm.window_mut(id).unwrap().label = "plain".into();
+    live.desk.apply_shell_output(id, "term% label\n");
+    let base = 90_000u64;
+    live.sync_ornaments(base);
+    let (now, _) = live.advance_until_art(base, 400);
+    live.step("moss art", FAR);
+    let quads_art = live.quads(id).to_vec();
+    let rev_art = live.desk.ornament_visual_revision();
+    let deadline_art = live.ornament_deadline();
+    assert!(!quads_art.is_empty());
+
+    live.desk.wm.window_mut(id).unwrap().label = "garden".into();
+    let update = live.sync_ornaments(now);
+    assert!(!update.visual_changed);
+    assert_eq!(live.desk.ornament_visual_revision(), rev_art);
+    assert_eq!(live.quads(id), quads_art.as_slice());
+    assert_eq!(live.ornament_deadline(), deadline_art);
+
+    live.desk.wm.window_mut(id).unwrap().label = "acme".into();
+    let t = now + 1;
+    let update = live.sync_ornaments(t);
+    assert!(update.visual_changed);
+    assert!(live.quads(id).is_empty());
+    assert_eq!(live.desk.ornament_visual_revision(), rev_art + 1);
+    assert_eq!(live.ornament_deadline(), Some(t + 300));
+    live.surface.log.clear();
+    live.step("label theme change", FAR);
+    assert_scheduled_full_scene(&live.surface.log, SCREEN, "label theme change frame");
+    let (now2, _) = live.advance_until_art(t, 400);
+    assert!(!live.quads(id).is_empty());
+    live.step("new theme art", FAR);
+    let _ = now2;
+}
+
+#[test]
+fn config_activation_enable_disable_and_theme_swap_match_fresh_oracle() {
+    let (mut live, id) = OracleLive::new(classic());
+    let rect = Rectangle::from_coords(200, 160, 520, 380);
+    live.desk.wm.set_geometry(id, rect);
+    live.desk.apply_shell_output(id, "term% config\n");
+    live.step("classic initial", FAR);
+    let base = 100_000u64;
+
+    let enabled_orn = ornaments_cfg(OrnamentTheme::Moss, 300, 125);
+    let enabled_res = with_ornaments(enabled_orn.clone(), classic());
+    live.set_style_at(enabled_res, base);
+    let update = live.sync_ornaments(base);
+    assert!(!update.visual_changed);
+    assert_eq!(live.desk.ornaments.config(), &enabled_orn);
+    assert!(live.quads(id).is_empty());
+    assert_eq!(live.ornament_deadline(), Some(base + 300));
+    live.surface.log.clear();
+    live.step("activation enabled style", FAR);
+    assert_scheduled_full_scene(&live.surface.log, SCREEN, "style enable frame");
+    let (now, _) = live.advance_until_art(base, 400);
+    live.step("enabled art", FAR);
+    assert!(!live.quads(id).is_empty());
+    let rev_art = live.desk.ornament_visual_revision();
+
+    let serif_orn = Ornaments { default_theme: OrnamentTheme::Serifs, ..enabled_orn };
+    let serif_res = with_ornaments(serif_orn.clone(), classic());
+    live.set_style_at(serif_res, now);
+    assert_eq!(live.desk.ornaments.config(), &serif_orn);
+    assert_eq!(live.desk.ornament_visual_revision(), rev_art);
+    let t = now + 1;
+    let update = live.sync_ornaments(t);
+    assert!(update.visual_changed);
+    assert!(live.quads(id).is_empty());
+    assert_eq!(live.desk.ornament_visual_revision(), rev_art + 1);
+    assert_eq!(live.ornament_deadline(), Some(t + 300));
+    live.surface.log.clear();
+    live.step("theme swap cleared", FAR);
+    assert_scheduled_full_scene(&live.surface.log, SCREEN, "theme swap clear frame");
+    let (now2, _) = live.advance_until_art(t, 400);
+    assert!(!live.quads(id).is_empty());
+    live.step("new theme art", FAR);
+    let rev_serif = live.desk.ornament_visual_revision();
+
+    let disabled_orn = Ornaments { enable: false, ..serif_orn };
+    let disabled_res = with_ornaments(disabled_orn, classic());
+    let t2 = now2 + 1;
+    live.set_style_at(disabled_res, t2);
+    assert!(live.quads(id).is_empty());
+    assert_eq!(live.ornament_deadline(), None);
+    assert_eq!(
+        live.desk.ornaments.resource_stats(),
+        rio::ornament::OrnamentResourceStats::default()
+    );
+    let update = live.sync_ornaments(t2);
+    assert!(!update.visual_changed);
+    live.surface.log.clear();
+    live.step("disabled by activation", FAR);
+    assert_scheduled_full_scene(&live.surface.log, SCREEN, "disable full frame");
+    assert!(live.desk.ornament_visual_revision() > rev_serif);
+    let counts = live.presenter.phase_counts();
+    live.surface.log.clear();
+    live.present(FAR);
+    assert_idle_frame(&live.surface.log, "disabled idle");
+    assert_eq!(live.presenter.phase_counts(), counts);
+}
+
+#[test]
+fn lower_ornament_is_occluded_by_higher_window_and_matches_fresh_oracle() {
+    let orn = ornaments_cfg(OrnamentTheme::Moss, 150, 125);
+    let (mut live, lower) = OracleLive::new(with_ornaments(orn.clone(), classic()));
+    live.desk.wm.set_geometry(lower, Rectangle::from_coords(300, 250, 700, 500));
+    let upper = live.desk.alloc_term_window(Some(Rectangle::from_coords(8, 8, 1016, 760)));
+    let (mut control, c_lower) =
+        OracleLive::new(with_ornaments(Ornaments::default(), classic()));
+    control.desk.wm.set_geometry(c_lower, Rectangle::from_coords(300, 250, 700, 500));
+    let _c_upper =
+        control.desk.alloc_term_window(Some(Rectangle::from_coords(8, 8, 1016, 760)));
+    let base = 110_000u64;
+    live.sync_ornaments(base);
+    control.sync_ornaments(base);
+    let (mut now, _) = live.advance_until_art(base, 400);
+    for _ in 0..400 {
+        if !live.quads(lower).is_empty() && !live.quads(upper).is_empty() {
+            break;
+        }
+        let deadline = live.ornament_deadline().expect("growing deadline");
+        now = deadline;
+        live.sync_ornaments(now);
+    }
+    let order = live.desk.wm.visible_windows();
+    let lower_pos = order.iter().position(|&id| id == lower).unwrap();
+    let upper_pos = order.iter().position(|&id| id == upper).unwrap();
+    assert!(lower_pos < upper_pos, "lower window must sit below upper window");
+    assert!(!live.quads(lower).is_empty());
+    assert!(!live.quads(upper).is_empty());
+    live.surface.log.clear();
+    live.step("stacked ornaments", FAR);
+    assert_scheduled_full_scene(&live.surface.log, SCREEN, "stacked ornament frame");
+    control.step("disabled stacked control", FAR);
+
+    let upper_inner = live.desk.geometry(upper).unwrap().inner();
+    let lower_quad = live
+        .quads(lower)
+        .iter()
+        .find_map(|q| {
+            let hit = q.rect.intersect(upper_inner)?;
+            (!hit.is_empty()).then_some((q.clone(), hit))
+        })
+        .expect("lower ornament must lie under upper opaque body");
+    let (_q, hit) = lower_quad;
+    let p = Point::new((hit.min.x + hit.max.x) / 2, (hit.min.y + hit.max.y) / 2);
+    assert!(upper_inner.contains(p));
+    assert_eq!(
+        live.at(p.x, p.y),
+        control.at(p.x, p.y),
+        "higher opaque body must occlude lower ornament at {p:?}"
+    );
+    let _ = now;
+}
+
+#[test]
+fn higher_window_ornament_is_painted_after_gui_hole_and_matches_fresh_oracle() {
+    let orn = ornaments_cfg(OrnamentTheme::Moss, 150, 125);
+    let (mut live, gui) = OracleLive::new(with_ornaments(orn.clone(), classic()));
+    live.desk.wm.set_geometry(gui, Rectangle::from_coords(8, 8, 1016, 760));
+    let publish = live.desk.geometry(gui).unwrap().publish().unwrap();
+    live.gui(gui, gradient(publish));
+    let higher = live.desk.alloc_term_window(Some(Rectangle::from_coords(400, 300, 640, 480)));
+    live.desk.apply_shell_output(higher, "term% above gui\n");
+
+    let (mut control, cgui) =
+        OracleLive::new(with_ornaments(Ornaments::default(), classic()));
+    control.desk.wm.set_geometry(cgui, Rectangle::from_coords(8, 8, 1016, 760));
+    let cpublish = control.desk.geometry(cgui).unwrap().publish().unwrap();
+    control.gui(cgui, gradient(cpublish));
+    let chigher =
+        control.desk.alloc_term_window(Some(Rectangle::from_coords(400, 300, 640, 480)));
+    control.desk.apply_shell_output(chigher, "term% above gui\n");
+
+    let base = 120_000u64;
+    live.sync_ornaments(base);
+    control.sync_ornaments(base);
+    let (mut now, _) = live.advance_until_art(base, 400);
+    for _ in 0..400 {
+        if !live.quads(higher).is_empty() {
+            break;
+        }
+        let deadline = live.ornament_deadline().expect("growing deadline");
+        now = deadline;
+        live.sync_ornaments(now);
+    }
+    assert!(!live.quads(higher).is_empty());
+    live.surface.log.clear();
+    live.step("gui hole overlay ornaments", FAR);
+    let ops = std::mem::take(&mut live.surface.log);
+    assert_full_base_and_show(&ops, SCREEN, "gui hole overlay frame");
+    assert!(
+        ops.iter().any(|op| matches!(op, SurfaceOp::Upload { blend: true, rect } if *rect == SCREEN)),
+        "higher windows after the GUI hole must blend a complete overlay slice: {ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(op, SurfaceOp::Gui { win, .. } if *win == gui)),
+        "live GUI publication must be drawn in the overlay plan: {ops:?}"
+    );
+    control.step("disabled gui control", FAR);
+
+    let gui_publish = live.desk.geometry(gui).unwrap().publish().unwrap();
+    let higher_outer = live.desk.wm.window(higher).unwrap().rect;
+    let (p, alpha) = live
+        .quads(higher)
+        .iter()
+        .find_map(|q| {
+            if q.color.a == 0 {
+                return None;
+            }
+            let hit = q.rect.intersect(gui_publish)?;
+            if hit.is_empty() {
+                return None;
+            }
+            Some((
+                Point::new((hit.min.x + hit.max.x) / 2, (hit.min.y + hit.max.y) / 2),
+                q.color.a,
+            ))
+        })
+        .expect("higher ornament must overlap the GUI publish area");
+    assert!(!higher_outer.contains(p));
+    let live_px = live.at(p.x, p.y);
+    let control_px = control.at(p.x, p.y);
+    assert_ne!(
+        live_px, control_px,
+        "higher ornament (alpha {alpha}) must paint after the GUI image at {p:?}"
+    );
+    let _ = now;
+}
+
+#[test]
+fn ornaments_are_exterior_and_leave_hit_testing_and_client_geometry_unchanged() {
+    let orn = ornaments_cfg(OrnamentTheme::Moss, 150, 125);
+    let (mut live, a) = OracleLive::new(with_ornaments(orn, classic()));
+    live.desk.wm.set_geometry(a, Rectangle::from_coords(200, 160, 520, 380));
+    let b = live.desk.alloc_term_window(Some(Rectangle::from_coords(560, 300, 900, 600)));
+    let (mut control, ca) =
+        OracleLive::new(with_ornaments(Ornaments::default(), classic()));
+    control.desk.wm.set_geometry(ca, Rectangle::from_coords(200, 160, 520, 380));
+    let cb = control.desk.alloc_term_window(Some(Rectangle::from_coords(560, 300, 900, 600)));
+    let base = 140_000u64;
+    live.sync_ornaments(base);
+    control.sync_ornaments(base);
+    let (mut now, _) = live.advance_until_art(base, 400);
+    for _ in 0..400 {
+        if !live.quads(a).is_empty() && !live.quads(b).is_empty() {
+            break;
+        }
+        let deadline = live.ornament_deadline().expect("growing deadline");
+        now = deadline;
+        live.sync_ornaments(now);
+    }
+    assert!(!live.quads(a).is_empty());
+    assert!(!live.quads(b).is_empty());
+    live.step("enabled exterior", FAR);
+    control.step("disabled exterior control", FAR);
+
+    for (id, cid) in [(a, ca), (b, cb)] {
+        let owner = live.desk.wm.window(id).unwrap().rect;
+        let c_owner = control.desk.wm.window(cid).unwrap().rect;
+        assert_eq!(owner, c_owner);
+        let g = live.desk.geometry(id).unwrap();
+        let cg = control.desk.geometry(cid).unwrap();
+        assert_eq!(g.outer(), cg.outer());
+        assert_eq!(g.inner(), cg.inner());
+        assert_eq!(g.publish(), cg.publish());
+        let quads = live.quads(id);
+        assert_quads_exterior_ff(quads, owner, SCREEN);
+        for q in quads {
+            let p = Point::new(q.rect.min.x, q.rect.min.y);
+            assert!(!owner.contains(p));
+            assert_eq!(live.desk.wm.hit_test(p), control.desk.wm.hit_test(p));
+        }
+    }
+    for y in (0..SCREEN.dy()).step_by(19) {
+        for x in (0..SCREEN.dx()).step_by(23) {
+            let p = Point::new(x, y);
+            assert_eq!(
+                live.desk.wm.hit_test(p),
+                control.desk.wm.hit_test(p),
+                "hit test changed at exterior grid point {p:?}"
+            );
+        }
+    }
+    let width = SCREEN.dx() as usize;
+    let a_outer = live.desk.wm.window(a).unwrap().rect;
+    let b_outer = live.desk.wm.window(b).unwrap().rect;
+    let mut changed = 0usize;
+    for y in 0..SCREEN.dy() {
+        for x in 0..SCREEN.dx() {
+            let index = y as usize * width + x as usize;
+            if live.surface.screen.pixels[index] != control.surface.screen.pixels[index] {
+                changed += 1;
+                let p = Point::new(x, y);
+                assert!(!a_outer.contains(p) && !b_outer.contains(p));
+            }
+        }
+    }
+    assert!(changed > 0, "enabled ornaments must change exterior pixels");
+    let _ = now;
+}
+
+#[test]
+fn alternating_disjoint_updates_and_pointer_only_frames_stay_complete_and_oracle_equal() {
+    let orn = ornaments_cfg(OrnamentTheme::Moss, 150, 125);
+    let (mut live, left) = OracleLive::new(with_ornaments(orn, classic()));
+    live.desk.wm.set_geometry(left, Rectangle::from_coords(80, 80, 400, 300));
+    let right = live.desk.alloc_term_window(Some(Rectangle::from_coords(620, 420, 940, 680)));
+    live.desk.apply_shell_output(left, "term% left 0\n");
+    live.desk.apply_shell_output(right, "term% right 0\n");
+    let base = 130_000u64;
+    live.sync_ornaments(base);
+    let (mut now, _) = live.advance_until_art(base, 400);
+    for _ in 0..400 {
+        if !live.quads(left).is_empty() && !live.quads(right).is_empty() {
+            break;
+        }
+        let deadline = live.ornament_deadline().expect("growing deadline");
+        now = deadline;
+        live.sync_ornaments(now);
+    }
+    assert!(!live.quads(left).is_empty());
+    assert!(!live.quads(right).is_empty());
+    live.step("initial art", FAR);
+    let mut pointer_at = FAR;
+    for round in 1..=3 {
+        let (target, text) = if round % 2 == 1 {
+            (left, format!("term% left {round}\n"))
+        } else {
+            (right, format!("term% right {round}\n"))
+        };
+        live.desk.apply_shell_output(target, &text);
+        live.surface.log.clear();
+        live.step(&format!("disjoint content {round}"), pointer_at);
+        assert_scheduled_full_scene(&live.surface.log, SCREEN, "disjoint content frame");
+
+        pointer_at = if round % 2 == 1 {
+            Point::new(200, 150)
+        } else {
+            Point::new(700, 500)
+        };
+        live.surface.log.clear();
+        live.step("pointer-only move", pointer_at);
+        assert_scheduled_full_scene(&live.surface.log, SCREEN, "pointer-only frame");
+
+        let Some(deadline) = live.ornament_deadline() else { break };
+        now = deadline.max(now);
+        let update = live.desk.sync_ornaments(now);
+        if update.visual_changed {
+            assert!(update.scheduling_bounds.is_some());
+            live.surface.log.clear();
+            live.step("ornament growth without explicit hint", pointer_at);
+            assert_scheduled_full_scene(
+                &live.surface.log,
+                SCREEN,
+                "ornament revision frame",
+            );
+        } else {
+            live.surface.log.clear();
+            live.present(pointer_at);
+            assert_idle_frame(&live.surface.log, "no-op ornament timeout");
+        }
+    }
+    assert_eq!(live.presenter.perf(&live.renderer).partial_uploads, 0);
+    let counts = live.presenter.phase_counts();
+    live.surface.log.clear();
+    live.present(pointer_at);
+    assert_idle_frame(&live.surface.log, "final idle");
+    assert_eq!(live.presenter.phase_counts(), counts);
 }

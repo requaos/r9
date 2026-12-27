@@ -55,6 +55,9 @@ use crate::frame_phases::{
 use crate::geometry::{
     MENU_BORDER, MENU_WIDTH, MenuLayout, WindowGeometry, WindowHit, rounded_cover_rects,
 };
+use crate::ornament::{
+    OrnamentUpdate, OrnamentWindowSnapshot, RioOrnamentManager,
+};
 use crate::plumb::PlumbPort;
 use crate::pointer::{CancelReason, LogicalSample, PhysicalSample, PointerMapper, Wheel};
 use crate::scroll::{
@@ -1237,6 +1240,11 @@ pub struct WindowedDesktop {
     pub drag: DragMode,
     pub menu: Option<ContextMenu>,
     pub style: DesktopStyle,
+    /// Retained exterior ornament generators and cached quads, configured from
+    /// `style.resolved.ornaments`.
+    pub ornaments: RioOrnamentManager,
+    /// Timestamp of the most recent ornament reconciliation/tick.
+    last_ornament_now: u64,
     /// The mouse client owning the current logical gesture, first down to final up.
     pub capture: Option<WinId>,
     /// The plain console owning the current editing gesture.
@@ -1274,6 +1282,7 @@ impl WindowedDesktop {
         let screen = screen.canonical();
         let mut wm = WindowManager::native(screen);
         wm.apply_style(&style.resolved);
+        let ornaments = RioOrnamentManager::with_config(style.resolved.ornaments.clone());
         let mut desktop = Self {
             wm,
             terms: BTreeMap::new(),
@@ -1286,6 +1295,8 @@ impl WindowedDesktop {
             menu: None,
             scroll_file: SharedScroll::new(style.scroll_step()),
             style,
+            ornaments,
+            last_ornament_now: 0,
             capture: None,
             shell_capture: None,
             snarf: Arc::new(Mutex::new(Vec::new())),
@@ -1306,10 +1317,70 @@ impl WindowedDesktop {
 
     /// Swap the style between frames; shells, focus, Z-order, IDs and snarf are untouched.
     pub fn set_style(&mut self, style: DesktopStyle) {
+        let now = self.last_ornament_now;
+        self.set_style_at(style, now);
+    }
+
+    /// Swap the style at activation time `now`, timestamping ornament changes.
+    pub fn set_style_at(&mut self, style: DesktopStyle, now: u64) {
         self.wm.apply_style(&style.resolved);
         self.scroll_file.set(style.scroll_step());
+        self.ornaments.configure(&style.resolved.ornaments, now);
+        self.last_ornament_now = now;
         self.style = style;
         self.clamp_scrollback();
+    }
+
+    /// Reconcile the ornament manager with current visible windows, then tick it at `now`.
+    pub fn sync_ornaments(&mut self, now: u64) -> OrnamentUpdate {
+        let reconciled = self.reconcile_ornaments(now);
+        let ticked = self.tick_ornaments(now);
+        self.last_ornament_now = now;
+        reconciled.merge(ticked)
+    }
+
+    /// Reconcile retained ornament state with the visible window list at `now`.
+    pub fn reconcile_ornaments(&mut self, now: u64) -> OrnamentUpdate {
+        let screen = self.wm.screen();
+        let interacting = match self.drag {
+            DragMode::Moving { id, .. }
+            | DragMode::Resizing { id, .. }
+            | DragMode::SweepResize { id, .. } => Some(id),
+            DragMode::None | DragMode::SweepNew { .. } | DragMode::Picking(_) => None,
+        };
+        let ids = self.wm.visible_windows();
+        let mut snaps = Vec::with_capacity(ids.len());
+        for (z, &id) in ids.iter().enumerate() {
+            let Some(win) = self.wm.window(id) else { continue };
+            snaps.push(OrnamentWindowSnapshot {
+                id,
+                outer: win.rect.canonical(),
+                z_position: z.min(u32::MAX as usize) as u32,
+                label: &win.label,
+                interacting: interacting == Some(id),
+            });
+        }
+        let update = self.ornaments.reconcile(&snaps, screen, now);
+        self.last_ornament_now = now;
+        update
+    }
+
+    /// Tick retained ornament generators at `now`.
+    pub fn tick_ornaments(&mut self, now: u64) -> OrnamentUpdate {
+        let screen = self.wm.screen();
+        let update = self.ornaments.tick(now, screen);
+        self.last_ornament_now = now;
+        update
+    }
+
+    /// Earliest ornament-owned dwell, growth, or sway deadline.
+    pub fn next_ornament_deadline(&self) -> Option<u64> {
+        self.ornaments.next_deadline()
+    }
+
+    /// Current ornament visual revision.
+    pub fn ornament_visual_revision(&self) -> u64 {
+        self.ornaments.visual_revision()
     }
 
     /// One window's geometry under its own border width (no titlebar natively).
@@ -2708,21 +2779,21 @@ impl<S: AssetSource> SceneRenderer<S> {
         let theme = &style.theme;
         let (w, h) = (frame.width, frame.height);
         let Self { compositor, wallpaper, font, wall, wall_rescales, .. } = self;
-        let mut bodies: Vec<(WindowGeometry, bool, Painter<'_>)> = slice
+        let mut bodies: Vec<(WinId, WindowGeometry, bool, Painter<'_>)> = slice
             .windows
             .iter()
             .filter_map(|&id| {
                 let win = desk.wm.window(id)?;
                 let g = desk.geometry(id)?;
                 let hole = slice.holes.iter().find(|(h, _)| *h == id).map(|(_, r)| *r);
-                Some((g, win.current, body_painter(style, g, win.current, desk.terms.get(&id), font, hole)))
+                Some((id, g, win.current, body_painter(style, g, win.current, desk.terms.get(&id), font, hole)))
             })
             .collect();
         if slice.backdrop {
             let backdrop = wallpaper_backdrop(wallpaper, wall, wall_rescales, style, w, h);
             compositor.paint_layer(frame, clip, Layer::Backdrop(backdrop));
         }
-        for (g, focused, paint) in &mut bodies {
+        for (id, g, focused, paint) in &mut bodies {
             if let Some(spec) = style.resolved.shadow.clone() {
                 compositor.paint_layer(
                     frame,
@@ -2734,6 +2805,7 @@ impl<S: AssetSource> SceneRenderer<S> {
                     },
                 );
             }
+            compositor.paint_ornament_quads(frame, clip, desk.ornaments.quads_for_window(*id));
             let base = theme.border(*focused);
             let color = px(base);
             let bevel = style.theme.window_bevel.then(|| Bevel {
@@ -3056,6 +3128,7 @@ struct SceneSnapshot {
     windows: Vec<WinSnap>,
     menu: Option<ContextMenu>,
     sweep: Option<Rectangle>,
+    ornament_revision: u64,
 }
 
 fn content_stamp(term: &TermWindow) -> u64 {
@@ -3100,12 +3173,17 @@ impl SceneSnapshot {
             windows,
             menu: desk.menu.clone(),
             sweep: desk.sweep_frame(),
+            ornament_revision: desk.ornaments.visual_revision(),
         }
     }
 
     /// Damage from `self` to `new`; `None` means everything.
     fn damage(&self, new: &SceneSnapshot) -> Option<Vec<Rectangle>> {
-        if self.screen != new.screen || self.style != new.style || self.backdrop != new.backdrop {
+        if self.screen != new.screen
+            || self.style != new.style
+            || self.backdrop != new.backdrop
+            || self.ornament_revision != new.ornament_revision
+        {
             return None;
         }
         let shadow = new.style.resolved.shadow.as_ref();
@@ -3889,6 +3967,19 @@ pub fn apply_activation<S: AssetSource>(
     prepared: PreparedStyle,
     retry_assets: bool,
 ) -> Vec<String> {
+    let now = desk.last_ornament_now;
+    apply_activation_at(desk, renderer, input, prepared, retry_assets, now)
+}
+
+/// Swap in an activated configuration at `now`; returns diagnostics to log once.
+pub fn apply_activation_at<S: AssetSource>(
+    desk: &mut WindowedDesktop,
+    renderer: &mut SceneRenderer<S>,
+    input: &mut PointerInput,
+    prepared: PreparedStyle,
+    retry_assets: bool,
+    now: u64,
+) -> Vec<String> {
     if retry_assets {
         renderer.invalidate_assets();
     }
@@ -3898,7 +3989,7 @@ pub fn apply_activation<S: AssetSource>(
     let diagnostics = prepared.diagnostic.iter().map(|d| format!("rio: {d}")).collect();
     input.rebuild(&prepared.style.resolved.input);
     renderer.set_font(prepared.font);
-    desk.set_style(prepared.style);
+    desk.set_style_at(prepared.style, now);
     diagnostics
 }
 
@@ -4294,8 +4385,17 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
     let _ = native.sync_live_windows(&mut desktop);
     crate::timing::mark("rio-startup-children-spawned");
     let mut pointer_at = desktop.mouse.xy;
+    let startup_now = elapsed_ms(clock);
+    let ornaments = desktop.sync_ornaments(startup_now);
+    if ornaments.visual_changed
+        && let Some(rect) = ornaments.scheduling_bounds
+    {
+        presenter.invalidate(rect);
+        native.v3d.invalidate(rect);
+        native.mali.invalidate(rect);
+    }
     native.request_frame();
-    native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at, elapsed_ms(clock))?;
+    native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at, startup_now)?;
 
     if let Some(mousex) = mousex {
         let keyboard_tx = tx.clone();
@@ -4327,6 +4427,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
             composite.deadline(gui_active),
             native.v3d.next_deadline(),
             native.mali.next_deadline(),
+            desktop.next_ornament_deadline(),
             seat.as_ref().map(|_| elapsed_ms(clock) + 40),
         ]
         .into_iter()
@@ -4444,9 +4545,12 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                             }
                             WinDevNotice::Label { win_id, label } => {
                                 if let Some(win) = desktop.wm.window_mut(win_id) {
+                                    let changed = win.label != label;
                                     win.label = label;
+                                    changed
+                                } else {
+                                    false
                                 }
-                                false
                             }
                             WinDevNotice::Cursor { win_id, cursor } => {
                                 if let Some(term) = desktop.terms.get_mut(&win_id) {
@@ -4560,12 +4664,13 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                     activation.retry_assets, activation.style_changed
                 );
             }
-            let notes = apply_activation(
+            let notes = apply_activation_at(
                 &mut desktop,
                 &mut renderer,
                 &mut input,
                 activation.assets,
                 activation.retry_assets,
+                now,
             );
             log_all(notes);
             for live in native.windows.values() {
@@ -4585,6 +4690,15 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
             changes.dirty = true;
         }
         changes.dirty |= native.sync_live_windows(&mut desktop);
+        let ornaments = desktop.sync_ornaments(now);
+        if ornaments.visual_changed {
+            if let Some(rect) = ornaments.scheduling_bounds {
+                presenter.invalidate(rect);
+                native.v3d.invalidate(rect);
+                native.mali.invalidate(rect);
+            }
+            changes.dirty = true;
+        }
         changes.retry_due = native.v3d.next_deadline().is_some_and(|at| now >= at)
             || native.mali.next_deadline().is_some_and(|at| now >= at);
         if changes.frame_requested() {
