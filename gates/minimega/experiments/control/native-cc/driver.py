@@ -75,7 +75,7 @@ def _reconnect_probe(ctx: Any, node: str) -> tuple[bool, str]:
     except Exception as exc:  # noqa: BLE001
         return False, f"background kill script failed: {type(exc).__name__}: {exc}"
     disconnected = False
-    deadline = time.monotonic() + 45.0
+    deadline = time.monotonic() + 90.0
     while time.monotonic() < deadline:
         try:
             text = ctx.venue.minimega_text(["cc", "clients"], namespace=ctx.namespace, timeout=60)
