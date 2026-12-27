@@ -16,13 +16,13 @@ capability device. Existing kernel profiles are untouched.
 
 ## Node module contract
 
-Each `nodes/<node>.nix` is a small Nix module (`{ config, ... }:`) returning
+Each `nodes/<node>.nix` is a small Nix module (`{ arch, ... }:`) returning
 the node configuration. `boot.kernelProfile` selects `virtmm` for aarch64 and
-`q35mm` for x86_64 from `config.system.arch`; `boot.loader.firmware` selects
-`virt`/`bios` the same way. That lets `nix/launch/plan.nix` evaluate the same
-module for either target without a second image ecosystem (the plan evaluator
-cannot inject node options into `plan.nix`, only venue fields; `r9Image` also
-forces `boot.kernelProfile` via `lib.mkForce`).
+`q35mm` for x86_64 from the module `arch` argument; `boot.loader.firmware`
+selects `virt`/`bios` the same way. That lets `nix/launch/plan.nix` evaluate
+the same module for either target without a second image ecosystem (the plan
+evaluator cannot inject node options into `plan.nix`, only venue fields;
+`r9Image` also forces `boot.kernelProfile` via `lib.mkForce`).
 
 Every node deliberately declares:
 
@@ -45,7 +45,11 @@ Every node deliberately declares:
   `services.crlsync.enable = false`, `mesh.discover.enable = false`,
   `services.cpu.migration.enable = false`, `programs.git.enable = false`,
   `services.webfs.enable = false`;
-- `environment.variables.PATH = "/bin"`.
+- `environment.variables.PATH = "/bin"` and a pre-activation union bind that
+  exposes `#P` at `/dev/virtio-ports` (`/bin/mkdir -p /tmp/vpdir/virtio-ports`,
+  `/bin/bind '#P' /tmp/vpdir/virtio-ports`, `/bin/bind -a /tmp/vpdir /dev`).
+  This runs before units start, avoids the launch-base `termrc` fallback, and
+  leaves a single supervisor-owned `/bin/r9-cc` unit (`d84fbcec`).
 
 `/tmp` is therefore writable without adding a post-boot hook. The image
 builder stages `stage/tmp` and validates the whole catalog closure at build
@@ -121,11 +125,20 @@ configuration path/arch/kernelProfile, so the evaluated `node.image`
 The initrd supply is the existing flake packages `initrd-fossil-a64` and
 `initrd-fossil-x64` (`boot-fossil.paq`).
 
-### Caveat: duplicate r9-cc startup
+## Live image evidence and known limitations (M2.1/M2.2/M2.3)
 
-The launch-base `termrc`/`cpurc` current behavior starts `/bin/r9-cc` when
-`/dev/virtio-ports/cc` exists, while `services.ccAgent.enable = "always"`
-generates a `r9-cc` daemon unit; both can race for the same port. The node
-modules keep `ccAgent.enable = "always"` as required for M1.6. Deduplicating
-the launch-base auto-start / generated unit is left to the launch-base owner
-and must be verified in the live native-`cc` gate.
+The aarch64 kernel, initrd, and node images (`cpu01`..`cpu05`, `fossil01`) were
+built and booted through pinned minimega on the `lima:minimega-arm64` venue at
+tested commit `df6263a6`. `control.native-cc` is C-GREEN twice on aarch64 with
+one supervisor-owned `/bin/r9-cc` and the pre-activation `#P` union bind; see
+`docs/minimega-experiments/VERIFICATION.md` for exact evidence paths.
+
+Known gaps/limitations at this phase:
+- x86_64-native images were not built or live-tested because this host is
+  aarch64 and has no x86_64 venue (`venue_missing:x86_64-native`).
+- Boot activation does not yet write `networking.sysname` into `/dev/sysname`
+  on the node images; the `perm.pair-share` probe observed
+  `node-identity-mismatch` on all five nodes. The probe still fails closed on
+  missing mesh/9P prerequisites and makes no PASS claim.
+- `control.native-cc` final evidence is commit `df6263a6`; docs updates after it
+  do not change code or image inputs.
