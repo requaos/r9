@@ -4,10 +4,15 @@
 
 use r9_draw::{Color, Point, Rectangle};
 use r9_gpui::{
-    AtlasKind, AtlasRect, AtlasTile, MonochromeSprite, Quad,
-    Scene as GpuiScene, ScenePrimitive,
+    AtlasKind, AtlasRect, AtlasTile, FrameLayout, FrameLayoutSource, FramePipeline,
+    LayoutHitbox, LayoutLayer, LayoutText, MonochromeSprite, PresentedFrame,
+    PrepaintFrame, Quad, R9Window, Scene as GpuiScene, ScenePrimitive,
 };
+use r9_gpui::text::TextPainter;
 
+use crate::collector::{
+    Collector, CollectorOutcome, PeerTarget, ProbeRequest, ProbeTransport,
+};
 use crate::layout::{
     build_coverage_plan, EdgeCurveRequest, EdgeKey, EdgeSample, GraphCoveragePlan, GraphLayout,
     GraphModel, LayoutSnapshot, NodeId, NodeMaskRequest, ReconstructionProvenance, TileKind,
@@ -555,6 +560,54 @@ impl MeshVizState {
 
         model
     }
+
+    pub fn frame_layout(&self) -> FrameLayout {
+        self.build_scene().to_frame_layout()
+    }
+
+    /// Hit-test the nearest edge curve within 14 px of `(x, y)`, returning
+    /// `None` for clicks outside the graph canvas or away from every edge.
+    pub fn hit_test_edge(&self, x: i32, y: i32) -> Option<EdgeKey> {
+        let geometry = chrome_geometry(self.viewport);
+        if !geometry.canvas.contains(Point::new(x, y)) {
+            return None;
+        }
+        let snapshot = self.layout_snapshot_for(geometry.canvas);
+        let mut best: Option<(i64, EdgeKey)> = None;
+        for (key, edge) in &snapshot.edges {
+            let curve = edge.curve;
+            let mut min_d2 = i64::MAX;
+            const SAMPLES: i64 = 24;
+            for step in 0..=SAMPLES {
+                let t = step;
+                let u = SAMPLES - t;
+                let den = SAMPLES * SAMPLES;
+                let px = (u * u * i64::from(curve.p0.x)
+                    + 2 * u * t * i64::from(curve.ctrl.x)
+                    + t * t * i64::from(curve.p1.x))
+                    / den;
+                let py = (u * u * i64::from(curve.p0.y)
+                    + 2 * u * t * i64::from(curve.ctrl.y)
+                    + t * t * i64::from(curve.p1.y))
+                    / den;
+                let dx = px - i64::from(x);
+                let dy = py - i64::from(y);
+                min_d2 = min_d2.min(dx * dx + dy * dy);
+            }
+            if min_d2 <= 14 * 14
+                && best.is_none_or(|(best_d2, _)| min_d2 < best_d2)
+            {
+                best = Some((min_d2, *key));
+            }
+        }
+        best.map(|(_, key)| key)
+    }
+}
+
+impl FrameLayoutSource for MeshVizState {
+    fn layout_frame(&self, screen: Rectangle) -> FrameLayout {
+        self.build_scene_for(screen).to_frame_layout()
+    }
 }
 
 fn edge_core_color(sample: &EdgeSample) -> Color {
@@ -857,6 +910,82 @@ impl SceneModel {
             .collect()
     }
 
+    /// Complete `r9-gpui` layout for the frame pipeline: one ordered layer
+    /// per scene instruction, real text content for prepaint, and hitboxes for
+    /// graph nodes/edges. The frame's background is carried on the layout.
+    pub fn to_frame_layout(&self) -> FrameLayout {
+        let mut layout = FrameLayout::new(self.screen).with_background(self.background);
+        let mut layer_id = 1u32;
+        for inst in &self.instructions {
+            if matches!(inst.role, PrimitiveRole::Background) {
+                continue;
+            }
+            let mut layer = LayoutLayer::new(layer_id, inst.bounds)
+                .with_clip(inst.clip)
+                .with_revision(u64::from(layer_id));
+            match inst.role {
+                PrimitiveRole::Background => {}
+                PrimitiveRole::Panel
+                | PrimitiveRole::Chrome
+                | PrimitiveRole::InspectorSelection => {
+                    if let Some(text) = &inst.text {
+                        layer.push_text(LayoutText::at(
+                            text.clone(),
+                            inst.bounds.min.x,
+                            inst.bounds.min.y,
+                            inst.clip,
+                            inst.color,
+                            1,
+                        ));
+                    } else {
+                        let mut quad = Quad::new(inst.bounds, inst.color);
+                        quad.clip = inst.clip;
+                        layer.push_primitive(ScenePrimitive::Quad(quad));
+                    }
+                }
+                PrimitiveRole::ShapingHalo
+                | PrimitiveRole::EdgeCore
+                | PrimitiveRole::NodeMask => {
+                    let (Some(tile), Some(size)) = (inst.tile, inst.tile_size) else {
+                        layer_id += 1;
+                        continue;
+                    };
+                    let atlas_tile = AtlasTile {
+                        kind: AtlasKind::Monochrome,
+                        rect: AtlasRect::new(0, 0, u32::from(size.0), u32::from(size.1)),
+                        image: 0,
+                    };
+                    let mut sprite = MonochromeSprite::new(inst.bounds, atlas_tile, inst.color)
+                        .with_mask(inst.mask.clone());
+                    sprite.clip = inst.clip;
+                    layer.push_primitive(ScenePrimitive::MonochromeSprite(sprite));
+                    let hit_id = match tile.owner {
+                        TileOwner::Edge(key) => edge_hitbox_id(key),
+                        TileOwner::Node(node) => node_hitbox_id(node),
+                    };
+                    layer.push_hitbox(
+                        LayoutHitbox::new(hit_id, inst.bounds).with_clip(inst.clip),
+                    );
+                }
+                PrimitiveRole::NodeLabel | PrimitiveRole::InspectorText => {
+                    if let Some(text) = &inst.text {
+                        layer.push_text(LayoutText::at(
+                            text.clone(),
+                            inst.bounds.min.x,
+                            inst.bounds.min.y,
+                            inst.clip,
+                            inst.color,
+                            1,
+                        ));
+                    }
+                }
+            }
+            layout.push_layer(layer);
+            layer_id += 1;
+        }
+        layout
+    }
+
     pub fn to_gpui_scene(&self) -> GpuiScene {
         let mut scene = GpuiScene::new(self.screen);
         scene.background = self.background;
@@ -895,6 +1024,19 @@ impl SceneModel {
         }
         scene
     }
+}
+
+pub fn node_hitbox_id(node: NodeId) -> u32 {
+    0x4000_0000 | (node & 0x0fff_ffff)
+}
+
+pub fn edge_hitbox_id(key: EdgeKey) -> u32 {
+    let mut bytes = Vec::with_capacity(24);
+    bytes.extend_from_slice(&key.reporter_node_id.to_le_bytes());
+    bytes.extend_from_slice(&key.conv_id.to_le_bytes());
+    bytes.extend_from_slice(&key.endpoints.0.to_le_bytes());
+    bytes.extend_from_slice(&key.endpoints.1.to_le_bytes());
+    0x2000_0000 | ((fnv1a64(&bytes) as u32) & 0x1fff_ffff)
 }
 
 impl std::fmt::Display for SceneModel {
@@ -1001,4 +1143,340 @@ pub fn oracle_checksum(scene: &SceneModel) -> u64 {
 
 pub fn point_in_rect(rect: Rectangle, point: Point) -> bool {
     rect.contains(point)
+}
+
+
+// ---------------------------------------------------------------------------
+// Quiescence and production presentation lifecycle
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VisibilityInputs<'a> {
+    pub winid: Option<&'a str>,
+    pub wctl: Option<&'a str>,
+    pub vdesk: Option<&'a str>,
+    pub vdeskmap: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VisibilityDecision {
+    pub window_id: Option<u32>,
+    pub visible: bool,
+    pub focused: bool,
+    pub active_vdesk: bool,
+    pub quiesced: bool,
+}
+
+pub fn parse_winid(text: &str) -> Option<u32> {
+    let mut words = text.split_whitespace();
+    let first = words.next()?;
+    if first == "win" {
+        words.next()?.parse().ok()
+    } else {
+        first.parse().ok()
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WctlState {
+    pub focused: bool,
+    pub visible: bool,
+}
+
+/// Parse `minx miny maxx maxy current|notcurrent visible|hidden` from
+/// `/dev/wctl`; a collapsed rectangle is not visible.
+pub fn parse_wctl_state(text: &str) -> Option<WctlState> {
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    if fields.len() < 6 {
+        return None;
+    }
+    let coords: Vec<i32> = fields[..4].iter().filter_map(|v| v.parse().ok()).collect();
+    if coords.len() != 4 {
+        return None;
+    }
+    let rect = Rectangle::from_coords(coords[0], coords[1], coords[2], coords[3]).canon();
+    let focused = match fields[4] {
+        "current" => true,
+        "notcurrent" => false,
+        _ => return None,
+    };
+    let visible_flag = match fields[5] {
+        "visible" => true,
+        "hidden" => false,
+        _ => return None,
+    };
+    Some(WctlState { focused, visible: visible_flag && !rect.is_empty() })
+}
+
+/// Parse `/dev/wsys/vdesk` lines and return the active (`*`) slot id.
+pub fn parse_active_vdesk(text: &str) -> Option<u32> {
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let Some(id) = words.next().and_then(|v| v.parse::<u32>().ok()) else {
+            continue;
+        };
+        let _kind = words.next()?;
+        if words.next() == Some("*") {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Parse `/dev/wsys/vdeskmap` and return `(vdesk_id, focused)` for window id.
+pub fn parse_vdesk_map_window(text: &str, window_id: u32) -> Option<(u32, bool)> {
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("win") {
+            continue;
+        }
+        let id = words.next()?.parse::<u32>().ok()?;
+        let vdesk_id = words.next()?.parse::<u32>().ok()?;
+        let coords: Vec<i32> = words.by_ref().take(4).filter_map(|v| v.parse().ok()).collect();
+        if coords.len() != 4 {
+            continue;
+        }
+        let focused = words.next().is_some_and(|v| v == "1");
+        if id == window_id {
+            return Some((vdesk_id, focused));
+        }
+    }
+    None
+}
+
+/// Evaluate actual rio visibility inputs. Missing or malformed window/vdesk
+/// state fails closed as quiesced so no probe can leak while hidden.
+pub fn evaluate_visibility(inputs: &VisibilityInputs<'_>) -> VisibilityDecision {
+    let window_id = inputs.winid.and_then(parse_winid);
+    let Some(wctl) = inputs.wctl.and_then(parse_wctl_state) else {
+        return VisibilityDecision {
+            window_id,
+            visible: false,
+            focused: false,
+            active_vdesk: false,
+            quiesced: true,
+        };
+    };
+    let (active_vdesk, focused) =
+        match (window_id, inputs.vdesk, inputs.vdeskmap) {
+            (Some(id), Some(table), Some(map)) => {
+                let active = parse_active_vdesk(table);
+                let entry = parse_vdesk_map_window(map, id);
+                match (active, entry) {
+                    (Some(active), Some((slot, focused))) => (active == slot, focused),
+                    _ => (false, false),
+                }
+            }
+            _ => (false, wctl.focused),
+        };
+    VisibilityDecision {
+        window_id,
+        visible: wctl.visible,
+        focused,
+        active_vdesk,
+        quiesced: !wctl.visible || !active_vdesk,
+    }
+}
+
+pub fn read_visibility_decision() -> VisibilityDecision {
+    let winid = std::fs::read_to_string("/dev/winid").ok();
+    let wctl = std::fs::read_to_string("/dev/wctl").ok();
+    let vdesk = std::fs::read_to_string("/dev/wsys/vdesk").ok();
+    let vdeskmap = std::fs::read_to_string("/dev/wsys/vdeskmap").ok();
+    evaluate_visibility(&VisibilityInputs {
+        winid: winid.as_deref(),
+        wctl: wctl.as_deref(),
+        vdesk: vdesk.as_deref(),
+        vdeskmap: vdeskmap.as_deref(),
+    })
+}
+
+/// One interactive production meshviz session: retained UI state, bounded
+/// collector, frame pipeline and active transport. Workers never mutate UI
+/// state; collector completions are drained on the UI thread.
+pub struct MeshVizApp {
+    pub state: MeshVizState,
+    pub collector: Collector,
+    pub transport: Box<dyn ProbeTransport>,
+    pub pipeline: FramePipeline,
+    pub quiesced: bool,
+    pub frames_presented: u64,
+    pub last_frame_sequence: Option<u64>,
+    last_samples_len: usize,
+}
+
+impl MeshVizApp {
+    pub fn new(
+        state: MeshVizState,
+        collector: Collector,
+        transport: Box<dyn ProbeTransport>,
+    ) -> Self {
+        let mut pipeline = FramePipeline::new();
+        pipeline.request_frame();
+        Self {
+            state,
+            collector,
+            transport,
+            pipeline,
+            quiesced: false,
+            frames_presented: 0,
+            last_frame_sequence: None,
+            last_samples_len: 0,
+        }
+    }
+
+    pub fn fixture(state: MeshVizState) -> Self {
+        Self::new(
+            state,
+            Collector::new(),
+            Box::new(crate::collector::FixtureTransport::new()),
+        )
+    }
+
+    pub fn request_frame(&mut self) {
+        self.pipeline.request_frame();
+    }
+
+    /// Apply actual window/vdesk visibility to the collector. Transitions
+    /// cancel in-flight work through the active transport and suppress timers
+    /// and retransmissions; resuming resets the budget refill timestamp.
+    pub fn apply_visibility(
+        &mut self,
+        decision: VisibilityDecision,
+        now_ms: u64,
+    ) -> bool {
+        let changed = self.quiesced != decision.quiesced;
+        if changed {
+            self.collector
+                .set_quiesced(self.transport.as_mut(), now_ms, decision.quiesced);
+            self.quiesced = decision.quiesced;
+        }
+        changed
+    }
+
+    pub fn add_peer(&mut self, target: PeerTarget, now_ms: u64) -> Result<(), crate::collector::CollectorError> {
+        self.collector.add_peer(target, now_ms)?;
+        self.pipeline.request_frame();
+        Ok(())
+    }
+
+    pub fn submit_probe(
+        &self,
+        target: PeerTarget,
+        generation: u64,
+        offset: u64,
+        count: u32,
+        deadline_ms: u64,
+    ) -> ProbeRequest {
+        ProbeRequest {
+            format: target.format,
+            target,
+            generation,
+            offset,
+            count,
+            deadline_ms,
+        }
+    }
+
+    /// Advance the collector without blocking the UI thread. One bounded
+    /// completion per pass updates retained graph state on this thread only.
+    pub fn tick(&mut self, now_ms: u64) -> bool {
+        self.collector.schedule_due(now_ms);
+        self.collector
+            .dispatch_queued(self.transport.as_mut(), now_ms);
+        self.collector
+            .poll_in_flight(self.transport.as_mut(), now_ms);
+        let mut graph_changed = false;
+        while let Some(completion) = self.collector.pop_completion() {
+            if matches!(completion.result, CollectorOutcome::SnapshotComplete { .. }) {
+                self.sync_from_collector();
+                graph_changed = true;
+            }
+        }
+        if self.collector.samples_len() != self.last_samples_len {
+            self.sync_from_collector();
+            graph_changed = true;
+        }
+        if graph_changed {
+            self.pipeline.request_frame();
+        }
+        graph_changed
+    }
+
+    fn sync_from_collector(&mut self) {
+        let local = self.state.graph.local_node;
+        let previous_nodes = self.state.graph.nodes.clone();
+        let mut graph = GraphModel::new(local);
+        for (id, node) in previous_nodes {
+            if local == Some(id) || !node.is_local {
+                graph.add_node(id, node.label);
+            }
+        }
+        for sample in self.collector.samples().values() {
+            graph.insert_edge(sample.sample.clone());
+        }
+        self.state.graph = graph;
+        self.state.sync_layout();
+        let selected = self.state.selected_edge;
+        self.state.select_edge(selected);
+        self.last_samples_len = self.collector.samples_len();
+    }
+
+    pub fn handle_click(&mut self, x: i32, y: i32) -> bool {
+        let picked = self.state.hit_test_edge(x, y);
+        if picked == self.state.selected_edge {
+            return false;
+        }
+        self.state.select_edge(picked);
+        self.pipeline.request_frame();
+        true
+    }
+
+    /// Handle a key rune; returns true when the application should exit.
+    pub fn handle_key(&mut self, rune: char) -> bool {
+        match rune {
+            'q' | 'Q' | '\u{03}' | '\u{04}' => true,
+            '\u{1b}' => {
+                if self.state.selected_edge.is_some() {
+                    self.state.clear_selection();
+                    self.pipeline.request_frame();
+                }
+                false
+            }
+            'r' | 'R' => {
+                self.pipeline.request_frame();
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub fn resize(&mut self, viewport: Rectangle) {
+        self.state.set_viewport(viewport);
+        self.pipeline.request_frame();
+    }
+
+    /// Run one scheduled complete frame: begin ticket, layout, prepaint, and
+    /// exactly one `R9Window::draw_frame` call; idle calls do nothing.
+    pub fn render_frame(
+        &mut self,
+        window: &R9Window,
+        painter: &TextPainter,
+    ) -> Result<Option<PresentedFrame>, r9_gpui::FramePipelineError> {
+        if !self.pipeline.has_pending() {
+            return Ok(None);
+        }
+        let Some(ticket) = self.pipeline.begin_frame() else {
+            return Ok(None);
+        };
+        let layout = self.state.layout_frame(self.state.viewport);
+        self.pipeline.layout(ticket, layout)?;
+        let frame: PrepaintFrame = self.pipeline.prepaint(ticket, Some(painter))?;
+        let presented = self.pipeline.paint_with(ticket, &frame, |frame| {
+            window.draw_frame(frame)
+        })?;
+        self.frames_presented = self.frames_presented.saturating_add(1);
+        self.last_frame_sequence = Some(ticket.sequence);
+        Ok(Some(presented))
+    }
 }

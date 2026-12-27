@@ -753,6 +753,22 @@ impl FramePipeline {
         frame: &PrepaintFrame,
         presenter: &mut dyn ScenePresenter,
     ) -> Result<PresentedFrame, FramePipelineError> {
+        self.paint_with(ticket, frame, |frame| Paint::paint(frame, presenter))
+    }
+
+    /// Complete the paint phase through a caller-supplied presentation
+    /// closure. The ticket completes once, only after the closure returns, so
+    /// a window driving `R9Window::draw_frame` still gets phase accounting and
+    /// exactly one presentation per scheduled frame.
+    pub fn paint_with<F>(
+        &mut self,
+        ticket: FrameTicket,
+        frame: &PrepaintFrame,
+        present: F,
+    ) -> Result<PresentedFrame, FramePipelineError>
+    where
+        F: FnOnce(&PrepaintFrame) -> Result<PresentedFrame, PresenterError>,
+    {
         self.validate(ticket, Some(FramePhase::Prepaint), FramePhase::Paint)?;
         if frame.sequence() != Some(ticket.sequence) {
             return Err(FramePipelineError::FrameSequenceMismatch {
@@ -760,7 +776,7 @@ impl FramePipeline {
                 actual: frame.sequence(),
             });
         }
-        match Paint::paint(frame, presenter) {
+        match present(frame) {
             Ok(presented) => {
                 if let Some(active) = self.active.as_mut() {
                     active.phase = Some(FramePhase::Paint);
