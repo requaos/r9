@@ -191,6 +191,7 @@ struct CompoundOutcome {
     status: u16,
     result_stream: Vec<u8>,
     reply_fid: Option<u32>,
+    volatile: Option<QidVolatility>,
 }
 
 /// A plain (single-fid) `Treclaim`: `handle[8] epoch[2] token[32]`.
@@ -639,6 +640,7 @@ pub struct SimpleVfs {
     root: Qid,
     entries: BTreeMap<Vec<u8>, (Qid, Vec<u8>)>,
     volatility: BTreeMap<u64, VolatilityClass>,
+    formats: BTreeMap<u64, OpenFormat>,
     next_path: u64,
     sync_fail: bool,
     sync_count: u64,
@@ -652,6 +654,7 @@ impl SimpleVfs {
             root: Qid { path: 1, vers: 0, typ: 0x80 },
             entries: BTreeMap::new(),
             volatility: BTreeMap::new(),
+            formats: BTreeMap::new(),
             next_path: 2,
             sync_fail: false,
             sync_count: 0,
@@ -670,6 +673,10 @@ impl SimpleVfs {
     /// Override the volatility class reported for a qid path.
     pub fn set_volatility(&mut self, qid_path: u64, class: VolatilityClass) {
         self.volatility.insert(qid_path, class);
+    }
+
+    pub fn open_format_of(&self, qid_path: u64) -> Option<OpenFormat> {
+        self.formats.get(&qid_path).copied()
     }
 
     /// Make the next durable hook fail with `durable sync failed`.
@@ -710,6 +717,21 @@ impl ExportVfs for SimpleVfs {
         }
         let end = start.saturating_add(count as usize).min(bytes.len());
         Ok(bytes[start..end].to_vec())
+    }
+    fn open(
+        &mut self,
+        qid: &Qid,
+        _mode: u8,
+        format: OpenFormat,
+    ) -> core::result::Result<(), &'static str> {
+        if self.by_id(qid.path).is_some() {
+            self.formats.insert(qid.path, format);
+            Ok(())
+        } else if qid.path == self.root.path {
+            Ok(())
+        } else {
+            Err("exportfs: no such file")
+        }
     }
     fn write(&mut self, qid: &Qid, offset: u64, data: &[u8]) -> core::result::Result<u32, &'static str> {
         const MAX_SIMPLE_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -2020,7 +2042,8 @@ impl ExportSession {
         op_stream: &[u8],
         vfs: &mut dyn ExportVfs,
     ) -> (u16, u16, Vec<u8>) {
-        let outcome = self.handle_compound_at(num_ops, op_stream, vfs, 0);
+        let outcome =
+            self.handle_compound_at(num_ops, op_stream, vfs, 0, OpenFormat::Ascii);
         (outcome.num_completed, outcome.status, outcome.result_stream)
     }
 
@@ -2030,12 +2053,14 @@ impl ExportSession {
         op_stream: &[u8],
         vfs: &mut dyn ExportVfs,
         now: u64,
+        open_format: OpenFormat,
     ) -> CompoundOutcome {
         let fail = |completed: u16, status: u16, results: Vec<u8>| CompoundOutcome {
             num_completed: completed,
             status,
             result_stream: results,
             reply_fid: None,
+            volatile: None,
         };
         if num_ops as usize > MAX_COMPOUND_OPS {
             return fail(0, COMPOUND_EINVAL, Vec::new());
@@ -2107,7 +2132,21 @@ impl ExportSession {
         let mut results = Vec::new();
         let mut completed = 0u16;
         let mut reply_fid: Option<u32> = None;
+        let mut volatile: Option<QidVolatility> = None;
         for (tag, message) in ops.into_iter() {
+            if let Msg::Tread { fid, .. } = &message {
+                if let Some(qid) = self.fids.get(fid).copied() {
+                    let class = vfs.volatility(&qid);
+                    if class == VolatilityClass::Volatile {
+                        let meta = self.fid_meta.get(fid);
+                        volatile = Some(QidVolatility {
+                            class: class.as_byte(),
+                            lease_gen: meta.map_or(0, |meta| meta.lease_generation),
+                            granted_mode: meta.map_or(0, |meta| meta.lease_mode),
+                        });
+                    }
+                }
+            }
             let action = match self.rbac_action(&message) {
                 Ok(action) => action,
                 Err(_) => {
@@ -2156,7 +2195,7 @@ impl ExportSession {
                 &mut self.open_formats,
                 vfs,
                 self.msize,
-                OpenFormat::Ascii,
+                open_format,
             ) {
                 Ok((rtype, reply)) => {
                     self.apply_fid_action(action);
@@ -2216,6 +2255,7 @@ impl ExportSession {
             status: COMPOUND_OK,
             result_stream: results,
             reply_fid,
+            volatile,
         }
     }
 
@@ -2607,7 +2647,10 @@ impl ExportSession {
             Ok(message) => message,
             Err(_) => return Err(MntAuthError::Protocol),
         };
-        let request_format = if matches!(message, Msg::Topen { .. } | Msg::Tcreate { .. }) {
+        let request_format = if matches!(
+            message,
+            Msg::Topen { .. } | Msg::Tcreate { .. } | Msg::Tcompound { .. }
+        ) {
             if ext_mask == 0 {
                 OpenFormat::Ascii
             } else {
@@ -2705,7 +2748,9 @@ impl ExportSession {
             _ => false,
         };
         if let Msg::Tcompound { num_ops, op_stream } = &message {
-            let outcome = self.handle_compound_at(*num_ops, op_stream, vfs, now);
+            let outcome =
+                self.handle_compound_at(*num_ops, op_stream, vfs, now, request_format);
+            let volatile = outcome.volatile;
             let reply = Msg::Rcompound {
                 num_completed: outcome.num_completed,
                 status: outcome.status,
@@ -2725,6 +2770,9 @@ impl ExportSession {
                         granted_mode: meta.lease_mode,
                     });
                 }
+            }
+            if let Some(volatile) = volatile {
+                exts.qid_volatility = Some(volatile);
             }
             let frame = self
                 .session
