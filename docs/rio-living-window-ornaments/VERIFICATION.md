@@ -1,7 +1,7 @@
 # Rio Living Window Ornaments — Verification and Evidence Ledger
 
-**Current status:** planning complete enough for orchestration review; implementation not started
-**Code status:** no ornament implementation exists; the original prototype is documentation-only
+**Current status:** implementation in progress — O0/O1 configuration and retained core, O2 four themes and CPU/GPU adapters integrated (host H evidence); O3–O5 pending
+**Code status:** `rio/src/ornament/**` core + all four themes exist; production CPU/V3D wiring and reload/scheduler integration are landing under O3–O4
 **Physical status:** no ornament-specific QEMU or physical V3D/VOP2/Mali evidence exists
 
 This file is an execution ledger, not a claim of completion. The integration lead updates it after every integrated phase with exact commit IDs, commands, results, and limitations.
@@ -144,13 +144,13 @@ RK3588S has no VideoCore/V3D path. `.planning/PROJECT.md` marks Raspberry Pi har
 ## 8. Phase ledger
 
 | Phase | Integration commit(s) | Checks and evidence | Status |
-|---|---|---|---|
-| O0 baseline/contracts | TBD | TBD | Not started |
-| O1 config/core | TBD | TBD | Not started |
-| O2 themes/adapters | TBD | TBD | Not started |
-| O3 lifecycle/CPU/reload | TBD | TBD | Not started |
-| O4 hardware scene parity | TBD | TBD | Not started |
-| O5 QEMU/stress/docs | TBD | TBD | Not started |
+|---|---|---|---|---|---|
+| O0 baseline/contracts | `a02e33dd`, `cc408bdb`, `adfcd732`, `30d8ed33` | Baseline/approvals recorded §10; additive v1 amendment drafted + explicitly owner-approved; core contracts/tests in `30d8ed33`; full-scene baseline logs under `target/gates/rio-living-window-ornaments/` | Complete (H); rio integration RED/oracle coverage lands with O3 |
+| O1 config/core | `adfcd732`, `6a712b7d`, `1660123f`, `30d8ed33`, `2bff7b00`, `e995afe4` | Config crate tests/clippy pass; old fixtures byte-identical; Nix options/projection + nixcfg schema/fixtures; real `nix eval` parity run green (118 positive / 338 negative / 10 fleet nodes / 16 traps) and `nix flake check --no-build` green; option reference regenerated; core lib 58 pass/1 ignored, ornament_manager 17/17, ornament_raster 9/9 (worker H logs) | Complete (H); integration repeat checks recorded in §11 |
+| O2 themes/adapters | `cd835c81`, `5622f0b3`, `1da7529b`, `029d4491`, `25b50c5d`, `ba40b5b4` | Theme tests: moss 12/12, pillars 10/10, serifs 8/8, filigree 9/9; CPU adapter effects 21/21 + ornament_cpu 7/7; V3D helper lib unit tests 7/7 (software oracle opaque/translucent exact pixels, order/clip); clippy no new warnings; all theme quads verified exterior/screen-clipped | Complete (H); integration repeat checks recorded in §11 |
+| O3 lifecycle/CPU/reload | TBD | In progress: manager ownership/reconcile/snapshot revision/deadline multiplexing/CPU `paint_range` ordering/live reload/full-frame oracle/scheduler tests | In progress |
+| O4 hardware scene parity | TBD | V3D/Mali prepaint quad wiring, pointer-only/base-cache revision tests, production caller audit | Not started |
+| O5 QEMU/stress/docs | TBD | Symmetric QEMU scenario + full-gate wiring; sustained-load/performance/resource metrics; docs/repeat checks | Not started |
 | O6 physical acceptance | TBD | TBD | Orange Pi venue pending; V3D scope-pending |
 
 ## 9. Current planning validation
