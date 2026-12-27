@@ -79,7 +79,7 @@ cargo xtask clippy
 cargo xtask test
 cargo xtask test-9p
 cargo xtask test-user
-cargo xtask std --arch x86_64 --program rio
+cargo xtask std --arch x86-64 --program rio
 cargo xtask std --arch aarch64 --program rio
 cargo xtask build --arch aarch64 --config orangepi5pro
 
@@ -88,12 +88,17 @@ git diff --check
 
 Run the parity executable from the repository root. It takes no `--fixtures` argument: its fixed fixture directory and Nix/Rust catalogs are part of O1.3 ownership. The executable performs real `nix eval` parity and `nix flake check --no-build`; the crate tests include the option-completeness and r9-rebuild artifact audits. Do not substitute snapshots for real `nix eval` parity or add an unregistered fixture.
 
-The ornament QEMU scenario must be wired into the repository's full-gate path; record its final exact command here rather than inventing an unsupported standalone invocation:
+The ornament QEMU scenarios are wired into the repository's full-gate path as `boot-r9-ornaments-x64` (x86_64, full tier) and `boot-r9-ornaments-a64` (aarch64, full tier):
 
-```text
-QEMU gate command: pending O5.1 implementation
-Physical board commands and board identity: pending O6.1
+```sh
+nix run .#boot-r9-ornaments-x64
+nix run .#boot-r9-ornaments-a64
+# Full-gate invocations:
+cargo xtask gate --arch x86-64 --full --accel kvm
+cargo xtask gate --arch aarch64 --full
 ```
+
+Raw gate evidence defaults to `target/gates/rio-living-window-ornaments-x64/` and `target/gates/rio-living-window-ornaments-a64/` (boot logs, `captures/boot{1,2}-*.png`, `verify-report.txt/json`). The gates boot the headless virtio-gpu 2D CPU path with four labeled `startupWindows` (acme/serifs, stats/pillars, proof/filigree, moss/moss), capture before-dwell/growing/mature/moved/resized/hidden plus a disabled classic control boot, assert interior CRCs/client interiors unchanged, and run `gates/ornament/ornament_verify.py` fail-closed; host self-test is `python3 -I gates/ornament/selftest.py`. **Q evidence status:** host checks and wiring passed (H); actual QEMU runs are pending in this macOS venue (no Q captures/logs exist; Q class was not claimed). Physical board commands and board identity: pending O6.1.
 
 ## 5. Full-frame oracle requirements
 
@@ -152,7 +157,7 @@ RK3588S has no VideoCore/V3D path. `.planning/PROJECT.md` marks Raspberry Pi har
 | O2 themes/adapters | `cd835c81`, `5622f0b3`, `1da7529b`, `029d4491`, `25b50c5d`, `ba40b5b4` | Theme tests: moss 12/12, pillars 10/10, serifs 8/8, filigree 9/9; CPU adapter effects 21/21 + ornament_cpu 7/7; V3D helper lib unit tests 7/7 (software oracle opaque/translucent exact pixels, order/clip); clippy no new warnings; all theme quads verified exterior/screen-clipped | Complete (H); integration repeat checks recorded in §11 |
 | O3 lifecycle/CPU/reload | `3067ea1e` | Manager ownership/reconcile/snapshot revision/deadline multiplexing/CPU `paint_range` ordering/live activation/full-frame oracle/scheduler tests; integration run with real themes and fresh oracle equality passed 123/123 (1 ignored) across lib/full_frame/frame_phases/ornament_{integration,reload,scheduler,cpu}; log `target/gates/rio-living-window-ornaments/o3-integration.log` | Complete (H); integration repeat checks in §11 |
 | O4 hardware scene parity | `b148c940` | V3D/Mali `prepaint` emits ordered screen-clipped quads after shadow before border/body; snapshot ornament revision invalidates `base_scene`/pointer-only reuse; unchanged-revision pointer-only still reuses complete cached base; exact r9-gpui software-oracle pixels equal CPU canonical pixels for opaque and overlapping translucent quads; one `presenter.render` per scheduled frame; production caller audit confirms V3D→Mali→CPU only, generic GPUI/wsys/LegacyPresenter untouched, no path primitive/atlas/hitbox; rio worker lib 69 pass/1 ignored, ornament_gpu 6, full_frame 25, integration 5, reload 9, scheduler 8, cpu 7, p6 1 (H) | Complete (H); integration repeat checks in §11 |
-| O5 QEMU/stress/docs | `adaa7e1d` (stress, pending integration) + TBD gate wiring | Stress/perf/resource tests complete: 8/8 pass twice, metrics captured (see §6), resource_stats caps asserted, deterministic lower-Z global overflow after `a143f3f0` core fix; QEMU gate files/full-gate wiring in progress; docs updated; final affected checks twice pending | In progress (H stress complete; QEMU wiring/evidence pending) |
+| O5 QEMU/stress/docs | `13cddbca`, `6ec705fb`, `808e6e92`, `a9f4f8b8` | Stress/perf/resource tests 8/8 pass twice; metrics recorded §6; deterministic lower-Z global overflow verified; symmetric QEMU gate files + verifier + flake apps + full-gate wiring added and host-tested (`cargo test -p xtask` green, `gates/ornament/selftest.py` green, `nix-instantiate --parse`, `nix eval --raw .#apps...program` for a64-darwin/a64-linux/x64-linux); docs updated; QEMU Q evidence pending (not run on this macOS venue); final affected checks twice recorded in §11 | In progress (H complete; Q pending) |
 | O6 physical acceptance | TBD | TBD | Orange Pi venue pending; V3D scope-pending |
 
 ## 9. Current planning validation
