@@ -24,7 +24,7 @@
     "policy_seq": 42
   },
   "hex": "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000",
-  "line": "0 000102030405060708090a0b0c0d0e0f rx_bps=84210400 tx_bps=12582912 srtt_us=612 rttvar_us=44 min_rtt_us=390 inflight=65536 drops=3 scale_q8=38 shaping=1",
+  "line": "7 000102030405060708090a0b0c0d0e0f owner_uid=1000 auth_tier=2 lanes=0x07 flags=0x0010 window_ms=960 hop_count=1 rx_bps=84210400 tx_bps=12582912 total_rx=8941023232 total_tx=312094720 srtt_us=612 rttvar_us=44 min_rtt_us=390 inflight=65536 drops=3 policy_seq=42 scale_q8=38 shaping=1",
   "identity_cases": [
     {
       "name": "anonymous",

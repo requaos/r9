@@ -56,6 +56,9 @@ pub const USER_CORES: &[&str] = &[
     "plumb",
 ];
 
+/// Standalone userland crates whose integration-test suites are registered deliberately.
+pub const USER_INTEGRATION_SUITES: &[&str] = &["meshviz"];
+
 /// Track M's Rust crates, each in the `tools/r9term/` workspace.
 pub const TRACK_M_CORES: &[&str] =
     &["r9term-proto", "r9term-draw", "r9term-vfs", "r9term-android-ffi"];
@@ -182,6 +185,14 @@ pub fn command_specs(cargo: &Path, workspace: &Path) -> Vec<CommandSpec> {
             );
         }
     }
+    for suite in USER_INTEGRATION_SUITES {
+        leg(
+            workspace.join(EXAMPLES).join(suite).join("Cargo.toml"),
+            suite,
+            &["test", "--tests"],
+            Kind::Tests,
+        );
+    }
     for core in TRACK_M_CORES {
         leg(
             workspace.join(TRACK_M_ROOT).join(core).join("Cargo.toml"),
@@ -196,7 +207,11 @@ pub fn command_specs(cargo: &Path, workspace: &Path) -> Vec<CommandSpec> {
 /// Check all manifests, library roots and portable shell entry points before running the
 /// first leg.
 pub fn preflight(workspace: &Path) -> Result<()> {
-    let roots = [(EXAMPLES, USER_CORES), (TRACK_M_ROOT, TRACK_M_CORES)];
+    let roots = [
+        (EXAMPLES, USER_CORES),
+        (EXAMPLES, USER_INTEGRATION_SUITES),
+        (TRACK_M_ROOT, TRACK_M_CORES),
+    ];
     for (root, cores) in roots {
         for core in cores {
             let dir = workspace.join(root).join(core);
@@ -358,14 +373,20 @@ mod tests {
         let specs = command_specs(cargo, ws);
         assert_eq!(
             specs.len(),
-            USER_CORES.len() + USER_SHELLS.len() + TRACK_M_CORES.len() + 1,
+            USER_CORES.len()
+                + USER_SHELLS.len()
+                + USER_INTEGRATION_SUITES.len()
+                + TRACK_M_CORES.len()
+                + 1,
             "a command a core and a shell: {specs:?}"
         );
         assert!(specs.len() >= 3, "the two pilots and the port at least: {USER_CORES:?}");
         for spec in &specs {
             assert_eq!(spec.program, PathBuf::from(cargo), "every spec runs the cargo it is given");
             assert!(
-                USER_CORES.contains(&spec.core) || TRACK_M_CORES.contains(&spec.core),
+                USER_CORES.contains(&spec.core)
+                    || USER_INTEGRATION_SUITES.contains(&spec.core)
+                    || TRACK_M_CORES.contains(&spec.core),
                 "{} is a listed core",
                 spec.core
             );
@@ -376,7 +397,9 @@ mod tests {
                     spec.core
                 );
             }
-            let manifest = if USER_CORES.contains(&spec.core) {
+            let manifest = if USER_CORES.contains(&spec.core)
+                || USER_INTEGRATION_SUITES.contains(&spec.core)
+            {
                 ws.join(EXAMPLES).join(spec.core).join("Cargo.toml")
             } else {
                 ws.join(TRACK_M_ROOT).join(spec.core).join("Cargo.toml")
@@ -471,6 +494,7 @@ mod tests {
                 "plumb"
             ][..]
         );
+        assert_eq!(USER_INTEGRATION_SUITES, &["meshviz"][..]);
         assert_eq!(
             TRACK_M_CORES,
             &["r9term-proto", "r9term-draw", "r9term-vfs", "r9term-android-ffi"][..]
@@ -489,6 +513,10 @@ mod tests {
             if USER_SHELLS.contains(core) {
                 write(&dir, &format!("{EXAMPLES}/{core}/src/main.rs"));
             }
+        }
+        for suite in USER_INTEGRATION_SUITES {
+            write(&dir, &format!("{EXAMPLES}/{suite}/Cargo.toml"));
+            write(&dir, &format!("{EXAMPLES}/{suite}/src/lib.rs"));
         }
         for core in TRACK_M_CORES {
             write(&dir, &format!("{TRACK_M_ROOT}/{core}/Cargo.toml"));
@@ -657,7 +685,11 @@ mod tests {
         let specs = command_specs(&cargo, Path::new("/w"));
         assert_eq!(
             specs.len(),
-            USER_CORES.len() + USER_SHELLS.len() + TRACK_M_CORES.len() + 1,
+            USER_CORES.len()
+                + USER_SHELLS.len()
+                + USER_INTEGRATION_SUITES.len()
+                + TRACK_M_CORES.len()
+                + 1,
             "a spec a core and a shell: {specs:?}"
         );
         for spec in &specs {
