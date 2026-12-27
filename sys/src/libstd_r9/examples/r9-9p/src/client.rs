@@ -62,6 +62,7 @@ pub struct Client<S: Read + Write> {
     tag: u16,
     fids: BTreeSet<u32>,
     extended: bool,
+    no_tag_zero: bool,
 }
 
 impl<S: Read + Write> Client<S> {
@@ -73,6 +74,23 @@ impl<S: Read + Write> Client<S> {
             tag: 0,
             fids: BTreeSet::new(),
             extended: false,
+            no_tag_zero: false,
+        }
+    }
+
+    /// A client continuing an already authenticated 9P2000.aead session.
+    ///
+    /// The framing handshake negotiated `msize` and the dialect; this client
+    /// sends no second `Tversion` and never uses tag 0 (reserved by
+    /// 9P2000.aead for the bootstrap).
+    pub fn from_session(stream: S, msize: u32) -> Self {
+        Self {
+            stream,
+            msize: msize.max(256),
+            tag: 1,
+            fids: BTreeSet::new(),
+            extended: false,
+            no_tag_zero: true,
         }
     }
 
@@ -92,7 +110,7 @@ impl<S: Read + Write> Client<S> {
     }
 
     fn next_tag(&mut self) -> u16 {
-        if self.extended {
+        if self.extended || self.no_tag_zero {
             let tag = if self.tag == 0 || self.tag == NOTAG { 1 } else { self.tag };
             self.tag = tag.wrapping_add(1);
             if self.tag == 0 || self.tag == NOTAG {
@@ -106,6 +124,12 @@ impl<S: Read + Write> Client<S> {
             self.tag = 0;
         }
         tag
+    }
+
+    /// The negotiated message size and dialect marker without sending a
+    /// version request (for an already authenticated session).
+    pub fn session_msize(&self) -> u32 {
+        self.msize
     }
 
     fn call(&mut self, message: Msg) -> Result<Msg, Error> {
@@ -574,4 +598,30 @@ mod tests {
         drop(client);
         server.join().expect("server thread");
     }
+    #[test]
+    fn authenticated_session_client_skips_version_and_never_uses_tag_zero() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("test listener");
+        let addr = listener.local_addr().expect("listener address");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepted stream");
+            let mut fs = ProbeFs;
+            let _ = serve(&mut stream, &mut fs);
+        });
+        let stream = TcpStream::connect(addr).expect("connect test server");
+        let mut client = Client::from_session(stream, 8192);
+        assert_eq!(client.session_msize(), 8192);
+        assert!(!client.is_extended());
+        let qid = client.attach(1, "native:1001", "").expect("sealed-style attach");
+        assert!(qid.is_dir());
+        let qids = client.walk(1, 2, &["txt"]).expect("walk");
+        assert_eq!(qids.len(), 1);
+        client.open(2, OREAD).expect("open");
+        assert_eq!(client.read(2, 0, 64).expect("read"), b"TXT!");
+        let stat = client.stat(2).expect("stat");
+        assert_eq!(stat.name, b"probe");
+        client.clunk(2).expect("clunk");
+        drop(client);
+        server.join().expect("server thread");
+    }
+
 }
