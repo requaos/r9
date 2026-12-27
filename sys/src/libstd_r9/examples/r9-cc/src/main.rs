@@ -13,6 +13,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -60,20 +62,41 @@ struct PortReader {
     rx: mpsc::Receiver<StreamEvent>,
     pending: Vec<u8>,
     pending_pos: usize,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for PortReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl PortReader {
     fn spawn(mut file: File) -> Self {
         let (tx, rx) = mpsc::channel();
-        let _ = thread::spawn(move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let thread = thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
+                if thread_stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 match file.read(&mut buf) {
                     Ok(0) => {
-                        let _ = tx.send(StreamEvent::Eof);
+                        if !thread_stop.load(Ordering::Relaxed) {
+                            let _ = tx.send(StreamEvent::Eof);
+                        }
                         break;
                     }
                     Ok(n) => {
+                        if thread_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
                         if tx.send(StreamEvent::Data(buf[..n].to_vec())).is_err() {
                             break;
                         }
@@ -84,13 +107,21 @@ impl PortReader {
                         continue;
                     }
                     Err(e) => {
-                        let _ = tx.send(StreamEvent::Error(e));
+                        if !thread_stop.load(Ordering::Relaxed) {
+                            let _ = tx.send(StreamEvent::Error(e));
+                        }
                         break;
                     }
                 }
             }
         });
-        Self { rx, pending: Vec::new(), pending_pos: 0 }
+        Self {
+            rx,
+            pending: Vec::new(),
+            pending_pos: 0,
+            stop,
+            thread: Some(thread),
+        }
     }
 
     fn probe(&mut self, window: Duration) -> io::Result<Option<ProtocolMode>> {
