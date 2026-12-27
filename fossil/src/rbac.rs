@@ -178,9 +178,9 @@ impl RbacEnforcer {
         caller: RbacCaller,
         path: &[u8],
         requested: PermMask,
-    ) -> Result<(u16, u32)> {
+    ) -> Result<(u16, u64)> {
         self.check(caller, path, requested)?;
-        Ok((self.scope_for(path), self.policy_seq() as u32))
+        Ok((self.scope_for(path), self.policy_seq()))
     }
 }
 
@@ -240,7 +240,7 @@ pub fn open_handle(
     Ok(OpenHandle {
         path: path.to_vec(),
         caller,
-        permit: HandlePermit::new(scope_id, requested, policy_seq as u64),
+        permit: HandlePermit::new(scope_id, requested, policy_seq),
         generation: enforcer.generation(),
     })
 }
