@@ -716,3 +716,58 @@ fn serve_cli_accepts_remote_capability_wire_and_rejects_exported_gpu_scope() {
         let _ = child.wait();
     }
 }
+
+
+#[test]
+fn serve_cli_fails_closed_without_an_authentic_capability() {
+    let bridge = SealedTransportBridge::new(BRIDGE_KEY);
+    let remote = member_cap(&bridge, 1000, 1);
+    let key = hex_bytes(&BRIDGE_KEY);
+    let mut tampered = remote.to_bytes();
+    tampered[39] ^= 0x80;
+    let wrong_key = hex_bytes(&[0x11; 32]);
+    for (args, expected) in [
+        (
+            vec![
+                "--serve".to_string(),
+                "--demo".to_string(),
+                "--bridge-key".to_string(),
+                key.clone(),
+            ],
+            "requires --bridge-key and --capability",
+        ),
+        (
+            vec![
+                "--serve".to_string(),
+                "--demo".to_string(),
+                "--bridge-key".to_string(),
+                key.clone(),
+                "--capability".to_string(),
+                hex_bytes(&tampered),
+            ],
+            "invalid capability",
+        ),
+        (
+            vec![
+                "--serve".to_string(),
+                "--demo".to_string(),
+                "--bridge-key".to_string(),
+                wrong_key,
+                "--capability".to_string(),
+                hex_bytes(&remote.to_bytes()),
+            ],
+            "invalid capability",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_r9-infer"))
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("spawn r9-infer --serve");
+        assert!(!output.status.success(), "invalid serve arguments must fail closed");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "stderr did not contain {expected:?}: {stderr}");
+    }
+}
