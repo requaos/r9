@@ -1,0 +1,114 @@
+#!/bin/rc
+# probe.rc — minimega.guest-api.v1 guest probe for disc.relay-flood.
+# Staged and executed by driver.py on cpu01..cpu04 through native minimega cc.
+#
+# The production beacon/factotum MeshBeaconV1 path (208-byte wire / 144-byte
+# TBS) exists, but the production discover relay shell forwards the original
+# 208-byte frame without decrementing hop_limit or adding the outer route
+# shim, and its duplicate/replay drops are silent (not observable at cpu03).
+# Therefore this probe never emits PASS: it verifies the required guest legs
+# and fails closed with a named missing-required-leg or probe-unimplemented
+# verdict until real wire-level relay behavior can be exercised.
+
+. /tmp/miniccc/files/lib/minimega-guest-api.rc
+
+mm_init disc.relay-flood
+
+if(! ~ $#* 11) {
+	mmfail A1 'missing-required-leg:probe-args'
+	mmfail A2 'missing-required-leg:probe-args'
+	mmfinish
+	if(~ $mm_result FAIL)
+		exit 1
+	exit 0
+}
+
+node=$1
+role=$2
+hop_limit=$3
+dup_window=$4
+dup_drop=$5
+group_mask=$6
+wire_bytes=$7
+tbs_bytes=$8
+multicast=$9
+dom=$10
+links=$11
+
+missing=()
+
+guest_api_version=`{mm_version}
+if(! ~ $guest_api_version minimega.guest-api.v1)
+	missing=($missing guest-api-version)
+
+if(! test -x /bin/rc)
+	missing=($missing bin-rc)
+if(! test -x /bin/beacon)
+	missing=($missing bin-beacon)
+if(! test -x /bin/discover)
+	missing=($missing bin-discover)
+if(! test -x /bin/factotum)
+	missing=($missing bin-factotum)
+if(! test -x /bin/bind)
+	missing=($missing bin-bind)
+
+if(! ~ $hop_limit 3)
+	missing=($missing fixture-hop-limit)
+if(! ~ $dup_window 60)
+	missing=($missing fixture-duplicate-window)
+if(! ~ $dup_drop cpu03)
+	missing=($missing fixture-duplicate-drop)
+if(! ~ $group_mask 0x0004)
+	missing=($missing fixture-group-mask)
+if(! ~ $wire_bytes 208)
+	missing=($missing fixture-wire-size)
+if(! ~ $tbs_bytes 144)
+	missing=($missing fixture-tbs-size)
+if(! ~ $multicast '239.9.9.9!9999')
+	missing=($missing fixture-multicast)
+
+if(test -x /bin/bind) {
+	if(! test -e /net/ether0)
+		/bin/bind -a '#l' /net >[2]/dev/null
+	if(! test -e /net/udp/clone)
+		/bin/bind -a '#I' /net >[2]/dev/null
+}
+
+if(! test -e /net/ether0)
+	missing=($missing ethernet0)
+if(~ $links 2) {
+	if(! test -e /net/ether1)
+		missing=($missing ethernet1)
+}
+if(! test -e /net/udp/clone)
+	missing=($missing udp-clone)
+if(! test -e /net/ipifc/clone)
+	missing=($missing ipifc-clone)
+
+if(test -e /mnt/factotum/ctl) {
+	if(! /bin/grep -s 'proto=mesh_id' /mnt/factotum/ctl)
+		missing=($missing mesh-id-key)
+	if(! /bin/grep -s 'proto=mesh_peer' /mnt/factotum/ctl)
+		missing=($missing mesh-peer-key)
+}
+if(! test -e /mnt/factotum/ctl)
+	missing=($missing factotum-ctl)
+
+if(! ~ $#missing 0) {
+	md='missing-required-leg'
+	for(m in $missing)
+		md=$md^':'^$m
+	mmfail A1 $md
+	mmfail A2 $md
+}
+if(~ $#missing 0) {
+	a1='probe-unimplemented:M2.3:A1:relay_hop_limit:chain=cpu01-cpu02-cpu03-cpu04:hop_limit='^$hop_limit^':wire='^$wire_bytes^':tbs='^$tbs_bytes^':dom='^$dom^':production-discover-relay-preserves-wire-hop-limit'
+	a2='probe-unimplemented:M2.3:A2:duplicate_loops:window='^$dup_window^'s:duplicate_drop_at='^$dup_drop^':group_mask='^$group_mask^':multicast='^$multicast^':production-relay-hop-limit-and-duplicate-drop-not-observable'
+	mmfail A1 $a1
+	mmfail A2 $a2
+}
+
+mmfinish
+if(~ $mm_result FAIL)
+	exit 1
+exit 0
