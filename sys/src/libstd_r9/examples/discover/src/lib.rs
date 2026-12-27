@@ -23,7 +23,29 @@ pub const SILENCE_UNHEALTHY_MS: u64 = 30_000;
 pub const SILENCE_DEAD_MS: u64 = 330_000;
 pub const NONCE_TTL_MS: u64 = 60_000;
 pub const MESH_ROUTE_HDR_LEN: usize = 40;
+pub const RELAY_DATAGRAM_LEN: usize = MESH_ROUTE_HDR_LEN + 208;
+pub const BROADCAST_DST: [u8; 16] = [0xFF; 16];
+pub const ROUTE_LANE_CONTROL: u8 = 0;
 pub const NOISE_PROLOGUE: &[u8] = b"9P2000.aead/factotum";
+
+/// Why a relayed or origin datagram was dropped before peer processing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropReason {
+    MalformedShim,
+    HopLimit,
+    Duplicate,
+    Replay,
+}
+
+/// Bounded structured relay counters for the shell status and tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RelayCounters {
+    pub malformed_shim: u64,
+    pub hop_limit: u64,
+    pub duplicate: u64,
+    pub replay: u64,
+    pub relayed: u64,
+}
 
 /// factotum's `/mnt/factotum/rpc` rejects a read shorter than
 /// `MIN_RPC_READ` (`examples/factotum/src/rpc.rs`), so every RPC step
@@ -159,6 +181,19 @@ impl Validator {
         frame: &[u8],
         verifier: &mut dyn Verifier,
     ) -> Result<MeshBeaconV1, Reject> {
+        let beacon = self.validate_signed(frame, verifier)?;
+        self.admit_replay(&beacon)?;
+        Ok(beacon)
+    }
+
+    /// Structural, domain, family, CRL and signature validation only; the
+    /// monotonic anti-replay state is checked separately so duplicate
+    /// admission can run first.
+    pub fn validate_signed(
+        &mut self,
+        frame: &[u8],
+        verifier: &mut dyn Verifier,
+    ) -> Result<MeshBeaconV1, Reject> {
         if frame.len() != 208 {
             return Err(Reject::Length);
         }
@@ -183,13 +218,18 @@ impl Validator {
             }
             Auth::Bad => return Err(Reject::Signature),
         }
+        Ok(beacon)
+    }
+
+    /// Enforce the per-node monotonic nonce rule after duplicate admission.
+    pub fn admit_replay(&mut self, beacon: &MeshBeaconV1) -> Result<(), Reject> {
         if let Some(&highest) = self.highest.get(&beacon.node_id)
             && beacon.nonce <= highest
         {
             return Err(Reject::Replay);
         }
         self.highest.insert(beacon.node_id, beacon.nonce);
-        Ok(beacon)
+        Ok(())
     }
 }
 
@@ -218,6 +258,21 @@ impl RelayCache {
         }
         self.seen.insert((node_id, nonce), now_ms);
         true
+    }
+
+    /// Whether `(node_id, nonce)` is already in the live TTL window.
+    pub fn contains(&mut self, node_id: [u8; 16], nonce: u64, now_ms: u64) -> bool {
+        self.prune(now_ms);
+        self.seen.contains_key(&(node_id, nonce))
+    }
+
+    pub fn len(&mut self, now_ms: u64) -> usize {
+        self.prune(now_ms);
+        self.seen.len()
+    }
+
+    pub fn is_empty(&mut self, now_ms: u64) -> bool {
+        self.len(now_ms) == 0
     }
 
     pub fn prune(&mut self, now_ms: u64) {
@@ -267,6 +322,30 @@ impl RouteShim {
             hop_limit: buf[39],
         })
     }
+}
+
+/// Encode one relayed datagram: the 40-byte shim followed by the untouched
+/// 208-byte signed body (248 bytes before UDP headers).
+pub fn encode_relay_datagram(
+    src_node: [u8; 16],
+    dst_node: [u8; 16],
+    path_epoch: u16,
+    lane: u8,
+    hop_limit: u8,
+    wire: &[u8; 208],
+) -> [u8; RELAY_DATAGRAM_LEN] {
+    let shim = RouteShim {
+        dst_node,
+        src_node,
+        payload_len: 208,
+        path_epoch,
+        lane,
+        hop_limit,
+    };
+    let mut datagram = [0u8; RELAY_DATAGRAM_LEN];
+    datagram[..MESH_ROUTE_HDR_LEN].copy_from_slice(&shim.encode());
+    datagram[MESH_ROUTE_HDR_LEN..].copy_from_slice(wire);
+    datagram
 }
 
 /// One relay step: `None` at zero.
@@ -383,6 +462,10 @@ pub enum Action {
     },
     Relay {
         wire: [u8; 208],
+        src_node: [u8; 16],
+        dst_node: [u8; 16],
+        path_epoch: u16,
+        lane: u8,
         hop_left: u8,
     },
     CloseChannel {
@@ -400,6 +483,8 @@ pub struct Discovery {
     relay: RelayCache,
     peers: BTreeMap<PeerKey, Peer>,
     mount_id: u32,
+    counters: RelayCounters,
+    last_drop: Option<DropReason>,
 }
 
 impl Discovery {
@@ -410,11 +495,35 @@ impl Discovery {
             policy,
             peers: BTreeMap::new(),
             mount_id: 1,
+            counters: RelayCounters::default(),
+            last_drop: None,
         }
     }
 
     pub fn policy(&self) -> &Policy {
         &self.policy
+    }
+
+    pub fn relay_counters(&self) -> RelayCounters {
+        self.counters
+    }
+
+    pub fn counters(&self) -> RelayCounters {
+        self.counters
+    }
+
+    pub fn last_drop(&self) -> Option<DropReason> {
+        self.last_drop
+    }
+
+    fn drop_for(&mut self, reason: DropReason) {
+        self.last_drop = Some(reason);
+        match reason {
+            DropReason::MalformedShim => self.counters.malformed_shim += 1,
+            DropReason::HopLimit => self.counters.hop_limit += 1,
+            DropReason::Duplicate => self.counters.duplicate += 1,
+            DropReason::Replay => self.counters.replay += 1,
+        }
     }
 
     pub fn set_mount_id(&mut self, mount_id: u32) {
@@ -429,14 +538,39 @@ impl Discovery {
         self.peers.get(key)
     }
 
-    /// One received datagram: validate, relay once, then update the peer.
+    /// One received datagram: parse raw or shimmed frame, validate the
+    /// signed body, apply duplicate admission then anti-replay, relay once
+    /// with the mutable shim hop count, then update the peer.
     pub fn on_datagram(
         &mut self,
         frame: &[u8],
         now_ms: u64,
         verifier: &mut dyn Verifier,
     ) -> Vec<Action> {
-        let beacon = match self.validator.validate(frame, verifier) {
+        let (body, shim) = if frame.len() == 208 {
+            (frame, None)
+        } else if frame.len() == RELAY_DATAGRAM_LEN {
+            let Some(shim) = RouteShim::decode(&frame[..MESH_ROUTE_HDR_LEN]) else {
+                self.drop_for(DropReason::MalformedShim);
+                return Vec::new();
+            };
+            if shim.payload_len != 208
+                || shim.lane != ROUTE_LANE_CONTROL
+                || (shim.dst_node != BROADCAST_DST && shim.dst_node != self.policy.local_node)
+            {
+                self.drop_for(DropReason::MalformedShim);
+                return Vec::new();
+            }
+            if shim.hop_limit == 0 {
+                self.drop_for(DropReason::HopLimit);
+                return Vec::new();
+            }
+            (&frame[MESH_ROUTE_HDR_LEN..], Some(shim))
+        } else {
+            self.drop_for(DropReason::MalformedShim);
+            return Vec::new();
+        };
+        let beacon = match self.validator.validate_signed(body, verifier) {
             Ok(beacon) => beacon,
             Err(Reject::Revoked) => {
                 let Some(serial) = self.validator.take_revoked() else {
@@ -444,15 +578,44 @@ impl Discovery {
                 };
                 return self.revoke_serial(serial, now_ms);
             }
-            Err(_) => return Vec::new(),
+            Err(_) => {
+                self.drop_for(DropReason::MalformedShim);
+                return Vec::new();
+            }
         };
+        let incoming_hop = shim.map(|s| s.hop_limit).unwrap_or(beacon.hop_limit);
+        if incoming_hop == 0 {
+            self.drop_for(DropReason::HopLimit);
+            return Vec::new();
+        }
+        if self.relay.contains(beacon.node_id, beacon.nonce, now_ms) {
+            self.drop_for(DropReason::Duplicate);
+            return Vec::new();
+        }
+        if let Err(Reject::Replay) = self.validator.admit_replay(&beacon) {
+            self.drop_for(DropReason::Replay);
+            return Vec::new();
+        }
+        if !self.relay.admit(beacon.node_id, beacon.nonce, now_ms) {
+            self.drop_for(DropReason::Duplicate);
+            return Vec::new();
+        }
         let mut actions = Vec::new();
-        if let Some(next_hop) = relay_hop(beacon.hop_limit)
-            && self.relay.admit(beacon.node_id, beacon.nonce, now_ms)
-        {
+        if let Some(next_hop) = relay_hop(incoming_hop) {
             let mut wire = [0u8; 208];
-            wire.copy_from_slice(frame);
-            actions.push(Action::Relay { wire, hop_left: next_hop });
+            wire.copy_from_slice(body);
+            let src_node = shim.map(|s| s.src_node).unwrap_or(beacon.node_id);
+            let dst_node = shim.map(|s| s.dst_node).unwrap_or(BROADCAST_DST);
+            let path_epoch = shim.map(|s| s.path_epoch).unwrap_or(0);
+            actions.push(Action::Relay {
+                wire,
+                src_node,
+                dst_node,
+                path_epoch,
+                lane: ROUTE_LANE_CONTROL,
+                hop_left: next_hop,
+            });
+            self.counters.relayed += 1;
         }
         let Some(endpoint) = Endpoint::from_beacon(&beacon) else {
             return actions;
@@ -793,6 +956,41 @@ pub fn parse_selftab(text: &str) -> (Option<IpAddr>, Option<IpAddr>) {
     (v4, v6)
 }
 
+/// All local unicast addresses from `/net/ipselftab` (v4 first, then v6).
+pub fn parse_selftab_all(text: &str) -> Vec<IpAddr> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 3 {
+            continue;
+        }
+        let flags = fields[fields.len() - 1];
+        if !flags.contains('u') || flags.contains('m') || flags.contains('b') {
+            continue;
+        }
+        let Ok(ip) = fields[0].parse::<IpAddr>() else { continue };
+        if ip.is_loopback() {
+            continue;
+        }
+        match ip {
+            IpAddr::V4(v) if !v.is_unspecified() && !v.is_multicast() && !v.is_broadcast() => {
+                if !v4.contains(&ip) {
+                    v4.push(ip);
+                }
+            }
+            IpAddr::V6(v) if !v.is_unspecified() && !v.is_multicast() => {
+                if !v6.contains(&ip) {
+                    v6.push(ip);
+                }
+            }
+            _ => {}
+        }
+    }
+    v4.extend(v6);
+    v4
+}
+
 /// The `linkgen: N` line of `#l0/ifstats`.
 pub fn parse_linkgen(text: &str) -> Option<u64> {
     text.lines()
@@ -901,6 +1099,137 @@ mod tests {
         assert!(matches!(v.validate(&wrong, &mut auth), Err(Reject::Domain)));
 
         assert!(matches!(v.validate(&frame[..207], &mut auth), Err(Reject::Length)));
+    }
+
+    fn signed_frame_with_hop(
+        node_id: [u8; 16],
+        nonce: u64,
+        hop_limit: u8,
+        serial: u32,
+        epoch: u16,
+    ) -> ([u8; 208], [u8; 32]) {
+        let seed = [7u8; 32];
+        let pubkey = DalekEd25519.pubkey_from_seed(&seed);
+        let mut b = MeshBeaconV1 {
+            node_id,
+            domain_hash: hash_auth_domain(DOM),
+            req_group: 0x0004,
+            cert_serial: serial,
+            nonce,
+            beacon_epoch: epoch,
+            port: 564,
+            hop_limit,
+            ..MeshBeaconV1::default()
+        };
+        b.res_class[..3].copy_from_slice(b"gpu");
+        b.res_instance[..7].copy_from_slice(b"compute");
+        let (addr, family) = net_addr(IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)));
+        b.net_addr = addr;
+        b.addr_family = family;
+        let tbs = b.encode_tbs();
+        b.signature = DalekEd25519.sign(&seed, BEACON_SIGN_DOMAIN, &tbs);
+        (b.encode_wire(), pubkey)
+    }
+
+    #[test]
+    fn test_mesh_relay_shim_chain_duplicate_and_zero_hop() {
+        let (raw, key) = signed_frame_with_hop(NODE_A, 11, 3, 101, 1);
+        let mut auth = verifier(key);
+        let mut b = Discovery::new(policy());
+        let actions_b = b.on_datagram(&raw, 0, &mut auth);
+        let Action::Relay { wire, src_node, dst_node, lane, hop_left, .. } = actions_b
+            .iter()
+            .find(|a| matches!(a, Action::Relay { .. }))
+            .unwrap()
+            .clone()
+        else {
+            unreachable!()
+        };
+        assert_eq!(hop_left, 2);
+        assert_eq!(lane, ROUTE_LANE_CONTROL);
+        assert_eq!(src_node, NODE_A);
+        assert_eq!(dst_node, BROADCAST_DST);
+        assert_eq!(&wire, &raw);
+        let datagram_b = encode_relay_datagram(
+            src_node,
+            dst_node,
+            0,
+            lane,
+            hop_left,
+            &wire,
+        );
+        assert_eq!(datagram_b.len(), 248);
+        assert_eq!(&datagram_b[40..], &raw);
+
+        // A duplicate of the raw beacon is dropped before peer processing or relay.
+        let duplicate = b.on_datagram(&raw, 10, &mut auth);
+        assert!(duplicate.iter().all(|a| !matches!(a, Action::Dial { .. } | Action::Relay { .. })));
+        assert_eq!(b.relay_counters().duplicate, 1);
+        assert_eq!(b.last_drop(), Some(DropReason::Duplicate));
+        assert_eq!(b.peers().count(), 1);
+
+        let mut c = Discovery::new(policy());
+        let actions_c = c.on_datagram(&datagram_b, 0, &mut auth);
+        let Action::Relay { hop_left: hop_c, .. } = actions_c
+            .iter()
+            .find(|a| matches!(a, Action::Relay { .. }))
+            .unwrap()
+            .clone()
+        else {
+            unreachable!()
+        };
+        assert_eq!(hop_c, 1);
+        let Action::Relay { wire: wire2, src_node: src2, dst_node: dst2, lane: lane2, .. } =
+            actions_c
+                .iter()
+                .find(|a| matches!(a, Action::Relay { .. }))
+                .unwrap()
+                .clone()
+        else {
+            unreachable!()
+        };
+        let datagram_c = encode_relay_datagram(src2, dst2, 0, lane2, hop_c, &wire2);
+        let mut d = Discovery::new(policy());
+        let actions_d = d.on_datagram(&datagram_c, 0, &mut auth);
+        let Action::Relay { hop_left: hop_d, .. } = actions_d
+            .iter()
+            .find(|a| matches!(a, Action::Relay { .. }))
+            .unwrap()
+            .clone()
+        else {
+            unreachable!()
+        };
+        assert_eq!(hop_d, 0);
+        let Action::Relay { wire: wire3, src_node: src3, dst_node: dst3, lane: lane3, .. } =
+            actions_d
+                .iter()
+                .find(|a| matches!(a, Action::Relay { .. }))
+                .unwrap()
+                .clone()
+        else {
+            unreachable!()
+        };
+        let zero = encode_relay_datagram(src3, dst3, 0, lane3, hop_d, &wire3);
+        let mut e = Discovery::new(policy());
+        let dropped = e.on_datagram(&zero, 0, &mut auth);
+        assert!(dropped.is_empty());
+        assert_eq!(e.relay_counters().hop_limit, 1);
+        assert_eq!(e.last_drop(), Some(DropReason::HopLimit));
+        assert_eq!(e.peers().count(), 0);
+
+        // Malformed shim, wrong lane/destination, truncated frame and tampered body fail closed.
+        let mut bad_len = datagram_b;
+        bad_len[32..36].copy_from_slice(&207u32.to_le_bytes());
+        let mut f = Discovery::new(policy());
+        assert!(f.on_datagram(&bad_len, 0, &mut auth).is_empty());
+        assert_eq!(f.relay_counters().malformed_shim, 1);
+        let mut tampered = raw;
+        tampered[100] ^= 0x01;
+        let mut g = Discovery::new(policy());
+        assert!(g.on_datagram(&tampered, 0, &mut auth).is_empty());
+        assert_eq!(g.peers().count(), 0);
+        assert!(g.on_datagram(&raw[..207], 0, &mut auth).is_empty());
+        assert_eq!(g.relay_counters().malformed_shim, 2);
     }
 
     #[test]
