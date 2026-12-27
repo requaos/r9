@@ -48,8 +48,8 @@ fn feedback_curve_frozen_cases() {
     assert_eq!(gap.regime, CongestionRegime::Nominal);
 
     let mild = compute_feedback_scales(&snap(585, 390, 20, 2048), 0);
-    assert_eq!(mild.base_fp10[0], FP10_ONE);
-    assert_eq!(mild.base_fp10[1], FP10_ONE);
+    assert_eq!(mild.base_fp10[0], FP10_ONE as u16);
+    assert_eq!(mild.base_fp10[1], FP10_ONE as u16);
     assert!(mild.base_fp10[2] < 900 && mild.base_fp10[2] >= 768);
     assert!(mild.base_fp10[3] < 400 && mild.base_fp10[3] >= 154);
 
