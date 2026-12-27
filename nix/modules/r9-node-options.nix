@@ -591,7 +591,7 @@ in
                     enable = config.services.desktop.fbcons.enable;
                     font = config.services.desktop.fbcons.font;
                   };
-                  inherit (config.services.desktop) background effects input shell theme;
+                  inherit (config.services.desktop) background effects input ornaments shell theme;
                 } // lib.optionalAttrs (builtins.length config.services.desktop.startupWindows > 0) {
                   startupWindows = map
                     (w: {
