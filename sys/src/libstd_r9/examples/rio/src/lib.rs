@@ -14,6 +14,7 @@ pub mod frame_phases;
 pub mod geometry;
 pub mod gpui_compositor;
 pub mod mousequeue;
+pub mod ornament;
 pub mod plumb;
 pub mod pointer;
 pub mod scroll;
