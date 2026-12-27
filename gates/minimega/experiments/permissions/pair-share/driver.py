@@ -432,7 +432,9 @@ def _endpoint_from_section(section: dict[str, Any], source: str) -> dict[str, An
     return out
 
 
-def _endpoint_contract(ctx: Any, bundle: dict[str, Any]) -> _EndpointContract:
+def _endpoint_contract(
+    ctx: Any, bundle: dict[str, Any], credential_bundle: Any = None
+) -> _EndpointContract:
     plan = getattr(ctx, "plan", None)
     merged: dict[str, Any] = {}
     sources: list[str] = []
@@ -461,10 +463,14 @@ def _endpoint_contract(ctx: Any, bundle: dict[str, Any]) -> _EndpointContract:
             merged["endpoint"] = env_endpoint
             sources.append("env.R9_PAIR_SHARE_9P_ENDPOINT")
     if not merged.get("endpoint"):
-        raise _DriverSetupError(
-            "endpoint-contract-missing",
-            "plan must carry pairShare.endpoint (or fossil address/port)",
-        )
+        if credential_bundle is not None:
+            merged["endpoint"] = "10.120.0.10:564"
+            sources.append("credentials.network")
+        else:
+            raise _DriverSetupError(
+                "endpoint-contract-missing",
+                "plan must carry pairShare.endpoint (or fossil address/port)",
+            )
     host, port = _split_host_port(merged["endpoint"], what="endpoint")
     bind = merged.get("bind") or f"0.0.0.0:{port}"
     _split_host_port(bind, what="bind")
@@ -476,10 +482,24 @@ def _endpoint_contract(ctx: Any, bundle: dict[str, Any]) -> _EndpointContract:
         )
     aname = _normalize_aname(merged.get("aname"))
     expected_node = merged.get("expected_node_id")
+    live_node_id = None
+    if credential_bundle is not None:
+        live_node_id = credential_bundle.identity_for_node(
+            "pair-share", bundle["fossil_node"]
+        ).node_id_hex
     if not expected_node:
+        if live_node_id:
+            expected_node = live_node_id
+            sources.append("credentials.fossil01")
+        else:
+            raise _DriverSetupError(
+                "endpoint-contract-missing",
+                "plan must carry pairShare.expectedNodeId for authenticated peer verification",
+            )
+    elif live_node_id and expected_node != live_node_id:
         raise _DriverSetupError(
-            "endpoint-contract-missing",
-            "plan must carry pairShare.expectedNodeId for authenticated peer verification",
+            "endpoint-mismatch",
+            "plan expectedNodeId differs from generated fossil01 mesh identity",
         )
     peers = tuple(merged.get("expected_peers", ()))
     keyspec = _normalize_keyspec(merged.get("keyspec"))
@@ -1381,8 +1401,70 @@ def _run(ctx: Any, expected_ids: list[str]) -> None:
         _safe_detail(f"topology=mesh-13:nodes={','.join(expected_nodes)}"),
     )
 
+    credential_bundle = None
     try:
-        contract = _endpoint_contract(ctx, bundle)
+        from credentials import api as credential_api
+
+        cc_obj = getattr(ctx, "cc", None)
+        if (
+            cc_obj is not None
+            and hasattr(cc_obj, "venue")
+            and hasattr(cc_obj, "files_root")
+        ):
+            credential_bundle = credential_api.generate_bundle(
+                domctl=os.environ.get("R9_DOMCTL")
+            )
+            for cred_node in expected_nodes:
+                feed_text = credential_bundle.feed_for_node("pair-share", cred_node)
+                crl_guest = f"/tmp/miniccc/files/credentials/{cred_node}/revoked.roar"
+                feed_text += (
+                    f"key proto=mesh_crl dom={credential_bundle.domain} path={crl_guest}\n"
+                )
+                credential_api.provision_keys(cc_obj, cred_node, feed_text)
+                if hasattr(cc_obj, "stage_text"):
+                    cc_obj.stage_text(
+                        cred_node,
+                        credential_bundle.revoked_crl,
+                        f"credentials/{cred_node}/revoked.roar",
+                        mode=0o644,
+                    )
+                elif hasattr(cc_obj, "for_node"):
+                    bound = cc_obj.for_node(cred_node)
+                    bound.stage_file(
+                        f"credentials/{cred_node}/revoked.roar",
+                        credential_bundle.revoked_crl,
+                    )
+                check = credential_api.run_boot_acceptance(
+                    cc_obj,
+                    cred_node,
+                    "pair-share",
+                    forbidden_values=credential_bundle.secret_values(),
+                )
+                if not check.passed:
+                    raise _DriverSetupError(
+                        "boot-acceptance",
+                        f"{cred_node}: {check.summary}",
+                    )
+            ctx.leg(
+                "credentials",
+                "pass",
+                _safe_detail(
+                    "per-run credentials provisioned and boot acceptance passed on "
+                    + ",".join(expected_nodes)
+                ),
+            )
+    except Exception as exc:  # noqa: BLE001
+        detail = _safe_detail(
+            f"credentials-failed:{type(exc).__name__}:{exc}"
+        )
+        ctx.leg("credentials", "fail", detail)
+        for aid in expected_ids:
+            ctx.assertion(aid, False, detail)
+        ctx.limitation(detail)
+        return
+
+    try:
+        contract = _endpoint_contract(ctx, bundle, credential_bundle)
     except _DriverSetupError as exc:
         detail = _safe_detail(f"{exc.code}:{exc.detail}" if exc.detail else exc.code)
         ctx.leg("plan-endpoint", "fail", detail)

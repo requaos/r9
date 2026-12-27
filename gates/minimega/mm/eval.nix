@@ -342,4 +342,12 @@ in
     capabilities = capabilitiesSorted;
   };
   inherit images;
-}
+} // (if experimentId == "perm.pair-share" then {
+  pairShare = {
+    endpoint = "10.120.0.10:564";
+    bind = "0.0.0.0:564";
+    domain = "lab.r9";
+    aname = "fossil";
+    keyspec = "dom=lab.r9";
+  };
+} else { })
