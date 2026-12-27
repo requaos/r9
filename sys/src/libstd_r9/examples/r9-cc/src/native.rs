@@ -167,6 +167,13 @@ impl NativeChild for RealChild {
     }
 
     fn kill(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "r9")]
+        {
+            let path = format!("/proc/{}/notepg", self.child.id());
+            if let Ok(mut note) = OpenOptions::new().write(true).open(path) {
+                let _ = note.write_all(b"kill");
+            }
+        }
         self.child.kill()
     }
 
