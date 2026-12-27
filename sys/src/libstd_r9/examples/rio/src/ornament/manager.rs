@@ -268,14 +268,10 @@ impl RioOrnamentManager {
                     );
                     continue;
                 }
-                let others = others_quads_count(&entries, idx);
                 let over_len = scratch.len() > MAX_QUADS_PER_WINDOW;
                 let over_alloc = generator.allocated_bytes() > req.bytes;
-                let over_total = others
-                    .checked_add(scratch.len())
-                    .is_none_or(|v| v > MAX_QUADS_TOTAL);
-                if over_len || over_alloc || over_total {
-                    let code = if over_len || over_total {
+                if over_len || over_alloc {
+                    let code = if over_len {
                         OrnamentDiagnosticCode::QuadLimit
                     } else {
                         OrnamentDiagnosticCode::GeneratorBudget
@@ -371,12 +367,10 @@ impl RioOrnamentManager {
                 };
                 match emit {
                     Ok(()) => {
-                        let others = others_quads_count(&entries, idx);
                         if apply_emitted_quads(
                             &mut entries[idx],
                             &mut scratch,
                             screen,
-                            others,
                             &mut update,
                             &mut revision,
                             &mut diagnostics,
@@ -402,6 +396,15 @@ impl RioOrnamentManager {
             }
         }
 
+        entries.sort_by_key(|e| e.z);
+        enforce_global_quads(
+            &mut entries,
+            screen,
+            &mut update,
+            &mut revision,
+            &mut diagnostics,
+            &mut shed_total,
+        );
         self.entries = entries;
         self.scratch = scratch;
         self.diagnostics = diagnostics;
@@ -549,17 +552,6 @@ impl RioOrnamentManager {
                             match sync {
                                 Ok(true) => {
                                     regenerated = true;
-                                    let others = new_entries
-                                        .iter()
-                                        .map(|en| en.quads.len())
-                                        .sum::<usize>()
-                                        .saturating_add(
-                                            old_slots
-                                                .iter()
-                                                .flatten()
-                                                .map(|en| en.quads.len())
-                                                .sum::<usize>(),
-                                        );
                                     scratch.clear();
                                     let emit = match entry.generator.as_mut() {
                                         Some(g) => g.emit_quads(&ctx, &mut scratch),
@@ -571,7 +563,6 @@ impl RioOrnamentManager {
                                                 &mut entry,
                                                 &mut scratch,
                                                 screen,
-                                                others,
                                                 &mut update,
                                                 &mut revision,
                                                 &mut diagnostics,
@@ -624,17 +615,6 @@ impl RioOrnamentManager {
                                 &cfg,
                                 &ledges[..entry.ledge_count],
                             );
-                            let others = new_entries
-                                .iter()
-                                .map(|en| en.quads.len())
-                                .sum::<usize>()
-                                .saturating_add(
-                                    old_slots
-                                        .iter()
-                                        .flatten()
-                                        .map(|en| en.quads.len())
-                                        .sum::<usize>(),
-                                );
                             scratch.clear();
                             let emit = match entry.generator.as_mut() {
                                 Some(g) => g.emit_quads(&ctx, &mut scratch),
@@ -646,7 +626,6 @@ impl RioOrnamentManager {
                                         &mut entry,
                                         &mut scratch,
                                         screen,
-                                        others,
                                         &mut update,
                                         &mut revision,
                                         &mut diagnostics,
@@ -875,12 +854,10 @@ impl RioOrnamentManager {
                     };
                     match emit {
                         Ok(()) => {
-                            let others = others_quads_count(&entries, idx);
                             if !apply_emitted_quads(
                                 &mut entries[idx],
                                 &mut scratch,
                                 screen,
-                                others,
                                 &mut update,
                                 &mut revision,
                                 &mut diagnostics,
@@ -930,14 +907,12 @@ impl RioOrnamentManager {
                         continue;
                     }
                     let delta = now.saturating_sub(last_tick_ms).min(MAX_CATCH_UP_MS);
-                    let others = others_quads_count(&entries, idx);
                     if !advance_refresh_entry(
                         &mut entries[idx],
                         delta,
                         &cfg,
                         screen,
                         &mut scratch,
-                        others,
                         &mut update,
                         &mut revision,
                         &mut diagnostics,
@@ -981,14 +956,12 @@ impl RioOrnamentManager {
                         continue;
                     }
                     let delta = now.saturating_sub(last_tick_ms).min(MAX_CATCH_UP_MS);
-                    let others = others_quads_count(&entries, idx);
                     if !advance_refresh_entry(
                         &mut entries[idx],
                         delta,
                         &cfg,
                         screen,
                         &mut scratch,
-                        others,
                         &mut update,
                         &mut revision,
                         &mut diagnostics,
@@ -1009,6 +982,15 @@ impl RioOrnamentManager {
             }
         }
 
+        entries.sort_by_key(|e| e.z);
+        enforce_global_quads(
+            &mut entries,
+            screen,
+            &mut update,
+            &mut revision,
+            &mut diagnostics,
+            &mut shed_total,
+        );
         self.entries = entries;
         self.scratch = scratch;
         self.diagnostics = diagnostics;
@@ -1372,16 +1354,6 @@ fn accepted_totals(entries: &[Entry], skip: Option<usize>) -> (usize, usize, usi
     (windows, bytes, grid)
 }
 
-fn others_quads_count(entries: &[Entry], skip: usize) -> usize {
-    let mut total = 0usize;
-    for (i, entry) in entries.iter().enumerate() {
-        if i != skip {
-            total = total.saturating_add(entry.quads.len());
-        }
-    }
-    total
-}
-
 fn clear_entry_art(
     entry: &mut Entry,
     screen: Rectangle,
@@ -1429,7 +1401,6 @@ fn apply_emitted_quads(
     entry: &mut Entry,
     scratch: &mut Vec<OrnamentQuad>,
     screen: Rectangle,
-    others_quads: usize,
     update: &mut OrnamentUpdate,
     revision: &mut u64,
     diagnostics: &mut [OrnamentDiagnostic; MAX_ORNAMENT_DIAGNOSTICS],
@@ -1442,12 +1413,8 @@ fn apply_emitted_quads(
             .generator
             .as_ref()
             .is_some_and(|g| g.allocated_bytes() > reserve);
-    let over_total = !over_len
-        && others_quads
-            .checked_add(scratch.len())
-            .is_none_or(|v| v > MAX_QUADS_TOTAL);
-    if over_len || over_alloc || over_total {
-        let code = if over_len || over_total {
+    if over_len || over_alloc {
+        let code = if over_len {
             OrnamentDiagnosticCode::QuadLimit
         } else {
             OrnamentDiagnosticCode::GeneratorBudget
@@ -1503,7 +1470,6 @@ fn advance_refresh_entry(
     cfg: &Ornaments,
     screen: Rectangle,
     scratch: &mut Vec<OrnamentQuad>,
-    others_quads: usize,
     update: &mut OrnamentUpdate,
     revision: &mut u64,
     diagnostics: &mut [OrnamentDiagnostic; MAX_ORNAMENT_DIAGNOSTICS],
@@ -1558,7 +1524,6 @@ fn advance_refresh_entry(
         entry,
         scratch,
         screen,
-        others_quads,
         update,
         revision,
         diagnostics,
@@ -1731,7 +1696,6 @@ mod tests {
             &mut entry,
             &mut scratch,
             screen,
-            0,
             &mut update,
             &mut revision,
             &mut diagnostics,
@@ -1748,8 +1712,26 @@ mod tests {
             .iter()
             .any(|d| d.code == OrnamentDiagnosticCode::QuadLimit && d.window_id == Some(7)));
 
-        // Exceeding the global quad total also sheds only the affected entry.
-        let mut entry = dummy_entry(8, 0, 1);
+        // A generator allocation beyond its reservation sheds the entry with a
+        // generator-budget diagnostic (global totals are checked separately in
+        // the deterministic back-to-front enforcement pass).
+        let ctx = ThemeContext {
+            id: 8,
+            outer: rect(100, 100, 200, 200),
+            screen,
+            theme: OrnamentTheme::Moss,
+            pillar_ledges: PillarLedges::Windows,
+            pillar_fade: PillarFade::BayerDither,
+            vine_sway: false,
+            ledges: &[],
+        };
+        let generator = ThemeDispatch::new(OrnamentTheme::Moss, &ctx).unwrap();
+        let mut entry = dummy_entry(8, 0, 0);
+        entry.generator = Some(generator);
+        entry.reservation = Some(ResourceRequest {
+            bytes: 0,
+            grid_bytes: 0,
+        });
         let mut scratch = vec![dummy_quad(1)];
         let mut update = OrnamentUpdate::default();
         let mut revision = 0u64;
@@ -1759,7 +1741,6 @@ mod tests {
             &mut entry,
             &mut scratch,
             screen,
-            MAX_QUADS_TOTAL,
             &mut update,
             &mut revision,
             &mut diagnostics,
@@ -1768,10 +1749,207 @@ mod tests {
         assert!(!ok);
         assert!(matches!(entry.phase, Phase::ResourceShed));
         assert!(entry.quads.is_empty());
+        assert!(entry.generator.is_none());
+        assert!(entry.reservation.is_none());
         assert_eq!(shed, 1);
-        assert!(diagnostics
+        assert!(diagnostics.iter().any(
+            |d| d.code == OrnamentDiagnosticCode::GeneratorBudget && d.window_id == Some(8)
+        ));
+    }
+
+    #[test]
+    fn global_cap_sheds_upper_when_lower_grows_into_prefilled_cap_without_retry() {
+        let screen = rect(0, 0, 640, 480);
+        // Lower z=0 starts empty; upper z=1..=4 already fill the global cap.
+        let mut entries: Vec<Entry> = (0..5)
+            .map(|i| {
+                dummy_entry(
+                    20 + i as u32,
+                    i as u32,
+                    if i == 0 { 0 } else { MAX_QUADS_PER_WINDOW },
+                )
+            })
+            .collect();
+        // Lower window grows into a complete full-size set.
+        entries[0].quads = (0..MAX_QUADS_PER_WINDOW).map(dummy_quad).collect();
+        let mut update = OrnamentUpdate::default();
+        let mut revision = 0u64;
+        let mut diagnostics = [EMPTY_DIAGNOSTIC; MAX_ORNAMENT_DIAGNOSTICS];
+        let mut shed = 0u64;
+        enforce_global_quads(
+            &mut entries,
+            screen,
+            &mut update,
+            &mut revision,
+            &mut diagnostics,
+            &mut shed,
+        );
+        // Lower z=0 and z=1..=3 win; the highest accepted entry z=4 is shed whole.
+        for entry in &entries[..4] {
+            assert_eq!(entry.quads.len(), MAX_QUADS_PER_WINDOW);
+            assert!(!matches!(entry.phase, Phase::ResourceShed));
+            assert!(entry.reservation.is_some());
+        }
+        assert!(matches!(entries[4].phase, Phase::ResourceShed));
+        assert!(entries[4].quads.is_empty());
+        assert!(entries[4].reservation.is_none());
+        let total: usize = entries.iter().map(|e| e.quads.len()).sum();
+        assert_eq!(total, MAX_QUADS_TOTAL);
+        assert_eq!(shed, 1);
+        assert!(revision > 0);
+        assert!(update.visual_changed);
+        assert!(update.scheduling_bounds.is_some());
+        let diag = diagnostics
             .iter()
-            .any(|d| d.code == OrnamentDiagnosticCode::QuadLimit && d.window_id == Some(8)));
+            .find(|d| d.window_id == Some(24))
+            .expect("upper shed diagnostic");
+        assert_eq!(diag.code, OrnamentDiagnosticCode::QuadLimit);
+        assert_eq!(diag.count, 1);
+
+        // A repeated enforcement pass over the already-shed terminal entry is a
+        // no-op: no retry, no extra diagnostic count, no revision/bounds churn.
+        let mut update2 = OrnamentUpdate::default();
+        let mut revision2 = 0u64;
+        let mut shed2 = 0u64;
+        let before_total = total;
+        enforce_global_quads(
+            &mut entries,
+            screen,
+            &mut update2,
+            &mut revision2,
+            &mut diagnostics,
+            &mut shed2,
+        );
+        assert_eq!(
+            entries.iter().map(|e| e.quads.len()).sum::<usize>(),
+            before_total
+        );
+        assert_eq!(shed2, 0);
+        assert!(!update2.visual_changed);
+        assert_eq!(revision2, 0);
+        let diag = diagnostics
+            .iter()
+            .find(|d| d.window_id == Some(24))
+            .expect("coalesced diagnostic");
+        assert_eq!(diag.count, 1);
+    }
+
+    #[test]
+    fn tick_global_quad_overflow_preserves_lower_z_pillars_and_sheds_only_upper() {
+        let screen = rect(0, 0, 13_000, 700);
+        let outer = rect(100, 100, 12_100, 300);
+        let config = Ornaments {
+            enable: true,
+            dwell_delay_ms: 0,
+            growth_tick_ms: 250,
+            default_theme: OrnamentTheme::Pillars,
+            pillar_ledges: PillarLedges::ScreenBottom,
+            pillar_fade: PillarFade::SmoothAlpha,
+            vine_sway: false,
+        };
+        let mut manager = RioOrnamentManager::with_config(config);
+        let ids: Vec<WinId> = (0..18u32).map(|i| 117 - i).collect(); // reverse ID order
+        let snapshots: Vec<OrnamentWindowSnapshot<'_>> = ids
+            .iter()
+            .enumerate()
+            .map(|(z, &id)| OrnamentWindowSnapshot {
+                id,
+                outer,
+                z_position: z as u32,
+                label: "plain",
+                interacting: false,
+            })
+            .collect();
+        let base = 500_000u64;
+        let update = manager.reconcile(&snapshots, screen, base);
+        assert!(!update.visual_changed);
+        assert_eq!(manager.resource_stats().windows, 18);
+        assert_eq!(manager.next_deadline(), Some(base));
+
+        let mut now = base;
+        let _ = manager.tick(now, screen);
+        assert_eq!(manager.resource_stats().windows, 18);
+        assert!(manager.resource_stats().quads <= MAX_QUADS_TOTAL);
+        for &id in &ids {
+            assert!(!manager.quads_for_window(id).is_empty());
+        }
+
+        let mut overflow_seen = false;
+        for _ in 0..200 {
+            let Some(deadline) = manager.next_deadline() else {
+                break;
+            };
+            now = deadline.max(now);
+            let before_rev = manager.visual_revision();
+            let update = manager.tick(now, screen);
+            let after_rev = manager.visual_revision();
+            if update.visual_changed {
+                assert_eq!(after_rev, before_rev + 1);
+            } else {
+                assert_eq!(after_rev, before_rev);
+            }
+            let stats = manager.resource_stats();
+            assert!(stats.windows <= MAX_ORNAMENTED_WINDOWS);
+            assert!(stats.bytes <= MAX_ORNAMENT_MEMORY_BYTES_TOTAL);
+            assert!(stats.grid_bytes <= MAX_OCCUPANCY_GRID_BYTES_TOTAL);
+            assert!(stats.quads <= MAX_QUADS_TOTAL);
+            if !overflow_seen && stats.shed == 1 {
+                overflow_seen = true;
+                assert!(update.visual_changed);
+                assert!(update.scheduling_bounds.is_some());
+                let bounds = update.scheduling_bounds.unwrap();
+                assert!(screen.contains_rect(bounds));
+                assert_eq!(stats.windows, 17);
+                for &id in &ids[..17] {
+                    assert!(
+                        !manager.quads_for_window(id).is_empty(),
+                        "lower-Z window {id} must be preserved"
+                    );
+                }
+                assert!(manager.quads_for_window(ids[17]).is_empty());
+                let diags = manager.take_diagnostics();
+                assert!(diags.len() <= MAX_ORNAMENT_DIAGNOSTICS);
+                assert!(diags.iter().any(|d| {
+                    d.code == OrnamentDiagnosticCode::QuadLimit
+                        && d.window_id == Some(ids[17])
+                        && d.count == 1
+                }));
+            }
+        }
+        assert!(overflow_seen, "18 Pillars windows must overflow global cap");
+        assert_eq!(manager.resource_stats().windows, 17);
+        assert_eq!(manager.resource_stats().shed, 1);
+        assert!(manager.resource_stats().quads <= MAX_QUADS_TOTAL);
+        for &id in &ids[..17] {
+            let quads = manager.quads_for_window(id);
+            assert!(!quads.is_empty());
+            assert_valid_manager_quads(quads, outer, screen);
+        }
+        assert!(manager.quads_for_window(ids[17]).is_empty());
+        assert_eq!(manager.next_deadline(), None);
+        assert!(manager.take_diagnostics().is_empty());
+
+        // Terminal ResourceShed upper window never retries on later timers.
+        let rev = manager.visual_revision();
+        let update = manager.tick(now + 10_000_000, screen);
+        assert!(!update.visual_changed);
+        assert_eq!(manager.visual_revision(), rev);
+        assert_eq!(manager.resource_stats().windows, 17);
+        assert_eq!(manager.resource_stats().shed, 1);
+        assert!(manager.quads_for_window(ids[17]).is_empty());
+        assert!(manager.take_diagnostics().is_empty());
+        assert_eq!(manager.next_deadline(), None);
+    }
+
+    fn assert_valid_manager_quads(quads: &[OrnamentQuad], outer: Rectangle, screen: Rectangle) {
+        let outer = outer.canonical();
+        let screen = screen.canonical();
+        assert!(quads.len() <= MAX_QUADS_PER_WINDOW);
+        for quad in quads {
+            assert!(!quad.rect.is_empty());
+            assert!(quad.rect.intersect(outer).is_none());
+            assert!(screen.contains_rect(quad.rect));
+        }
     }
 
     #[test]
