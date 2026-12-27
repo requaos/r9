@@ -2553,6 +2553,7 @@ impl WizardCore {
                 soft_union_mounts: true,
                 mesh_scale: None,
             },
+            rbac: r9_nixcfg::schema::RbacQuotaSpec::default(),
             security: SecuritySpec {
                 factotum: FactotumSpec {
                     vault_path: None,
