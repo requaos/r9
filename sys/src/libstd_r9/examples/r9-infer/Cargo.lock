@@ -451,6 +451,7 @@ dependencies = [
  "ds",
  "port",
  "r9-9p",
+ "r9-rbac",
  "r9-venus",
  "venti",
 ]
