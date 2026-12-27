@@ -48,6 +48,11 @@ pub const FEAT_DATAGRAM_WINDOW: u32 = 1 << 0;
 /// Feature bit: reliable BulkPage ACK/NACK and retransmission.
 pub const FEAT_SACK_NACK: u32 = 1 << 1;
 /// `Tack`: a standalone BulkPage transport acknowledgement request.
+pub const RATTACH: u8 = 105;
+pub const RWALK: u8 = 111;
+pub const ROPEN: u8 = 113;
+pub const RCREATE: u8 = 115;
+pub const RCOMPOUND: u8 = 131;
 pub const TACK: u8 = 142;
 /// `Rack`: a standalone BulkPage transport acknowledgement reply.
 pub const RACK: u8 = 143;
@@ -436,7 +441,10 @@ fn check_header(header: &FrameHeader, packet_len: usize, features: u32) -> Resul
     if has_payload != (packet_len > min_len) {
         return Err(MuxError::BadFlags);
     }
-    if header.ext_mask & EXT_CAP_TOKEN != 0 && header.fid_handle != [0u8; 8] {
+    if header.ext_mask & EXT_CAP_TOKEN != 0
+        && header.fid_handle != [0u8; 8]
+        && !matches!(header.typ, RATTACH | RWALK | ROPEN | RCREATE | RCOMPOUND)
+    {
         return Err(MuxError::BadExtension);
     }
     Ok(())
@@ -1879,6 +1887,32 @@ mod tests {
         let frame = server.open(MeshLane::Metadata, &mut packet[..size]).unwrap();
         assert_eq!(frame.extensions.cap_token, Some(&cap));
         assert_eq!(frame.header.ext_mask, EXT_CAP_TOKEN);
+    }
+
+    #[test]
+    fn named_reply_capability_extension_carries_a_stateful_handle() {
+        let (mut client, mut server) = pair();
+        let cap = [0x6B; 32];
+        let tlv = Extensions::encode_cap_token(&cap);
+        let handle = 0x1122_3344_5566_7788u64.to_le_bytes();
+        let body = [0u8; 16];
+        for typ in [RATTACH, RWALK, ROPEN, RCREATE, RCOMPOUND] {
+            let mut packet = vec![0u8; 65_536];
+            let size = client
+                .seal(MeshLane::Metadata, typ, 1, handle, EXT_CAP_TOKEN, &tlv, &body, &mut packet)
+                .unwrap();
+            let frame = server.open(MeshLane::Metadata, &mut packet[..size]).unwrap();
+            assert_eq!(frame.extensions.cap_token, Some(&cap));
+            assert_eq!(frame.header.fid_handle, handle);
+        }
+        let mut packet = vec![0u8; 65_536];
+        let size = client
+            .seal(MeshLane::Metadata, 104, 1, handle, EXT_CAP_TOKEN, &tlv, &body, &mut packet)
+            .unwrap();
+        assert!(matches!(
+            server.open(MeshLane::Metadata, &mut packet[..size]),
+            Err(MuxError::BadExtension)
+        ));
     }
 
     fn sack_nack() -> SackNack {
