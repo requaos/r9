@@ -930,7 +930,7 @@ impl SealedAeadMux {
         )
     }
 
-    /// Use only for an agreed single-principalcipal stream. Supplying scratch opts in to
+    /// Use only for an agreed single-principal stream. Supplying scratch opts in to
     /// compression and disclosure of per-page compressibility; never use it for secrets.
     #[allow(clippy::too_many_arguments)]
     pub fn seal_bulk(

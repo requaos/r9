@@ -2,8 +2,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 
 use crypto::lane::{Direction, MeshLane};
@@ -12,10 +11,10 @@ use meshviz::collector::{
     ProbeTransport, TelemetryBudget, TransportOutcome, WireBytes,
 };
 use meshviz::probe::{
-    BridgeError, CallbackCloser, CompoundProbeResult, InferenceScope, LiveProbeTransport,
-    ProbeCloser, ProbeConnection, ProbeConnectionFactory, ProbeError,
-    ProbeFormat, ProbeJob, ProbeWireCounters, SealedPrincipalClaims, SealedProbeClient,
-    SealedSessionIdentity, SealedTransportBridge, relative_deadline_ns,
+    BridgeError, CallbackCloser, CompoundProbeResult, FnProbeFactory, InferenceScope,
+    LiveProbeTransport, MAX_LIVE_OPS, ProbeCloser, ProbeConnection, ProbeConnectionFactory,
+    ProbeError, ProbeJob, ProbeWireCounters, SealedPrincipalClaims, SealedProbeClient,
+    SealedProbeConnection, SealedSessionIdentity, SealedTransportBridge, relative_deadline_ns,
 };
 use meshviz::wire::{
     EdgeFlags, MeshEdgeStatWire, OwnerKind, RecordFormat, SnapshotToken,
@@ -31,6 +30,8 @@ const MSIZE: u32 = 8192;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ServerCapture {
+    attach_request_len: usize,
+    attach_response_len: usize,
     request_packet_len: usize,
     response_packet_len: usize,
     soft_mount: bool,
@@ -56,6 +57,8 @@ fn serve_sealed(
         false,
     );
     let mut capture = ServerCapture {
+        attach_request_len: 0,
+        attach_response_len: 0,
         request_packet_len: 0,
         response_packet_len: 0,
         soft_mount: false,
@@ -90,6 +93,7 @@ fn serve_sealed(
         let soft = frame.header.flags & FrameFlags::SOFT_MOUNT != 0;
         drop(frame);
         if typ == 104 {
+            capture.attach_request_len = size;
             let reply = Msg::Rattach { tag, qid: Qid::new(Qid::QTDIR, 0, 1) };
             let reply_body = reply.encode_body_vec().unwrap();
             let mut out = vec![0u8; MSIZE as usize];
@@ -98,6 +102,7 @@ fn serve_sealed(
                 .unwrap();
             stream.write_all(&out[..n]).unwrap();
             stream.flush().unwrap();
+            capture.attach_response_len = n;
             continue;
         }
         if typ != 130 {
@@ -153,6 +158,23 @@ fn serve_sealed(
                 capture.response_packet_len = n;
                 break;
             }
+            "rbac-deny" => {
+                let reply = Msg::Rcompound {
+                    tag,
+                    num_completed: 0,
+                    status: 5,
+                    result_stream: Vec::new(),
+                };
+                let reply_body = reply.encode_body_vec().unwrap();
+                let mut out = vec![0u8; MSIZE as usize];
+                let n = mux
+                    .seal(MeshLane::Metadata, 131, tag, [0u8; 8], 0, &[], &reply_body, &mut out)
+                    .unwrap();
+                stream.write_all(&out[..n]).unwrap();
+                stream.flush().unwrap();
+                capture.response_packet_len = n;
+                break;
+            }
             "short" => {
                 let reply = Msg::Rcompound {
                     tag,
@@ -169,6 +191,13 @@ fn serve_sealed(
                 stream.flush().unwrap();
                 capture.response_packet_len = n;
                 break;
+            }
+            "r9ms" => {
+                if *offset == 0 {
+                    row(1)
+                } else {
+                    Vec::new()
+                }
             }
             _ => {
                 if exts_obinary {
@@ -298,6 +327,18 @@ fn sealed_ascii_control_and_denied_or_short_compound_fail_closed() {
         Err(ProbeError::Refused(_))
     ));
     drop(short);
+    let _ = server.join().unwrap();
+
+    // The export compound folds RBAC denial into status EIO with zero
+    // completed operations; that maps to the cacheable denied class.
+    let (mut denied_compound, server) = sealed_pair("rbac-deny");
+    assert_eq!(
+        denied_compound
+            .probe_read("/net/mesh/stats", 0, 96, 1_000_000)
+            .err(),
+        Some(ProbeError::PermissionDenied)
+    );
+    drop(denied_compound);
     let _ = server.join().unwrap();
 }
 
@@ -563,6 +604,204 @@ fn live_transport_poll_and_submit_fail_closed_on_bad_deadline() {
     assert_eq!(ack.pre_ack_wire_bytes, 0);
 }
 
+fn shutdown_closer(stream: &UnixStream, close_bytes: u64) -> Arc<dyn ProbeCloser> {
+    let handle = stream.try_clone().expect("clone socket");
+    Arc::new(CallbackCloser::new(
+        move || {
+            let _ = handle.shutdown(std::net::Shutdown::Both);
+        },
+        close_bytes,
+    ))
+}
+
+#[test]
+fn live_transport_probes_sealed_socket_and_reconciles_actual_wire_bytes() {
+    let handles: Arc<Mutex<Vec<thread::JoinHandle<(ServerCapture, Vec<u8>, Vec<u8>)>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let handles_for_factory = Arc::clone(&handles);
+    let factory = FnProbeFactory(move |_target: &PeerTarget, _now_ms: u64| {
+        let (client, server) = UnixStream::pair().map_err(|error| ProbeError::Io(error.to_string()))?;
+        let server_thread = thread::spawn(move || serve_sealed(server, "r9ms"));
+        handles_for_factory.lock().unwrap().push(server_thread);
+        let closer = shutdown_closer(&client, 0);
+        let connection = SealedProbeConnection::from_secrets(
+            client,
+            &SECRET,
+            &H0,
+            MSIZE,
+            closer,
+        )?;
+        Ok(Box::new(connection) as Box<dyn ProbeConnection>)
+    });
+    let mut transport = LiveProbeTransport::new(Box::new(factory));
+    let mut collector = Collector::with_budget(TelemetryBudget::with_active_rate(100_000_000));
+    let target = peer_target(1);
+    collector.add_peer(target, 0).expect("add peer");
+    let mut now_ms = 0u64;
+    for _ in 0..2000 {
+        collector.step(&mut transport, now_ms);
+        if collector.stats.snapshots_completed > 0 {
+            break;
+        }
+        now_ms += 1;
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(collector.stats.snapshots_completed, 1);
+    assert_eq!(collector.stats.pages_read, 1);
+    assert_eq!(collector.samples_len(), 1);
+    assert_eq!(collector.budget().reserved_outstanding_bytes(), 0);
+    drop(transport);
+
+    let joined: Vec<_> = handles
+        .lock()
+        .unwrap()
+        .drain(..)
+        .map(|handle| handle.join().expect("server thread"))
+        .collect();
+    assert_eq!(joined.len(), 2, "record page then empty EOF page");
+    let mut expected_bytes = 0u64;
+    for (capture, _, _) in &joined {
+        assert!(capture.soft_mount);
+        assert!(capture.obinary);
+        assert_eq!(capture.op_types, vec![110, 112, 116, 120]);
+        expected_bytes += (capture.attach_request_len
+            + capture.attach_response_len
+            + capture.request_packet_len
+            + capture.response_packet_len) as u64;
+    }
+    assert_eq!(collector.stats.actual_wire_bytes, expected_bytes);
+}
+
+#[test]
+fn live_transport_cancellation_closes_blocked_sealed_probe_within_250ms() {
+    let (started_tx, started_rx) = mpsc::channel::<(usize, usize, usize)>();
+    let extra_bytes = Arc::new(Mutex::new(0usize));
+    let extra_for_server = Arc::clone(&extra_bytes);
+    let factory = FnProbeFactory(move |_target: &PeerTarget, _now_ms: u64| {
+        let (client, mut server) =
+            UnixStream::pair().map_err(|error| ProbeError::Io(error.to_string()))?;
+        let started_tx = started_tx.clone();
+        let extra_for_server = Arc::clone(&extra_for_server);
+        thread::spawn(move || {
+            let mut mux = SealedAeadMux::bootstrap(
+                &SECRET,
+                &H0,
+                Direction::ServerToClient,
+                Direction::ClientToServer,
+                MSIZE,
+                false,
+            );
+            let read_packet = |stream: &mut UnixStream| -> Option<(usize, u8)> {
+                let mut prefix = [0u8; 4];
+                stream.read_exact(&mut prefix).ok()?;
+                let size = u32::from_le_bytes(prefix) as usize;
+                let mut packet = vec![0u8; size];
+                packet[..4].copy_from_slice(&prefix);
+                stream.read_exact(&mut packet[4..]).ok()?;
+                let typ = packet[4];
+                Some((size, typ))
+            };
+            let (attach_len, attach_typ) = read_packet(&mut server).expect("attach");
+            assert_eq!(attach_typ, 104);
+            let attach_frame = {
+                let reply = Msg::Rattach { tag: 1, qid: Qid::new(Qid::QTDIR, 0, 1) };
+                let body = reply.encode_body_vec().unwrap();
+                let mut out = vec![0u8; MSIZE as usize];
+                let n = mux
+                    .seal(MeshLane::Control, 105, 1, [0u8; 8], 0, &[], &body, &mut out)
+                    .unwrap();
+                server.write_all(&out[..n]).unwrap();
+                server.flush().unwrap();
+                n
+            };
+            let (compound_len, compound_typ) = read_packet(&mut server).expect("compound");
+            assert_eq!(compound_typ, 130);
+            started_tx
+                .send((attach_len, attach_frame, compound_len))
+                .unwrap();
+            server
+                .set_read_timeout(Some(std::time::Duration::from_millis(20)))
+                .unwrap();
+            let mut extra = 0usize;
+            loop {
+                let mut buf = [0u8; 64];
+                match server.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => extra += n,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+            *extra_for_server.lock().unwrap() += extra;
+        });
+        let closer = shutdown_closer(&client, 55);
+        let connection = SealedProbeConnection::from_secrets(
+            client,
+            &SECRET,
+            &H0,
+            MSIZE,
+            closer,
+        )?;
+        Ok(Box::new(connection) as Box<dyn ProbeConnection>)
+    });
+    let mut transport = LiveProbeTransport::new(Box::new(factory));
+    let mut collector = Collector::with_budget(TelemetryBudget::with_active_rate(100_000_000));
+    let target = peer_target(2);
+    collector.add_peer(target, 0).expect("add peer");
+    collector.step(&mut transport, 0);
+    let (attach_tx, attach_rx, compound_tx) = started_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("server saw compound");
+    assert_eq!(transport.active_ops(), 1);
+    collector.set_quiesced(&mut transport, 10, true);
+    assert_eq!(transport.active_ops(), 0);
+    assert_eq!(collector.stats.cancellations, 1);
+    let log = collector.cancellation_log().back().expect("cancel log").clone();
+    assert!(log.acknowledged_at_ms <= 10 + 250);
+    assert_eq!(
+        log.pre_ack_wire_bytes,
+        (attach_tx + attach_rx + compound_tx) as u64
+    );
+    assert_eq!(log.teardown_close_bytes, 55);
+    assert_eq!(log.emissions_after_ack, 0);
+    transport.cancel(log.op_id, 20);
+    collector.step(&mut transport, 1000);
+    thread::sleep(std::time::Duration::from_millis(80));
+    assert_eq!(*extra_bytes.lock().unwrap(), 0, "no wire bytes after ack");
+}
+
+#[test]
+fn live_transport_bounds_active_ops() {
+    let (_state, factory) = mock_factory(MockMode::Pending);
+    let mut pending = LiveProbeTransport::new(factory);
+    let target = peer_target(5);
+    for _ in 0..MAX_LIVE_OPS {
+        let request = ProbeRequest {
+            target: target.clone(),
+            generation: 1,
+            offset: 0,
+            count: 144,
+            format: RecordFormat::R9ms,
+            deadline_ms: 10_000,
+        };
+        pending.submit(request, 0).expect("within bound");
+    }
+    let request = ProbeRequest {
+        target,
+        generation: 1,
+        offset: 0,
+        count: 144,
+        format: RecordFormat::R9ms,
+        deadline_ms: 10_000,
+    };
+    assert_eq!(pending.submit(request, 0), Err(ProbeSubmitError::Rejected));
+    assert_eq!(pending.active_ops(), MAX_LIVE_OPS);
+}
+
 #[test]
 fn inference_bridge_fixture_and_full_u64_identity_conformance() {
     let fixture = include_str!(
@@ -716,7 +955,5 @@ fn probe_wire_counter_and_snapshot_token_fixture_api() {
     assert_eq!(counters.total_bytes(), 42);
     let token = SnapshotToken::new(4_294_967_296, 3);
     assert_eq!(token.policy_generation, 4_294_967_296);
-    let _ = AtomicU64::new(0);
-    let _ = AtomicBool::new(false);
-    let _ = ProbeFormat::Binary;
+
 }

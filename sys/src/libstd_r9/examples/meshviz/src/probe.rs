@@ -489,6 +489,11 @@ impl<S: Read + Write> SealedProbeClient<S> {
             return Err(ProbeError::Protocol("expected Rcompound"));
         };
         if status != 0 {
+            // The export compound folds RBAC walk/open denial into EIO with no
+            // completed operation; preserve that as the deniable case.
+            if status == 5 && num_completed == 0 {
+                return Err(ProbeError::PermissionDenied);
+            }
             return Err(ProbeError::Refused(format!("compound status {status}")));
         }
         if num_completed != ops.len() as u16 {
@@ -513,6 +518,11 @@ impl<S: Read + Write> SealedProbeClient<S> {
         }
         if results.len() != ops.len() {
             return Err(ProbeError::Protocol("compound result count"));
+        }
+        for (result, expected_tag) in results.iter().zip([10u16, 11, 12, 13]) {
+            if result.tag() != expected_tag {
+                return Err(ProbeError::Protocol("compound result tag mismatch"));
+            }
         }
         match &results[0] {
             Msg::Rwalk { wqid, .. } if wqid.len() == names.len() => {}
@@ -745,6 +755,15 @@ impl<S: Read + Write + Send> SealedProbeConnection<S> {
         })
     }
 
+    pub fn from_client(client: SealedProbeClient<S>, closer: Arc<dyn ProbeCloser>) -> Self {
+        Self {
+            client,
+            closer,
+            uname: String::from("none"),
+            aname: String::new(),
+        }
+    }
+
     pub fn set_attach_names(&mut self, uname: &str, aname: &str) {
         self.uname = uname.to_string();
         self.aname = aname.to_string();
@@ -778,12 +797,30 @@ impl<S: Read + Write + Send> ProbeConnection for SealedProbeConnection<S> {
     }
 }
 
+pub const MAX_LIVE_OPS: usize = 64;
+
 struct LiveOp {
     request: ProbeRequest,
     receiver: std::sync::mpsc::Receiver<Result<CompoundProbeResult, ProbeError>>,
     wire: Arc<ProbeWireCounters>,
+    tx_base: u64,
+    rx_base: u64,
     closer: Arc<dyn ProbeCloser>,
     worker: Option<JoinHandle<()>>,
+}
+
+impl LiveOp {
+    fn wire_delta(&self) -> (u64, u64) {
+        (
+            self.wire.tx_bytes().saturating_sub(self.tx_base),
+            self.wire.rx_bytes().saturating_sub(self.rx_base),
+        )
+    }
+
+    fn wire_total(&self) -> u64 {
+        let (tx, rx) = self.wire_delta();
+        tx.saturating_add(rx)
+    }
 }
 
 /// Polling transport implementing the collector's [`ProbeTransport`] with
@@ -832,6 +869,9 @@ impl ProbeTransport for LiveProbeTransport {
         request: ProbeRequest,
         now_ms: u64,
     ) -> Result<u64, ProbeSubmitError> {
+        if self.ops.len() >= MAX_LIVE_OPS {
+            return Err(ProbeSubmitError::Rejected);
+        }
         let remaining_ms = request.deadline_ms.saturating_sub(now_ms);
         let deadline_ns = relative_deadline_ns(remaining_ms).map_err(|_| ProbeSubmitError::Rejected)?;
         let target = request.target.clone();
@@ -841,6 +881,8 @@ impl ProbeTransport for LiveProbeTransport {
         };
         let closer = connection.closer();
         let wire = connection.wire_counters();
+        let tx_base = wire.tx_bytes();
+        let rx_base = wire.rx_bytes();
         let job = ProbeJob {
             path: target.mount.clone(),
             offset: request.offset,
@@ -856,7 +898,15 @@ impl ProbeTransport for LiveProbeTransport {
         let op_id = self.next_id();
         self.ops.insert(
             op_id,
-            LiveOp { request, receiver, wire, closer, worker: Some(worker) },
+            LiveOp {
+                request,
+                receiver,
+                wire,
+                tx_base,
+                rx_base,
+                closer,
+                worker: Some(worker),
+            },
         );
         Ok(op_id)
     }
@@ -874,8 +924,7 @@ impl ProbeTransport for LiveProbeTransport {
                 if let Some(worker) = op.worker.take() {
                     let _ = worker.join();
                 }
-                let request_bytes = op.wire.tx_bytes();
-                let response_bytes = op.wire.rx_bytes();
+                let (request_bytes, response_bytes) = op.wire_delta();
                 match result {
                     Ok(result) => TransportOutcome::Success {
                         op_id,
@@ -884,18 +933,12 @@ impl ProbeTransport for LiveProbeTransport {
                             op.request.generation,
                         ),
                         bytes: result.data,
-                        wire: WireBytes::new(
-                            result.request_wire_bytes.max(request_bytes),
-                            result.response_wire_bytes.max(response_bytes),
-                            0,
-                        ),
+                        wire: WireBytes::new(request_bytes, response_bytes, 0),
                     },
-                    Err(ProbeError::PermissionDenied) | Err(ProbeError::Refused(_)) => {
-                        TransportOutcome::Denied {
-                            op_id,
-                            wire: WireBytes::new(request_bytes, response_bytes, 0),
-                        }
-                    }
+                    Err(ProbeError::PermissionDenied) => TransportOutcome::Denied {
+                        op_id,
+                        wire: WireBytes::new(request_bytes, response_bytes, 0),
+                    },
                     Err(ProbeError::DeadlineExpired) => TransportOutcome::Timeout {
                         op_id,
                         wire: WireBytes::new(request_bytes, response_bytes, 0),
@@ -912,9 +955,10 @@ impl ProbeTransport for LiveProbeTransport {
                 if let Some(worker) = op.worker.take() {
                     let _ = worker.join();
                 }
+                let (request_bytes, response_bytes) = op.wire_delta();
                 TransportOutcome::Failed {
                     op_id,
-                    wire: WireBytes::new(op.wire.tx_bytes(), op.wire.rx_bytes(), 0),
+                    wire: WireBytes::new(request_bytes, response_bytes, 0),
                 }
             }
         }
@@ -937,7 +981,7 @@ impl ProbeTransport for LiveProbeTransport {
         }
         let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let acknowledged_at_ms = now_ms.saturating_add(elapsed_ms);
-        let pre_ack_wire_bytes = op.wire.total_bytes();
+        let pre_ack_wire_bytes = op.wire_total();
         CancelAck {
             op_id,
             acknowledged_at_ms,
