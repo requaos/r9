@@ -23,6 +23,14 @@ def repo_root() -> Path:
     return Path(os.environ.get("R9_MM_REPO", Path(__file__).resolve().parents[3])).resolve()
 
 
+def flake_ref(repo: Path) -> str:
+    """Use a git-backed flake ref for worktrees so untracked evidence never changes derivations."""
+    repo = Path(repo).resolve()
+    if (repo / ".git").exists():
+        return f"git+file://{repo}"
+    return f"path:{repo}"
+
+
 def evaluate_plan(
     experiment_id: str,
     arch: str,
@@ -50,7 +58,7 @@ def evaluate_plan(
     argset = " ".join(f"{key} = {value};" for key, value in args.items())
     expr = (
         "let flake = builtins.getFlake "
-        + json.dumps(f"path:{repo}")
+        + json.dumps(flake_ref(repo))
         + f"; in import {json.dumps(str(eval_file))} {{ {argset} }}"
     )
     proc = subprocess.run(
@@ -88,7 +96,7 @@ def nix_build(repo: Path, attrs: list[str], *, timeout: float | None = 7200) -> 
     outputs: dict[str, str] = {}
     for attr in attrs:
         proc = subprocess.run(
-            ["nix", "build", "--no-link", "--print-out-paths", f"path:{repo}#{attr}"],
+            ["nix", "build", "--no-link", "--print-out-paths", f"{flake_ref(repo)}#{attr}"],
             cwd=str(repo),
             text=True,
             stdout=subprocess.PIPE,
