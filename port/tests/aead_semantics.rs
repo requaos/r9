@@ -162,6 +162,22 @@ fn compound(
     vfs: &mut SimpleVfs,
     ops: &[(u16, Msg)],
 ) -> (u16, u16, Vec<Msg>) {
+    let (completed, status, results, _) =
+        compound_ext(client, server, vfs, ops, &Exts::default());
+    (completed, status, results)
+}
+
+struct CompoundExts {
+    qid_volatility: Option<port::chan::tlv::QidVolatility>,
+}
+
+fn compound_ext(
+    client: &mut Session,
+    server: &mut ExportSession,
+    vfs: &mut SimpleVfs,
+    ops: &[(u16, Msg)],
+    request_exts: &Exts,
+) -> (u16, u16, Vec<Msg>, CompoundExts) {
     let mut op_stream = Vec::new();
     for (tag, op) in ops {
         op_stream.extend_from_slice(&frame(msg::opcode(op), *tag, &body(op)));
@@ -174,7 +190,7 @@ fn compound(
             wire::TCOMPOUND,
             20,
             [0u8; 8],
-            &Exts::default(),
+            request_exts,
             &body(&request),
             0,
         )
@@ -191,12 +207,15 @@ fn compound(
             true,
         )
         .expect("the client opens Rcompound");
+    let parsed_exts = tlv::parse(verified.header().ext_mask, verified.tlvs())
+        .expect("reply extensions parse");
+    let reply_exts = CompoundExts { qid_volatility: parsed_exts.qid_volatility };
     let Msg::Rcompound { num_completed, status, result_stream } =
         msg::decode_body(verified.header().typ, verified.body()).expect("Rcompound decodes")
     else {
         panic!("expected Rcompound");
     };
-    (num_completed, status, decode_results(&result_stream))
+    (num_completed, status, decode_results(&result_stream), reply_exts)
 }
 
 #[test]
@@ -224,6 +243,47 @@ fn compound_walk_open_read_clunk_uses_current_fid() {
     assert!(matches!(results[1], Msg::Ropen { .. }));
     assert!(matches!(&results[2], Msg::Rread { data } if data == b"hello"));
     assert!(matches!(results[3], Msg::Rclunk));
+}
+
+#[test]
+fn compound_outer_obinary_reaches_inner_open_and_volatility_survives_clunk() {
+    use port::fid::VolatilityClass;
+    use port::ras::OpenFormat;
+    let mut server = ServerBootstrapDriver::new(0, TransportConfig::default());
+    let mut factotum = MockFactotum;
+    let client = ClientBootstrapDriver::new(Role::Client, TransportConfig::default());
+    let (mut server_session, mut client_session) = plain_exchange(&mut server, &mut factotum, client);
+    let mut vfs = SimpleVfs::new();
+    let raw_qid = vfs.add_file(b"raw", &[0x00, 0x01]);
+    vfs.set_volatility(raw_qid.path, VolatilityClass::Volatile);
+    attach(&mut client_session, &mut server_session, &mut vfs);
+
+    let ops = vec![
+        (10, Msg::Twalk { fid: 1, newfid: FID_CURRENT, wname: vec![b"raw".to_vec()] }),
+        (11, Msg::Topen { fid: FID_CURRENT, mode: 0 }),
+        (12, Msg::Tread { fid: FID_CURRENT, offset: 0, count: 2 }),
+        (13, Msg::Tclunk { fid: FID_CURRENT }),
+    ];
+    let obinary = Exts { obinary: true, ..Exts::default() };
+    let (completed, status, results, reply_exts) =
+        compound_ext(&mut client_session, &mut server_session, &mut vfs, &ops, &obinary);
+    assert_eq!((completed, status), (4, COMPOUND_OK));
+    assert_eq!(results.len(), 4);
+    assert!(matches!(&results[2], Msg::Rread { data } if data == &[0x00, 0x01]));
+    assert_eq!(vfs.open_format_of(raw_qid.path), Some(OpenFormat::BINARY_V1));
+    let volatility = reply_exts.qid_volatility.expect("trailing clunk keeps volatility");
+    assert_eq!(volatility.class, 0x80);
+    assert_eq!(volatility.granted_mode, 0);
+
+    let (completed, status, _, _) = compound_ext(
+        &mut client_session,
+        &mut server_session,
+        &mut vfs,
+        &ops,
+        &Exts::default(),
+    );
+    assert_eq!((completed, status), (4, COMPOUND_OK));
+    assert_eq!(vfs.open_format_of(raw_qid.path), Some(OpenFormat::Ascii));
 }
 
 #[test]
