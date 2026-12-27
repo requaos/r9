@@ -1447,6 +1447,22 @@ EARLY
             type = "app";
             program = "${self.packages.${system}.r9-install-smollm3}/bin/r9-install-smollm3";
           };
+          # Named host gate for mesh telemetry/RBAC/probe/route-scoring/
+          # scoped-inference host tests and native meshviz/discover/r9-infer
+          # builds; symmetric across the flake's systems.
+          mesh-telemetry-host = {
+            type = "app";
+            program = "${mkScriptApp pkgs "mesh-telemetry-host" ./nix/gates/mesh-telemetry-host.sh ''
+              export R9_ROOT="''${R9_ROOT:-$PWD}"
+              export R9_GATE_OUT="''${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-telemetry-host}"
+            '' [
+              toolchain
+              pkgs.bash
+              pkgs.coreutils
+              pkgs.git
+              pkgs.stdenv.cc
+            ]}/bin/mesh-telemetry-host";
+          };
         }
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
           mk-rpi4-sdcard-darwin = {
