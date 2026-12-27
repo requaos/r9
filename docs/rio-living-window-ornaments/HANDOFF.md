@@ -61,10 +61,11 @@ Base workers on the current integration branch. If there is no budget for the is
 - Damage is only a scheduling/diagnostic hint. Never add partial painting, partial upload, partial `show`, `present_damage`, dirty-tile VOP2 copies, or direct canvas/display flips.
 - `Native` remains the only production presentation owner. Ornament code never presents, publishes a GPU resource, or constructs a backend fence/identifier.
 - Use one canonical ordered quad representation on CPU, V3D, and Mali. Current `Scene` has no path primitive; do not add `PaintedPath`, backend-specific Bézier shaders, or unequal hardware/software coverage models.
+- Use the plan's `+127` rounded straight-alpha rule for CPU ornament composition and the r9-gpui host oracle. Require exact host pixels for opaque and overlapping translucent quads; structural scene equality alone is insufficient. Apply only the narrowly documented physical-hardware rounding exception.
 - Include ornament visual revision in shared snapshots and prevent stale V3D/Mali pointer-only base-scene reuse.
 - `growthTickMs` controls retained-state sampling, not intrinsic growth speed or vsync. All themes use elapsed `u64` time with bounded catch-up. Fix the prototype's missed-mutation and `last_tick_ms = 0` hazards.
 - At static maturity with sway disabled, ornaments contribute no timer deadline and no ornament-only frame. Do not claim zero unrelated process wakeups. Sway with eligible vines is intentionally periodic.
-- Enforce the plan's primitive/path/catch-up budgets. Overflow sheds only the affected ornament with one bounded diagnostic; never panic, allocate without bound, or retry forever.
+- Enforce the plan's point/tendril/grid/quad/catch-up budgets with checked arithmetic before allocation. Global quad overflow follows deterministic back-to-front arbitration, not window ID order. Overflow sheds only the affected ornament with one bounded diagnostic; never panic, allocate without bound, or retry forever.
 - No new `unsafe`, C dependency, external rasterizer, model file, proprietary artifact, `port/src` change, display-driver change, or private presenter.
 - Generic `GpuiCompositor`/`RioScenePresenter`, wsys, and `LegacyPresenter` are not native production substitutes. Do not expand them without a demonstrated production caller and an approved ownership update.
 - The `r9-desktop-config` v1 amendment requires explicit owner approval before editing the frozen contract. Preserve old fixture bytes with optional-at-default keys.
@@ -77,7 +78,7 @@ Use the integration worktree plus at most two workers. Many subagents may run co
 
 | Venue | Primary ownership |
 |---|---|
-| Isolated integration worktree | Plan/evidence/docs, `r9-desktop-config`, `r9-nixcfg`, Nix projection/options/fixtures, `rio/src/lib.rs`, merges, owner stops, final checks |
+| Isolated integration worktree | Plan/evidence/docs, `r9-desktop-config`, `r9-nixcfg`, Nix projection/options/fixtures, parity catalogs and `tools/nixcfg-parity`, O5.1 `flake.nix` app registration, `rio/src/lib.rs`, merges, owner stops, final checks |
 | Core worker | `rio/src/ornament/**` and separate core/theme test files |
 | rio worker | `desktop.rs`, `effects.rs`, `desktop/v3d_present.rs`, `desktop/session_view.rs`, approved `gpui_compositor.rs`, and native integration tests |
 
@@ -134,15 +135,15 @@ Configuration type signatures must be fixed before core code depends on them. O2
 ### O5 — Gates and hardening
 
 - Add symmetric x86_64/aarch64 QEMU four-window lifecycle/framebuffer coverage and full-gate wiring.
-- Stress overlapping windows, all themes, GUI/text, resize/sweep, config churn, atlas eviction, reset/fallback/recovery, and overflow budgets.
+- Stress overlapping windows, all themes, GUI/text, resize/sweep, config churn, atlas eviction, reset/fallback/recovery, oversized grids, and more than four simultaneously saturated windows for global overflow.
 - Record tick/raster/frame p50/p95/p99, primitive counts, retained memory, scheduler depth, and idle behavior.
 - Run final affected checks twice, update documentation/evidence, and safely remove completed worker worktrees.
 
 ### O6 — Physical gates
 
-- Run named-board CPU/VOP2 and V3D scenarios with captures/logs/timings.
-- Validate full-frame correctness, ordering/clipping, no stale art/tearing/double presentation, and release/vsync under sustained input.
-- Test Mali only through a real production display backend; otherwise record explicit fail-closed evidence.
+- Run Orange Pi 5 Pro/RK3588S CPU/VOP2 scenarios with captures/logs/timings. Test Mali there only through a real production display backend; otherwise record explicit fail-closed evidence. RK3588S has no VideoCore/V3D path.
+- Run V3D scenarios on Raspberry Pi 4B/BCM2711 or another explicitly approved V3D-capable venue; never record Orange Pi as V3D evidence.
+- Validate full-frame correctness, ordering/clipping, physical pixel rules, no stale art/tearing/double presentation, and release/vsync under sustained input.
 - If hardware is unavailable, finish with “host/QEMU complete; physical gates pending,” not a false completion claim.
 
 ## Verification protocol
@@ -152,7 +153,7 @@ For each phase:
 1. Confirm dependencies and exclusive ownership. Commit RED tests and a small vertical tracer before broad implementation.
 2. Run affected worker tests, integrate atomically in dependency order, then rerun integration tests at the integrated commit.
 3. Run only affected checks during work; run the complete affected set twice after final integration. Use the command list in `VERIFICATION.md`.
-4. Include real `nix eval` parity for configuration, not snapshots alone.
+4. Include real `nix eval` parity using `cargo test --manifest-path tools/nixcfg-parity/Cargo.toml` and `cargo run --manifest-path tools/nixcfg-parity/Cargo.toml` from the repository root. Register every fixture in both catalogs and add the enabled artifact mapping; do not use the nonexistent `cargo xtask nixcfg-parity` command.
 5. Record exact commit IDs, commands, results, evidence class, memory/performance, and limitations in `VERIFICATION.md`.
 6. Update `HowItWorks.md` and configuration documentation when behavior lands. Document any new unsafe site in `UNSAFE-AUDIT.md`; the intended count is zero.
 7. Keep raw logs under `target/gates/rio-living-window-ornaments/` and prune superseded logs. Reuse existing fixtures and assets.
@@ -167,7 +168,7 @@ Do not declare host implementation complete until all are demonstrated:
 - All lifecycle paths reconcile correctly, including native wctl, labels, hide/workspace, close, pillar supporters, reload, and cancellation.
 - All four themes are deterministic, elapsed-time based, bounded, strictly exterior, and mature correctly.
 - CPU output matches a from-scratch oracle after every transition; idle frames emit no operations.
-- V3D/Mali complete scenes preserve order/clips and invalidate stale base caches; exactly one Paint render occurs.
+- V3D/Mali complete scenes preserve order/clips, exactly match canonical CPU host-oracle pixels, and invalidate stale base caches; exactly one Paint render occurs.
 - No ornament hitbox, partial render/upload/scanout, private presenter, or new path backend exists.
 - Mature static ornaments contribute no deadline; changed ticks coalesce through the bounded scheduler.
 - Sustained-load memory/performance and symmetric QEMU evidence are recorded; affected checks pass twice.

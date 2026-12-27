@@ -65,14 +65,14 @@ O1 configuration and core work may overlap only after the shared configuration t
 | O0.4 | rio lead | `tests/full_frame.rs`, `tests/frame_phases.rs`, new ornament integration tests | O0.1 | Add disabled-default, Z-order, exterior-clip, idle, revision, and full-frame oracle RED scenarios |
 | O1.1 | Configuration agent | `sys/src/lib/r9-desktop-config/**` | Approved O0.3 | Typed settings, defaults, validation, resolution, optional v1 wire keys, old-fixture byte stability, round trips |
 | O1.2 | Nix agent | `nix/modules/r9/desktop-apps.nix`, `nix/modules/r9-node-options.nix` | O1.1 types fixed | Nix options, range/enum assertions, node projection, disabled defaults |
-| O1.3 | nixcfg agent | `sys/src/lib/r9-nixcfg/**`, `gates/nixcfg/fixtures/**` | O1.1 | Typed projection, JSON/emitter/catalog support, valid/invalid parity fixtures |
+| O1.3 | nixcfg parity agent | `sys/src/lib/r9-nixcfg/**`, `gates/nixcfg/fixtures/**`, `gates/nixcfg/parity-fixtures.nix`, `tools/nixcfg-parity/**` | O1.1 | Typed projection, JSON/emitter/catalog support, registered valid/invalid fixtures, real Nix parity, option audit, and `ornaments.enable` → `desktop.cfg` artifact mapping with an enabled positive fixture |
 | O1.4 | Core lead | `ornament/{manager,math,raster,mod}.rs` | Config types fixed | Reconciliation, dwell/maturity, deadlines, revision, deterministic seed/math, bounded backend-neutral raster quads |
 | O2.1 | Moss agent | `ornament/moss.rs`, `tests/ornament_moss.rs` | O1.4 | Moss/fungi/vines stages, sway policy, exterior safety, deterministic maturity |
 | O2.2 | Pillars agent | `ornament/pillars.rs`, `tests/ornament_pillars.rs` | O1.4 | Capitals/shafts/bases, fade modes, span placement, moving-window ledge reconciliation |
 | O2.3 | Serifs agent | `ornament/serifs.rs`, `tests/ornament_serifs.rs` | O1.4 | Construction guides, arcs, tapered cubic strokes through common rasterizer |
-| O2.4 | Filigree agent | `ornament/filigree.rs`, `tests/ornament_filigree.rs` | O1.4 | Clothoid stems, counter-curls, occupancy avoidance, bounded growth |
-| O2.5 | CPU adapter agent | `effects.rs`, `tests/ornament_cpu.rs` | O1.4 API | Ordered source-over quad adapter; no new partial paint/upload/show path |
-| O2.6 | GPU adapter agent | `desktop/v3d_present.rs`, `tests/ornament_gpu.rs` | O1.4 API | Complete `Scene` quad emission after shadow and before border/body, screen clips, no path primitive |
+| O2.4 | Filigree agent | `ornament/filigree.rs`, `tests/ornament_filigree.rs` | O1.4 | Clothoid stems, counter-curls, occupancy avoidance, checked grid/point allocation ceilings, bounded growth |
+| O2.5 | CPU adapter agent | `effects.rs`, `tests/ornament_cpu.rs` | O1.4 API | Ordered quads with canonical rounded source-over oracle semantics; no new partial paint/upload/show path |
+| O2.6 | GPU adapter agent | `desktop/v3d_present.rs`, `tests/ornament_gpu.rs` | O1.4 API | Complete `Scene` quad emission after shadow and before border/body, screen clips, exact host-oracle pixels, no path primitive |
 | O3.1 | rio lifecycle lead | `desktop.rs` | O1 and O2 integrated | Manager ownership, current-window reconciliation, snapshot revision, all geometry/label/visibility sources; integration lead registers `lib.rs` |
 | O3.2 | Scheduler agent | `desktop.rs` through rio lead; separate test file | O3.1 API | Earliest-deadline multiplexing, late-tick handling, no-op timeout, zero ornament-owned mature wakeups, bounded scheduler request |
 | O3.3 | Reload agent | `session_view.rs`, `tests/ornament_reload.rs`; `desktop.rs` edits through rio lifecycle lead | O1 config + O3.1 | Initial configuration, neutral-pointer live activation, disable/theme changes, resize/seat/fallback invalidation |
@@ -80,10 +80,10 @@ O1 configuration and core work may overlap only after the shared configuration t
 | O4.1 | GPU integration agent | `desktop/v3d_present.rs` | O3.4 | V3D/Mali complete-scene parity, base-scene/pointer-only invalidation, no atlas or presentation regression |
 | O4.2 | GPUI adapter agent | `gpui_compositor.rs`, `tests/ornament_gpui.rs` | O3.4 | Only if a production caller requires it: explicit ornament snapshot adapter through existing Layout/Prepaint/Paint; legacy wrappers default disabled |
 | O4.3 | Integration lead | All production callers | O4.1 plus O4.2 when required | Prove V3D → Mali → software selection and fallback still render complete current ornaments once, with no private presenter |
-| O5.1 | Test agent | `gates/`, `xtask` gate wiring | O4 | Symmetric x86_64/aarch64 QEMU lifecycle/framebuffer scenario wired into the full gate |
-| O5.2 | Stress agent | `rio/tests/ornament_sustained_load.rs` and other uniquely named ornament stress tests | O4 | Occlusion, sweep, resize, removal, config churn, fallback/recovery, caps, memory and p50/p95/p99 measurements |
+| O5.1 | Test agent | Ornament-specific QEMU files under `gates/`, `xtask` full-gate wiring, `flake.nix` app registration | O4 | Symmetric x86_64/aarch64 QEMU lifecycle/framebuffer scenario wired into the full gate, with every referenced flake app defined |
+| O5.2 | Stress agent | `rio/tests/ornament_sustained_load.rs` and other uniquely named ornament stress tests | O4 | Occlusion, sweep, resize, removal, config churn, fallback/recovery, oversized grids, simultaneous multi-window/global overflow, bounded diagnostics, memory and p50/p95/p99 measurements |
 | O5.3 | Integration lead, optionally using a read-only documentation reviewer | `HowItWorks.md`, config docs, `VERIFICATION.md` | O5.1/O5.2 evidence | Actual behavior, defaults, limitations, evidence classes, commits and commands; no unsupported hardware claims |
-| O6.1 | Hardware operator + integration lead | Physical venue evidence | O5 | CPU/VOP2 and V3D visual/ordering/vsync gates; Mali only when its real production backend is available, otherwise explicit fail-closed evidence |
+| O6.1 | Hardware operator + integration lead | Physical venue evidence | O5 | Orange Pi 5 Pro CPU/VOP2 and real-backend/fail-closed Mali gates; Raspberry Pi 4B BCM2711 V3D visual/ordering/vsync gates; never assign V3D to RK3588S |
 
 O1.2 is limited to the existing desktop option/validation and node-projection files; it is not permission to reorganize unrelated Nix modules.
 
@@ -101,8 +101,10 @@ O1.2 is limited to the existing desktop option/validation and node-projection fi
 | `rio/src/gpui_compositor.rs` | GPUI adapter agent, only when required |
 | `rio/src/desktop/session_view.rs` | Reload agent |
 | `sys/src/lib/r9-desktop-config/**` | Configuration agent |
-| `sys/src/lib/r9-nixcfg/**` | nixcfg agent |
+| `sys/src/lib/r9-nixcfg/**` | nixcfg parity agent |
+| `gates/nixcfg/fixtures/**`, `gates/nixcfg/parity-fixtures.nix`, `tools/nixcfg-parity/**` | nixcfg parity agent |
 | Nix desktop options/node projection | Nix agent |
+| `flake.nix`, ornament QEMU gates, xtask full-gate wiring | O5.1 test agent |
 | `HowItWorks.md`, `UNSAFE-AUDIT.md`, final evidence | Integration lead |
 
 If a required change falls outside these areas, stop and have the integration lead amend the ownership matrix before editing. No `port/src` or display-driver change is expected; any such need is an owner stop, not incidental ornament work.

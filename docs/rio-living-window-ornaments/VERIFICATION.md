@@ -22,17 +22,17 @@ Never promote H, D, or Q evidence to P. Production Mali remains fail-closed unle
 | Gate | Required scenarios | Minimum evidence | Status / link |
 |---|---|---|---|
 | **G0 baseline** | Existing rio, desktop-config, nixcfg, and full-scene checks; production presenter map; worktree inventory | H + recorded baseline | Not started |
-| **G1 configuration** | Disabled defaults; every enum; dwell/tick boundaries; invalid values; unknown/duplicate keys; old fixture byte stability; v1 round trips; canonical JSON; Nix/r9-nixcfg parity; legacy rejection of customization | H, plus real `nix eval` parity where supported | Not started |
-| **G2 lifecycle** | Add/remove; empty desktop; dwell boundary; move/resize by mouse and native `wctl`; sweep start/end; hide/unhide; close; workspace/sticky changes; label-driven theme; config reload; stale-node removal | H | Not started |
-| **G3 generators** | All growth stages and maturity for moss, pillars, serifs, filigree; deterministic seed; cached output equals a freshly replayed generator at the same logical timestamp; finite coordinates/widths; primitive caps; no own-outer-rectangle intrusion; screen clipping | H | Not started |
+| **G1 configuration** | Disabled defaults; every enum; dwell/tick boundaries; invalid values; unknown/duplicate keys; old fixture byte stability; v1 round trips; canonical JSON; registered Nix/Rust fixture catalogs; real Nix/r9-nixcfg parity; option audit; enabled `ornaments.enable` fixture producing `desktop.cfg`; legacy rejection of customization | H, plus real `nix eval` parity where supported | Not started |
+| **G2 lifecycle** | Add/remove; empty desktop; dwell boundary; move/resize by mouse and native `wctl`; sweep start/end; hide/unhide; close; workspace/sticky changes; label-driven theme; config reload; stale-node removal; focus/content/cursor/restack events preserve generator incarnation, progress, per-window quads, ornament revision, and deadlines unless a pillar ledge actually changes | H | Not started |
+| **G3 generators** | All growth stages and maturity for moss, pillars, serifs, filigree; deterministic seed; cached output equals a freshly replayed generator at the same logical timestamp; finite coordinates/widths; point/tendril/grid/quad caps checked before allocation; no own-outer-rectangle intrusion; screen clipping | H | Not started |
 | **G4 pillar dependencies** | Screen-bottom and window ledges; only visible stationary lower windows; lower-window move/hide/close/workspace change revalidates upper pillars | H | Not started |
 | **G5 scheduling** | No frame before dwell; changed tick requests one frame; unchanged timeout requests none; late tick is bounded; mature/disabled/hidden states add no ornament deadline; `vineSway=true` is explicitly periodic | H | Not started |
 | **G6 CPU full scene** | Production `FullScenePresenter`; after-shadow/before-border/body order; overlap/occlusion; GUI holes; menu/sweep; pointer-only frames; removed art; empty scene; alternating disjoint updates; fresh-oracle pixel equality | H + D where existing redraw oracles apply | Not started |
-| **G7 hardware scene construction** | V3D/Mali `Scene` contains the same ordered clipped quads; ornament revision defeats stale pointer-only base reuse; exactly one `presenter.render`; no new path primitive, atlas ownership, or presentation route | H mocks | Not started |
+| **G7 hardware scene construction** | V3D/Mali `Scene` contains the same ordered clipped quads; existing r9-gpui oracle pixels exactly match canonical CPU ornament pixels for opaque and overlapping translucent quads; ornament revision defeats stale pointer-only base reuse; exactly one `presenter.render`; no new path primitive, atlas ownership, or presentation route | H mocks + host full-scene oracle | Not started |
 | **G8 input and client compatibility** | No ornament hitboxes; hit tests unchanged at exterior points; `/dev/wsys` geometry and client coordinates unchanged; console/GUI interiors unchanged except legitimately occluded by a higher window's exterior art | H + D/Q | Not started |
-| **G9 sustained load** | Four themes, overlapping windows, text and GUI updates, sweep/resize, config churn, atlas eviction, reset/fallback/recovery; bounded primitives/memory; p50/p95/p99 frame/tick/raster timings | H; Q where practical | Not started |
-| **G10 symmetric QEMU** | Four labeled stationary windows; before-dwell/growing/mature/after-move captures; disabled control; interior CRC; full-frame oracle; x86_64 and aarch64 | Q | Not started |
-| **G11 physical display** | CPU full upload + VOP2 complete flip; V3D order/clips/release/vsync; sustained input; no stale art/tearing/double presentation; Mali real backend or explicit fail-closed result | P | Pending venue |
+| **G9 sustained load** | Four themes, overlapping windows, text and GUI updates, sweep/resize, config churn, atlas eviction, reset/fallback/recovery; oversized grid rejection; more than four simultaneously saturated windows with deterministic Z-order global overflow, affected-only shedding and bounded diagnostics; p50/p95/p99 frame/tick/raster timings | H; Q where practical | Not started |
+| **G10 symmetric QEMU** | Four labeled stationary windows; before-dwell/growing/mature/after-move captures; disabled control; interior CRC; full-frame oracle; x86_64 and aarch64; registered flake app/full-gate entry | Q | Not started |
+| **G11 physical display** | Orange Pi 5 Pro CPU full upload + VOP2 complete flip and real-backend/fail-closed Mali; Raspberry Pi 4B/BCM2711 V3D; order/clips/release/vsync, sustained input, physical pixel rules, no stale art/tearing/double presentation | P | Pending venues |
 | **G12 hygiene** | Affected tests twice after final integration; cross-builds; docs match behavior; no unsafe additions; worker worktrees clean/reachable and removed; logs bounded | H/P as applicable | Not started |
 
 ## 3. Required negative tests
@@ -41,7 +41,10 @@ At minimum, prove rejection or safe shedding for:
 
 - zero, negative, overflowing, or otherwise out-of-range growth timing values at the configuration layer;
 - unknown theme/ledge/fade strings and duplicate/unknown wire keys;
-- non-finite path coordinates/widths, degenerate rectangles, inverted/off-screen rectangles, and excessive point/primitive counts;
+- non-finite path coordinates/widths, degenerate rectangles, inverted/off-screen rectangles, and excessive point/tendril/primitive counts;
+- grid dimension/byte multiplication overflow or an over-budget occupancy grid before allocation;
+- simultaneous per-window/global quad overflow retaining partial output, selecting winners by window ID, shedding unrelated windows, repeating diagnostics, or retrying forever;
+- focus, content, cursor, or ledge-neutral restack events reseeding a generator or changing its progress/deadline;
 - removed windows remaining in manager state or a pillar ledge list;
 - a late timer wakeup with no visual change scheduling a frame;
 - a mature no-sway desktop retaining an ornament-owned deadline;
@@ -63,7 +66,8 @@ cargo clippy --manifest-path sys/src/lib/r9-desktop-config/Cargo.toml --all-targ
 
 cargo test --manifest-path sys/src/lib/r9-nixcfg/Cargo.toml
 cargo clippy --manifest-path sys/src/lib/r9-nixcfg/Cargo.toml --all-targets
-cargo xtask nixcfg-parity --fixtures gates/nixcfg/fixtures/
+cargo test --manifest-path tools/nixcfg-parity/Cargo.toml
+cargo run --manifest-path tools/nixcfg-parity/Cargo.toml
 
 cargo test --manifest-path sys/src/libstd_r9/examples/rio/Cargo.toml
 cargo clippy --manifest-path sys/src/libstd_r9/examples/rio/Cargo.toml --all-targets
@@ -81,7 +85,7 @@ cargo xtask build --arch aarch64 --config orangepi5pro
 git diff --check
 ```
 
-Also run the real Nix evaluation/parity checks used by the existing desktop configuration gates, including `nix flake check --no-build` when available. Do not substitute snapshots for real `nix eval` parity.
+Run the parity executable from the repository root. It takes no `--fixtures` argument: its fixed fixture directory and Nix/Rust catalogs are part of O1.3 ownership. The executable performs real `nix eval` parity and `nix flake check --no-build`; the crate tests include the option-completeness and r9-rebuild artifact audits. Do not substitute snapshots for real `nix eval` parity or add an unregistered fixture.
 
 The ornament QEMU scenario must be wired into the repository's full-gate path; record its final exact command here rather than inventing an unsupported standalone invocation:
 
@@ -102,7 +106,9 @@ Extend the existing `tests/full_frame.rs` pattern rather than comparing only dam
 6. Assert idle calls run no Layout/Prepaint/Paint phase and emit no surface operations.
 7. Repeat after disjoint updates, pointer movement, occlusion, GUI updates, resize, theme/config activation, hide/close, and backend fallback.
 
-For V3D/Mali mocks, compare the complete `Scene` and presenter calls as well as available backend oracle pixels. A structurally correct scene in a mock is H evidence only.
+For V3D/Mali mocks, compare the complete `Scene` and presenter calls, then render that scene through the existing r9-gpui full-scene oracle. Canonical rounded source-over ornament pixels must exactly match production CPU oracle pixels for opaque and overlapping translucent quads; structural equality alone is not pixel acceptance.
+
+Physical captures use three separate comparisons: exact same-backend incremental/fresh-oracle equality; exact opaque cross-backend patches; and isolated translucent patches over an opaque control with at most one channel unit of difference only for a documented hardware rounding rule. Stacked translucent physical output is compared with that backend's own fresh oracle. A structurally correct scene or mock pixel in any of these tests remains H evidence only.
 
 ## 6. Performance and memory record
 
@@ -128,10 +134,10 @@ Fill one row per actual run:
 | Date | Board / SoC | Screen | Backend | Commit | Scenario | Result | Logs/captures |
 |---|---|---|---|---|---|---|---|
 | Pending | Orange Pi 5 Pro / RK3588S | TBD | CPU `/dev/draw` + VOP2 | TBD | G11 | Not run | TBD |
-| Pending | Orange Pi 5 Pro / RK3588S | TBD | V3D | TBD | G11 | Not run | TBD |
+| Pending | Raspberry Pi 4B / BCM2711 | TBD | V3D | TBD | G11 | Not run | TBD |
 | Pending | Orange Pi 5 Pro / RK3588S | TBD | Mali | TBD | G11 or fail-closed audit | Not run | TBD |
 
-A Mali row must name the real production display backend. If none exists, record the explicit disabled/fail-closed reason; do not substitute a mock.
+RK3588S has no VideoCore/V3D path; V3D evidence comes only from the actual BCM2711 platform or another explicitly approved V3D-capable venue. A Mali row must name the real production display backend. If none exists, record the explicit disabled/fail-closed reason; do not substitute a mock.
 
 ## 8. Phase ledger
 

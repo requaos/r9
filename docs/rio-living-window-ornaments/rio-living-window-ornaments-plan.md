@@ -74,12 +74,17 @@ The implementation must extend production rio without changing client window coo
 2. No unbounded loops, point lists, occupancy grids, primitive vectors, diagnostics, or frame queues.
 3. Initial implementation budgets are constants, not public Nix options:
    - `MAX_PATH_POINTS_PER_STROKE = 512`;
+   - `MAX_POINTS_PER_WINDOW = 16384`;
    - `MAX_QUADS_PER_WINDOW = 4096`;
    - `MAX_QUADS_TOTAL = 16384`;
+   - `MAX_FILIGREE_TENDRILS = 28`;
+   - `MAX_OCCUPANCY_GRID_CELLS = 262144` and `MAX_OCCUPANCY_GRID_BYTES = 1048576` (the reference four-byte cell makes these equivalent);
    - `MAX_CATCH_UP_MS = 2000`;
    - `MAX_PROCEDURAL_QUANTA_PER_TICK = 16`.
-4. Generators must stay within these budgets without truncating a stroke into geometry that enters the owning outer rectangle. On overflow, clear/shed the affected ornament, mark it terminal for the current generator incarnation, emit one bounded diagnostic, and remove its deadline. Do not panic or retry the same overflow every tick.
-5. O5 may propose different budgets only with before/after memory, visual, and p50/p95/p99 evidence. Correctness and boundedness are not waived for visual fidelity.
+4. Check grid width/height multiplication and `cell_count × size_of::<GridCell>()` before allocation. All point/tendril/quad vectors must check their remaining budget before growth; quad caps alone do not bound generator memory.
+5. Generators must stay within these budgets without truncating a stroke into geometry that enters the owning outer rectangle. On per-generator overflow, clear/shed only the affected ornament, mark it terminal for the current generator incarnation, emit one bounded diagnostic, and remove its deadline. Do not panic or retry the same overflow every tick.
+6. Enforce `MAX_QUADS_TOTAL` by walking current visible windows back-to-front. Preserve accepted lower-window quads; shed any window whose complete quad set would exceed the remaining total, record one diagnostic for that incarnation, and continue in deterministic Z order. Never retain a partial quad set or let BTreeMap ID order determine winners.
+7. O5 may propose different budgets only with before/after memory, visual, and p50/p95/p99 evidence. Correctness and boundedness are not waived for visual fidelity.
 
 ## 4. Target architecture
 
@@ -215,6 +220,7 @@ Update all existing layers, not a side channel:
 - Nix option declarations/assertions in `nix/modules/r9/desktop-apps.nix`.
 - Normalized node projection in `nix/modules/r9-node-options.nix`.
 - Closed option tree, typed `DesktopRole`, canonical leaves/JSON, projection, and emission in `r9-nixcfg`.
+- Registered fixtures in `gates/nixcfg/parity-fixtures.nix` and `tools/nixcfg-parity/src/lib.rs`, plus the option/artifact audit in `tools/nixcfg-parity/tests/options.rs`. Map `services.desktop.ornaments.enable` to `desktop.cfg` and include an enabled positive fixture.
 - `RawDesktopSettings`, validated `DesktopSettings`, `to_raw`, validation, `ResolvedDesktop`, and error codes in `r9-desktop-config`.
 - `svc/desktop.cfg` fixed keys, optional-default encoding, decoding, duplicate/unknown/missing handling, fixtures, and `CONTRACT.md` amendment.
 - Existing r9-rebuild generation tests if exhaustive public-struct changes require them. Generation already encodes `DesktopSettings`; no new writer is needed.
@@ -320,9 +326,19 @@ The common rasterizer:
 
 A rectangular subtraction may produce up to four exterior bands per source rectangle. Curves must be clipped after their width is applied. Tests cover negative coordinates, every screen edge, tiny/huge widths, NaN/infinity rejection, and overlapping translucent quads.
 
+Canonical host-oracle compositing is straight-alpha source-over over the opaque desktop with per-channel rounded integer arithmetic:
+
+```text
+out = (src * src_alpha + dst * (255 - src_alpha) + 127) / 255
+```
+
+The CPU ornament adapter and the r9-gpui full-scene oracle must both use this rule for ornament quads. If the generic CPU `Canvas::over` truncates, implement the canonical rule locally in the ornament adapter rather than changing unrelated desktop body pixels or silently accepting backend drift. Opaque and translucent host oracle pixels, including repeated overlaps, require exact equality; structural `Scene` equality alone is insufficient.
+
+Physical capture acceptance distinguishes arithmetic from hardware fixed-point behavior. Same-backend incremental output must exactly match its fresh full-frame oracle. Opaque cross-backend ornament patches require exact pixels. An isolated translucent quad over an opaque control background may differ by at most one channel unit only when the named hardware backend documents that rounding difference; stacked translucent hardware output is compared with that backend's own from-scratch oracle, not waved through with an unbounded cross-backend tolerance.
+
 ### 7.3 CPU integration
 
-Extend `effects.rs` with a small ordered ornament-quad layer/adapter using existing `Canvas` clipping and straight-alpha source-over semantics. In `SceneRenderer::paint_range`, emit each window's complete cached quads after its optional shadow and before its border/body.
+Extend `effects.rs` with a small ordered ornament-quad layer/adapter using existing `Canvas` clipping and the canonical rounded source-over semantics above. In `SceneRenderer::paint_range`, emit each window's complete cached quads after its optional shadow and before its border/body.
 
 This occurs inside every existing GUI/overlay `Slice`, so higher windows and overlays retain correct occlusion. `FullScenePresenter` continues to reconstruct and upload complete images and show the full screen once. Do not integrate with `LegacyPresenter` as a production shortcut.
 
@@ -332,10 +348,10 @@ In `V3dDesktop::prepaint`, after the optional shadow and before border emission:
 
 - append every cached ornament quad as `ScenePrimitive::Quad`;
 - set its primitive clip to the screen and preserve sequence order;
-- use the shared desktop color conversion and alpha semantics;
+- use the shared desktop color conversion and canonical rounded source-over host-oracle semantics;
 - do not add corner radii, hitboxes, a new atlas, or a presentation operation.
 
-Ornament revisions invalidate `base_scene` and prevent `pointer_only` reuse. Pointer-only frames with unchanged revision may clone the complete cached base scene because it already contains the current ornaments; Paint still renders the complete target once.
+Compare the complete `Scene` structurally and render it through the existing r9-gpui full-scene oracle for exact host pixels, including translucent overlaps. Ornament revisions invalidate `base_scene` and prevent `pointer_only` reuse. Pointer-only frames with unchanged revision may clone the complete cached base scene because it already contains the current ornaments; Paint still renders the complete target once.
 
 No r9-gpui change is expected. If a defect requires one, stop and route it through the ownership/full-scene gate rather than expanding this program implicitly.
 
@@ -408,12 +424,12 @@ Task IDs, exclusive file ownership, and concurrent agent assignments are normati
 - Prove revision/base-cache, pointer-only, GUI atlas, clipping, fallback, and recovery behavior.
 - Audit every actual production caller; keep generic test-only GPUI/wsys paths out unless explicitly required and approved.
 
-**Gate:** V3D and Mali mocks receive complete correctly ordered scenes and one Paint render; no stale base scene or second presentation occurs. Physical success is not claimed.
+**Gate:** V3D and Mali mocks receive complete correctly ordered scenes and one Paint render; their r9-gpui oracle pixels exactly match canonical CPU ornament output, including translucent overlaps. No stale base scene or second presentation occurs. Physical success is not claimed.
 
 ### O5 — Symmetric gates, stress, performance, and documentation
 
-- Add a four-window labeled QEMU scenario for before dwell, growth, maturity, move/resize, hide/close, reload, and disabled control on x86_64 and aarch64.
-- Run sustained overlapping text/GUI/ornament scenes, atlas eviction, reset/fallback/recovery, and resource-cap tests.
+- Add a four-window labeled QEMU scenario for before dwell, growth, maturity, move/resize, hide/close, reload, and disabled control on x86_64 and aarch64. Register its `flake.nix` app and xtask full-gate entry; every referenced app must exist.
+- Run sustained overlapping text/GUI/ornament scenes, atlas eviction, reset/fallback/recovery, oversized-grid rejection, and simultaneous per-window/global overflow tests with more than four saturated windows.
 - Measure tick/raster/frame p50/p95/p99 and retained memory at named screen sizes.
 - Run affected checks twice after final integration; update `HowItWorks.md`, config docs, `UNSAFE-AUDIT.md` if applicable, and [VERIFICATION.md](VERIFICATION.md).
 
@@ -421,9 +437,9 @@ Task IDs, exclusive file ownership, and concurrent agent assignments are normati
 
 ### O6 — Physical acceptance
 
-- Exercise CPU full upload plus Orange Pi VOP2 complete flips and V3D presentation on named hardware.
-- Validate ordering, screen edges, occlusion, move/resize shedding, stale-buffer resistance, release/vsync ownership, and sustained input.
-- Exercise Mali only if its real production display backend exists; otherwise record its explicit fail-closed status.
+- On Orange Pi 5 Pro/RK3588S, exercise CPU full upload plus VOP2 complete flips. Exercise Mali there only if its real production display backend exists; otherwise record its explicit fail-closed status. RK3588S has no VideoCore/V3D path.
+- On Raspberry Pi 4B/BCM2711, exercise the actual V3D platform path; do not attribute V3D evidence to Orange Pi.
+- Validate ordering, screen edges, occlusion, move/resize shedding, stale-buffer resistance, release/vsync ownership, sustained input, and the physical pixel rules in §7.2 on each named board/backend.
 
 **Gate:** physical logs/captures/timings support each claimed backend. Host completion without this evidence is reported as “host/QEMU complete; physical gates pending,” not full release completion.
 
