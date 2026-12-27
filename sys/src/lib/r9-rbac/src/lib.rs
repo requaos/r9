@@ -9,6 +9,11 @@
 extern crate alloc;
 
 pub mod membership;
+pub mod quota;
+pub use quota::{
+    EffectivePermission, QuotaBinding, QuotaBindingKind, QuotaError, QuotaPolicy, QuotaProfile,
+    QuotaProfileId, parse_qos_class, parse_quantity,
+};
 
 use alloc::borrow::ToOwned;
 use alloc::collections::BTreeSet;
@@ -218,6 +223,7 @@ pub enum RbacError {
     SectionOutOfBounds,
     UntrustedOrDisabledProvider,
     InvalidRecord,
+    InvalidQuotaRecord,
 }
 
 /// How a path scope resolves authorization.
@@ -348,6 +354,38 @@ pub struct DecodedPolicy {
     pub scopes: Vec<ScopeRecord>,
     pub scope_role_rules: Vec<ScopeRuleEntry>,
     pub principals: Vec<PrincipalRecord>,
+}
+
+/// A verified version-2 (or compatibility version-1) policy plus quota tables.
+#[derive(Clone, Debug)]
+pub struct DecodedPolicyV2 {
+    pub base: DecodedPolicy,
+    pub quota: QuotaPolicy,
+}
+
+impl DecodedPolicyV2 {
+    pub fn header(&self) -> &DecodedRbacHeader {
+        &self.base.header
+    }
+
+    pub fn effective_permission(
+        &self,
+        ctx: &ResolvedPrincipalCtx,
+        scope_id: u16,
+    ) -> Result<EffectivePermission, QuotaError> {
+        self.quota.effective_permission(&self.base, ctx, scope_id)
+    }
+
+    pub fn tables(&self) -> PolicyTables {
+        self.base.tables()
+    }
+}
+
+impl core::ops::Deref for DecodedPolicyV2 {
+    type Target = DecodedPolicy;
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
 }
 
 impl DecodedPolicy {
@@ -697,12 +735,27 @@ pub enum HandleCheck {
 pub struct HandlePermit {
     pub scope_id: u16,
     pub open_req_perms: PermMask,
-    pub validated_policy_seq: u32,
+    pub validated_policy_seq: u64,
+    pub quota_id: QuotaProfileId,
 }
 
 impl HandlePermit {
     pub fn new(scope_id: u16, open_req_perms: PermMask, policy_seq: u64) -> Self {
-        Self { scope_id, open_req_perms, validated_policy_seq: policy_seq as u32 }
+        Self {
+            scope_id,
+            open_req_perms,
+            validated_policy_seq: policy_seq,
+            quota_id: QuotaProfileId::UNLIMITED,
+        }
+    }
+
+    pub fn new_effective(
+        scope_id: u16,
+        open_req_perms: PermMask,
+        policy_seq: u64,
+        quota_id: QuotaProfileId,
+    ) -> Self {
+        Self { scope_id, open_req_perms, validated_policy_seq: policy_seq, quota_id }
     }
 
     /// The per-transaction fast path / policy-advance re-verification.
@@ -712,11 +765,31 @@ impl HandlePermit {
         idx: &C,
         active_policy_seq: u64,
     ) -> HandleCheck {
-        if self.validated_policy_seq == active_policy_seq as u32 {
+        if self.validated_policy_seq == active_policy_seq {
             return HandleCheck::Current;
         }
         if ctx.evaluate_scope(idx, self.scope_id).contains(self.open_req_perms) {
-            self.validated_policy_seq = active_policy_seq as u32;
+            self.validated_policy_seq = active_policy_seq;
+            HandleCheck::Revalidated
+        } else {
+            HandleCheck::Denied
+        }
+    }
+
+    /// Quota-aware live fencing with a full-width `u64` policy generation.
+    pub fn check_effective(
+        &mut self,
+        effective: EffectivePermission,
+        active_policy_seq: u64,
+    ) -> HandleCheck {
+        if self.validated_policy_seq == active_policy_seq
+            && (self.quota_id == effective.quota_id || effective.quota_id == QuotaProfileId::INVALID)
+        {
+            return HandleCheck::Current;
+        }
+        if effective.perm_mask.contains(self.open_req_perms) {
+            self.validated_policy_seq = active_policy_seq;
+            self.quota_id = effective.quota_id;
             HandleCheck::Revalidated
         } else {
             HandleCheck::Denied
@@ -811,6 +884,7 @@ pub enum SerializeError {
     ArenaOffsetOverflow,
     ReservedBitsSet,
     DuplicateSectionKey,
+    InvalidQuotaRecord,
 }
 
 impl fmt::Display for SerializeError {
@@ -820,6 +894,7 @@ impl fmt::Display for SerializeError {
             Self::ArenaOffsetOverflow => write!(f, "IndexArena offset overflow"),
             Self::ReservedBitsSet => write!(f, "reserved permission bits set"),
             Self::DuplicateSectionKey => write!(f, "duplicate sorted table key"),
+            Self::InvalidQuotaRecord => write!(f, "invalid quota policy record"),
         }
     }
 }
@@ -834,15 +909,40 @@ pub struct SigningParams {
     pub min_valid_epoch: u16,
 }
 
-/// Deterministically serializes and Ed25519-signs an `R9RBAC01` policy.
+/// Deterministically serializes and Ed25519-signs an `R9RBAC01` v1 policy.
 pub fn encode_signed_policy<S: crypto::cert::Ed25519Signer>(
     signer: &S,
     signing_seed: &[u8; 32],
     tables: &PolicyTables,
     params: &SigningParams,
 ) -> Result<Vec<u8>, SerializeError> {
+    encode_signed_policy_inner(signer, signing_seed, tables, None, params)
+}
+
+/// Deterministically serializes and signs an `R9RBAC02` v2 policy with quota
+/// sections 6 and 7 before the Section 5 IndexArena.
+pub fn encode_signed_policy_v2<S: crypto::cert::Ed25519Signer>(
+    signer: &S,
+    signing_seed: &[u8; 32],
+    tables: &PolicyTables,
+    quota: &QuotaPolicy,
+    params: &SigningParams,
+) -> Result<Vec<u8>, SerializeError> {
+    encode_signed_policy_inner(signer, signing_seed, tables, Some(quota), params)
+}
+
+fn encode_signed_policy_inner<S: crypto::cert::Ed25519Signer>(
+    signer: &S,
+    signing_seed: &[u8; 32],
+    tables: &PolicyTables,
+    quota: Option<&QuotaPolicy>,
+    params: &SigningParams,
+) -> Result<Vec<u8>, SerializeError> {
     if tables.anon_perm_ceiling.has_reserved_bits() {
         return Err(SerializeError::ReservedBitsSet);
+    }
+    if let Some(quota) = quota {
+        quota.validate().map_err(|_| SerializeError::InvalidQuotaRecord)?;
     }
     let prov_cnt = u16::try_from(tables.providers.len())
         .map_err(|_| SerializeError::TableCountOverflow("ProviderTable"))?;
@@ -1008,11 +1108,44 @@ pub fn encode_signed_policy<S: crypto::cert::Ed25519Signer>(
     }
     let arena_len = u32::try_from(arena.len()).map_err(|_| SerializeError::ArenaOffsetOverflow)?;
 
+    let mut quota_sections = Vec::new();
+    let (out_magic, out_version): (&[u8; 8], u16) = if let Some(quota) = quota {
+        let profile_count = u32::try_from(quota.profiles.len())
+            .map_err(|_| SerializeError::TableCountOverflow("QuotaProfileTable"))?;
+        if quota.profiles.len() > quota::QUOTA_MAX_PROFILES {
+            return Err(SerializeError::TableCountOverflow("QuotaProfileTable"));
+        }
+        let binding_count = u32::try_from(quota.bindings.len())
+            .map_err(|_| SerializeError::TableCountOverflow("QuotaBindingTable"))?;
+        let profile_bytes = profile_count
+            .checked_mul(quota::QUOTA_PROFILE_WIRE_LEN as u32)
+            .ok_or(SerializeError::ArenaOffsetOverflow)?;
+        let binding_bytes = binding_count
+            .checked_mul(quota::QUOTA_BINDING_WIRE_LEN as u32)
+            .ok_or(SerializeError::ArenaOffsetOverflow)?;
+        quota_sections.extend_from_slice(quota::QUOTA_EXT_MAGIC);
+        quota_sections.extend_from_slice(&profile_count.to_le_bytes());
+        quota_sections.extend_from_slice(&binding_count.to_le_bytes());
+        quota_sections.extend_from_slice(&profile_bytes.to_le_bytes());
+        quota_sections.extend_from_slice(&binding_bytes.to_le_bytes());
+        quota_sections.extend_from_slice(&[0u8; 8]);
+        for profile in &quota.profiles {
+            quota_sections.extend_from_slice(&profile.encode_le());
+        }
+        for binding in &quota.bindings {
+            quota_sections.extend_from_slice(&binding.encode_le());
+        }
+        (quota::RBAC_MAGIC_V2, quota::RBAC_VERSION_V2)
+    } else {
+        (RBAC_MAGIC, RBAC_VERSION_V1)
+    };
+
     let body_len = sec_providers.len()
         + sec_claims.len()
         + sec_scopes.len()
         + sec_rules.len()
         + sec_principals.len()
+        + quota_sections.len()
         + arena.len();
     let mut out = Vec::with_capacity(RBAC_HEADER_LEN + body_len);
     out.resize(RBAC_HEADER_LEN, 0u8);
@@ -1021,11 +1154,12 @@ pub fn encode_signed_policy<S: crypto::cert::Ed25519Signer>(
     out.extend_from_slice(&sec_scopes);
     out.extend_from_slice(&sec_rules);
     out.extend_from_slice(&sec_principals);
+    out.extend_from_slice(&quota_sections);
     out.extend_from_slice(&arena);
 
     let body_digest = body_digest(&out[RBAC_HEADER_LEN..]);
-    out[0..8].copy_from_slice(RBAC_MAGIC);
-    out[8..10].copy_from_slice(&RBAC_VERSION_V1.to_le_bytes());
+    out[0..8].copy_from_slice(out_magic);
+    out[8..10].copy_from_slice(&out_version.to_le_bytes());
     out[10..12].copy_from_slice(&params.issuer_kid.to_le_bytes());
     out[12..16].copy_from_slice(&params.flags.to_le_bytes());
     out[16..24].copy_from_slice(&params.policy_seq.to_le_bytes());
@@ -1046,22 +1180,62 @@ pub fn encode_signed_policy<S: crypto::cert::Ed25519Signer>(
     Ok(out)
 }
 
-/// Decodes and cryptographically verifies an `R9RBAC01` policy image.
+/// Decodes and cryptographically verifies a v1 `R9RBAC01` policy image.
 pub fn decode_and_verify<V: Ed25519Verifier>(
     verifier: &V,
     raw: &[u8],
     expected_domain_hash: &[u8; 16],
     min_accepted_seq: u64,
-    mut lookup_authority_pub: impl FnMut(u16) -> Option<[u8; 32]>,
+    lookup_authority_pub: impl FnMut(u16) -> Option<[u8; 32]>,
 ) -> Result<DecodedPolicy, RbacError> {
+    let (base, _) = decode_and_verify_inner(
+        verifier,
+        raw,
+        expected_domain_hash,
+        min_accepted_seq,
+        lookup_authority_pub,
+        false,
+    )?;
+    Ok(base)
+}
+
+/// Decodes and cryptographically verifies v1 (`R9RBAC01`) or v2 (`R9RBAC02`)
+/// policy images, returning quota tables (v1 gets the default unlimited/anon
+/// profiles).
+pub fn decode_and_verify_v2<V: Ed25519Verifier>(
+    verifier: &V,
+    raw: &[u8],
+    expected_domain_hash: &[u8; 16],
+    min_accepted_seq: u64,
+    lookup_authority_pub: impl FnMut(u16) -> Option<[u8; 32]>,
+) -> Result<DecodedPolicyV2, RbacError> {
+    let (base, quota) = decode_and_verify_inner(
+        verifier,
+        raw,
+        expected_domain_hash,
+        min_accepted_seq,
+        lookup_authority_pub,
+        true,
+    )?;
+    Ok(DecodedPolicyV2 { base, quota })
+}
+
+fn decode_and_verify_inner<V: Ed25519Verifier>(
+    verifier: &V,
+    raw: &[u8],
+    expected_domain_hash: &[u8; 16],
+    min_accepted_seq: u64,
+    mut lookup_authority_pub: impl FnMut(u16) -> Option<[u8; 32]>,
+    allow_v2: bool,
+) -> Result<(DecodedPolicy, QuotaPolicy), RbacError> {
     if raw.len() < RBAC_HEADER_LEN {
         return Err(RbacError::TruncatedHeader);
     }
-    if &raw[0..8] != RBAC_MAGIC {
-        return Err(RbacError::BadMagicOrVersion);
-    }
+    let magic = &raw[0..8];
     let version = le16(&raw[8..10]);
-    if version != RBAC_VERSION_V1 {
+    let is_v1 = magic == RBAC_MAGIC && version == RBAC_VERSION_V1;
+    let is_v2 = magic == quota::RBAC_MAGIC_V2 && version == quota::RBAC_VERSION_V2;
+    if !is_v1 && !(allow_v2 && is_v2) {
         return Err(RbacError::BadMagicOrVersion);
     }
     let issuer_kid = le16(&raw[10..12]);
@@ -1117,24 +1291,56 @@ pub fn decode_and_verify<V: Ed25519Verifier>(
         .checked_mul(PRINCIPAL_REC_LEN)
         .ok_or(RbacError::SectionOutOfBounds)?;
     let s5_len = arena_byte_len as usize;
-    let total_expected = RBAC_HEADER_LEN
-        .checked_add(s0_len)
-        .and_then(|x| x.checked_add(s1_len))
-        .and_then(|x| x.checked_add(s2_len))
-        .and_then(|x| x.checked_add(s3_len))
-        .and_then(|x| x.checked_add(s4_len))
-        .and_then(|x| x.checked_add(s5_len))
-        .ok_or(RbacError::SectionOutOfBounds)?;
-    if raw.len() != total_expected {
-        return Err(RbacError::SectionOutOfBounds);
-    }
 
     let s0_off = RBAC_HEADER_LEN;
     let s1_off = s0_off + s0_len;
     let s2_off = s1_off + s1_len;
     let s3_off = s2_off + s2_len;
     let s4_off = s3_off + s3_len;
-    let s5_off = s4_off + s4_len;
+    let s4_end = s4_off + s4_len;
+    let mut quota_ext: Option<(usize, usize, usize, usize)> = None;
+    let s5_off = if is_v2 {
+        let ext_off = s4_end;
+        let ext = raw
+            .get(ext_off..ext_off + quota::QUOTA_EXT_HEADER_LEN)
+            .ok_or(RbacError::SectionOutOfBounds)?;
+        if &ext[0..8] != quota::QUOTA_EXT_MAGIC || ext[24..32] != [0u8; 8] {
+            return Err(RbacError::InvalidQuotaRecord);
+        }
+        let profile_count = le32(&ext[8..12]) as usize;
+        let binding_count = le32(&ext[12..16]) as usize;
+        let profile_bytes = le32(&ext[16..20]) as usize;
+        let binding_bytes = le32(&ext[20..24]) as usize;
+        if profile_count > quota::QUOTA_MAX_PROFILES
+            || profile_bytes
+                != profile_count
+                    .checked_mul(quota::QUOTA_PROFILE_WIRE_LEN)
+                    .ok_or(RbacError::SectionOutOfBounds)?
+            || binding_bytes
+                != binding_count
+                    .checked_mul(quota::QUOTA_BINDING_WIRE_LEN)
+                    .ok_or(RbacError::SectionOutOfBounds)?
+        {
+            return Err(RbacError::InvalidQuotaRecord);
+        }
+        let profiles_off = ext_off + quota::QUOTA_EXT_HEADER_LEN;
+        let bindings_off = profiles_off
+            .checked_add(profile_bytes)
+            .ok_or(RbacError::SectionOutOfBounds)?;
+        let arena_off = bindings_off
+            .checked_add(binding_bytes)
+            .ok_or(RbacError::SectionOutOfBounds)?;
+        quota_ext = Some((profiles_off, profile_count, bindings_off, binding_count));
+        arena_off
+    } else {
+        s4_end
+    };
+    let total_expected = s5_off
+        .checked_add(s5_len)
+        .ok_or(RbacError::SectionOutOfBounds)?;
+    if raw.len() != total_expected {
+        return Err(RbacError::SectionOutOfBounds);
+    }
     let arena = &raw[s5_off..s5_off + s5_len];
 
     let mut providers = Vec::with_capacity(provider_count as usize);
@@ -1243,7 +1449,7 @@ pub fn decode_and_verify<V: Ed25519Verifier>(
     }
 
     let mut principals = Vec::with_capacity(principal_count as usize);
-    for chunk in raw[s4_off..s5_off].chunks_exact(PRINCIPAL_REC_LEN) {
+    for chunk in raw[s4_off..s4_end].chunks_exact(PRINCIPAL_REC_LEN) {
         let roles_word_off = le16(&chunk[20..22]) as usize;
         let roles_off = roles_word_off * 2;
         let roles_len = chunk[22] as usize;
@@ -1292,7 +1498,51 @@ pub fn decode_and_verify<V: Ed25519Verifier>(
         return Err(RbacError::InvalidRecord);
     }
 
-    Ok(DecodedPolicy {
+    let mut quota_policy = QuotaPolicy::default_v1();
+    if let Some((profiles_off, profile_count, bindings_off, binding_count)) = quota_ext {
+        let mut profiles = Vec::with_capacity(profile_count);
+        for index in 0..profile_count {
+            let off = profiles_off + index * quota::QUOTA_PROFILE_WIRE_LEN;
+            let slice = raw
+                .get(off..off + quota::QUOTA_PROFILE_WIRE_LEN)
+                .ok_or(RbacError::SectionOutOfBounds)?;
+            profiles.push(
+                QuotaProfile::decode_le(slice).map_err(|_| RbacError::InvalidQuotaRecord)?,
+            );
+        }
+        let mut bindings = Vec::with_capacity(binding_count);
+        for index in 0..binding_count {
+            let off = bindings_off + index * quota::QUOTA_BINDING_WIRE_LEN;
+            let slice = raw
+                .get(off..off + quota::QUOTA_BINDING_WIRE_LEN)
+                .ok_or(RbacError::SectionOutOfBounds)?;
+            bindings.push(
+                QuotaBinding::decode_le(slice).map_err(|_| RbacError::InvalidQuotaRecord)?,
+            );
+        }
+        let candidate = QuotaPolicy { profiles, bindings };
+        candidate.validate().map_err(|_| RbacError::InvalidQuotaRecord)?;
+        for binding in &candidate.bindings {
+            let needs_scope = matches!(
+                binding.kind,
+                QuotaBindingKind::ScopeGuardrail
+                    | QuotaBindingKind::ScopeDefault
+                    | QuotaBindingKind::RoleScopeQuota
+            ) || (binding.kind == QuotaBindingKind::PrincipalOverride
+                && binding.scope_id != quota::QUOTA_INVALID_ID);
+            if needs_scope {
+                let valid = scopes
+                    .get(binding.scope_id as usize)
+                    .is_some_and(|scope| scope.scope_id == binding.scope_id);
+                if !valid {
+                    return Err(RbacError::InvalidQuotaRecord);
+                }
+            }
+        }
+        quota_policy = candidate;
+    }
+
+    let decoded = DecodedPolicy {
         header: DecodedRbacHeader {
             version,
             issuer_kid,
@@ -1316,7 +1566,8 @@ pub fn decode_and_verify<V: Ed25519Verifier>(
         scopes,
         scope_role_rules,
         principals,
-    })
+    };
+    Ok((decoded, quota_policy))
 }
 
 /// The domain-separated BLAKE3 body digest.
