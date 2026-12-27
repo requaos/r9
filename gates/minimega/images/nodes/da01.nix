@@ -23,6 +23,14 @@ in
   boot.initrd.packages = [ "boot" ];
   boot.nvram.partition = "ram-ephemeral";
   boot.postBootCommands = [ ];
+  # termrc starts a fallback r9-cc before activation; stop that arg-bearing
+  # instance before the configured r9-cc unit starts so the supervisor owns the port.
+  boot.preActivationCommands = [
+    "r9cc_old=`{/bin/ps -a | /bin/awk '/virtio-ports.cc/ {print $2}'}"
+    "for(p in $r9cc_old) {"
+    "  /bin/echo kill > /proc/$p/note"
+    "}"
+  ];
 
   services.ccAgent.enable = "always";
   services.crlsync.enable = false;
