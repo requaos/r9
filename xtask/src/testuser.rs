@@ -57,7 +57,7 @@ pub const USER_CORES: &[&str] = &[
 ];
 
 /// Standalone userland crates whose integration-test suites are registered deliberately.
-pub const USER_INTEGRATION_SUITES: &[&str] = &["meshviz"];
+pub const USER_INTEGRATION_SUITES: &[&str] = &["meshviz", "r9-infer"];
 
 /// Track M's Rust crates, each in the `tools/r9term/` workspace.
 pub const TRACK_M_CORES: &[&str] =
@@ -494,7 +494,7 @@ mod tests {
                 "plumb"
             ][..]
         );
-        assert_eq!(USER_INTEGRATION_SUITES, &["meshviz"][..]);
+        assert_eq!(USER_INTEGRATION_SUITES, &["meshviz", "r9-infer"][..]);
         assert_eq!(
             TRACK_M_CORES,
             &["r9term-proto", "r9term-draw", "r9term-vfs", "r9term-android-ffi"][..]
