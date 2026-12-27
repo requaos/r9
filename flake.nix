@@ -1637,6 +1637,14 @@ EARLY
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
             '' bootR9RuntimeInputs}/bin/boot-r9-mesh-discovery-a64";
           };
+          # M6.1: symmetric aarch64 two-guest mesh telemetry/RBAC gate with the
+          # production meshviz live probe factory over the sealed wire.
+          boot-r9-mesh-telemetry-a64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-mesh-telemetry-a64" ./nix/gates/mesh-telemetry-a64.sh ''
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+            '' bootR9RuntimeInputs}/bin/boot-r9-mesh-telemetry-a64";
+          };
           # S-C: the desktop launcher alias for both architectures — r9-vm over
           # desktop-a64.nix on aarch64 and desktop-x64.nix on x86_64-linux.
           boot-r9-desktop = mkVmApp "boot-r9-desktop" (
@@ -1718,6 +1726,15 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-mesh-discovery-x64";
+          };
+          # M6.1: symmetric x86_64 two-guest mesh telemetry/RBAC gate with the
+          # production meshviz live probe factory over the sealed wire.
+          boot-r9-mesh-telemetry-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-mesh-telemetry-x64" ./nix/gates/mesh-telemetry-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-mesh-telemetry-x64";
           };
           # Plan 06-07 (DIST-07, D-04): the legacy 9P interop gate — the
           # services image on hostfwd 564, the in-guest RFNOLEGACY probe,
