@@ -318,6 +318,7 @@ class CcClient:
         files_send: list[str] | None = None,
         files_recv: list[str] | None = None,
         recorded_timeout: float | None = None,
+        cancel_on_timeout: bool = True,
     ) -> CcResult:
         result = CcResult(
             node=node,
@@ -334,6 +335,12 @@ class CcClient:
             if exc.name != "cc_response_timeout":
                 raise
             result.timed_out = True
+            if not cancel_on_timeout:
+                result.stderr = b"cc runner timed out waiting for control response\n"
+                result.exit_code = -1
+                result.evidence = self._save_response(node, command_id, result)
+                self._log(f"{node} cmd={command_id} timeout argv={argv[:2]}")
+                return result
             self.cancel_node(node)
             try:
                 self._wait_checked_in(prefix, command_id, node, time.monotonic() + 10.0)
@@ -342,6 +349,7 @@ class CcClient:
                 result.stderr = b"cc runner timed out waiting for response after cancel\n"
                 result.exit_code = -1
                 result.evidence = self._save_response(node, command_id, result)
+                self._log(f"{node} cmd={command_id} cancelled argv={argv[:2]}")
                 return result
         out = self._read_remote(f"{result.response_dir}/stdout")
         err = self._read_remote(f"{result.response_dir}/stderr")
@@ -455,7 +463,12 @@ class CcClient:
     def send_control(self, node: str, tokens: list[str], *, timeout: float = 60.0) -> CcResult:
         command_id, prefix = self._post_command(node, ["cc", *tokens])
         return self._collect_foreground(
-            node, command_id, prefix, tokens, time.monotonic() + timeout
+            node,
+            command_id,
+            prefix,
+            tokens,
+            time.monotonic() + timeout,
+            cancel_on_timeout=False,
         )
 
     def kill_pid(self, node: str, pid: int) -> CcResult:
@@ -464,8 +477,8 @@ class CcClient:
     def kill_all_named(self, node: str, name: str) -> CcResult:
         return self.send_control(node, ["process", "killall", name])
 
-    def kill_all(self, node: str) -> CcResult:
-        return self.send_control(node, ["process", "kill", "all"])
+    def kill_all(self, node: str, *, timeout: float = 60.0) -> CcResult:
+        return self.send_control(node, ["process", "kill", "all"], timeout=timeout)
 
     @staticmethod
     def _wait_unwrapped(deadline: float) -> None:
@@ -474,7 +487,7 @@ class CcClient:
 
     def cancel_node(self, node: str) -> CcResult | None:
         try:
-            return self.kill_all(node)
+            return self.kill_all(node, timeout=15.0)
         except CcError:
             return None
 
