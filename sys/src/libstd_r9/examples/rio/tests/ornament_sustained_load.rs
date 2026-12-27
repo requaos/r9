@@ -2180,16 +2180,23 @@ fn global_quad_overflow_keeps_affected_only_caps_and_bounded_diagnostics() {
     assert_eq!(mgr.resource_stats().windows, mgr2.resource_stats().windows);
     assert_eq!(mgr.resource_stats().bytes, mgr2.resource_stats().bytes);
     assert_eq!(mgr.resource_stats().quads, mgr2.resource_stats().quads);
-    // Every surviving window has a full 960-quad set, never partial output;
-    // the shed window is empty and carries one bounded QuadLimit diagnostic.
+    // Back-to-front admission: lower-Z positions 0..16 win and retain complete
+    // 960-quad sets; the topmost Z position 17 is emptied and carries the one
+    // bounded QuadLimit diagnostic.
+    assert_eq!(
+        shed_positions,
+        vec![17],
+        "lower-Z winners positions 0..16 retained; topmost Z position 17 shed"
+    );
     let shed_pos = shed_positions[0];
+    assert_eq!(shed_pos, 17);
     assert!(mgr.quads_for_window(ids[shed_pos]).is_empty());
     for (pos, &id) in ids.iter().enumerate() {
         let len = mgr.quads_for_window(id).len();
         if pos == shed_pos {
             assert_eq!(len, 0);
         } else {
-            assert_eq!(len, 960, "unaffected window position {pos} retains complete art");
+            assert_eq!(len, 960, "unaffected lower window position {pos} retains complete art");
         }
     }
     let _ = (max_per_window, max_total, diags);
@@ -2203,22 +2210,35 @@ fn global_quad_overflow_keeps_affected_only_caps_and_bounded_diagnostics() {
 }
 
 #[test]
-#[ignore = "known O5.2 production bug: manager tick global-quad overflow sheds a lower Z window (pos 15) while keeping upper Z windows; see report"]
 fn global_quad_overflow_spec_preserves_lower_z_winners() {
-    let (mgr, ids, shed_positions, _diags, _, _) = run_global_quad_overflow();
+    let (mut mgr, ids, shed_positions, diags, max_per_window, max_total) =
+        run_global_quad_overflow();
     assert_eq!(
         shed_positions,
         vec![17],
-        "spec: only the topmost Z position should shed under global quad overflow"
+        "only the topmost Z position should shed under global quad overflow"
     );
     for (pos, &id) in ids.iter().take(17).enumerate() {
         assert_eq!(
             mgr.quads_for_window(id).len(),
             960,
-            "lower accepted window position {pos} must be preserved"
+            "lower accepted window position {pos} must retain complete art"
         );
     }
-    assert!(mgr.quads_for_window(ids[17]).is_empty());
+    assert!(mgr.quads_for_window(ids[17]).is_empty(), "topmost Z position 17 must be shed");
+    assert_eq!(mgr.resource_stats().windows, 17);
+    assert_eq!(mgr.resource_stats().quads, 17 * 960);
+    assert!(mgr.resource_stats().quads <= MAX_QUADS_TOTAL);
+    assert_eq!(max_per_window, 960);
+    assert_eq!(max_total, 17 * 960);
+    assert!(max_total <= MAX_QUADS_TOTAL);
+    assert!(diags.len() <= MAX_ORNAMENT_DIAGNOSTICS);
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].code, OrnamentDiagnosticCode::QuadLimit);
+    assert_eq!(diags[0].window_id, Some(ids[17]));
+    assert_eq!(diags[0].count, 1);
+    assert_eq!(mgr.next_deadline(), None, "shed window has no timer retry deadline");
+    assert!(mgr.take_diagnostics().is_empty(), "no timer retry diagnostics after maturity");
 }
 
 fn measure_theme_regeneration(
