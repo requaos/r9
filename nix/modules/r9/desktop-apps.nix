@@ -223,6 +223,19 @@ let
       (check "E_DESKTOP_SCROLL" "input.scroll.linesPerStep"
         (if builtins.isInt step then step >= 1 else step == "page")
         "must be a positive integer or \"page\"")
+      (check "E_DESKTOP_ORNAMENT_TIMING" "ornaments.dwellDelayMs"
+        (inRange 0 3600000 d.ornaments.dwellDelayMs) "must be 0..3600000")
+      (check "E_DESKTOP_ORNAMENT_TIMING" "ornaments.growthTickMs"
+        (inRange 10 2000 d.ornaments.growthTickMs) "must be 10..2000")
+      (check "E_DESKTOP_ORNAMENT_THEME" "ornaments.defaultTheme"
+        (builtins.elem d.ornaments.defaultTheme [ "moss" "pillars" "serifs" "filigree" "by-label" ])
+        "must be one of moss, pillars, serifs, filigree, by-label")
+      (check "E_DESKTOP_ORNAMENT_PILLAR" "ornaments.pillarLedges"
+        (builtins.elem d.ornaments.pillarLedges [ "windows" "screen-bottom" ])
+        "must be windows or screen-bottom")
+      (check "E_DESKTOP_ORNAMENT_PILLAR" "ornaments.pillarFade"
+        (builtins.elem d.ornaments.pillarFade [ "bayer-dither" "smooth-alpha" ])
+        "must be bayer-dither or smooth-alpha")
       (check "E_DESKTOP_STARTUP_WINDOW" "startupWindows" (builtins.length windows <= 32)
         "must hold at most 32 startup windows")
     ]
@@ -471,6 +484,15 @@ in
             followsPointer = boolOption true;
             wheel.enable = boolOption true;
           };
+        };
+        ornaments = {
+          enable = boolOption false;
+          dwellDelayMs = intOption 10000;
+          growthTickMs = intOption 125;
+          defaultTheme = strOption "by-label";
+          pillarLedges = strOption "windows";
+          pillarFade = strOption "bayer-dither";
+          vineSway = boolOption false;
         };
       };
 

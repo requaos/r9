@@ -375,3 +375,43 @@ colour names are unchanged.
   [`docs/examples/desktop-modern-3d.nix`](examples/desktop-modern-3d.nix)
   (beveled window borders, rounded menu, separated pill items with a 2 px
   bevel).  They are complete configurations, not new palette presets.
+
+## 14. Living window ornaments
+
+Opt-in procedural decorations grow outside stationary native `rio` windows. The feature is disabled by default (`services.desktop.ornaments.enable = false`); a disabled desktop remains pixel-compatible with classic `rio`, and old configuration fixtures and `desktop.cfg` files remain byte-identical. The frozen v1 wire contract with the owner-approved additive amendment is in [`sys/src/lib/r9-desktop-config/CONTRACT.md`](../sys/src/lib/r9-desktop-config/CONTRACT.md).
+
+```nix
+services.desktop.ornaments = {
+  enable = true;
+  dwellDelayMs = 10000;          # 0..3600000 ms stillness before growth
+  growthTickMs = 125;            # 10..2000 ms sampling cadence, not growth speed
+  defaultTheme = "by-label";     # moss | pillars | serifs | filigree | by-label
+  pillarLedges = "windows";      # windows | screen-bottom
+  pillarFade = "bayer-dither";   # bayer-dither | smooth-alpha
+  vineSway = false;              # periodic sway only for eligible moss vines
+};
+```
+
+| Option | Default / validation | Meaning |
+|---|---|---|
+| `ornaments.enable` | `false` | Master opt-in; false clears all generators, caches and deadlines and renders classic frames. |
+| `ornaments.dwellDelayMs` | `10000`, integer `0…3600000` (`E_DESKTOP_ORNAMENT_TIMING`) | Stillness before a visible settled window creates its generator. |
+| `ornaments.growthTickMs` | `125`, integer `10…2000` (`E_DESKTOP_ORNAMENT_TIMING`) | Retained-state sampling and frame-coalescing cadence only; themes use elapsed `u64` time with bounded catch-up (`2000 ms` / `16` procedural quanta per callback), so changing the cadence does not change intrinsic growth speed or vsync. |
+| `ornaments.defaultTheme` | `"by-label"`, enum `moss`, `pillars`, `serifs`, `filigree`, `by-label` (`E_DESKTOP_ORNAMENT_THEME`) | Fixed theme or label mapping. `by-label` is case-sensitive substring precedence: `acme`/`sam` → serifs; `stats`/`winwatch`/`faces` → pillars; `page`/`proof` → filigree; everything else → moss. |
+| `ornaments.pillarLedges` | `"windows"`, enum `windows`, `screen-bottom` (`E_DESKTOP_ORNAMENT_PILLAR`) | Pillars land on visible stationary lower-window ledges or the screen bottom. |
+| `ornaments.pillarFade` | `"bayer-dither"`, enum `bayer-dither`, `smooth-alpha` (`E_DESKTOP_ORNAMENT_PILLAR`) | Pillar materialization style. |
+| `ornaments.vineSway` | `false` | Quantized ±1 px vine sway only when eligible visible moss vines exist; with `false`, static maturity contributes no ornament-owned timer deadline or ornament-only frame. |
+
+Validation rows 24a–24c run after `input.scroll.linesPerStep` and before startup-window validation, with the same first-failure code/path parity in Nix, `r9-nixcfg` and `r9-desktop-config`.
+
+**Wire keys.** Seven optional `version=1` keys are emitted only when non-default, in bytewise order: `ornaments.defaultTheme`, `ornaments.dwellDelayMs`, `ornaments.enable`, `ornaments.growthTickMs`, `ornaments.pillarFade`, `ornaments.pillarLedges`, `ornaments.vineSway`. Absent or explicit-default values decode to defaults and re-encode as omissions; duplicates and malformed values fail closed; headerless legacy files reject ornament customization (`LegacyCustomized` on encode, `UnknownKey` on decode of new keys).
+
+**Runtime behaviour.**
+
+* Only visible settled windows are eligible. Dwell expiry creates a deterministic elapsed-time generator; move, resize, sweep/drag interaction, label-driven theme change, hide, close, or workspace departure sheds the affected art immediately in the next scheduled complete frame (hide/close/off-workspace also remove pillar influence). Focus, terminal content, cursor changes and restacking alone do not reseed generators or change per-window quads/revision/deadlines unless a pillar ledge actually changes.
+* Every emitted ornament quad is an integer screen-clipped rectangle strictly outside its owning window's canonical outer rectangle (including tapered-stroke extents), in front of the optional shadow and behind border/body/GUI/terminal within normal back-to-front slices. Ornaments add no hitboxes, do not change client coordinates/`/dev/wsys` geometry or hit tests, and are occluded naturally by higher windows and overlays.
+* CPU (`FullScenePresenter`/`SceneRenderer`) and V3D/Mali (`V3dDesktop` complete `Scene`) consume the same ordered `OrnamentQuad` representation; no path primitive or backend shader is added. CPU ornament composition and the r9-gpui host oracle use canonical `+127` rounded straight-alpha source-over. Ornament visual revision participates in `SceneSnapshot` and prevents stale V3D/Mali pointer-only base-scene reuse; every scheduled frame is complete and present/flipped once, idle frames do nothing.
+* Live activation (neutral pointer, no modal gesture) configures the retained manager from `DesktopStyle.resolved`: disable clears; theme change starts a new dwell; pillar ledge/fade changes rebuild pillar generators at the activation timestamp (never a zero timestamp); dwell/cadence changes preserve progress while resetting the next sample time; sway changes preserve structure and refresh quads/deadlines only on visible pixel change. Screen resize, seat generation changes and backend fallback/recovery force a complete repaint and reconcile screen clips/pillar targets.
+* Resource limits are hard constants, not Nix options: at most 32 ornamented windows, 2 MiB generator memory per window, 8 MiB total ornament memory, 2 MiB aggregate occupancy-grid bytes (1 MiB per window, 262144 cells), bounded points/quads/tendrils/mushrooms/vines/columns/plates and a fixed 32-entry coalesced diagnostic table. Admission is one deterministic back-to-front pass; resource-shed windows retain no generator or deadline and are reconsidered only on membership/resource changes. Overflow sheds only the affected ornament without panic, unbounded allocation, partial output, or timer retry.
+
+**Limitations and evidence.** Host tests (H) cover configuration, lifecycle, scheduler, full-frame CPU oracle equality and V3D/Mali mock scene/oracle parity; QEMU gate coverage is recorded in [`docs/rio-living-window-ornaments/VERIFICATION.md`](rio-living-window-ornaments/VERIFICATION.md). Physical Orange Pi VOP2/Mali and V3D hardware evidence remains pending/scope-pending as recorded there; no universal FPS or zero-total-process-wakeup claim is made. Static mature ornaments with `vineSway=false` contribute no ornament-owned wakeups, while configuration, managed-seat, GUI, input and recovery timers continue independently. Mali remains fail-closed unless its real production display backend exists; V3D physical validation requires a V3D-capable venue (Orange Pi RK3588S has no VideoCore/V3D path) and Raspberry Pi hardware is out of project scope without an explicit owner decision.

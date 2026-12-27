@@ -1,0 +1,330 @@
+#!/bin/rc
+# ornament-gate.rc — guest lifecycle driver for the symmetric Rio living-window
+# ornaments QEMU gates.  It runs as the stats startup window's command; its
+# stdout/stderr are redirected to the serial console by the startupWindows
+# command in desktop.cfg.  Boot 1 (mode enabled) exercises growth, maturity,
+# move, resize and hide; boot 2 (mode classic) is the ornaments.enable=false
+# control using the staged classic desktop.cfg.  All evidence lines are
+# ORN-GATE ... on the capture; any failed assertion prints ORN-GATE-FAIL.
+
+dir=/tmp/orn
+
+fn failmsg {
+    echo ORN-GATE-FAIL $*
+    exit fail
+}
+
+/bin/coreutils rm -rf $dir
+/bin/coreutils mkdir -p $dir
+
+mode=missing
+if (/bin/coreutils test -s /tmp/orn-mode) {
+    mode=`{/bin/cat /tmp/orn-mode}
+}
+if (! ~ $mode enabled classic) {
+    failmsg bad-mode $mode
+}
+
+if (~ $mode enabled) {
+    cfg=/cfg/r9/generations/gen-0001/svc/desktop.cfg
+    if (! /bin/coreutils test -s $cfg) {
+        failmsg missing-enabled-cfg $cfg
+    }
+    if (! /bin/coreutils grep '^ornaments.enable=true$' $cfg >$dir/grep.out) {
+        failmsg enabled-cfg-missing-enable
+    }
+    if (! /bin/coreutils grep '^ornaments.dwellDelayMs=4000$' $cfg >$dir/grep.out) {
+        failmsg enabled-cfg-missing-dwell
+    }
+    if (! /bin/coreutils grep '^ornaments.pillarFade=smooth-alpha$' $cfg >$dir/grep.out) {
+        failmsg enabled-cfg-missing-pillar-fade
+    }
+    if (! /bin/coreutils grep '^shell.font.fallbackPaths=/lib/font/ttf/DejaVuSansMNerdFontMono-Regular.ttf$' $cfg >$dir/grep.out) {
+        failmsg enabled-cfg-missing-font-fallback
+    }
+    if (/bin/coreutils grep '^ornaments.vineSway=true$' $cfg >$dir/grep.out) {
+        failmsg enabled-cfg-sway-enabled
+    }
+    if (/bin/coreutils grep '^ornaments.pillarLedges=screen-bottom$' $cfg >$dir/grep.out) {
+        failmsg enabled-cfg-unexpected-pillar-ledges
+    }
+    n=`{/bin/coreutils grep -c '^startupWindow=' $cfg}
+    if (! ~ $n 4) {
+        failmsg enabled-cfg-startup-count $n
+    }
+    echo 'ORN-GATE config mode=enabled ornaments=true startupWindows=4'
+}
+if (~ $mode classic) {
+    cfg=/cfg/r9/ornament-classic.cfg
+    if (! /bin/coreutils test -s $cfg) {
+        failmsg missing-classic-cfg $cfg
+    }
+    if (/bin/coreutils grep '^ornaments\.' $cfg >$dir/grep.out) {
+        failmsg classic-cfg-carries-ornaments
+    }
+    if (! /bin/coreutils grep '^shell.font.fallbackPaths=/lib/font/ttf/DejaVuSansMNerdFontMono-Regular.ttf$' $cfg >$dir/grep.out) {
+        failmsg classic-cfg-missing-font-fallback
+    }
+    n=`{/bin/coreutils grep -c '^startupWindow=' $cfg}
+    if (! ~ $n 4) {
+        failmsg classic-cfg-startup-count $n
+    }
+    echo 'ORN-GATE config mode=classic ornaments=false startupWindows=4'
+}
+
+mossdir=()
+proofdir=()
+acmedir=()
+statsdir=()
+for (d in /mnt/wsys/wsys/*) {
+    if (/bin/coreutils test -e $d/label) {
+        l=`{/bin/cat $d/label}
+        if (~ $l moss) mossdir=$d
+        if (~ $l proof) proofdir=$d
+        if (~ $l acme) acmedir=$d
+        if (~ $l stats) statsdir=$d
+    }
+}
+if (~ $#mossdir 0) failmsg missing-window moss
+if (~ $#proofdir 0) failmsg missing-window proof
+if (~ $#acmedir 0) failmsg missing-window acme
+if (~ $#statsdir 0) failmsg missing-window stats
+
+fn check_rect {
+    w=`{/bin/cat $2/wctl}
+    if (! ~ $w(1) $3) failmsg rect-$1-x0 $w(1) $w(2) $w(3) $w(4)
+    if (! ~ $w(2) $4) failmsg rect-$1-y0 $w(1) $w(2) $w(3) $w(4)
+    if (! ~ $w(3) $5) failmsg rect-$1-x1 $w(1) $w(2) $w(3) $w(4)
+    if (! ~ $w(4) $6) failmsg rect-$1-y1 $w(1) $w(2) $w(3) $w(4)
+}
+
+fn check_initial_rects {
+    check_rect moss $mossdir 560 470 920 690
+    check_rect proof $proofdir 48 470 408 690
+    check_rect acme $acmedir 48 72 408 272
+    check_rect stats $statsdir 560 72 920 252
+}
+
+check_initial_rects
+
+fn snapwin {
+    ph=$1
+    lab=$2
+    d=$3
+    w=`{/bin/cat $d/window}
+    ca=`{/bin/coreutils awk '{print $1, $2, $3-$1, $4-$2}' $d/window}
+    out=$dir/$ph-$lab.ppm
+    /bin/crop -o $out $dir/$ph.img $ca
+    if (! /bin/coreutils test -s $out) {
+        failmsg crop-failed $ph $lab $w(1) $w(2) $w(3) $w(4)
+    }
+    ih=`{/bin/coreutils sha1sum -2 256 <$out}
+    ic=`{/bin/coreutils sum <$out}
+    icc=$ic(1)
+    echo $ih >$dir/$ph-$lab.hash
+    echo $icc >$dir/$ph-$lab.crc
+    echo 'ORN-GATE interior' $ph $lab 'rect='^$w(1)^','^$w(2)^','^$w(3)^','^$w(4) 'hash='^$ih 'crc='^$icc
+}
+
+fn snap {
+    ph=$1
+    f=$dir/$ph.img
+    /bin/cat /dev/screen >$f
+    fh=`{/bin/coreutils sha1sum -2 256 <$f}
+    fc=`{/bin/coreutils sum <$f}
+    fcc=$fc(1)
+    sz=`{/bin/wc -c <$f | /bin/coreutils awk '{print $1}'}
+    echo $fh >$dir/$ph-full.hash
+    echo $fcc >$dir/$ph-full.crc
+    echo 'ORN-GATE phase' $ph 'full='^$fh 'crc='^$fcc 'bytes='^$sz
+    snapwin $ph moss $mossdir
+    snapwin $ph proof $proofdir
+    snapwin $ph acme $acmedir
+    snapwin $ph stats $statsdir
+}
+
+# Let the initial composite and the four window shells settle, then announce
+# readiness while still inside the 4 s dwell window.  The host moves the
+# pointer to a neutral corner before the before-dwell screendump.
+/bin/coreutils sleep 0.8
+echo 'ORN-GATE ready mode='^$mode 'cfg='^$cfg
+snap before
+/bin/coreutils sleep 1.2
+
+if (~ $mode enabled) {
+    # Past the 4 s dwell with ~2 s of growth across all four themes.
+    /bin/coreutils sleep 3.8
+    snap growing
+    if (/bin/coreutils cmp -s $dir/before-full.hash $dir/growing-full.hash) {
+        failmsg no-growth-before-growing
+    }
+    for (l in acme stats proof moss) {
+        if (! /bin/coreutils cmp -s $dir/before-$l.hash $dir/growing-$l.hash) {
+            failmsg interior-changed-growing $l
+        }
+    }
+    /bin/coreutils sleep 0.8
+
+    # Poll until the full frame is stable for 2 s and stays stable for 1 s
+    # more (vineSway=false; mature art contributes no motion).
+    prev1=()
+    prev2=()
+    prev3=()
+    stable=0
+    final=()
+    for (i in `{/bin/coreutils seq 1 160}) {
+        if (~ $stable 0) {
+            /bin/coreutils sleep 0.5
+            h=`{/bin/coreutils sha1sum -2 256 </dev/screen}
+            if (! ~ $#prev3 0 && ~ $h $prev1 && ~ $h $prev2 && ~ $h $prev3) {
+                /bin/coreutils sleep 1
+                h2=`{/bin/coreutils sha1sum -2 256 </dev/screen}
+                if (~ $h2 $h) {
+                    stable=1
+                    final=$h
+                }
+                if (! ~ $h2 $h) {
+                    prev1=()
+                    prev2=()
+                    prev3=()
+                }
+            }
+            if (~ $stable 0) {
+                prev3=$prev2
+                prev2=$prev1
+                prev1=$h
+            }
+        }
+    }
+    if (! ~ $stable 1) {
+        failmsg maturity-timeout
+    }
+    snap mature
+    if (/bin/coreutils cmp -s $dir/growing-full.hash $dir/mature-full.hash) {
+        failmsg no-growth-grow-to-mature
+    }
+    for (l in acme stats proof moss) {
+        if (! /bin/coreutils cmp -s $dir/before-$l.hash $dir/mature-$l.hash) {
+            failmsg interior-changed-mature $l
+        }
+    }
+    /bin/coreutils sleep 0.8
+
+    # Move the acme serifs window: its ornaments shed; its client interior and
+    # all other interiors stay intact.
+    echo 'move -minx 96 -miny 96' >$acmedir/wctl
+    /bin/coreutils sleep 0.5
+    check_rect acme $acmedir 96 96 456 296
+    snap moved
+    if (/bin/coreutils cmp -s $dir/mature-full.hash $dir/moved-full.hash) {
+        failmsg move-did-not-change-frame
+    }
+    for (l in acme stats proof moss) {
+        if (! /bin/coreutils cmp -s $dir/before-$l.hash $dir/moved-$l.hash) {
+            failmsg interior-changed-moved $l
+        }
+    }
+    /bin/coreutils sleep 0.8
+
+    # Resize the proof filigree window: its ornaments shed; the other three
+    # client interiors remain unchanged.
+    echo 'resize -r 48 430 440 690' >$proofdir/wctl
+    /bin/coreutils sleep 0.5
+    check_rect proof $proofdir 48 430 440 690
+    snap resized
+    if (/bin/coreutils cmp -s $dir/moved-full.hash $dir/resized-full.hash) {
+        failmsg resize-did-not-change-frame
+    }
+    for (l in acme stats moss) {
+        if (! /bin/coreutils cmp -s $dir/before-$l.hash $dir/resized-$l.hash) {
+            failmsg interior-changed-resized $l
+        }
+    }
+    /bin/coreutils sleep 0.8
+
+    # Hide the moved acme window: it leaves the frame and its ornaments stay
+    # gone; the remaining client interiors are unchanged.
+    echo 'hide' >$acmedir/wctl
+    /bin/coreutils sleep 0.5
+    w=`{/bin/cat $acmedir/wctl}
+    if (! ~ $w(6) hidden) {
+        failmsg hide-not-hidden $w(1) $w(2) $w(3) $w(4) $w(5) $w(6)
+    }
+    snap hidden
+    if (/bin/coreutils cmp -s $dir/resized-full.hash $dir/hidden-full.hash) {
+        failmsg hide-did-not-change-frame
+    }
+    for (l in stats proof moss) {
+        if (! /bin/coreutils cmp -s $dir/resized-$l.hash $dir/hidden-$l.hash) {
+            failmsg interior-changed-hidden $l
+        }
+    }
+    /bin/coreutils sleep 0.8
+    echo 'ORN-GATE done mode=enabled'
+}
+
+if (~ $mode classic) {
+    # Disabled classic control: wait past dwell and several growth ticks; the
+    # frame and every client interior must stay identical.
+    /bin/coreutils sleep 7.0
+    snap classic-stable
+    if (! /bin/coreutils cmp -s $dir/before-full.hash $dir/classic-stable-full.hash) {
+        failmsg classic-control-changed
+    }
+    for (l in acme stats proof moss) {
+        if (! /bin/coreutils cmp -s $dir/before-$l.hash $dir/classic-stable-$l.hash) {
+            failmsg interior-changed-classic-stable $l
+        }
+    }
+    /bin/coreutils sleep 0.8
+
+    echo 'move -minx 96 -miny 96' >$acmedir/wctl
+    /bin/coreutils sleep 0.5
+    check_rect acme $acmedir 96 96 456 296
+    snap moved
+    if (/bin/coreutils cmp -s $dir/classic-stable-full.hash $dir/moved-full.hash) {
+        failmsg classic-move-did-not-change-frame
+    }
+    for (l in acme stats proof moss) {
+        if (! /bin/coreutils cmp -s $dir/before-$l.hash $dir/moved-$l.hash) {
+            failmsg interior-changed-classic-moved $l
+        }
+    }
+    /bin/coreutils sleep 0.8
+
+    echo 'resize -r 48 430 440 690' >$proofdir/wctl
+    /bin/coreutils sleep 0.5
+    check_rect proof $proofdir 48 430 440 690
+    snap resized
+    if (/bin/coreutils cmp -s $dir/moved-full.hash $dir/resized-full.hash) {
+        failmsg classic-resize-did-not-change-frame
+    }
+    for (l in acme stats proof moss) {
+        if (! ~ $l proof) {
+            if (! /bin/coreutils cmp -s $dir/before-$l.hash $dir/resized-$l.hash) {
+                failmsg interior-changed-classic-resized $l
+            }
+        }
+    }
+    /bin/coreutils sleep 0.8
+
+    echo 'hide' >$acmedir/wctl
+    /bin/coreutils sleep 0.5
+    w=`{/bin/cat $acmedir/wctl}
+    if (! ~ $w(6) hidden) {
+        failmsg classic-hide-not-hidden $w(1) $w(2) $w(3) $w(4) $w(5) $w(6)
+    }
+    snap hidden
+    if (/bin/coreutils cmp -s $dir/resized-full.hash $dir/hidden-full.hash) {
+        failmsg classic-hide-did-not-change-frame
+    }
+    for (l in stats proof moss) {
+        if (! /bin/coreutils cmp -s $dir/resized-$l.hash $dir/hidden-$l.hash) {
+            failmsg interior-changed-classic-hidden $l
+        }
+    }
+    /bin/coreutils sleep 0.8
+    echo 'ORN-GATE done mode=classic'
+}
+
+/bin/coreutils sleep 3600

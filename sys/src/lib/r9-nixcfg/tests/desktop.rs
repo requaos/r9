@@ -4,8 +4,8 @@
 #![forbid(unsafe_code)]
 
 use r9_nixcfg::r9_desktop_config::{
-    ColorRole, Fit, FontSource, FontWeight, GeometryValue, Preset, RawDesktopSettings,
-    RawScrollStep, ScrollStep, StartupWindow,
+    ColorRole, Fit, FontSource, FontWeight, GeometryValue, OrnamentTheme, PillarFade, PillarLedges,
+    Preset, RawDesktopSettings, RawScrollStep, ScrollStep, StartupWindow,
 };
 use r9_nixcfg::{
     EvaluatedGeneration, MemoryLoader, NixCfgError, NixValue, NodeSpec, emit_configuration_nix,
@@ -182,6 +182,7 @@ fn default_desktop_canonical_json_golden() {
             r##""fbcons":{{"enable":false,"font":null}},"##,
             r##""input":{{"mouse":{{"bindings":[],"chordSlopPx":4,"chordWindowMs":55}},"scroll":{{"followsPointer":true,"invert":false,"linesPerStep":1,"wheel":{{"enable":true}}}}}},"##,
             r##""localWorkspaces":4,"##,
+            r##""ornaments":{{"defaultTheme":"by-label","dwellDelayMs":10000,"enable":false,"growthTickMs":125,"pillarFade":"bayer-dither","pillarLedges":"windows","vineSway":false}},"##,
             r##""plumber":{{"enable":false,"enableR9Enroll":true,"extraRules":[],"rulesFiles":["/sys/lib/plumb/basic"]}},"##,
             r##""shell":{{"font":{{"antialias":false,"fallbackPaths":[],"family":"mono","lineSpacing":2,"padding":6,"path":null,"scale":2,"size":0,"source":"builtin","weight":"normal"}},"trueColor":true}},"##,
             r##""theme":{{"borderWidth":4,"colors":{},"menu":{{"cornerRadius":0,"itemBevel":{{"enable":false,"thickness":1}},"itemCornerRadius":0,"itemGap":0,"itemInset":0}},"preset":"plan9-classic","scrollbar":{{"thumbCornerRadius":0,"trackCornerRadius":0}},"window":{{"bevel":{{"enable":false}},"cornerRadius":0}}}},"vdbarEnable":true,"windowManager":"rio-gpui"}}"##
@@ -202,6 +203,7 @@ fn design_example_canonical_json_golden() {
             r##""fbcons":{{"enable":false,"font":null}},"##,
             r##""input":{{"mouse":{{"bindings":["ctrl+right=button2","alt+left=button3","shift+right=cut","meta+left=paste","left+right=middle","ctrl+alt+middle=button1"],"chordSlopPx":4,"chordWindowMs":55}},"scroll":{{"followsPointer":false,"invert":true,"linesPerStep":5,"wheel":{{"enable":true}}}}}},"##,
             r##""localWorkspaces":4,"##,
+            r##""ornaments":{{"defaultTheme":"by-label","dwellDelayMs":10000,"enable":false,"growthTickMs":125,"pillarFade":"bayer-dither","pillarLedges":"windows","vineSway":false}},"##,
             r##""plumber":{{"enable":true,"enableR9Enroll":true,"extraRules":[],"rulesFiles":["/sys/lib/plumb/basic"]}},"##,
             r##""shell":{{"font":{{"antialias":false,"fallbackPaths":[],"family":"mono","lineSpacing":3,"padding":8,"path":null,"scale":2,"size":0,"source":"builtin","weight":"normal"}},"trueColor":true}},"##,
             r##""theme":{{"borderWidth":3,"colors":{},"menu":{{"cornerRadius":0,"itemBevel":{{"enable":false,"thickness":1}},"itemCornerRadius":0,"itemGap":0,"itemInset":0}},"preset":"dark","scrollbar":{{"thumbCornerRadius":0,"trackCornerRadius":0}},"window":{{"bevel":{{"enable":false}},"cornerRadius":0}}}},"vdbarEnable":true,"windowManager":"rio-gpui"}}"##
@@ -232,6 +234,11 @@ fn every_leaf_is_projected() {
                    scale = 6; size = 96; lineSpacing = 0; padding = 32; weight = "bold"; antialias = true; };
     input.mouse = { bindings = [ "left=button1" ]; chordWindowMs = 250; chordSlopPx = 0; };
     input.scroll = { linesPerStep = "page"; invert = true; followsPointer = false; wheel.enable = false; };
+    ornaments = {
+      enable = true; dwellDelayMs = 3600000; growthTickMs = 2000;
+      defaultTheme = "filigree"; pillarLedges = "screen-bottom"; pillarFade = "smooth-alpha";
+      vineSway = true;
+    };
   };
 "##);
     assert_eq!(r.background_image.as_deref(), Some("/lib/wall/a.png"));
@@ -267,6 +274,12 @@ fn every_leaf_is_projected() {
     assert!(r.scroll_invert);
     assert!(!r.scroll_follows_pointer);
     assert!(!r.scroll_wheel_enable);
+    assert!(r.ornaments_enable);
+    assert_eq!((r.ornaments_dwell_delay_ms, r.ornaments_growth_tick_ms), (3_600_000, 2000));
+    assert_eq!(r.ornaments_default_theme, "filigree");
+    assert_eq!(r.ornaments_pillar_ledges, "screen-bottom");
+    assert_eq!(r.ornaments_pillar_fade, "smooth-alpha");
+    assert!(r.ornaments_vine_sway);
 
     let settings = spec(r#"services.desktop.shell.font = { source = "plan9"; path = "/f.font"; weight = "bold"; };"#)
         .services
@@ -391,6 +404,11 @@ fn one_failure_per_code() {
         ),
         ("services.desktop.input.mouse.chordSlopPx = 33;", "E_DESKTOP_CHORD_TIMING"),
         ("services.desktop.input.scroll.linesPerStep = 0;", "E_DESKTOP_SCROLL"),
+        ("services.desktop.ornaments.dwellDelayMs = -1;", "E_DESKTOP_ORNAMENT_TIMING"),
+        ("services.desktop.ornaments.growthTickMs = 0;", "E_DESKTOP_ORNAMENT_TIMING"),
+        (r#"services.desktop.ornaments.defaultTheme = "neon";"#, "E_DESKTOP_ORNAMENT_THEME"),
+        (r#"services.desktop.ornaments.pillarLedges = "floor";"#, "E_DESKTOP_ORNAMENT_PILLAR"),
+        (r#"services.desktop.ornaments.pillarFade = "alpha";"#, "E_DESKTOP_ORNAMENT_PILLAR"),
     ];
     for (body, expected) in cases {
         assert_eq!(code(body), *expected, "{body}");
@@ -477,6 +495,8 @@ fn unknown_keys_in_new_groups_are_structural() {
         "services.desktop.input.scroll.smooth = true;",
         "services.desktop.input.scroll.wheel.speed = 2;",
         "services.desktop.input.scroll.wheel = { enable = false; horizontal = true; };",
+        "services.desktop.ornaments.sparkle = true;",
+        "services.desktop.ornaments.theme = \"moss\";",
     ] {
         let err = structural(body);
         assert!(err.to_string().contains("does not exist"), "{body}: {err}");
@@ -508,6 +528,8 @@ fn unknown_keys_under_false_conditions_are_structural() {
         "services = lib.mkIf false { desktop.vdbar.height = 3; };",
         "services.desktop.input = lib.mkOverride 50 (lib.mkIf false { mouse.accel = 2; });",
         "services.desktop.input.scroll.wheel = lib.mkIf false { speed = 2; };",
+        "services.desktop.ornaments = lib.mkIf false { sparkle = true; };",
+        "services.desktop.ornaments = lib.mkIf false (lib.mkForce { theme = \"moss\"; });",
     ] {
         let err = structural(body);
         assert!(err.to_string().contains("does not exist"), "{body}: {err}");
@@ -548,9 +570,49 @@ fn wrong_types_are_type_errors() {
         "services.desktop.effects.dropShadow.offsetX = { };",
         r#"services.desktop.input.scroll.wheel.enable = "no";"#,
         "services.desktop.input.scroll.wheel = true;",
+        r#"services.desktop.ornaments.enable = "true";"#,
+        r#"services.desktop.ornaments.dwellDelayMs = "10000";"#,
+        "services.desktop.ornaments.growthTickMs = true;",
+        "services.desktop.ornaments.defaultTheme = 1;",
+        r#"services.desktop.ornaments.pillarLedges = false;"#,
+        "services.desktop.ornaments.pillarFade = null;",
+        r#"services.desktop.ornaments.vineSway = "yes";"#,
+        "services.desktop.ornaments.enable = [ true ];",
+        "services.desktop.ornaments = 3;",
     ] {
         structural(body);
     }
+    for (body, path, expected) in [
+        (
+            r#"services.desktop.ornaments.enable = "true";"#,
+            "services.desktop.ornaments.enable",
+            "bool",
+        ),
+        (
+            "services.desktop.ornaments.dwellDelayMs = \"10000\";",
+            "services.desktop.ornaments.dwellDelayMs",
+            "int",
+        ),
+        (
+            "services.desktop.ornaments.defaultTheme = 1;",
+            "services.desktop.ornaments.defaultTheme",
+            "string",
+        ),
+        ("services.desktop.ornaments = 3;", "services.desktop.ornaments", "attrset"),
+    ] {
+        let err = structural(body);
+        assert!(
+            matches!(err, NixCfgError::TypeMismatch { ref attr_path, expected: found_expected, .. }
+                if attr_path == path && found_expected == expected),
+            "{body}: {err}"
+        );
+    }
+    let err = structural("services.desktop.ornaments.sparkle = true;");
+    assert!(
+        matches!(err, NixCfgError::UnknownOption { ref attr_path, .. }
+            if attr_path == "services.desktop.ornaments.sparkle"),
+        "{err}"
+    );
 }
 
 fn round_trip(body: &str) {
@@ -957,6 +1019,270 @@ fn startup_window_parity_fixtures_evaluate_and_reject() {
         ("invalid-desktop-startup-workspace.nix", "E_DESKTOP_STARTUP_WINDOW"),
         ("invalid-desktop-startup-count.nix", "E_DESKTOP_STARTUP_WINDOW"),
         ("invalid-desktop-startup-first-order.nix", "E_DESKTOP_BORDER"),
+    ] {
+        let path = root.join(fixture);
+        let err = r9_nixcfg::evaluate_node_config(
+            &r9_nixcfg::StdFsLoader,
+            path.to_str().unwrap(),
+            "x86_64",
+        )
+        .expect_err(fixture);
+        assert_eq!(err.schema_code(), Some(expected), "{fixture}: {err}");
+    }
+}
+
+#[test]
+fn ornament_defaults_bounds_and_typed_projection() {
+    let defaults = spec("").services.desktop.settings.ornaments;
+    assert!(!defaults.enable);
+    assert_eq!(defaults.dwell_delay_ms, 10000);
+    assert_eq!(defaults.growth_tick_ms, 125);
+    assert_eq!(defaults.default_theme, OrnamentTheme::ByLabel);
+    assert_eq!(defaults.pillar_ledges, PillarLedges::Windows);
+    assert_eq!(defaults.pillar_fade, PillarFade::BayerDither);
+    assert!(!defaults.vine_sway);
+
+    let node = spec(r##"
+  services.desktop.ornaments = {
+    enable = true;
+    dwellDelayMs = 3600000;
+    growthTickMs = 2000;
+    defaultTheme = "filigree";
+    pillarLedges = "screen-bottom";
+    pillarFade = "smooth-alpha";
+    vineSway = true;
+  };
+"##);
+    let ornaments = node.services.desktop.settings.ornaments.clone();
+    assert!(ornaments.enable);
+    assert_eq!(ornaments.dwell_delay_ms, 3_600_000);
+    assert_eq!(ornaments.growth_tick_ms, 2000);
+    assert_eq!(ornaments.default_theme, OrnamentTheme::Filigree);
+    assert_eq!(ornaments.pillar_ledges, PillarLedges::ScreenBottom);
+    assert_eq!(ornaments.pillar_fade, PillarFade::SmoothAlpha);
+    assert!(ornaments.vine_sway);
+    let json = desktop_json(&node);
+    assert!(
+        json.contains(r#""ornaments":{"defaultTheme":"filigree","dwellDelayMs":3600000,"enable":true,"growthTickMs":2000,"pillarFade":"smooth-alpha","pillarLedges":"screen-bottom","vineSway":true}"#),
+        "{json}"
+    );
+
+    let min = spec(
+        "services.desktop.ornaments = { dwellDelayMs = 0; growthTickMs = 10; defaultTheme = \"moss\"; pillarLedges = \"windows\"; pillarFade = \"bayer-dither\"; };",
+    )
+    .services
+    .desktop
+    .settings
+    .ornaments;
+    assert_eq!((min.dwell_delay_ms, min.growth_tick_ms), (0, 10));
+    assert_eq!(min.default_theme, OrnamentTheme::Moss);
+
+    for (theme, parsed) in [
+        ("moss", OrnamentTheme::Moss),
+        ("pillars", OrnamentTheme::Pillars),
+        ("serifs", OrnamentTheme::Serifs),
+        ("filigree", OrnamentTheme::Filigree),
+        ("by-label", OrnamentTheme::ByLabel),
+    ] {
+        let ornaments = spec(&format!(r#"services.desktop.ornaments.defaultTheme = "{theme}";"#))
+            .services
+            .desktop
+            .settings
+            .ornaments;
+        assert_eq!(ornaments.default_theme, parsed, "{theme}");
+    }
+}
+
+#[test]
+fn ornament_invariants_report_paths_and_first_failure_order() {
+    let invalid = |body: &str, expected_code: &str, expected_path: &str| {
+        let err = eval(body).expect_err(body);
+        assert_eq!(err.schema_code(), Some(expected_code), "{body}: {err}");
+        assert!(err.to_string().contains(expected_path), "{body}: {err}");
+    };
+    invalid(
+        "services.desktop.ornaments.dwellDelayMs = -1;",
+        "E_DESKTOP_ORNAMENT_TIMING",
+        "ornaments.dwellDelayMs",
+    );
+    invalid(
+        "services.desktop.ornaments.dwellDelayMs = 3600001;",
+        "E_DESKTOP_ORNAMENT_TIMING",
+        "ornaments.dwellDelayMs",
+    );
+    invalid(
+        "services.desktop.ornaments.growthTickMs = 9;",
+        "E_DESKTOP_ORNAMENT_TIMING",
+        "ornaments.growthTickMs",
+    );
+    invalid(
+        "services.desktop.ornaments.growthTickMs = 2001;",
+        "E_DESKTOP_ORNAMENT_TIMING",
+        "ornaments.growthTickMs",
+    );
+    for theme in ["neon", "By-Label", ""] {
+        invalid(
+            &format!(r#"services.desktop.ornaments.defaultTheme = "{theme}";"#),
+            "E_DESKTOP_ORNAMENT_THEME",
+            "ornaments.defaultTheme",
+        );
+    }
+    invalid(
+        r#"services.desktop.ornaments.pillarLedges = "ceiling";"#,
+        "E_DESKTOP_ORNAMENT_PILLAR",
+        "ornaments.pillarLedges",
+    );
+    invalid(
+        r#"services.desktop.ornaments.pillarFade = "alpha";"#,
+        "E_DESKTOP_ORNAMENT_PILLAR",
+        "ornaments.pillarFade",
+    );
+    invalid(
+        r##"services.desktop = { enable = false; ornaments = { enable = false; defaultTheme = "neon"; }; };"##,
+        "E_DESKTOP_ORNAMENT_THEME",
+        "ornaments.defaultTheme",
+    );
+
+    assert_eq!(
+        code("services.desktop = { ornaments = { dwellDelayMs = 3600001; growthTickMs = 1; defaultTheme = \"neon\"; pillarLedges = \"bad\"; }; };"),
+        "E_DESKTOP_ORNAMENT_TIMING"
+    );
+    assert_eq!(
+        code("services.desktop = { ornaments = { growthTickMs = 2001; defaultTheme = \"neon\"; }; };"),
+        "E_DESKTOP_ORNAMENT_TIMING"
+    );
+    assert_eq!(
+        code("services.desktop = { ornaments = { defaultTheme = \"neon\"; pillarLedges = \"bad\"; }; };"),
+        "E_DESKTOP_ORNAMENT_THEME"
+    );
+    assert_eq!(
+        code(r#"services.desktop = { ornaments.pillarLedges = "bad"; startupWindows = [ { command = "rc"; x = 0; y = 0; width = 1; height = 1; workspace = 65; } ]; };"#),
+        "E_DESKTOP_ORNAMENT_PILLAR"
+    );
+    assert_eq!(
+        code("services.desktop = { input.scroll.linesPerStep = 0; ornaments.dwellDelayMs = -1; };"),
+        "E_DESKTOP_SCROLL"
+    );
+}
+
+#[test]
+fn ornament_emitter_writes_enabled_and_dormant_nondefaults() {
+    let emitted = emit_configuration_nix(&spec(""));
+    assert!(!emitted.contains("ornaments"), "{emitted}");
+
+    let dormant_body = r#"
+  services.desktop = {
+    enable = false;
+    ornaments = {
+      enable = false;
+      dwellDelayMs = 250;
+      growthTickMs = 50;
+      defaultTheme = "pillars";
+      pillarLedges = "screen-bottom";
+      pillarFade = "smooth-alpha";
+      vineSway = true;
+    };
+  };
+"#;
+    let dormant = spec(dormant_body);
+    let emitted = emit_configuration_nix(&dormant);
+    assert!(
+        emitted.contains("    desktop = {\n      ornaments.dwellDelayMs = 250;\n      ornaments.growthTickMs = 50;\n      ornaments.defaultTheme = \"pillars\";\n      ornaments.pillarLedges = \"screen-bottom\";\n      ornaments.pillarFade = \"smooth-alpha\";\n      ornaments.vineSway = true;\n    };"),
+        "{emitted}"
+    );
+    assert!(!emitted.contains("ornaments.enable"), "{emitted}");
+    round_trip(dormant_body);
+
+    let enabled_body = r#"
+  services.desktop = {
+    enable = true;
+    ornaments = {
+      enable = true;
+      dwellDelayMs = 250;
+      growthTickMs = 50;
+      defaultTheme = "pillars";
+      pillarLedges = "screen-bottom";
+      pillarFade = "smooth-alpha";
+      vineSway = true;
+    };
+  };
+"#;
+    let enabled = spec(enabled_body);
+    let emitted = emit_configuration_nix(&enabled);
+    assert!(emitted.contains("ornaments.enable = true;"), "{emitted}");
+    round_trip(enabled_body);
+
+    let defaults_body = r#"
+  services.desktop = {
+    enable = true;
+    ornaments = {
+      enable = false;
+      dwellDelayMs = 10000;
+      growthTickMs = 125;
+      defaultTheme = "by-label";
+      pillarLedges = "windows";
+      pillarFade = "bayer-dither";
+      vineSway = false;
+    };
+  };
+"#;
+    let emitted = emit_configuration_nix(&spec(defaults_body));
+    assert!(!emitted.contains("ornaments"), "{emitted}");
+    round_trip(defaults_body);
+}
+
+#[test]
+fn ornament_parity_fixtures_evaluate_and_reject() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(4)
+        .expect("repo root")
+        .join("gates/nixcfg/fixtures");
+    for fixture in [
+        "valid-desktop-ornaments-enabled.nix",
+        "valid-desktop-ornaments-bounds.nix",
+        "valid-desktop-ornaments-dormant.nix",
+    ] {
+        let path = root.join(fixture);
+        for arch in ["x86_64", "aarch64"] {
+            r9_nixcfg::evaluate_node_config(
+                &r9_nixcfg::StdFsLoader,
+                path.to_str().unwrap(),
+                arch,
+            )
+            .unwrap_or_else(|err| panic!("{fixture} ({arch}): {err}"));
+        }
+    }
+    let enabled = r9_nixcfg::evaluate_node_config(
+        &r9_nixcfg::StdFsLoader,
+        root.join("valid-desktop-ornaments-enabled.nix").to_str().unwrap(),
+        "x86_64",
+    )
+    .expect("enabled ornament fixture");
+    assert!(enabled.spec.services.desktop.enable);
+    let ornaments = &enabled.spec.services.desktop.settings.ornaments;
+    assert!(ornaments.enable);
+    assert_eq!(ornaments.dwell_delay_ms, 250);
+    assert_eq!(ornaments.growth_tick_ms, 50);
+    assert_eq!(ornaments.default_theme, OrnamentTheme::Pillars);
+    assert_eq!(ornaments.pillar_ledges, PillarLedges::ScreenBottom);
+    assert_eq!(ornaments.pillar_fade, PillarFade::SmoothAlpha);
+    assert!(ornaments.vine_sway);
+
+    for (fixture, expected) in [
+        ("invalid-desktop-ornaments-dwell-negative.nix", "E_DESKTOP_ORNAMENT_TIMING"),
+        ("invalid-desktop-ornaments-dwell-high.nix", "E_DESKTOP_ORNAMENT_TIMING"),
+        ("invalid-desktop-ornaments-tick-zero.nix", "E_DESKTOP_ORNAMENT_TIMING"),
+        ("invalid-desktop-ornaments-tick-high.nix", "E_DESKTOP_ORNAMENT_TIMING"),
+        ("invalid-desktop-ornaments-theme.nix", "E_DESKTOP_ORNAMENT_THEME"),
+        ("invalid-desktop-ornaments-pillar-ledges.nix", "E_DESKTOP_ORNAMENT_PILLAR"),
+        ("invalid-desktop-ornaments-pillar-fade.nix", "E_DESKTOP_ORNAMENT_PILLAR"),
+        ("invalid-desktop-ornaments-first-timing-theme.nix", "E_DESKTOP_ORNAMENT_TIMING"),
+        ("invalid-desktop-ornaments-first-tick-theme.nix", "E_DESKTOP_ORNAMENT_TIMING"),
+        ("invalid-desktop-ornaments-first-theme-pillar.nix", "E_DESKTOP_ORNAMENT_THEME"),
+        ("invalid-desktop-ornaments-first-pillar-startup.nix", "E_DESKTOP_ORNAMENT_PILLAR"),
+        ("invalid-desktop-ornaments-first-scroll-timing.nix", "E_DESKTOP_SCROLL"),
+        ("invalid-desktop-ornaments-disabled.nix", "E_DESKTOP_ORNAMENT_THEME"),
     ] {
         let path = root.join(fixture);
         let err = r9_nixcfg::evaluate_node_config(

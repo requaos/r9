@@ -67,6 +67,9 @@ pub const POSITIVE_FIXTURES: &[&str] = &[
     "valid-hardware-raspi4b-stripped.nix",
     "valid-hardware-orangepi5pro.nix",
     "valid-hardware-extra.nix",
+    "valid-desktop-ornaments-enabled.nix",
+    "valid-desktop-ornaments-bounds.nix",
+    "valid-desktop-ornaments-dormant.nix",
 ];
 
 pub const NEGATIVE_FIXTURES: &[(&str, &str)] = &[
@@ -226,6 +229,19 @@ pub const NEGATIVE_FIXTURES: &[(&str, &str)] = &[
     ("invalid-hw-dep-yt6801.nix", "E_HW_DRIVER_DEP"),
     ("invalid-hw-dep-brcmfmac.nix", "E_HW_DRIVER_DEP"),
     ("invalid-hw-unknown-feature.nix", "E_HW_UNKNOWN_FEATURE"),
+    ("invalid-desktop-ornaments-dwell-negative.nix", "E_DESKTOP_ORNAMENT_TIMING"),
+    ("invalid-desktop-ornaments-dwell-high.nix", "E_DESKTOP_ORNAMENT_TIMING"),
+    ("invalid-desktop-ornaments-tick-zero.nix", "E_DESKTOP_ORNAMENT_TIMING"),
+    ("invalid-desktop-ornaments-tick-high.nix", "E_DESKTOP_ORNAMENT_TIMING"),
+    ("invalid-desktop-ornaments-theme.nix", "E_DESKTOP_ORNAMENT_THEME"),
+    ("invalid-desktop-ornaments-pillar-ledges.nix", "E_DESKTOP_ORNAMENT_PILLAR"),
+    ("invalid-desktop-ornaments-pillar-fade.nix", "E_DESKTOP_ORNAMENT_PILLAR"),
+    ("invalid-desktop-ornaments-first-timing-theme.nix", "E_DESKTOP_ORNAMENT_TIMING"),
+    ("invalid-desktop-ornaments-first-tick-theme.nix", "E_DESKTOP_ORNAMENT_TIMING"),
+    ("invalid-desktop-ornaments-first-theme-pillar.nix", "E_DESKTOP_ORNAMENT_THEME"),
+    ("invalid-desktop-ornaments-first-pillar-startup.nix", "E_DESKTOP_ORNAMENT_PILLAR"),
+    ("invalid-desktop-ornaments-first-scroll-timing.nix", "E_DESKTOP_SCROLL"),
+    ("invalid-desktop-ornaments-disabled.nix", "E_DESKTOP_ORNAMENT_THEME"),
 ];
 
 /// Native type / unknown-option rejections, kept out of the coded negative corpus.
@@ -260,6 +276,14 @@ pub const ISOLATED_FIXTURES: &[&str] = &[
     "isolated/unknown-menu-key.nix",
     "isolated/unknown-item-bevel-key.nix",
     "isolated/unknown-scrollbar-key.nix",
+    "isolated/unknown-ornaments-key.nix",
+    "isolated/type-ornaments-enable-string.nix",
+    "isolated/type-ornaments-dwell-string.nix",
+    "isolated/type-ornaments-tick-bool.nix",
+    "isolated/type-ornaments-theme-int.nix",
+    "isolated/type-ornaments-pillar-ledges-bool.nix",
+    "isolated/type-ornaments-pillar-fade-int.nix",
+    "isolated/type-ornaments-vine-sway-string.nix",
 ];
 
 pub const FLEET_NODES: &[&str] = &["cpu01", "da01", "enroll01", "fossil01", "venti01"];

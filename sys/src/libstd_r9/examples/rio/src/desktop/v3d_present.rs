@@ -575,8 +575,15 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
     ) -> Option<DesktopLayout> {
         let screen = desk.wm.screen();
         let snap = SceneSnapshot::of(desk, renderer.backdrop_serial(), &|id| gui.has(id));
+        let ornament_revision_changed = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|old| old.ornament_revision != snap.ornament_revision);
+        if ornament_revision_changed {
+            self.base_scene = None;
+        }
         let damaged_rects: Vec<Rectangle> = match &self.snapshot {
-            Some(old) if !self.full => match old.damage(&snap) {
+            Some(old) if !self.full && !ornament_revision_changed => match old.damage(&snap) {
                 Some(mut found) => {
                     found.append(&mut std::mem::take(&mut self.damage));
                     found
@@ -591,7 +598,7 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
                 vec![screen]
             }
         };
-        let full = self.full;
+        let full = self.full || ornament_revision_changed;
         self.full = false;
 
         let pending_gui_refresh = self.gui_cache.iter().any(|(&id, cached)| {
@@ -614,10 +621,15 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             return None;
         }
 
+        let ornament_revision_unchanged = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|old| old.ornament_revision == snap.ornament_revision);
         let snapshot_unchanged = self.snapshot.as_ref() == Some(&snap);
         let pointer_only = !full
             && damaged_rects.is_empty()
             && snapshot_unchanged
+            && ornament_revision_unchanged
             && !pending_gui_refresh
             && self.base_scene.is_some();
 
@@ -872,6 +884,11 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
                 scene.push(ScenePrimitive::Shadow(shadow));
             }
 
+            emit_ornament_quads(
+                &mut scene,
+                screen,
+                desk.ornaments.quads_for_window(w.id),
+            );
             if geom.has_border() {
                 let base = theme.border(focused);
                 let border_color = to_draw_color(base);
@@ -2711,6 +2728,37 @@ fn extract_subrect(rgba: &[u8], full_w: u32, full_rect: Rectangle, sub: Rectangl
 
 fn px_to_color(p: Px) -> Color {
     Color::rgba(p.r, p.g, p.b, p.a)
+}
+
+/// Builds plain screen-clipped scene quads in retained ornament order. Pure and
+/// deterministic: no radius, border, hitbox, atlas, or presentation state.
+pub fn ornament_scene_quads(
+    quads: &[crate::ornament::OrnamentQuad],
+    screen: Rectangle,
+) -> Vec<Quad> {
+    let screen = screen.canonical();
+    quads
+        .iter()
+        .map(|quad| {
+            let mut q = Quad::new(quad.rect, to_draw_color(quad.color));
+            q.clip = screen;
+            q
+        })
+        .collect()
+}
+
+/// Appends ornament quads in retained order as plain screen-clipped quads.
+pub(super) fn emit_ornament_quads(
+    scene: &mut Scene,
+    screen: Rectangle,
+    quads: &[crate::ornament::OrnamentQuad],
+) -> usize {
+    let emitted = ornament_scene_quads(quads, screen);
+    let count = emitted.len();
+    for quad in emitted {
+        scene.push(ScenePrimitive::Quad(quad));
+    }
+    count
 }
 
 fn emit_frame_outline(scene: &mut Scene, rect: Rectangle, thickness: i32, color: Color) {
@@ -5606,4 +5654,1275 @@ mod tests {
         assert_eq!(desktop.phase_counts(), phases_before);
     }
 
+    // ---- O4 ornament scene parity (host mocks + live WindowedDesktop) ----
+
+    const ORNAMENT_SCREEN: Rectangle = Rectangle::from_coords(0, 0, 800, 600);
+
+    fn ornament_resolved(
+        theme: r9_desktop_config::OrnamentTheme,
+    ) -> r9_desktop_config::ResolvedDesktop {
+        r9_desktop_config::ResolvedDesktop {
+            shadow: Some(r9_desktop_config::ShadowSpec {
+                offset_x: 0,
+                offset_y: 0,
+                radius: 8,
+                spread: 20,
+                color: r9_desktop_config::Rgba { r: 0, g: 0, b: 0, a: 90 },
+            }),
+            ornaments: r9_desktop_config::Ornaments {
+                enable: true,
+                dwell_delay_ms: 500,
+                growth_tick_ms: 100,
+                default_theme: theme,
+                pillar_ledges: r9_desktop_config::PillarLedges::Windows,
+                pillar_fade: r9_desktop_config::PillarFade::BayerDither,
+                vine_sway: false,
+            },
+            ..r9_desktop_config::ResolvedDesktop::default()
+        }
+    }
+
+    fn ornament_desktop(
+        resolved: r9_desktop_config::ResolvedDesktop,
+    ) -> (SceneRenderer<FsAssets>, WindowedDesktop, MockGui, WinId, WinId) {
+        let PreparedStyle { style, font, .. } = crate::desktop::prepare_style_with(
+            &resolved,
+            &r9_draw::fontfile::StdFontSource,
+            &FsAssets,
+            Some((ORNAMENT_SCREEN.dx() as u32, ORNAMENT_SCREEN.dy() as u32)),
+        );
+        let (mut desk, startup) =
+            WindowedDesktop::for_launch(ORNAMENT_SCREEN, style, &LaunchPlan::default());
+        let lower = startup.expect("initial window");
+        desk.wm.set_geometry(lower, Rectangle::from_coords(180, 140, 460, 340));
+        desk.wm.window_mut(lower).unwrap().label = "lower".into();
+        desk.apply_shell_output(lower, "lower ornament window\n");
+        let upper = desk.alloc_term_window(Some(Rectangle::from_coords(360, 220, 640, 460)));
+        desk.wm.window_mut(upper).unwrap().label = "upper".into();
+        desk.apply_shell_output(upper, "upper ornament window\n");
+        let renderer = SceneRenderer::new(FsAssets, font, &desk.style.theme);
+        (renderer, desk, MockGui::new(), lower, upper)
+    }
+
+    fn ornament_env(
+        theme: r9_desktop_config::OrnamentTheme,
+    ) -> (SceneRenderer<FsAssets>, WindowedDesktop, MockGui, WinId, WinId) {
+        ornament_desktop(ornament_resolved(theme))
+    }
+
+    fn ornament_advance_to_art(
+        desk: &mut WindowedDesktop,
+        mut now: u64,
+        ids: &[WinId],
+    ) -> u64 {
+        for _ in 0..200 {
+            if ids.iter().all(|&id| !desk.ornaments.quads_for_window(id).is_empty()) {
+                return now;
+            }
+            let Some(deadline) = desk.next_ornament_deadline() else {
+                panic!("no ornament deadline while waiting for {ids:?}");
+            };
+            now = deadline.max(now);
+            desk.sync_ornaments(now);
+        }
+        panic!("ornament art missing for {ids:?}");
+    }
+
+    fn ornament_advance_to_visual_change(
+        desk: &mut WindowedDesktop,
+        mut now: u64,
+        what: &str,
+    ) -> u64 {
+        let start_revision = desk.ornament_visual_revision();
+        for _ in 0..200 {
+            let Some(deadline) = desk.next_ornament_deadline() else {
+                panic!("no ornament deadline for {what}");
+            };
+            now = deadline.max(now);
+            let update = desk.sync_ornaments(now);
+            if update.visual_changed && desk.ornament_visual_revision() != start_revision {
+                return now;
+            }
+        }
+        panic!("no ornament visual change for {what}");
+    }
+
+    fn clone_mock_gui(gui: &MockGui) -> MockGui {
+        MockGui {
+            windows: gui.windows.clone(),
+            requests: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn assert_base_scene_ornaments(scene: &Scene, desk: &WindowedDesktop, gui: &MockGui) {
+        let screen = desk.wm.screen().canonical();
+        let primitives = scene.primitives();
+        let visible = desk.wm.visible_windows();
+        let expected_shadows = visible
+            .iter()
+            .filter(|&&id| {
+                let geom = desk.geometry(id).expect("geometry");
+                desk.style.resolved.shadow.as_ref().is_some_and(|spec| {
+                    make_shadow(geom.outer(), spec, desk.style.theme.window_corner_radius).is_some()
+                })
+            })
+            .count();
+        let shadow_count = primitives
+            .iter()
+            .filter(|primitive| matches!(primitive, ScenePrimitive::Shadow(_)))
+            .count();
+        assert_eq!(shadow_count, expected_shadows, "unexpected shadow count");
+
+        let mut from = 0usize;
+        for &id in &visible {
+            let geom = desk.geometry(id).expect("geometry");
+            let focused = desk.wm.focused() == Some(id);
+            let expected_quads = ornament_scene_quads(desk.ornaments.quads_for_window(id), screen);
+            let shadow = desk.style.resolved.shadow.as_ref().and_then(|spec| {
+                make_shadow(geom.outer(), spec, desk.style.theme.window_corner_radius)
+            });
+            let start = if let Some(shadow) = shadow {
+                let pos = primitives[from..]
+                    .iter()
+                    .position(|primitive| {
+                        matches!(primitive, ScenePrimitive::Shadow(s) if *s == shadow)
+                    })
+                    .map(|i| from + i)
+                    .unwrap_or_else(|| panic!("missing shadow for window {id}"));
+                pos + 1
+            } else {
+                from
+            };
+            let end = start + expected_quads.len();
+            let expected: Vec<ScenePrimitive> = expected_quads
+                .iter()
+                .cloned()
+                .map(ScenePrimitive::Quad)
+                .collect();
+            assert!(
+                end <= primitives.len(),
+                "missing ornament quads for window {id}"
+            );
+            assert_eq!(
+                &primitives[start..end],
+                expected.as_slice(),
+                "exact current ornament quads must immediately follow shadow for window {id}"
+            );
+            let mut cursor = end;
+            if geom.has_border() {
+                let border_color = to_draw_color(desk.style.theme.border(focused));
+                let outer_radius = geom.outer_radius();
+                if outer_radius > 0 || desk.style.theme.window_bevel {
+                    assert!(
+                        matches!(
+                            primitives.get(cursor),
+                            Some(ScenePrimitive::Quad(q))
+                                if q.bounds == geom.outer()
+                                    && q.background == border_color
+                                    && q.corner_radii == [outer_radius as f32; 4]
+                        ),
+                        "border must follow ornaments for window {id}"
+                    );
+                    cursor += 1;
+                    if desk.style.theme.window_bevel {
+                        cursor += 4;
+                    }
+                } else {
+                    let strips: Vec<ScenePrimitive> = geom
+                        .border_strips()
+                        .into_iter()
+                        .filter(|rect| !rect.is_empty())
+                        .map(|rect| ScenePrimitive::Quad(Quad::new(rect, border_color)))
+                        .collect();
+                    assert_eq!(
+                        &primitives[cursor..cursor + strips.len()],
+                        strips.as_slice(),
+                        "border strips must follow ornaments for window {id}"
+                    );
+                    cursor += strips.len();
+                }
+            }
+            let live_gui =
+                desk.terms.get(&id).is_some_and(|term| term.gui_active) && gui.has(id);
+            if live_gui {
+                let publish = geom.publish();
+                assert!(
+                    publish.is_some_and(|publish| primitives[cursor..].iter().any(|primitive| {
+                        match primitive {
+                            ScenePrimitive::PolychromeSprite(sprite) => sprite.clip == publish,
+                            ScenePrimitive::Quad(quad) => quad.bounds == publish,
+                            _ => false,
+                        }
+                    })),
+                    "body/GUI content must follow border for window {id}"
+                );
+                from = cursor;
+            } else {
+                let bg_rgba = desk.style.theme.window_background(focused);
+                let opacity = desk.style.opacity(focused);
+                let bg_color = to_draw_color(r9_desktop_config::Rgba {
+                    a: scale_alpha(bg_rgba.a, opacity),
+                    ..bg_rgba
+                });
+                let inner_radius = geom.inner_radius();
+                let mut body = Quad::new(geom.inner(), bg_color);
+                if inner_radius > 0 {
+                    body = body.with_radius([inner_radius as f32; 4]);
+                }
+                assert!(
+                    matches!(primitives.get(cursor), Some(ScenePrimitive::Quad(quad)) if *quad == body),
+                    "body must follow border for window {id}"
+                );
+                from = cursor + 1;
+            }
+        }
+    }
+
+    fn fresh_renderer_for(desk: &WindowedDesktop) -> SceneRenderer<FsAssets> {
+        let PreparedStyle { font, .. } = crate::desktop::prepare_style_with(
+            &desk.style.resolved,
+            &r9_draw::fontfile::StdFontSource,
+            &FsAssets,
+            Some((ORNAMENT_SCREEN.dx() as u32, ORNAMENT_SCREEN.dy() as u32)),
+        );
+        SceneRenderer::new(FsAssets, font, &desk.style.theme)
+    }
+
+    fn assert_v3d_fresh_scene(
+        desktop: &V3dDesktop<V3dPresenter>,
+        desk: &WindowedDesktop,
+        gui: &MockGui,
+        at: Point,
+        what: &str,
+    ) {
+        let atlas = desktop.presenter.shared_atlas();
+        let fresh_state = Rc::new(RefCell::new(MockV3dState::new()));
+        let fresh_shared: Rc<RefCell<Box<dyn V3dDevice>>> =
+            Rc::new(RefCell::new(Box::new(MockV3d(fresh_state))));
+        let presenter = V3dPresenter::from_shared_with_atlas(
+            fresh_shared,
+            ORNAMENT_SCREEN.dx() as u32,
+            ORNAMENT_SCREEN.dy() as u32,
+            Rc::clone(&atlas),
+        )
+        .expect("fresh V3D presenter");
+        let mut fresh = V3dDesktop::from_presenter(presenter);
+        fresh.font_metrics = desktop.font_metrics;
+        fresh.font_epoch = desktop.font_epoch;
+        let mut renderer = fresh_renderer_for(desk);
+        let fresh_gui = clone_mock_gui(gui);
+        let frame = fresh
+            .present(&mut renderer, desk, &fresh_gui, at)
+            .expect("fresh V3D present")
+            .expect("fresh V3D frame scheduled");
+        assert_eq!(fresh.scene_rebuilds, 1, "{what}: fresh V3D built once");
+        assert_eq!(fresh.pointer_only_frames, 0, "{what}: fresh V3D not pointer-only");
+        assert_eq!(
+            fresh.base_scene.as_ref(),
+            desktop.base_scene.as_ref(),
+            "{what}: V3D base scene differs from from-scratch oracle"
+        );
+        let expected = desktop.base_scene.as_ref().map_or(0, Scene::len)
+            + usize::from(desktop.cursor_tile.is_some());
+        assert_eq!(frame.primitives, expected, "{what}: V3D primitive count");
+        assert_eq!(
+            fresh.presenter_stats().render_calls,
+            1,
+            "{what}: fresh V3D render called once"
+        );
+        assert_eq!(
+            fresh.presenter_stats().frames_rendered,
+            1,
+            "{what}: fresh V3D frame rendered once"
+        );
+    }
+
+    fn assert_mali_fresh_scene(
+        desktop: &V3dDesktop<MaliPresenter>,
+        desk: &WindowedDesktop,
+        gui: &MockGui,
+        at: Point,
+        what: &str,
+    ) {
+        let atlas = desktop.presenter.shared_atlas();
+        let fresh_state = Rc::new(RefCell::new(MockMaliState::default()));
+        let fresh_shared: Rc<RefCell<Box<dyn MaliDevice>>> =
+            Rc::new(RefCell::new(Box::new(MockMali(fresh_state))));
+        let presenter = MaliPresenter::from_shared_with_config_and_atlas(
+            fresh_shared,
+            ORNAMENT_SCREEN.dx() as u32,
+            ORNAMENT_SCREEN.dy() as u32,
+            MaliPresenterConfig { target_count: 3, wait_mode: MaliWaitMode::Deferred },
+            Rc::clone(&atlas),
+        )
+        .expect("fresh Mali presenter");
+        let mut fresh = V3dDesktop::from_presenter(presenter);
+        fresh.font_metrics = desktop.font_metrics;
+        fresh.font_epoch = desktop.font_epoch;
+        let mut renderer = fresh_renderer_for(desk);
+        let fresh_gui = clone_mock_gui(gui);
+        let frame = fresh
+            .present(&mut renderer, desk, &fresh_gui, at)
+            .expect("fresh Mali present")
+            .expect("fresh Mali frame scheduled");
+        assert_eq!(fresh.scene_rebuilds, 1, "{what}: fresh Mali built once");
+        assert_eq!(fresh.pointer_only_frames, 0, "{what}: fresh Mali not pointer-only");
+        assert_eq!(
+            fresh.base_scene.as_ref(),
+            desktop.base_scene.as_ref(),
+            "{what}: Mali base scene differs from from-scratch oracle"
+        );
+        let expected = desktop.base_scene.as_ref().map_or(0, Scene::len)
+            + usize::from(desktop.cursor_tile.is_some());
+        assert_eq!(frame.primitives, expected, "{what}: Mali primitive count");
+        assert_eq!(
+            fresh.presenter_stats().render_calls,
+            1,
+            "{what}: fresh Mali render called once"
+        );
+        assert_eq!(
+            fresh.presenter_stats().frames_rendered,
+            1,
+            "{what}: fresh Mali frame rendered once"
+        );
+    }
+
+    #[test]
+    fn v3d_ornament_scene_order_revision_pointer_only_gui_and_oracle() {
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let mut v3d = V3dDesktop::from_device(Box::new(MockV3d(state.clone())), 800, 600).unwrap();
+        let (mut renderer, mut desk, mut gui, lower, upper) =
+            ornament_env(r9_desktop_config::OrnamentTheme::Moss);
+        desk.terms.get_mut(&upper).unwrap().gui_active = true;
+        let publish = desk.geometry(upper).and_then(|geom| geom.publish()).unwrap();
+        gui.set_window(upper, publish, gui_pixels(publish, 7));
+
+        let base = 10_000u64;
+        desk.sync_ornaments(base);
+        let mut now = ornament_advance_to_art(&mut desk, base, &[lower, upper]);
+        assert!(!desk.ornaments.quads_for_window(lower).is_empty());
+        assert!(!desk.ornaments.quads_for_window(upper).is_empty());
+        let mut pointer = Point::new(40, 40);
+        let first = v3d
+            .present(&mut renderer, &desk, &gui, pointer)
+            .unwrap()
+            .expect("first frame");
+        let first_primitives = first.primitives;
+        let first_draw_calls = first.draw_calls;
+        let d0 = v3d.diagnostics();
+        assert_eq!(d0.scene_rebuilds, 1);
+        assert_eq!(d0.pointer_only_frames, 0);
+        assert_eq!((d0.presenter.render_calls, d0.presenter.frames_rendered), (1, 1));
+        assert_eq!(state.borrow().submits, 1);
+        assert_eq!(
+            v3d.snapshot.as_ref().expect("snapshot").ornament_revision,
+            desk.ornament_visual_revision()
+        );
+        let initial_base = v3d.base_scene.clone().expect("base scene");
+        assert_base_scene_ornaments(&initial_base, &desk, &gui);
+        assert!(
+            initial_base
+                .primitives()
+                .iter()
+                .any(|primitive| matches!(primitive, ScenePrimitive::PolychromeSprite(_))),
+            "GUI atlas tiles must be in the base scene"
+        );
+        assert!(!gui.take_requests().is_empty(), "initial GUI readback");
+        assert_eq!(v3d.presenter.shared_atlas().borrow().pending_len(), 0);
+        assert_v3d_fresh_scene(&v3d, &desk, &gui, pointer, "initial ornament GUI frame");
+
+        let cached_base = v3d.base_scene.clone().expect("cached base");
+        let revision_before_move = desk.ornament_visual_revision();
+        pointer = Point::new(320, 210);
+        let moved = v3d
+            .present(&mut renderer, &desk, &gui, pointer)
+            .unwrap()
+            .expect("pointer frame");
+        let d1 = v3d.diagnostics();
+        assert_eq!(d1.scene_rebuilds, 1, "unchanged revision reuses cached base");
+        assert_eq!(d1.pointer_only_frames, 1);
+        assert_eq!((d1.presenter.render_calls, d1.presenter.frames_rendered), (2, 2));
+        assert_eq!(state.borrow().submits, 2);
+        assert_eq!(desk.ornament_visual_revision(), revision_before_move);
+        assert_eq!(v3d.base_scene.as_ref(), Some(&cached_base));
+        assert!(gui.take_requests().is_empty(), "pointer-only must not read GUI back");
+        assert_eq!(moved.primitives, first_primitives);
+        assert_eq!(moved.draw_calls, first_draw_calls);
+
+        let revision_before_growth = desk.ornament_visual_revision();
+        now = ornament_advance_to_visual_change(&mut desk, now, "v3d growth");
+        assert_ne!(desk.ornament_visual_revision(), revision_before_growth);
+        let growth = v3d
+            .present(&mut renderer, &desk, &gui, pointer)
+            .unwrap()
+            .expect("growth frame");
+        assert!(growth.primitives > 0);
+        let d2 = v3d.diagnostics();
+        assert_eq!(d2.scene_rebuilds, 2, "ornament revision change rebuilds base_scene");
+        assert_eq!(d2.pointer_only_frames, 1, "revision frame is not pointer-only");
+        assert_eq!((d2.presenter.render_calls, d2.presenter.frames_rendered), (3, 3));
+        assert_eq!(state.borrow().submits, 3);
+        let grown_base = v3d.base_scene.clone().expect("grown base");
+        assert_ne!(grown_base, cached_base);
+        assert_eq!(
+            v3d.snapshot.as_ref().expect("snapshot").ornament_revision,
+            desk.ornament_visual_revision()
+        );
+        assert_base_scene_ornaments(&grown_base, &desk, &gui);
+        assert_eq!(v3d.presenter.shared_atlas().borrow().pending_len(), 0);
+        let _ = gui.take_requests();
+        assert_v3d_fresh_scene(&v3d, &desk, &gui, pointer, "after ornament growth");
+
+        desk.wm.set_geometry(lower, Rectangle::from_coords(120, 100, 400, 300));
+        now += 1;
+        let update = desk.sync_ornaments(now);
+        assert!(update.visual_changed, "geometry move must shed ornaments");
+        assert!(desk.ornaments.quads_for_window(lower).is_empty());
+        assert!(!desk.ornaments.quads_for_window(upper).is_empty());
+        let _ = v3d
+            .present(&mut renderer, &desk, &gui, pointer)
+            .unwrap()
+            .expect("lifecycle frame");
+        let d3 = v3d.diagnostics();
+        assert_eq!(d3.scene_rebuilds, 3);
+        assert_eq!(d3.pointer_only_frames, 1);
+        assert_eq!((d3.presenter.render_calls, d3.presenter.frames_rendered), (4, 4));
+        assert_eq!(state.borrow().submits, 4);
+        let moved_base = v3d.base_scene.clone().expect("moved base");
+        assert_base_scene_ornaments(&moved_base, &desk, &gui);
+        let _ = gui.take_requests();
+        assert_v3d_fresh_scene(&v3d, &desk, &gui, pointer, "after move lifecycle");
+
+        let revision_before_regrow = desk.ornament_visual_revision();
+        let _ = ornament_advance_to_art(&mut desk, now + 1, &[lower]);
+        assert!(!desk.ornaments.quads_for_window(lower).is_empty());
+        assert_ne!(desk.ornament_visual_revision(), revision_before_regrow);
+        let _ = v3d
+            .present(&mut renderer, &desk, &gui, pointer)
+            .unwrap()
+            .expect("regrowth frame");
+        let d4 = v3d.diagnostics();
+        assert_eq!(d4.scene_rebuilds, 4);
+        assert_eq!(d4.pointer_only_frames, 1);
+        assert_eq!((d4.presenter.render_calls, d4.presenter.frames_rendered), (5, 5));
+        assert_eq!(state.borrow().submits, 5);
+        let regrown_base = v3d.base_scene.clone().expect("regrown base");
+        assert_base_scene_ornaments(&regrown_base, &desk, &gui);
+        let _ = gui.take_requests();
+        assert_v3d_fresh_scene(&v3d, &desk, &gui, pointer, "after regrowth lifecycle");
+
+        pointer = Point::new(333, 222);
+        let pointed = v3d
+            .present(&mut renderer, &desk, &gui, pointer)
+            .unwrap()
+            .expect("post-lifecycle pointer frame");
+        let d5 = v3d.diagnostics();
+        assert_eq!(d5.scene_rebuilds, 4);
+        assert_eq!(d5.pointer_only_frames, 2);
+        assert_eq!((d5.presenter.render_calls, d5.presenter.frames_rendered), (6, 6));
+        assert_eq!(state.borrow().submits, 6);
+        assert_eq!(v3d.base_scene.as_ref(), Some(&regrown_base));
+        assert!(gui.take_requests().is_empty());
+        assert_eq!(
+            pointed.primitives,
+            regrown_base.len() + usize::from(v3d.cursor_tile.is_some())
+        );
+    }
+
+    #[test]
+    fn mali_ornament_scene_order_revision_pointer_only_and_oracle() {
+        let state = Rc::new(RefCell::new(MockMaliState::default()));
+        let mut mali = V3dDesktop::from_mali_device(
+            Box::new(MockMali(Rc::clone(&state))),
+            800,
+            600,
+            3,
+        )
+        .unwrap();
+        let (mut renderer, mut desk, mut gui, lower, upper) =
+            ornament_env(r9_desktop_config::OrnamentTheme::Moss);
+        desk.terms.get_mut(&upper).unwrap().gui_active = true;
+        let publish = desk.geometry(upper).and_then(|geom| geom.publish()).unwrap();
+        gui.set_window(upper, publish, gui_pixels(publish, 5));
+
+        let base = 10_000u64;
+        desk.sync_ornaments(base);
+        let mut now = ornament_advance_to_art(&mut desk, base, &[lower, upper]);
+        let mut pointer = Point::new(40, 40);
+        let first = mali
+            .present(&mut renderer, &desk, &gui, pointer)
+            .unwrap()
+            .expect("mali first");
+        let first_primitives = first.primitives;
+        assert_eq!(mali.scene_rebuilds, 1);
+        assert_eq!(mali.pointer_only_frames, 0);
+        let stats0 = mali.presenter_stats();
+        assert_eq!((stats0.render_calls, stats0.frames_rendered), (1, 1));
+        {
+            let st = state.borrow();
+            assert_eq!((st.submits, st.flips), (1, 1));
+        }
+        let initial_base = mali.base_scene.clone().expect("mali base");
+        assert_base_scene_ornaments(&initial_base, &desk, &gui);
+        assert!(!gui.take_requests().is_empty(), "initial Mali GUI readback");
+        assert_eq!(mali.presenter.shared_atlas().borrow().pending_len(), 0);
+        assert_mali_fresh_scene(&mali, &desk, &gui, pointer, "mali initial ornament GUI frame");
+
+        let cached_base = mali.base_scene.clone().expect("cached mali base");
+        let revision_before_move = desk.ornament_visual_revision();
+        pointer = Point::new(320, 210);
+        let moved = mali
+            .present(&mut renderer, &desk, &gui, pointer)
+            .unwrap()
+            .expect("mali pointer frame");
+        assert_eq!(mali.scene_rebuilds, 1);
+        assert_eq!(mali.pointer_only_frames, 1);
+        let stats1 = mali.presenter_stats();
+        assert_eq!((stats1.render_calls, stats1.frames_rendered), (2, 2));
+        {
+            let st = state.borrow();
+            assert_eq!((st.submits, st.flips), (2, 2));
+        }
+        assert_eq!(desk.ornament_visual_revision(), revision_before_move);
+        assert_eq!(mali.base_scene.as_ref(), Some(&cached_base));
+        assert!(gui.take_requests().is_empty(), "Mali pointer-only must not read GUI back");
+        assert_eq!(moved.primitives, first_primitives);
+
+        let revision_before_growth = desk.ornament_visual_revision();
+        now = ornament_advance_to_visual_change(&mut desk, now, "mali growth");
+        assert_ne!(desk.ornament_visual_revision(), revision_before_growth);
+        let growth = mali
+            .present(&mut renderer, &desk, &gui, pointer)
+            .unwrap()
+            .expect("mali growth frame");
+        assert!(growth.primitives > 0);
+        assert_eq!(mali.scene_rebuilds, 2, "Mali ornament revision change rebuilds base");
+        assert_eq!(mali.pointer_only_frames, 1);
+        let stats2 = mali.presenter_stats();
+        assert_eq!((stats2.render_calls, stats2.frames_rendered), (3, 3));
+        {
+            let st = state.borrow();
+            assert_eq!((st.submits, st.flips), (3, 3));
+        }
+        let grown_base = mali.base_scene.clone().expect("mali grown base");
+        assert_ne!(grown_base, cached_base);
+        assert_base_scene_ornaments(&grown_base, &desk, &gui);
+        let _ = gui.take_requests();
+        assert_mali_fresh_scene(&mali, &desk, &gui, pointer, "mali after growth");
+
+        desk.wm.set_geometry(lower, Rectangle::from_coords(120, 100, 400, 300));
+        now += 1;
+        let update = desk.sync_ornaments(now);
+        assert!(update.visual_changed);
+        assert!(desk.ornaments.quads_for_window(lower).is_empty());
+        assert!(!desk.ornaments.quads_for_window(upper).is_empty());
+        let _ = mali
+            .present(&mut renderer, &desk, &gui, pointer)
+            .unwrap()
+            .expect("mali lifecycle frame");
+        assert_eq!(mali.scene_rebuilds, 3);
+        assert_eq!(mali.pointer_only_frames, 1);
+        let stats3 = mali.presenter_stats();
+        assert_eq!((stats3.render_calls, stats3.frames_rendered), (4, 4));
+        {
+            let st = state.borrow();
+            assert_eq!((st.submits, st.flips), (4, 4));
+        }
+        let moved_base = mali.base_scene.clone().expect("mali moved base");
+        assert_base_scene_ornaments(&moved_base, &desk, &gui);
+        let _ = gui.take_requests();
+        assert_mali_fresh_scene(&mali, &desk, &gui, pointer, "mali after move lifecycle");
+
+        pointer = Point::new(333, 222);
+        let pointed = mali
+            .present(&mut renderer, &desk, &gui, pointer)
+            .unwrap()
+            .expect("mali post-lifecycle pointer frame");
+        assert_eq!(mali.scene_rebuilds, 3);
+        assert_eq!(mali.pointer_only_frames, 2);
+        let stats4 = mali.presenter_stats();
+        assert_eq!((stats4.render_calls, stats4.frames_rendered), (5, 5));
+        {
+            let st = state.borrow();
+            assert_eq!((st.submits, st.flips), (5, 5));
+        }
+        assert_eq!(mali.base_scene.as_ref(), Some(&moved_base));
+        assert!(gui.take_requests().is_empty());
+        assert_eq!(
+            pointed.primitives,
+            moved_base.len() + usize::from(mali.cursor_tile.is_some())
+        );
+    }
+
+    #[test]
+    fn v3d_and_mali_ornament_quads_add_no_hitboxes() {
+        let (mut renderer, mut desk, gui, lower, upper) =
+            ornament_env(r9_desktop_config::OrnamentTheme::Moss);
+        let base = 10_000u64;
+        desk.sync_ornaments(base);
+        let _now = ornament_advance_to_art(&mut desk, base, &[lower, upper]);
+        let visible = desk.wm.visible_windows();
+        assert_eq!(visible.len(), 2);
+        for &id in &visible {
+            let geom = desk.geometry(id).unwrap();
+            let quads = desk.ornaments.quads_for_window(id);
+            assert!(!quads.is_empty());
+            for quad in quads {
+                assert!(quad.rect.intersect(geom.outer()).is_none());
+                assert!(ORNAMENT_SCREEN.contains_rect(quad.rect));
+                let pt = Point::new(quad.rect.min.x, quad.rect.min.y);
+                let expected = visible.iter().rev().copied().find(|&other| {
+                    desk.geometry(other).is_some_and(|other_geom| other_geom.outer_contains(pt))
+                });
+                assert_eq!(
+                    desk.wm.hit_test(pt),
+                    expected,
+                    "ornament point {pt:?} changed window hit test"
+                );
+            }
+        }
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let mut v3d = V3dDesktop::from_device(Box::new(MockV3d(state)), 800, 600).unwrap();
+        let layout = v3d
+            .layout(&mut renderer, &desk, &gui, Point::new(40, 40))
+            .expect("layout");
+        assert_eq!(layout.hitboxes.len(), visible.len());
+        assert!(layout.hitboxes.iter().all(|hitbox| visible.contains(&hitbox.id)));
+        let prepaint = v3d.prepaint(&mut renderer, &desk, &gui, &layout);
+        assert_eq!(prepaint.hitboxes.len(), visible.len());
+        assert!(prepaint.hitboxes.iter().all(|hitbox| visible.contains(&hitbox.id)));
+        let _ = v3d.paint(layout, prepaint).expect("paint");
+        assert_base_scene_ornaments(v3d.base_scene.as_ref().unwrap(), &desk, &gui);
+    }
+
+    #[test]
+    fn recovery_fallback_and_cpu_full_scene_keep_current_ornaments_once() {
+        use crate::desktop::{FullScenePresenter, GuiMode, SoftSurface, SurfaceOp};
+
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        state.borrow_mut().fail_submit_remaining = 1;
+        let mut recovery = V3dRecovery::from_device(
+            Box::new(MockV3d(state.clone())),
+            800,
+            600,
+            config(3, &[100, 200, 400], false),
+            0,
+        );
+        assert_eq!(recovery.state(), &V3dState::Hardware);
+        let (mut renderer, mut desk, gui, lower, upper) =
+            ornament_env(r9_desktop_config::OrnamentTheme::Moss);
+        let base = 10_000u64;
+        desk.sync_ornaments(base);
+        let now = ornament_advance_to_art(&mut desk, base, &[lower, upper]);
+        let at = Point::new(40, 40);
+        let outcome = recovery
+            .present(&mut renderer, &desk, &gui, at, now)
+            .expect("failing hardware present");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        assert!(recovery.desktop.is_none());
+        assert_eq!(state.borrow().reset_calls, 1);
+        assert!(recovery.take_software_invalidate());
+
+        let mut cpu = FullScenePresenter::new(GuiMode::Composite);
+        let mut surface = SoftSurface::new(ORNAMENT_SCREEN);
+        cpu.invalidate_all();
+        let ops_before = surface.log.len();
+        cpu.present(&mut surface, &mut renderer, &desk, at)
+            .expect("cpu fallback present");
+        let ops = &surface.log[ops_before..];
+        assert_eq!(
+            ops.iter()
+                .filter(|op| matches!(op, SurfaceOp::Show(rect) if *rect == ORNAMENT_SCREEN))
+                .count(),
+            1,
+            "exactly one complete full-screen show"
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|op| matches!(op, SurfaceOp::Upload { rect, blend: false } if *rect == ORNAMENT_SCREEN))
+                .count(),
+            1,
+            "exactly one complete base upload"
+        );
+        let mut fresh_cpu = FullScenePresenter::new(GuiMode::Composite);
+        let mut fresh_surface = SoftSurface::new(ORNAMENT_SCREEN);
+        let mut fresh_renderer = fresh_renderer_for(&desk);
+        fresh_cpu.invalidate_all();
+        fresh_cpu
+            .present(&mut fresh_surface, &mut fresh_renderer, &desk, at)
+            .expect("fresh cpu oracle");
+        assert_eq!(surface.screen.pixels, fresh_surface.screen.pixels);
+        assert_eq!(cpu.screen_image(), fresh_cpu.screen_image());
+
+        let disabled = r9_desktop_config::ResolvedDesktop {
+            ornaments: r9_desktop_config::Ornaments::default(),
+            ..ornament_resolved(r9_desktop_config::OrnamentTheme::Moss)
+        };
+        let (mut control_renderer, control_desk, _control_gui, _control_lower, _control_upper) =
+            ornament_desktop(disabled);
+        let mut control_cpu = FullScenePresenter::new(GuiMode::Composite);
+        let mut control_surface = SoftSurface::new(ORNAMENT_SCREEN);
+        control_cpu.invalidate_all();
+        control_cpu
+            .present(&mut control_surface, &mut control_renderer, &control_desk, at)
+            .expect("disabled ornament control");
+        let width = ORNAMENT_SCREEN.dx();
+        let mut saw_ornament_pixel = false;
+        'quads: for &id in &[lower, upper] {
+            for quad in desk.ornaments.quads_for_window(id) {
+                for y in quad.rect.min.y..quad.rect.max.y {
+                    for x in quad.rect.min.x..quad.rect.max.x {
+                        let index = (y * width + x) as usize;
+                        if surface.screen.pixels[index] != control_surface.screen.pixels[index] {
+                            saw_ornament_pixel = true;
+                            break 'quads;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_ornament_pixel,
+            "CPU fallback frame must include current ornament quads"
+        );
+
+        let deadline = recovery.next_deadline().expect("retry deadline");
+        assert_eq!(deadline, now + 100);
+        let outcome = recovery
+            .present(&mut renderer, &desk, &gui, at, deadline - 1)
+            .expect("pre-deadline software present");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        assert_eq!(state.borrow().reset_calls, 1);
+        let outcome = recovery
+            .present(&mut renderer, &desk, &gui, at, deadline)
+            .expect("recovery present");
+        assert_eq!(outcome, V3dPresentOutcome::Hardware);
+        assert_eq!(recovery.state(), &V3dState::Hardware);
+        assert_eq!(state.borrow().reset_calls, 1);
+        let desktop = recovery.desktop.as_ref().expect("recovered v3d desktop");
+        assert_eq!(desktop.scene_rebuilds, 1);
+        assert_eq!(desktop.pointer_only_frames, 0);
+        let stats = desktop.presenter_stats();
+        assert_eq!((stats.render_calls, stats.frames_rendered), (1, 1));
+        assert_eq!(recovery.hardware_frames(), 1);
+        assert_base_scene_ornaments(desktop.base_scene.as_ref().unwrap(), &desk, &gui);
+        assert_v3d_fresh_scene(desktop, &desk, &gui, at, "after v3d recovery");
+    }
+}
+
+#[cfg(test)]
+mod ornament_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use r9_desktop_config::Rgba;
+    use r9_draw::{Color, Rectangle};
+    use r9_gpui::scene::{Quad, Scene, ScenePrimitive, Shadow};
+    use r9_gpui::theme::to_draw_color;
+    use r9_gpui::{ScenePresenter, SoftwareScenePresenter, SoftwareSurface};
+
+    use super::emit_ornament_quads;
+    use crate::ornament::OrnamentQuad;
+
+    const SCENE_W: u32 = 32;
+    const SCENE_H: u32 = 24;
+
+    struct OracleSurface {
+        width: u32,
+        height: u32,
+        pixels: RefCell<Vec<u8>>,
+        fills: RefCell<Vec<(Rectangle, Color)>>,
+    }
+
+    impl OracleSurface {
+        fn new(width: u32, height: u32) -> Self {
+            Self {
+                width,
+                height,
+                pixels: RefCell::new(vec![0; (width as usize) * (height as usize) * 4]),
+                fills: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn snapshot(&self) -> Vec<u8> {
+            self.pixels.borrow().clone()
+        }
+
+        fn fills(&self) -> Vec<(Rectangle, Color)> {
+            self.fills.borrow().clone()
+        }
+    }
+
+    impl SoftwareSurface for OracleSurface {
+        fn fill_rect(&self, rect: Rectangle, color: Color) -> std::io::Result<()> {
+            self.fills.borrow_mut().push((rect, color));
+            let screen = Rectangle::from_coords(0, 0, self.width as i32, self.height as i32);
+            let Some(rect) = rect.canonical().intersect(screen) else {
+                return Ok(());
+            };
+            if rect.is_empty() || color.a() == 0 {
+                return Ok(());
+            }
+            let mut pixels = self.pixels.borrow_mut();
+            let src = [color.r(), color.g(), color.b(), color.a()];
+            for y in rect.min.y..rect.max.y {
+                for x in rect.min.x..rect.max.x {
+                    let off = ((y as usize) * (self.width as usize) + x as usize) * 4;
+                    let dst = [pixels[off], pixels[off + 1], pixels[off + 2], pixels[off + 3]];
+                    let out = source_over(dst, src);
+                    pixels[off..off + 4].copy_from_slice(&out);
+                }
+            }
+            Ok(())
+        }
+
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn source_over(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
+        let a = u32::from(src[3]);
+        let inv = 255 - a;
+        let blend = |s: u8, d: u8| -> u8 {
+            ((u32::from(s) * a + u32::from(d) * inv + 127) / 255) as u8
+        };
+        [blend(src[0], dst[0]), blend(src[1], dst[1]), blend(src[2], dst[2]), 255]
+    }
+
+    fn oracle_fill(
+        pixels: &mut [u8],
+        width: u32,
+        height: u32,
+        bounds: Rectangle,
+        clip: Rectangle,
+        color: Color,
+    ) {
+        let screen = Rectangle::from_coords(0, 0, width as i32, height as i32);
+        let Some(rect) = bounds
+            .canonical()
+            .intersect(clip.canonical())
+            .and_then(|rect| rect.intersect(screen))
+        else {
+            return;
+        };
+        if color.a() == 0 {
+            return;
+        }
+        let src = [color.r(), color.g(), color.b(), color.a()];
+        for y in rect.min.y..rect.max.y {
+            for x in rect.min.x..rect.max.x {
+                let off = ((y as usize) * (width as usize) + x as usize) * 4;
+                let dst = [pixels[off], pixels[off + 1], pixels[off + 2], pixels[off + 3]];
+                let out = source_over(dst, src);
+                pixels[off..off + 4].copy_from_slice(&out);
+            }
+        }
+    }
+
+    fn oracle_frame(scene: &Scene, width: u32, height: u32) -> Vec<u8> {
+        let screen = Rectangle::from_coords(0, 0, width as i32, height as i32);
+        let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+        oracle_fill(&mut pixels, width, height, screen, screen, scene.background);
+        for primitive in scene.primitives() {
+            match primitive {
+                ScenePrimitive::Quad(quad) => {
+                    if quad.bounds.is_empty() {
+                        continue;
+                    }
+                    assert!(
+                        quad.border_widths.iter().all(|width| *width <= 0.0),
+                        "oracle scenes use fill-only quads"
+                    );
+                    oracle_fill(
+                        &mut pixels,
+                        width,
+                        height,
+                        quad.bounds,
+                        quad.clip,
+                        quad.background,
+                    );
+                }
+                ScenePrimitive::Shadow(shadow) => {
+                    if !shadow.bounds.is_empty() {
+                        oracle_fill(
+                            &mut pixels,
+                            width,
+                            height,
+                            shadow.bounds,
+                            shadow.clip,
+                            shadow.color,
+                        );
+                    }
+                }
+                _ => panic!("oracle scene contains an unsupported primitive"),
+            }
+        }
+        pixels
+    }
+
+    fn render_software(
+        scene: &Scene,
+        width: u32,
+        height: u32,
+    ) -> (Vec<u8>, Vec<(Rectangle, Color)>) {
+        let surface = Rc::new(OracleSurface::new(width, height));
+        let mut presenter = SoftwareScenePresenter::new(
+            surface.clone() as Rc<dyn SoftwareSurface>,
+            width,
+            height,
+        );
+        let frame = presenter.render(scene).expect("software presenter renders scene");
+        assert_eq!(frame.primitives, scene.len());
+        assert_eq!(frame.draw_calls, scene.len());
+        assert!(frame.software);
+        (surface.snapshot(), surface.fills())
+    }
+
+    fn assert_frame_eq(expected: &[u8], actual: &[u8], width: u32) {
+        assert_eq!(expected.len(), actual.len());
+        for (i, (want, got)) in expected.iter().zip(actual).enumerate() {
+            if want != got {
+                let px = i / 4;
+                let x = px as u32 % width;
+                let y = px as u32 / width;
+                let off = px * 4;
+                panic!(
+                    "pixel ({x},{y}) mismatch: expected {:?}, got {:?}",
+                    &expected[off..off + 4],
+                    &actual[off..off + 4]
+                );
+            }
+        }
+    }
+
+    fn pixel_at(pixels: &[u8], width: u32, x: usize, y: usize) -> [u8; 4] {
+        let off = (y * width as usize + x) * 4;
+        [pixels[off], pixels[off + 1], pixels[off + 2], pixels[off + 3]]
+    }
+
+    fn assert_ornament_quad(primitive: &ScenePrimitive, quad: &OrnamentQuad, screen: Rectangle) {
+        let ScenePrimitive::Quad(emitted) = primitive else {
+            panic!("ornament primitive must be ScenePrimitive::Quad");
+        };
+        assert_eq!(emitted.bounds, quad.rect);
+        assert_eq!(emitted.clip, screen);
+        assert_eq!(emitted.background, to_draw_color(quad.color));
+        assert_eq!(emitted.border, Color::TRANSPARENT);
+        assert_eq!(emitted.corner_radii, [0.0; 4]);
+        assert_eq!(emitted.border_widths, [0.0; 4]);
+    }
+
+    struct SceneFixture {
+        scene: Scene,
+        quads_lower: [OrnamentQuad; 3],
+        quads_upper: [OrnamentQuad; 2],
+    }
+
+    fn ordered_scene_fixture() -> SceneFixture {
+        let screen = Rectangle::from_coords(0, 0, SCENE_W as i32, SCENE_H as i32);
+        let mut scene = Scene::new(screen);
+        scene.background = to_draw_color(Rgba { r: 16, g: 24, b: 32, a: 0xFF });
+
+        let quads_lower = [
+            OrnamentQuad {
+                rect: Rectangle::from_coords(1, 6, 5, 10),
+                color: Rgba { r: 220, g: 180, b: 60, a: 0xFF },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(2, 8, 5, 14),
+                color: Rgba { r: 60, g: 140, b: 220, a: 128 },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(2, 8, 5, 14),
+                color: Rgba { r: 240, g: 80, b: 120, a: 64 },
+            },
+        ];
+        let quads_upper = [
+            OrnamentQuad {
+                rect: Rectangle::from_coords(4, 12, 20, 14),
+                color: Rgba { r: 250, g: 250, b: 250, a: 160 },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(16, 15, 20, 20),
+                color: Rgba { r: 10, g: 30, b: 20, a: 0xFF },
+            },
+        ];
+
+        let mut shadow = Shadow::new(
+            Rectangle::from_coords(4, 4, 20, 20),
+            to_draw_color(Rgba { r: 0, g: 0, b: 0, a: 96 }),
+            3.0,
+        );
+        shadow.clip = screen;
+        scene.push(ScenePrimitive::Shadow(shadow));
+        assert_eq!(emit_ornament_quads(&mut scene, screen, &quads_lower), 3);
+        scene.push(ScenePrimitive::Quad(
+            Quad::new(Rectangle::from_coords(6, 5, 18, 18), Color::rgba(180, 180, 180, 255))
+                .with_radius([2.0; 4]),
+        ));
+        scene.push(ScenePrimitive::Quad(Quad::new(
+            Rectangle::from_coords(7, 6, 17, 17),
+            Color::rgba(30, 70, 110, 255),
+        )));
+
+        let mut shadow = Shadow::new(
+            Rectangle::from_coords(18, 7, 32, 23),
+            to_draw_color(Rgba { r: 0, g: 0, b: 0, a: 80 }),
+            3.0,
+        );
+        shadow.clip = screen;
+        scene.push(ScenePrimitive::Shadow(shadow));
+        assert_eq!(emit_ornament_quads(&mut scene, screen, &quads_upper), 2);
+        scene.push(ScenePrimitive::Quad(Quad::new(
+            Rectangle::from_coords(20, 8, 31, 21),
+            Color::rgba(180, 180, 180, 255),
+        )));
+        scene.push(ScenePrimitive::Quad(Quad::new(
+            Rectangle::from_coords(21, 9, 30, 20),
+            Color::rgba(60, 40, 90, 255),
+        )));
+
+        SceneFixture { scene, quads_lower, quads_upper }
+    }
+
+    #[test]
+    fn emit_ornament_quads_preserves_fields_order_and_straight_alpha() {
+        let screen = Rectangle::from_coords(0, 0, 64, 48);
+        let quads = [
+            OrnamentQuad {
+                rect: Rectangle::from_coords(1, 2, 5, 7),
+                color: Rgba { r: 0x11, g: 0x22, b: 0x33, a: 0xFF },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(5, 4, 12, 9),
+                color: Rgba { r: 0xAA, g: 0xBB, b: 0xCC, a: 0x80 },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(5, 4, 12, 9),
+                color: Rgba { r: 0x01, g: 0x02, b: 0x03, a: 0x40 },
+            },
+        ];
+        let mut scene = Scene::new(screen);
+        assert_eq!(emit_ornament_quads(&mut scene, screen, &quads), quads.len());
+        assert_eq!(scene.len(), quads.len());
+        for (i, quad) in quads.iter().enumerate() {
+            assert_ornament_quad(&scene.primitives()[i], quad, screen);
+        }
+        let ScenePrimitive::Quad(translucent) = &scene.primitives()[1] else {
+            unreachable!("checked above");
+        };
+        assert_eq!(translucent.background, Color(0xAABB_CC80));
+        assert_eq!(translucent.background.a(), 0x80);
+    }
+
+    #[test]
+    fn emit_ornament_quads_handles_empty_input_and_canonical_screen_clip() {
+        let screen = Rectangle::from_coords(0, 0, 16, 12);
+        let mut scene = Scene::new(screen);
+        assert_eq!(emit_ornament_quads(&mut scene, screen, &[]), 0);
+        assert!(scene.is_empty());
+
+        let reversed = Rectangle::from_coords(16, 12, 0, 0);
+        let quads = [OrnamentQuad {
+            rect: Rectangle::from_coords(2, 3, 4, 5),
+            color: Rgba::rgb(1, 2, 3),
+        }];
+        assert_eq!(emit_ornament_quads(&mut scene, reversed, &quads), 1);
+        assert_ornament_quad(&scene.primitives()[0], &quads[0], screen);
+
+        let empty_screen = Rectangle::from_coords(0, 0, 0, 0);
+        let mut empty = Scene::new(empty_screen);
+        assert_eq!(emit_ornament_quads(&mut empty, empty_screen, &quads), 1);
+        assert_ornament_quad(&empty.primitives()[0], &quads[0], empty_screen);
+    }
+
+    #[test]
+    fn scene_orders_ornaments_after_shadow_and_before_border_and_body() {
+        let fixture = ordered_scene_fixture();
+        let screen = Rectangle::from_coords(0, 0, SCENE_W as i32, SCENE_H as i32);
+        let primitives = fixture.scene.primitives();
+        assert_eq!(primitives.len(), 11);
+
+        assert!(matches!(primitives[0], ScenePrimitive::Shadow(_)));
+        for (i, quad) in fixture.quads_lower.iter().enumerate() {
+            assert_ornament_quad(&primitives[1 + i], quad, screen);
+        }
+        let ScenePrimitive::Quad(lower_border) = &primitives[4] else {
+            panic!("lower border must follow lower ornaments");
+        };
+        assert_eq!(lower_border.bounds, Rectangle::from_coords(6, 5, 18, 18));
+        assert_eq!(lower_border.corner_radii, [2.0; 4]);
+        let ScenePrimitive::Quad(lower_body) = &primitives[5] else {
+            panic!("lower body must follow lower border");
+        };
+        assert_eq!(lower_body.bounds, Rectangle::from_coords(7, 6, 17, 17));
+
+        assert!(matches!(primitives[6], ScenePrimitive::Shadow(_)));
+        for (i, quad) in fixture.quads_upper.iter().enumerate() {
+            assert_ornament_quad(&primitives[7 + i], quad, screen);
+        }
+        let ScenePrimitive::Quad(upper_border) = &primitives[9] else {
+            panic!("upper border must follow upper ornaments");
+        };
+        assert_eq!(upper_border.bounds, Rectangle::from_coords(20, 8, 31, 21));
+        let ScenePrimitive::Quad(upper_body) = &primitives[10] else {
+            panic!("upper body must follow upper border");
+        };
+        assert_eq!(upper_body.bounds, Rectangle::from_coords(21, 9, 30, 20));
+    }
+
+    #[test]
+    fn full_scene_oracle_matches_ordered_ornament_occlusion_pixels() {
+        let fixture = ordered_scene_fixture();
+        let expected = oracle_frame(&fixture.scene, SCENE_W, SCENE_H);
+        let (actual, fills) = render_software(&fixture.scene, SCENE_W, SCENE_H);
+        assert_frame_eq(&expected, &actual, SCENE_W);
+
+        let screen = Rectangle::from_coords(0, 0, SCENE_W as i32, SCENE_H as i32);
+        assert_eq!(fills.len(), 12);
+        assert_eq!(fills[0], (screen, fixture.scene.background));
+        for (i, quad) in fixture.quads_lower.iter().enumerate() {
+            assert_eq!(fills[2 + i], (quad.rect, to_draw_color(quad.color)));
+        }
+        for (i, quad) in fixture.quads_upper.iter().enumerate() {
+            assert_eq!(fills[8 + i], (quad.rect, to_draw_color(quad.color)));
+        }
+    }
+
+    #[test]
+    fn software_oracle_matches_canonical_rounding_for_opaque_and_overlapping_translucent_quads() {
+        let screen = Rectangle::from_coords(0, 0, 24, 16);
+        let background = Rgba { r: 32, g: 48, b: 64, a: 0xFF };
+        let quads = [
+            OrnamentQuad {
+                rect: Rectangle::from_coords(2, 2, 12, 10),
+                color: Rgba { r: 200, g: 50, b: 20, a: 0xFF },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(5, 5, 15, 13),
+                color: Rgba { r: 40, g: 150, b: 180, a: 0x80 },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(8, 3, 18, 8),
+                color: Rgba { r: 240, g: 64, b: 128, a: 0x60 },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(10, 4, 16, 7),
+                color: Rgba { r: 16, g: 224, b: 48, a: 0x37 },
+            },
+        ];
+        let mut scene = Scene::new(screen);
+        scene.background = to_draw_color(background);
+        assert_eq!(emit_ornament_quads(&mut scene, screen, &quads), 4);
+
+        let (pixels, fills) = render_software(&scene, 24, 16);
+        let expected = oracle_frame(&scene, 24, 16);
+        assert_frame_eq(&expected, &pixels, 24);
+        assert_eq!(fills.len(), 5);
+        for (i, quad) in quads.iter().enumerate() {
+            assert_eq!(fills[1 + i], (quad.rect, to_draw_color(quad.color)));
+        }
+
+        assert_eq!(pixel_at(&pixels, 24, 0, 0), [32, 48, 64, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 3, 3), [200, 50, 20, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 6, 12), [36, 99, 122, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 6, 6), [120, 100, 100, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 13, 7), [113, 86, 124, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 16, 4), [110, 54, 88, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 12, 4), [90, 91, 79, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 11, 5), [133, 116, 97, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 10, 4), [172, 91, 58, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 13, 5), [92, 116, 108, 255]);
+    }
+
+    #[test]
+    fn translucent_overlap_order_is_observable_in_oracle_pixels() {
+        let screen = Rectangle::from_coords(0, 0, 12, 8);
+        let background = Rgba { r: 32, g: 48, b: 64, a: 0xFF };
+        let first = OrnamentQuad {
+            rect: Rectangle::from_coords(2, 1, 10, 7),
+            color: Rgba { r: 240, g: 64, b: 128, a: 0x60 },
+        };
+        let second = OrnamentQuad {
+            rect: Rectangle::from_coords(4, 2, 11, 6),
+            color: Rgba { r: 16, g: 224, b: 48, a: 0x37 },
+        };
+        let build = |quads: &[OrnamentQuad]| {
+            let mut scene = Scene::new(screen);
+            scene.background = to_draw_color(background);
+            assert_eq!(emit_ornament_quads(&mut scene, screen, quads), quads.len());
+            scene
+        };
+        let forward = build(&[first.clone(), second.clone()]);
+        let swapped = build(&[second, first]);
+
+        let forward_expected = oracle_frame(&forward, 12, 8);
+        let swapped_expected = oracle_frame(&swapped, 12, 8);
+        let (forward_pixels, _) = render_software(&forward, 12, 8);
+        let (swapped_pixels, _) = render_software(&swapped, 12, 8);
+        assert_frame_eq(&forward_expected, &forward_pixels, 12);
+        assert_frame_eq(&swapped_expected, &swapped_pixels, 12);
+
+        assert_eq!(pixel_at(&forward_pixels, 12, 5, 3), [90, 91, 79, 255]);
+        assert_eq!(pixel_at(&swapped_pixels, 12, 5, 3), [108, 78, 86, 255]);
+        assert_ne!(forward_pixels, swapped_pixels);
+    }
+
+    #[test]
+    fn software_oracle_crops_quads_to_screen_and_skips_off_screen_quads() {
+        let width = 20;
+        let height = 14;
+        let screen = Rectangle::from_coords(0, 0, width, height);
+        let background = Rgba { r: 10, g: 20, b: 30, a: 0xFF };
+        let quads = [
+            OrnamentQuad {
+                rect: Rectangle::from_coords(-4, -3, 6, 5),
+                color: Rgba { r: 200, g: 100, b: 50, a: 0xFF },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(14, 10, 30, 25),
+                color: Rgba { r: 80, g: 160, b: 240, a: 0x80 },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(-2, 6, 25, 9),
+                color: Rgba { r: 240, g: 200, b: 80, a: 0x64 },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(25, 0, 30, 5),
+                color: Rgba { r: 255, g: 0, b: 0, a: 0xFF },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(-10, -10, -2, -2),
+                color: Rgba { r: 0, g: 255, b: 0, a: 0xFF },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(20, 14, 22, 16),
+                color: Rgba { r: 0, g: 0, b: 255, a: 0xFF },
+            },
+        ];
+        let mut scene = Scene::new(screen);
+        scene.background = to_draw_color(background);
+        assert_eq!(emit_ornament_quads(&mut scene, screen, &quads), quads.len());
+        assert_eq!(scene.len(), quads.len());
+
+        let (pixels, fills) = render_software(&scene, width as u32, height as u32);
+        let expected = oracle_frame(&scene, width as u32, height as u32);
+        assert_frame_eq(&expected, &pixels, width as u32);
+        assert_eq!(
+            fills,
+            [
+                (screen, scene.background),
+                (Rectangle::from_coords(0, 0, 6, 5), to_draw_color(quads[0].color)),
+                (Rectangle::from_coords(14, 10, 20, 14), to_draw_color(quads[1].color)),
+                (Rectangle::from_coords(0, 6, 20, 9), to_draw_color(quads[2].color)),
+            ]
+        );
+
+        assert_eq!(pixel_at(&pixels, width as u32, 0, 0), [200, 100, 50, 255]);
+        assert_eq!(pixel_at(&pixels, width as u32, 19, 13), [45, 90, 135, 255]);
+        assert_eq!(pixel_at(&pixels, width as u32, 0, 7), [100, 91, 50, 255]);
+        assert_eq!(pixel_at(&pixels, width as u32, 5, 10), [10, 20, 30, 255]);
+        assert_eq!(pixel_at(&pixels, width as u32, 13, 13), [10, 20, 30, 255]);
+    }
 }

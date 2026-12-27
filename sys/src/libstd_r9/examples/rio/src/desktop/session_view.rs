@@ -98,6 +98,7 @@ impl Seat {
             self.announce = false;
             self.pressed = false;
             desktop.cancel_pointer();
+            let _ = desktop.reconcile_ornaments(at);
             self.local = !self.virtual_only && mode == "local";
             dev.offscreen = !self.local;
             if !self.local && !self.virtual_only {
@@ -112,6 +113,7 @@ impl Seat {
         if self.target.is_none() && name != "-" {
             let image = display.view_image(name)?;
             desktop.resize_screen(image.rect());
+            let _ = desktop.reconcile_ornaments(at);
             dev.resize(display, image.rect())?;
             self.target = Some(image);
             self.announce = true;
@@ -137,6 +139,7 @@ impl Seat {
                             self.focus = Some(sid.to_string());
                             self.changed = true;
                             changed = true;
+                            let _ = desktop.reconcile_ornaments(at);
                             eprintln!(
                                 "rio: linked {mode} generation={generation} {}x{}",
                                 view.rect.dx(),
@@ -170,6 +173,7 @@ impl Seat {
                         sid.to_string(),
                         View { generation, image, rect, full, name, ready: false },
                     );
+                    let _ = desktop.reconcile_ornaments(at);
                     presenter.invalidate_all();
                     changed = true;
                 }
@@ -199,6 +203,7 @@ impl Seat {
         }
         self.views.retain(|sid, v| present.contains(&(sid.as_str(), v.generation)));
         if self.views.len() != was {
+            let _ = desktop.reconcile_ornaments(at);
             presenter.invalidate_all();
             changed = true;
             eprintln!("rio: original view restored");

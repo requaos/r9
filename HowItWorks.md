@@ -2049,3 +2049,63 @@ idle frames skip rendering and presentation.
   VOP2/HDMI vblank/scanout release evidence remains pending; host metrics are
   debug-build mock/CPU timings, not hardware refresh claims. No new unsafe code
   sites were added by this work.
+
+## rio living window ornaments (2026-12-26)
+
+Opt-in procedural ornaments decorate stationary native `rio` windows outside
+their outer rectangles. `services.desktop.ornaments` (disabled by default;
+`enable`, `dwellDelayMs`, `growthTickMs`, `defaultTheme`, `pillarLedges`,
+`pillarFade`, `vineSway`) flows through the same Nix → `r9-nixcfg` →
+`r9-desktop-config` → `svc/desktop.cfg` → `ResolvedDesktop` → `DesktopStyle`
+path as the rest of the desktop contract. The additive v1 amendment keeps old
+`desktop.cfg` fixtures byte-identical and rejects malformed/duplicate/legacy
+ornament keys; see `docs/r9-desktop-customization.md` §14 and
+`sys/src/lib/r9-desktop-config/CONTRACT.md`. Disabled desktops remain classic
+pixel-for-pixel.
+
+- **Core and lifecycle:** `rio/src/ornament/` owns deterministic SplitMix64
+  math, bounded exterior-only clipped quad rasterization, four elapsed-time
+  themes (moss/fungi/vines, pillars on screen-bottom or lower-window ledges,
+  serif construction sketches, clothoid filigree with occupancy grid), and a
+  retained `RioOrnamentManager` stored on `WindowedDesktop`. Reconciliation
+  before snapshots handles add/remove, geometry, labels, visibility,
+  workspace/sticky changes, restacking, pillar ledgers and `DragMode`:
+  movement/resize/sweep sheds art immediately and restarts dwell when settled;
+  focus/content/cursor/restack preserve state unless a pillar ledge changes.
+  `growthTickMs` only samples retained state; themes use elapsed `u64` time with
+  a 2000 ms / 16-quantum catch-up bound and never use a zero timestamp.
+- **Scheduling and rendering:** the ornament deadline joins the native event
+  loop's earliest-deadline wait; only an actual ordered-quad revision change
+  schedules one depth-one complete frame. Static mature ornaments without sway
+  retain no ornament-owned deadline (no claim of zero unrelated process
+  wakeups); eligible swaying moss vines are intentionally periodic. Per window,
+  cached `OrnamentQuad`s paint after optional shadow and before border/body/GUI/
+  terminal inside every back-to-front slice. CPU (`FullScenePresenter` /
+  `SceneRenderer`) and V3D/Mali (`V3dDesktop` complete `Scene`) consume the same
+  ordered clipped quads; CPU composition and the r9-gpui host oracle use
+  canonical `+127` rounded straight-alpha source-over. Ornament visual revision
+  is part of `SceneSnapshot`, invalidates stale V3D/Mali pointer-only base reuse
+  and still requires one complete render/present per scheduled frame; idle
+  frames do nothing. No path primitive, ornament atlas, input hitbox or client
+  coordinate change exists.
+- **Configuration and resources:** live activation (neutral pointer, no modal
+  gesture) clears on disable, starts a new dwell on theme changes, rebuilds
+  pillars at the activation timestamp on ledge/fade changes, preserves
+  generator progress while resetting the sample clock on dwell/cadence changes,
+  and refreshes sway quads/deadlines only on visible pixel change. Fixed
+  constants bound 32 ornamented windows, 2 MiB per-window generator memory,
+  8 MiB total, 2 MiB aggregate occupancy grids (1 MiB/window), points/quads/
+  tendrils/columns/plates/arrays and a fixed coalesced 32-entry diagnostic
+  table. One deterministic back-to-front admission pass sheds only the affected
+  ornament without partial output or timer retry; resource-shed windows hold no
+  generator or deadline and are reconsidered only on membership/resource change.
+  The original prototype in `docs/rio-living-window-ornaments/ornament-reference.md`
+  remains subordinate design history.
+- **Evidence:** host tests (H) cover config/wire/Nix parity, lifecycle,
+  scheduler, full-frame CPU oracle equality and V3D/Mali mock scene/software-
+  oracle parity; sustained-load metrics and symmetric QEMU gate evidence are
+  recorded in `docs/rio-living-window-ornaments/VERIFICATION.md`. Physical
+  Orange Pi CPU/VOP2 and Mali (fail-closed without a real display backend)
+  gates remain pending; V3D physical validation is scope-pending because
+  Raspberry Pi hardware is out of project scope (RK3588S has no VideoCore/V3D
+  path). No new unsafe code sites were added.

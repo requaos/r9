@@ -576,6 +576,83 @@ fn desktop_startup_windows_host_nix_and_r9_nixcfg_agree() {
 }
 
 #[test]
+fn desktop_ornaments_host_nix_parity_and_enabled_desktop_cfg() {
+    let root = repo_root();
+    let fixture = root.join("gates/nixcfg/fixtures/valid-desktop-ornaments-enabled.nix");
+    let evaluated = r9_nixcfg::evaluate_node_config(
+        &r9_nixcfg::StdFsLoader,
+        fixture.to_str().expect("fixture path"),
+        "x86_64",
+    )
+    .expect("valid-desktop-ornaments-enabled.nix evaluates");
+    let lock = fs::read_to_string(root.join("gates/nixcfg/flake.lock")).expect("flake.lock");
+    let lock: serde_json::Value = serde_json::from_str(&lock).expect("flake.lock JSON");
+    let rev = lock["nodes"]["nixpkgs"]["locked"]["rev"].as_str().expect("nixpkgs rev");
+    let fleet = root.join("nix/lib/eval-r9-fleet.nix");
+    let expr = format!(
+        "let nixpkgs = builtins.getFlake \"github:NixOS/nixpkgs/{rev}\"; \
+         fleetLib = import {} {{ inherit (nixpkgs) lib; }}; \
+         node = fleetLib.evalR9Node {{ module = {}; arch = \"x86_64\"; }}; \
+         in node.spec",
+        fleet.display(),
+        fixture.display()
+    );
+    let nix_spec = nix_eval_json(&root, &expr);
+    let rust_spec: serde_json::Value =
+        serde_json::from_str(&evaluated.spec.to_canonical_json()).expect("rust JSON");
+    assert_eq!(nix_spec, rust_spec, "host Nix and r9-nixcfg ornament specs agree");
+    assert_eq!(
+        nix_spec["services"]["desktop"]["ornaments"],
+        serde_json::json!({
+            "defaultTheme": "pillars",
+            "dwellDelayMs": 250,
+            "enable": true,
+            "growthTickMs": 50,
+            "pillarFade": "smooth-alpha",
+            "pillarLedges": "screen-bottom",
+            "vineSway": true,
+        })
+    );
+
+    let compiled =
+        r9_rebuild::generation::compile_units(1, &evaluated).expect("ornament fixture compiles");
+    let cfg = compiled.service_files.get("desktop.cfg").expect("desktop.cfg");
+    let mut last = 0;
+    for line in [
+        "ornaments.defaultTheme=pillars\n",
+        "ornaments.dwellDelayMs=250\n",
+        "ornaments.enable=true\n",
+        "ornaments.growthTickMs=50\n",
+        "ornaments.pillarFade=smooth-alpha\n",
+        "ornaments.pillarLedges=screen-bottom\n",
+        "ornaments.vineSway=true\n",
+    ] {
+        let offset = cfg[last..]
+            .find(line)
+            .unwrap_or_else(|| panic!("desktop.cfg missing {line:?} in bytewise order\n{cfg}"));
+        last += offset + line.len();
+    }
+    let decoded = r9_nixcfg::r9_desktop_config::decode(cfg.as_bytes()).expect("decode desktop.cfg");
+    let reencoded = r9_nixcfg::r9_desktop_config::encode(&decoded).expect("re-encode");
+    assert_eq!(reencoded, cfg.as_bytes(), "desktop.cfg roundtrip is byte-exact");
+
+    let old_fixture = root.join("gates/nixcfg/fixtures/valid-desktop-modern.nix");
+    let old = r9_nixcfg::evaluate_node_config(
+        &r9_nixcfg::StdFsLoader,
+        old_fixture.to_str().expect("fixture path"),
+        "x86_64",
+    )
+    .expect("valid-desktop-modern.nix evaluates");
+    let compiled_old =
+        r9_rebuild::generation::compile_units(1, &old).expect("modern fixture compiles");
+    let old_cfg = compiled_old.service_files.get("desktop.cfg").expect("desktop.cfg");
+    assert!(
+        !old_cfg.contains("ornaments."),
+        "default ornaments must be omitted from pre-amendment fixtures\n{old_cfg}"
+    );
+}
+
+#[test]
 fn raspi4b_profile_startup_layout_matches_host_nix_and_emits_desktop_cfg() {
     let root = repo_root();
     let profile = root.join("nix/profiles/raspi4b.nix");

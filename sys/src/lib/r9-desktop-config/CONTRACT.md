@@ -58,9 +58,13 @@ unsigned conversion. `<path>` is the `DesktopError.path` string.
 | 22 | `input.mouse.bindings` | length ≤ 112 (unreachable after row 21; kept for parity) | `BINDING` |
 | 23 | `input.mouse.chordWindowMs`, then `.chordSlopPx` | 0…250, 0…32 | `CHORD_TIMING` |
 | 24 | `input.scroll.linesPerStep` | `Int` ≥ 1 (any positive i64), or `Str` exactly `page` | `SCROLL` |
+| 24a | `ornaments.dwellDelayMs`, then `ornaments.growthTickMs` | 0…3600000, then 10…2000 | `ORNAMENT_TIMING` |
+| 24b | `ornaments.defaultTheme` | ∈ {moss, pillars, serifs, filigree, by-label} | `ORNAMENT_THEME` |
+| 24c | `ornaments.pillarLedges`, then `ornaments.pillarFade` | `windows` or `screen-bottom`; then `bayer-dither` or `smooth-alpha` | `ORNAMENT_PILLAR` |
 
 `input.scroll.wheel.enable` (amendment below) is a plain bool with no row: it
-cannot fail validation.
+cannot fail validation. The ornament booleans (amendment 2026-12-26) likewise
+have no row and cannot fail validation.
 
 * **Colour:** `#` + exactly 6 or 8 ASCII hex digits, either case, alpha last,
   implicit `FF` (`ColorValue::parse`). The raw spelling is kept.
@@ -117,6 +121,8 @@ Encoding (byte-exact; fixtures in `fixtures/`):
   `effects.windowOpacity.{focused,unfocused}`, `input.mouse.{chordSlopPx,chordWindowMs}`,
   `input.scroll.{followsPointer,invert,linesPerStep}`, `input.scroll.wheel.enable`
   (optional, see the amendment),
+  `ornaments.{defaultTheme,dwellDelayMs,enable,growthTickMs,pillarFade,pillarLedges,vineSway}`
+  (all optional, see amendment 2026-12-26),
   `shell.font.{antialias,family,lineSpacing,padding,path,scale,size,source,weight}`,
   `theme.borderWidth`, `theme.colors.<role>`, `theme.menu.{cornerRadius,itemBevel.enable,itemBevel.thickness,itemCornerRadius,itemGap,itemInset}`,
   `theme.preset`, `theme.scrollbar.{thumbCornerRadius,trackCornerRadius}`,
@@ -150,7 +156,8 @@ Decoding:
    two uppercase hex digits encoding a byte that must be escaped ⇒ `BadEscape`.
 5. Missing `vdbar`, then `workspaces`, then the first missing non-null scalar
    in sorted key order ⇒ `MissingKey`. `input.scroll.wheel.enable` is exempt
-   (absent means `true`).
+   (absent means `true`); the 2026-12-26 ornament scalars are exempt (absent
+   means their defaults).
 6. The resulting `RawDesktopSettings` must pass `validate` (`Invalid`).
 7. Legacy: only `vdbar`, `workspaces`, `autolaunch` (values raw, not
    unescaped; control bytes ⇒ `BadValue`); settings = defaults; `legacy = true`.
@@ -283,3 +290,41 @@ Full option contract, types and semantics: `docs/r9-desktop-customization.md`
   default and re-encodes as omission. A repeated key is `DuplicateKey`, a
   malformed value is `BadValue`, an unknown key is `UnknownKey`; headerless
   legacy files reject all new keys as `UnknownKey`.
+
+## Amendment 2026-12-26: `services.desktop.ornaments` (owner-approved)
+
+`version` stays `1`. Every existing fixture remains byte-identical and decodes.
+Toggling `enable` is the master opt-in: when `false`, rio preserves classic
+frames, while non-default dormant ornament settings remain representable.
+
+* Options under `services.desktop.ornaments`:
+  `enable` (bool, default `false`), `dwellDelayMs` (integer 0…3600000, default
+  10000), `growthTickMs` (integer 10…2000, default 125), `defaultTheme`
+  (`moss`, `pillars`, `serifs`, `filigree`, `by-label`; default `by-label`),
+  `pillarLedges` (`windows`, `screen-bottom`; default `windows`),
+  `pillarFade` (`bayer-dither`, `smooth-alpha`; default `bayer-dither`), and
+  `vineSway` (bool, default `false`).
+* Raw fields: `RawDesktopSettings::{ornaments_enable,
+  ornaments_dwell_delay_ms, ornaments_growth_tick_ms,
+  ornaments_default_theme, ornaments_pillar_ledges, ornaments_pillar_fade,
+  ornaments_vine_sway}` (always present, not gated by `shell-ext`). Validated
+  `DesktopSettings::ornaments` / `Ornaments`; resolved
+  `ResolvedDesktop::ornaments` copies the validated value. Exported enums:
+  `OrnamentTheme`, `PillarLedges`, `PillarFade`.
+* Validation adds rows 24a…24c in the table above, after row 24 and before the
+  startup-window rows. New codes: `E_DESKTOP_ORNAMENT_TIMING`,
+  `E_DESKTOP_ORNAMENT_THEME`, `E_DESKTOP_ORNAMENT_PILLAR`. The booleans cannot
+  fail. Range checks stay on the signed `i64` before conversion to `u32`.
+* Wire: seven optional scalar keys, bytewise sorted as
+  `ornaments.defaultTheme`, `ornaments.dwellDelayMs`, `ornaments.enable`,
+  `ornaments.growthTickMs`, `ornaments.pillarFade`,
+  `ornaments.pillarLedges`, `ornaments.vineSway`. Each is omitted at its
+  default and present only when non-default; `enable=false` is omitted, and
+  non-default dormant settings (for example `dwellDelayMs` while disabled)
+  still encode. Strings use the normal escaping rule.
+* Absent keys decode to defaults. An explicit default value decodes to the
+  default and re-encodes as omission. A repeated key is `DuplicateKey`, a
+  malformed value is `BadValue`, and an unknown key is `UnknownKey`. Headerless
+  legacy files reject all seven keys as `UnknownKey`, and a legacy encode with
+  non-default ornaments is `LegacyCustomized`. Pre-amendment readers may reject
+  the new keys as `UnknownKey`; rio and r9-rebuild ship together.

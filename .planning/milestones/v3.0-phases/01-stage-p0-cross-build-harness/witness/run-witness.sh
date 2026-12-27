@@ -155,7 +155,7 @@ PROFILE_LIST=(q35 q35lowmcfg q35net q35exec q35churn q35shell q35churnshell q35c
 # drawterm-gate-x64 left the full tier with the mesh-only rescope (2026-12-16).
 FULL_APPS=(boot-r9-x64 boot-r9-smoke-x64 boot-r9-tier1-x64
 	boot-r9-net-smoke-x64 boot-r9-services-x64 boot-r9-churn-x64 boot-r9-auth-x64
-	boot-r9-smp-stress-x64 boot-r9-mem-pressure-x64)
+	boot-r9-smp-stress-x64 boot-r9-mem-pressure-x64 boot-r9-ornaments-x64)
 # The moved apps' ACTUAL R9_GATE_OUT directories (app:dir).  The flake
 # app attr name and the output directory differ for eight of the ten
 # full apps (boot-r9-smoke-x64 writes smoke-r9-x64, ...); stop C copied
@@ -172,6 +172,7 @@ FULL_APP_OUT_DIRS=(
 	boot-r9-auth-x64:smoke-r9-auth-x64
 	boot-r9-smp-stress-x64:smp-stress-r9-x64
 	boot-r9-mem-pressure-x64:mem-pressure-r9-x64
+	boot-r9-ornaments-x64:rio-living-window-ornaments-x64
 	boot-r9-net-soak-x64:soak-r9-net-x64
 	boot-r9-stress-x64:stress-r9-net-x64
 )

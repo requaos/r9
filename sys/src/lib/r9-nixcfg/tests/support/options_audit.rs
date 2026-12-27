@@ -521,6 +521,17 @@ pub fn validation_codes(path: &str) -> Vec<&'static str> {
             add_code(&mut codes, "E_DESKTOP_CHORD_TIMING")
         }
         "services.desktop.input.scroll.linesPerStep" => add_code(&mut codes, "E_DESKTOP_SCROLL"),
+        "services.desktop.ornaments.dwellDelayMs"
+        | "services.desktop.ornaments.growthTickMs" => {
+            add_code(&mut codes, "E_DESKTOP_ORNAMENT_TIMING")
+        }
+        "services.desktop.ornaments.defaultTheme" => {
+            add_code(&mut codes, "E_DESKTOP_ORNAMENT_THEME")
+        }
+        "services.desktop.ornaments.pillarLedges"
+        | "services.desktop.ornaments.pillarFade" => {
+            add_code(&mut codes, "E_DESKTOP_ORNAMENT_PILLAR")
+        }
         "services.desktop.startupWindows" => {
             add_code(&mut codes, "E_DESKTOP_STARTUP_WINDOW");
         }
@@ -802,6 +813,17 @@ pub fn rebuild_effect(path: &str) -> &'static str {
         | "services.desktop.plumber.extraRules" => "Written to svc/plumbing.",
         "services.desktop.fbcons.enable" => "Emits fbcons daemon unit.",
         "services.desktop.fbcons.font" => "Projected into canonical spec and generation digest.",
+        "services.desktop.ornaments.enable" => {
+            "Encoded as ornaments.enable in svc/desktop.cfg when non-default; opts into living window ornaments."
+        }
+        "services.desktop.ornaments.dwellDelayMs"
+        | "services.desktop.ornaments.growthTickMs"
+        | "services.desktop.ornaments.defaultTheme"
+        | "services.desktop.ornaments.pillarLedges"
+        | "services.desktop.ornaments.pillarFade"
+        | "services.desktop.ornaments.vineSway" => {
+            "Written to svc/desktop.cfg as ornaments.<key> when non-default."
+        }
         "services.audio.enable" => "Allows beacon.audio (when exportSink) and mux default unit.",
         "services.audio.exportSink" => "Emits beacon.audio unit when audio is enabled.",
         "services.audio.instance" => "beacon.audio -r audio:<instance>.",

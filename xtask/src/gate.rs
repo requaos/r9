@@ -25,6 +25,7 @@ pub const FULL_APPS_X86_64: &[&str] = &[
     "boot-r9-auth-x64",
     "boot-r9-smp-stress-x64",
     "boot-r9-mem-pressure-x64",
+    "boot-r9-ornaments-x64",
 ];
 
 pub const FULL_APPS_AARCH64: &[&str] = &[
@@ -34,6 +35,7 @@ pub const FULL_APPS_AARCH64: &[&str] = &[
     "boot-r9-cpu",
     "boot-r9-smp-stress",
     "boot-r9-mem-pressure",
+    "boot-r9-ornaments-a64",
 ];
 
 /// Map flake attributes to the scripts' `R9_GATE_OUT` defaults. Using the attribute as a
@@ -48,6 +50,7 @@ pub const FULL_APP_OUT_DIRS_X86_64: &[(&str, &str)] = &[
     ("boot-r9-auth-x64", "smoke-r9-auth-x64"),
     ("boot-r9-smp-stress-x64", "smp-stress-r9-x64"),
     ("boot-r9-mem-pressure-x64", "mem-pressure-r9-x64"),
+    ("boot-r9-ornaments-x64", "rio-living-window-ornaments-x64"),
 ];
 
 /// The two tap-venue apps are NOT in the full tier (they need the owner's
@@ -70,6 +73,7 @@ pub const FULL_APPS_X86_64_NO_SCRIPT: &[&str] = &[
     "boot-r9-net-smoke-x64",
     "boot-r9-churn-x64",
     "boot-r9-smp-stress-x64",
+    "boot-r9-ornaments-x64",
 ];
 
 /// Tap-venue x86_64 apps moved onto `r9-vm` whose scripts were retired.
@@ -88,6 +92,7 @@ pub const FULL_APPS_AARCH64_NO_SCRIPT: &[&str] = &[
     "boot-r9-tier1",
     "boot-r9-cpu",
     "boot-r9-smp-stress",
+    "boot-r9-ornaments-a64",
 ];
 
 pub const FULL_APP_OUT_DIRS_AARCH64: &[(&str, &str)] = &[
@@ -97,6 +102,7 @@ pub const FULL_APP_OUT_DIRS_AARCH64: &[(&str, &str)] = &[
     ("boot-r9-cpu", "cpu-r9"),
     ("boot-r9-smp-stress", "smp-stress-r9"),
     ("boot-r9-mem-pressure", "mem-pressure-r9"),
+    ("boot-r9-ornaments-a64", "rio-living-window-ornaments-a64"),
 ];
 
 /// The app's actual `R9_GATE_OUT` directory name for `arch` (`app`
@@ -378,10 +384,11 @@ mod tests {
             "boot-r9-auth-x64",
             "boot-r9-smp-stress-x64",
             "boot-r9-mem-pressure-x64",
+            "boot-r9-ornaments-x64",
         ] {
             assert!(x86_64.contains(&app), "x86-64 full tier lacks {app}: {x86_64:?}");
         }
-        assert_eq!(x86_64.len(), 9);
+        assert_eq!(x86_64.len(), 10);
         assert!(!x86_64.contains(&"drawterm-gate-x64"), "the drawterm gate is retired (mesh-only)");
 
         let aarch64 = full_apps(Arch::Aarch64);
@@ -392,10 +399,11 @@ mod tests {
             "boot-r9-cpu",
             "boot-r9-smp-stress",
             "boot-r9-mem-pressure",
+            "boot-r9-ornaments-a64",
         ] {
             assert!(aarch64.contains(&app), "aarch64 full tier lacks {app}: {aarch64:?}");
         }
-        assert_eq!(aarch64.len(), 6);
+        assert_eq!(aarch64.len(), 7);
 
         assert!(full_apps(Arch::Riscv64).is_empty());
     }

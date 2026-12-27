@@ -11,6 +11,7 @@ use r9_desktop_config::{Rgba, ShadowSpec};
 use r9_draw::geom::{Point, Rectangle};
 
 use crate::geometry::{bevel_is_highlight, effective_radius, rounded_contains_pixel, rounded_row_span};
+use crate::ornament::OrnamentQuad;
 
 /// Contract colour as a raster pixel.
 pub const fn px(c: Rgba) -> Px {
@@ -48,6 +49,36 @@ fn image_bounds(img: &Image, origin: Point) -> Rectangle {
         origin.x.saturating_add(img.width.min(i32::MAX as u32) as i32),
         origin.y.saturating_add(img.height.min(i32::MAX as u32) as i32),
     )
+}
+
+/// Canonical rounded straight-alpha source-over for ornament quads.
+///
+/// Opaque destinations use `out = (src * src_a + dst * (255 - src_a) + 127) / 255`
+/// with output alpha 255. Transparent destinations take the source unchanged
+/// (straight alpha preserved). For partial destination alpha:
+/// `out_a = (sa * 255 + da * (255 - sa) + 127) / 255` and
+/// `out_c = (s * sa * 255 + d * da * (255 - sa) + 127 * out_a) / (255 * out_a)`,
+/// which reduces exactly to the opaque rule at `da = 255` and to the source at
+/// `da = 0`.
+#[inline]
+fn blend_ornament_px(dst: Px, src: Px) -> Px {
+    if src.a == 0 {
+        return dst;
+    }
+    if src.a == 255 || dst.a == 0 {
+        return src;
+    }
+    let sa = src.a as u32;
+    let da = dst.a as u32;
+    if da == 255 {
+        let mix = |s: u8, d: u8| ((s as u32 * sa + d as u32 * (255 - sa) + 127) / 255) as u8;
+        return Px::rgba(mix(src.r, dst.r), mix(src.g, dst.g), mix(src.b, dst.b), 255);
+    }
+    let out_a = (sa * 255 + da * (255 - sa) + 127) / 255;
+    let mix = |s: u8, d: u8| {
+        ((s as u32 * sa * 255 + d as u32 * da * (255 - sa) + 127 * out_a) / (255 * out_a)) as u8
+    };
+    Px::rgba(mix(src.r, dst.r), mix(src.g, dst.g), mix(src.b, dst.b), out_a as u8)
 }
 
 /// 5×7 glyph rows taken once per rune from `guitools::canvas`.
@@ -183,6 +214,46 @@ impl<'a> Canvas<'a> {
                 x1 = x1.min(sx1);
             }
             self.fill_span(y, x0, x1, c);
+        }
+    }
+
+    /// Ordered ornament quads clipped to this canvas, composited with the
+    /// canonical rounded straight-alpha ornament rule.
+    pub fn paint_ornament_quads(&mut self, quads: &[OrnamentQuad]) {
+        for q in quads {
+            if q.color.a == 0 {
+                continue;
+            }
+            let Some(r) = q.rect.intersect(self.clip) else { continue };
+            let c = px(q.color);
+            for y in r.min.y..r.max.y {
+                let (mut x0, mut x1) = (r.min.x, r.max.x);
+                if let Some((shape, _)) = self.shape_clip {
+                    if !(shape.min.y..shape.max.y).contains(&y) {
+                        continue;
+                    }
+                    match self.shape_span(y) {
+                        Some((sx0, sx1)) => {
+                            x0 = x0.max(sx0);
+                            x1 = x1.min(sx1);
+                        }
+                        None => continue,
+                    }
+                }
+                if x0 >= x1 {
+                    continue;
+                }
+                let i0 = self.index(x0, y);
+                let row = &mut self.img.pixels[i0..i0 + (x1 - x0) as usize];
+                if c.a == 255 {
+                    row.fill(c);
+                } else {
+                    for p in row.iter_mut() {
+                        *p = blend_ornament_px(*p, c);
+                    }
+                    self.counters.blends += (x1 - x0) as u64;
+                }
+            }
         }
     }
 
@@ -896,6 +967,19 @@ impl Compositor {
     /// A clipped canvas over a screen frame.
     pub fn canvas<'a>(&'a mut self, frame: &'a mut Image, clip: Rectangle) -> Canvas<'a> {
         Canvas::new(frame, Point::new(0, 0), clip, &mut self.counters, &mut self.glyphs)
+    }
+
+    /// Paint ordered ornament quads into `frame`, clipped to `clip`.
+    pub fn paint_ornament_quads(
+        &mut self,
+        frame: &mut Image,
+        clip: Rectangle,
+        quads: &[OrnamentQuad],
+    ) {
+        if quads.is_empty() {
+            return;
+        }
+        self.canvas(frame, clip).paint_ornament_quads(quads);
     }
 
     pub fn render(&mut self, frame: &mut Image, list: DisplayList<'_>) {
