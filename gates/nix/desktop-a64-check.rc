@@ -81,6 +81,13 @@ if (! /bin/coreutils grep 'listening on 0.0.0.0:17010' /sys/log/cpusrv.log >/dev
 	fail cpusrv-listen
 echo 'A2-CPUSRV-LISTEN=ok'
 
+if (! test -x /bin/meshviz)
+	fail meshviz-bin
+/bin/meshviz --summary >/tmp/meshviz-summary
+if (! /bin/coreutils grep 'meshviz fixture shell' /tmp/meshviz-summary >/dev/null)
+	fail meshviz-summary
+echo 'A2-MESHVIZ=ok'
+
 if (~ $boot boot1) {
 	echo A2-BOOT1-OK
 	exit
@@ -105,6 +112,13 @@ if (~ $#rio_seen 0)
 	fail rio-ps
 rio_pid=$rio_job
 echo 'A2-RIO-PID='^$rio_pid
+
+/bin/meshviz --window-once >/tmp/meshviz-window
+if (! /bin/coreutils grep 'window-once presented=1' /tmp/meshviz-window >/dev/null)
+	fail meshviz-window
+if (! /bin/coreutils grep 'software=' /tmp/meshviz-window >/dev/null)
+	fail meshviz-window-path
+echo 'A2-MESHVIZ-WINDOW=ok'
 
 /bin/r9-rebuild switch --config /cfg/r9/configuration-gen2.nix --arch aarch64 --root / --apply >/tmp/a2-switch.out
 if (! ~ $status '')

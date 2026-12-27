@@ -11,7 +11,7 @@ use meshviz::layout::{
 };
 use meshviz::probe::{
     LiveProbeTransport, ProbeCloser, ProbeConnection, ProbeConnectionFactory, ProbeError,
-    SealedProbeConnection, connect_sealed,
+    ProbeJob, SealedProbeConnection, connect_sealed, relative_deadline_ns,
 };
 use meshviz::view::{
     MeshVizApp, MeshVizState, MockPresenter, SceneScheduler, read_visibility_decision,
@@ -104,14 +104,24 @@ impl LiveOptions {
     }
 }
 
-fn parse_args() -> Result<(bool, LiveOptions), String> {
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum RunMode {
+    Gui,
+    Summary,
+    WindowOnce,
+    ProbeOnce,
+}
+
+fn parse_args() -> Result<(RunMode, LiveOptions), String> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    let mut summary = false;
+    let mut mode = RunMode::Gui;
     let mut live = LiveOptions::defaults();
     let mut index = 0;
     while index < raw.len() {
         match raw[index].as_str() {
-            "--once" | "--summary" | "--headless" => summary = true,
+            "--once" | "--summary" | "--headless" => mode = RunMode::Summary,
+            "--window-once" => mode = RunMode::WindowOnce,
+            "--probe-once" => mode = RunMode::ProbeOnce,
             "--live" => {
                 index += 1;
                 live.endpoint = Some(
@@ -155,22 +165,31 @@ fn parse_args() -> Result<(bool, LiveOptions), String> {
     } else if live.domain.is_some() {
         return Err("--domain requires --live".into());
     }
-    Ok((summary, live))
+    if mode == RunMode::ProbeOnce && live.endpoint.is_none() {
+        return Err("--probe-once requires --live <endpoint>".into());
+    }
+    Ok((mode, live))
 }
 
 fn main() {
-    let (summary, live) = match parse_args() {
+    let (mode, live) = match parse_args() {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("meshviz: {error}");
             std::process::exit(2);
         }
     };
-    if summary {
+    if mode == RunMode::Summary {
         print_fixture_summary();
         return;
     }
-    if let Err(error) = run_gui(live) {
+    let result = match mode {
+        RunMode::WindowOnce => run_window_once(),
+        RunMode::ProbeOnce => run_probe_once(&live),
+        RunMode::Gui => run_gui(live),
+        RunMode::Summary => Ok(()),
+    };
+    if let Err(error) = result {
         eprintln!("meshviz: {error}");
         std::process::exit(1);
     }
@@ -326,6 +345,97 @@ fn spawn_input_threads(tx: mpsc::Sender<AppEvent>) {
                 }
             }
         });
+}
+
+fn run_window_once() -> Result<(), String> {
+    let platform = R9Platform::new("meshviz").map_err(|error| format!("platform: {error}"))?;
+    let window = platform
+        .open_window(WindowOptions::new("meshviz", 960, 600))
+        .map_err(|error| format!("window: {error}"))?;
+    let painter = match window.shared_atlas() {
+        Some(atlas) => TextPainter::with_shared_atlas(atlas),
+        None => TextPainter::new(),
+    };
+    let bounds = window.bounds();
+    let viewport = Rectangle::from_coords(
+        0,
+        0,
+        bounds.size.width.0.round().max(1.0) as i32,
+        bounds.size.height.0.round().max(1.0) as i32,
+    );
+    let mut state = fixture_state();
+    state.set_viewport(viewport);
+    let mut app = MeshVizApp::fixture(state);
+    app.request_frame();
+    let first = app
+        .render_frame(&window, &painter)
+        .map_err(|error| format!("frame: {error}"))?
+        .ok_or("scheduled frame was not presented")?;
+    if app
+        .render_frame(&window, &painter)
+        .map_err(|error| format!("idle frame: {error}"))?
+        .is_some()
+    {
+        return Err("idle window-once frame was presented".into());
+    }
+    println!(
+        "meshviz: window-once presented={} sequence={} software={} text={}",
+        app.frames_presented,
+        app.last_frame_sequence.unwrap_or(0),
+        first.software,
+        painter.visible_text().contains("Mesh Telemetry")
+    );
+    Ok(())
+}
+
+fn run_probe_once(live: &LiveOptions) -> Result<(), String> {
+    let endpoint = live
+        .endpoint
+        .clone()
+        .ok_or("--probe-once requires --live <endpoint>")?;
+    let domain = live.domain.clone().ok_or("--probe-once requires --domain")?;
+    let mut factory = LiveFactory {
+        domain,
+        rpc: live.rpc.clone(),
+        uname: live.uname.clone(),
+        aname: live.aname.clone(),
+    };
+    let target = PeerTarget::new(1, 1, (1, 2), live.mount.clone(), endpoint.clone())
+        .with_identity(0, 1000, 1);
+    let mut connection = factory
+        .connect(&target, now_ms())
+        .map_err(|error| format!("probe connect: {error}"))?;
+    let deadline_ns =
+        relative_deadline_ns(1_000).map_err(|error| format!("probe deadline: {error}"))?;
+    let job = ProbeJob {
+        path: live.mount.clone(),
+        offset: 0,
+        count: meshviz::wire::MAX_R9MS_RESPONSE_BYTES as u32,
+        format: meshviz::wire::RecordFormat::R9ms,
+        deadline_ns: Some(deadline_ns),
+    };
+    let result = connection
+        .execute(&job)
+        .map_err(|error| format!("probe execute: {error}"))?;
+    let closer = connection.closer();
+    let close_bytes = closer.close();
+    let records = if result.data.is_empty() {
+        0
+    } else {
+        meshviz::wire::decode_r9ms_page(&result.data)
+            .map_err(|error| format!("probe decode: {error:?}"))?
+            .len()
+    };
+    println!(
+        "meshviz: probe-once endpoint={} records={} bytes={} request_wire={} response_wire={} close_bytes={}",
+        endpoint,
+        records,
+        result.data.len(),
+        result.request_wire_bytes,
+        result.response_wire_bytes,
+        close_bytes
+    );
+    Ok(())
 }
 
 fn run_gui(live: LiveOptions) -> Result<(), String> {

@@ -1097,6 +1097,12 @@ path = "/arm64/bin/discover"
 source = "rust"
 from = "target/std/aarch64/discover.elf"
 
+# M5.4/M6.1: native mesh telemetry visualizer and live probe client.
+[[file]]
+path = "/arm64/bin/meshviz"
+source = "rust"
+from = "target/std/aarch64/meshviz.elf"
+
 [[file]]
 path = "/arm64/bin/factotumtest"
 source = "rust"

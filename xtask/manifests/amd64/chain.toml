@@ -348,6 +348,12 @@ path = "/amd64/bin/discover"
 source = "rust"
 from = "target/std/x86_64/discover.elf"
 
+# M5.4/M6.1: native mesh telemetry visualizer and live probe client.
+[[file]]
+path = "/amd64/bin/meshviz"
+source = "rust"
+from = "target/std/x86_64/meshviz.elf"
+
 # Discovery creates the projection tree and checks service publication and removal.
 [[file]]
 path = "/amd64/bin/mkdir"

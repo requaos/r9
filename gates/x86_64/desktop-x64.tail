@@ -533,7 +533,7 @@ set t6_progs {
     colors coreutils cpu cpusrv crop crlsync domctl echo exportfs faces
     factotum fbcons games getmap git gif graph guitools gview ico
     import ipconfig jpg kbmap lens ls
-    map mclock migctl migd mount mug page paint
+    map mclock meshviz migctl migd mount mug page paint
     plot plumb plumber png ppm r9-git r9-starship ramfs rc
     resample rio sam scat screenlock session starship stats
     tga togif toico topng toppm tweak v210 vncs vncv vt vwhois wc webfs
