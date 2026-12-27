@@ -7,7 +7,16 @@ in
   boot.kernelProfile = if isArm then "virtmm" else "q35mm";
   boot.loader.firmware = if isArm then "virt" else "bios";
 
-  networking = { sysname = "cpu03"; domain = "lab.r9"; };
+  networking = {
+    sysname = "cpu03";
+    domain = "lab.r9";
+    interfaces = {
+      # Relay C: VLAN 122 on ether0, VLAN 123 on ether1; ether0 also carries
+      # the pair-share VLAN 120 address in the mesh topology.
+      ether0 = { ipv4 = { address = "10.122.0.3/24 10.120.0.13/24"; }; };
+      ether1 = { ipv4 = { address = "10.123.0.3/24"; }; };
+    };
+  };
   mesh.join = {
     enable = true;
     rootCaPub = "0000000000000000000000000000000000000000000000000000000000000000";
