@@ -16,6 +16,7 @@
 #[allow(unsafe_code)]
 pub mod backend;
 pub mod gguf;
+pub mod guardrail;
 pub mod model;
 pub mod npu;
 pub mod pipeline;
@@ -27,3 +28,7 @@ pub mod vfs;
 pub use backend::{BackendKernel, NativeBackend, NeonBackend, RvvImeBackend, native_backend};
 pub use model::ComputeBackend;
 pub use rknn::{RknnBackend, RknnFallback, RknnStats};
+pub use guardrail::{
+    GuardedInference, InferenceLimits, InferenceScope, InferenceTurn, PrincipalCapability,
+    SealedPrincipalClaims, SealedTransportBridge,
+};
