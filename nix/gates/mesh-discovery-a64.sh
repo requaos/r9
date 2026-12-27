@@ -29,9 +29,12 @@ R9_QEMU="${R9_QEMU:-qemu-system-aarch64}"
 
 mkdir -p "$R9_GATE_OUT"
 echo "== step 1/5: assembling image bootfs and both daemons"
-( cd "$R9_ROOT" && cargo xtask image --arch aarch64 --image bootfs ) \
-    || err "bootfs image assembly failed"
-INITRD="$R9_ROOT/target/images/aarch64/bootfs.paq"
+if [ -z "${R9_INITRD:-}" ]; then
+    ( cd "$R9_ROOT" && cargo xtask image --arch aarch64 --image bootfs ) \
+        || err "bootfs image assembly failed"
+    R9_INITRD="$R9_ROOT/target/images/aarch64/bootfs.paq"
+fi
+INITRD="$R9_INITRD"
 [ -s "$INITRD" ] || err "$INITRD missing/empty"
 
 KERNEL="$R9_KERNEL_PKG/kernel-virt.elf"
