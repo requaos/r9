@@ -1,0 +1,203 @@
+# gates/aarch64/ornament-a64.tail — driver for the aarch64 Rio living-window
+# ornaments QEMU gate.  The prelude boots the desktop-base root with
+# desktop_autologin=1 (serial rc prompt) and a headless virtio-gpu 2D scanout.
+# Boot 1 launches rio with the enabled four-window configuration; boot 2
+# launches it pinned to the staged ornaments-disabled classic desktop.cfg.
+# The guest lifecycle driver (cfg/r9/ornament-gate.rc) emits ORN-GATE phase
+# markers on the serial console; on every marker this tail takes a QMP
+# screendump into <gate-out>/captures/boot<N>-<phase>.png.  The host verifier
+# (gates/ornament/ornament_verify.py) compares every frame and client interior
+# against the classic oracle and fails closed.
+fail_on {ORN-GATE-FAIL}
+fail_on {gpu: boot check FAIL}
+fail_on {audio: boot check FAIL}
+
+proc orn_root {} {
+    global run_dir env
+    if {[info exists env(ORN_GATE_ROOT)] && $env(ORN_GATE_ROOT) ne ""} {
+        if {[file isfile [file join $env(ORN_GATE_ROOT) flake.nix]]} {
+            return $env(ORN_GATE_ROOT)
+        }
+    }
+    set root $run_dir
+    set guard 0
+    while {![file isfile [file join $root flake.nix]]} {
+        set next [file dirname $root]
+        if {$next eq $root || $next eq "/" || $guard > 64} {
+            error "no checkout flake.nix above the run directory $run_dir"
+        }
+        set root $next
+        incr guard
+    }
+    return $root
+}
+
+proc orn_prompt {name} {
+    cmd {}
+    expect {
+        -re {term% \x1b\[J} { puts stderr "r9-vm: stage ok — $name" }
+        -re [bad] { fail $name "a kernel panic or a check failure before a prompt" }
+        eof { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for the rc prompt" }
+    }
+}
+
+proc orn_qmp {helper qmp args} {
+    if {[catch {exec python3 -I $helper {*}$args} out]} {
+        fail qmp "QMP helper failed ([join $args { }]): $out"
+    }
+    return $out
+}
+
+proc orn_capture {helper qmp capdir name} {
+    set path [file join $capdir $name.png]
+    set out [orn_qmp $helper $qmp screendump $qmp $path]
+    if {[string trim $out] eq "ppm"} {
+        set path "$path.ppm"
+    }
+    if {![file isfile $path]} {
+        if {[file isfile "$path.ppm"]} {
+            set path "$path.ppm"
+        } else {
+            fail capture "$name: QMP screendump produced no file at $path"
+        }
+    }
+    if {[file size $path] == 0} {
+        fail capture "$name: empty QMP screendump $path"
+    }
+    puts stderr "r9-vm: ornament capture $name — $path ([file size $path] bytes)"
+}
+
+proc orn_wait {name re} {
+    expect {
+        -re $re { puts stderr "r9-vm: stage ok — $name" }
+        -re [bad] { fail $name "a kernel panic, a check failure or ORN-GATE-FAIL before the stage (the capture has the line)" }
+        eof { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+proc tail_main {boot} {
+    global plan capture
+    if {[catch {orn_root} root]} {
+        fail tail $root
+    }
+    set helper [file join $root nix gates desktop-evidence-qmp.py]
+    if {![file isfile $helper]} {
+        fail tail "missing QMP helper $helper (run from an r9 checkout with ORN_GATE_ROOT set)"
+    }
+    set qmp $plan(qmp)
+    set capdir [file join [file dirname $capture] captures]
+    file mkdir $capdir
+
+    set mode [expr {$boot == 1 ? "enabled" : "classic"}]
+    set prefix "boot$boot"
+
+    orn_prompt prompt
+    if {$mode eq "enabled"} {
+        cmd "echo enabled >/tmp/orn-mode; /bin/rio >'#c/cons' >[2=1]"
+    } else {
+        cmd "echo classic >/tmp/orn-mode; /bin/rio -c /cfg/r9/ornament-classic.cfg >'#c/cons' >[2=1]"
+    }
+    orn_wait ready-$mode "ORN-GATE ready mode=$mode "
+    # Keep the pointer out of every window and witness region for both boots.
+    orn_qmp $helper $qmp input $qmp 1024 768 mv:1000,4 sl:300
+
+    if {$boot == 1} {
+        orn_wait before "ORN-GATE phase before "
+        orn_capture $helper $qmp $capdir $prefix-before
+        orn_wait growing "ORN-GATE phase growing "
+        orn_capture $helper $qmp $capdir $prefix-growing
+        orn_wait mature "ORN-GATE phase mature "
+        orn_capture $helper $qmp $capdir $prefix-mature
+        orn_wait moved "ORN-GATE phase moved "
+        orn_capture $helper $qmp $capdir $prefix-moved
+        orn_wait resized "ORN-GATE phase resized "
+        orn_capture $helper $qmp $capdir $prefix-resized
+        orn_wait hidden "ORN-GATE phase hidden "
+        orn_capture $helper $qmp $capdir $prefix-hidden
+        orn_wait done "ORN-GATE done mode=enabled"
+    } else {
+        orn_wait before "ORN-GATE phase before "
+        orn_capture $helper $qmp $capdir $prefix-before
+        orn_wait classic-stable "ORN-GATE phase classic-stable "
+        orn_capture $helper $qmp $capdir $prefix-classic-stable
+        orn_wait moved "ORN-GATE phase moved "
+        orn_capture $helper $qmp $capdir $prefix-moved
+        orn_wait resized "ORN-GATE phase resized "
+        orn_capture $helper $qmp $capdir $prefix-resized
+        orn_wait hidden "ORN-GATE phase hidden "
+        orn_capture $helper $qmp $capdir $prefix-hidden
+        orn_wait done "ORN-GATE done mode=classic"
+    }
+}
+
+proc orn_need {lines re what} {
+    foreach line $lines {
+        if {[regexp -- $re $line]} { return }
+    }
+    fail whole-capture "missing line matching $what"
+}
+
+proc tail_capture {whole boot} {
+    if {[regexp {ORN-GATE-FAIL} $whole]} {
+        fail whole-capture "ORN-GATE-FAIL appears in the capture"
+    }
+    if {[regexp {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception from EL1|Unhandled interrupt|unhandled IRQ|devmnt: server error|r9-system: FAIL} $whole]} {
+        fail whole-capture "a panic, fault or activation FAIL appears in the capture"
+    }
+    set lines {}
+    foreach line [split $whole "\n"] {
+        lappend lines [string trimright $line "\r"]
+    }
+    foreach {re what} {
+        {^r9-system: ready gen-0001$} "r9-system ready gen-0001"
+        {^r9-hook system.activationScripts/desktop-services ok$} "desktop-services activation hook"
+        {^r9-sup: OK gen=gen-0001 } "r9-sup OK gen-0001"
+        {^gpu: boot check PASS$} "gpu boot check PASS"
+        {^audio: boot check PASS$} "audio boot check PASS"
+        {^virtio-gpu: 2D scanout 1024x768 bound} "virtio-gpu 2D scanout 1024x768 bound"
+        {^virtio-input: keyboard } "virtio-input keyboard"
+        {^virtio-input: tablet } "virtio-input tablet"
+    } {
+        orn_need $lines $re $what
+    }
+    if {$boot == 1} {
+        foreach {re what} {
+            {^ORN-GATE config mode=enabled ornaments=true startupWindows=4$} "enabled config check"
+            {^ORN-GATE ready mode=enabled } "enabled ready"
+            {^ORN-GATE phase before } "phase before"
+            {^ORN-GATE phase growing } "phase growing"
+            {^ORN-GATE phase mature } "phase mature"
+            {^ORN-GATE phase moved } "phase moved"
+            {^ORN-GATE phase resized } "phase resized"
+            {^ORN-GATE phase hidden } "phase hidden"
+            {^ORN-GATE done mode=enabled$} "enabled done"
+        } {
+            orn_need $lines $re $what
+        }
+        foreach phase {before growing mature moved resized hidden} {
+            foreach label {acme stats proof moss} {
+                orn_need $lines "^ORN-GATE interior $phase $label " "interior $phase $label"
+            }
+        }
+    } else {
+        foreach {re what} {
+            {^ORN-GATE config mode=classic ornaments=false startupWindows=4$} "classic config check"
+            {^ORN-GATE ready mode=classic } "classic ready"
+            {^ORN-GATE phase before } "phase before"
+            {^ORN-GATE phase classic-stable } "phase classic-stable"
+            {^ORN-GATE phase moved } "phase moved"
+            {^ORN-GATE phase resized } "phase resized"
+            {^ORN-GATE phase hidden } "phase hidden"
+            {^ORN-GATE done mode=classic$} "classic done"
+        } {
+            orn_need $lines $re $what
+        }
+        foreach phase {before classic-stable moved resized hidden} {
+            foreach label {acme stats proof moss} {
+                orn_need $lines "^ORN-GATE interior $phase $label " "interior $phase $label"
+            }
+        }
+    }
+}

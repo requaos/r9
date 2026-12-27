@@ -1380,6 +1380,52 @@ EARLY
               exec cargo xtask boot-test --arch aarch64 --config virt "$@"
             '';
           };
+          # O5.1: a Rio living-window ornaments QEMU gate app wraps the
+          # headless two-boot r9-vm venue (enabled four-window lifecycle, then
+          # the ornaments-disabled classic control) and runs the fail-closed
+          # host verifier over both captures and their QMP screendumps.
+          mkOrnamentApp = arch: name: config: series:
+            pkgs.writeShellApplication {
+              inherit name;
+              runtimeInputs = [ pkgs.coreutils pkgs.python3 ];
+              text = ''
+                if [ -z "''${R9_ACCEL:-}" ]; then
+                  case "$(uname -s)-$(uname -m)" in
+                    Darwin-arm64) export R9_ACCEL=hvf ;;
+                    Linux-x86_64)
+                      if [ -w /dev/kvm ]; then export R9_ACCEL=kvm; fi
+                      ;;
+                  esac
+                fi
+                if [ -z "''${R9_GATE_OUT:-}" ]; then
+                  R9_GATE_OUT="$PWD/target/gates/${series}"
+                fi
+                export R9_GATE_OUT
+                ORN_GATE_ROOT="''${ORN_GATE_ROOT:-$PWD}"
+                export ORN_GATE_ROOT
+                config_path="${self.outPath}/gates/nix/${config}"
+                verify_path="${self.outPath}/gates/ornament/ornament_verify.py"
+                if [ ! -e "$config_path" ]; then
+                  config_path="$ORN_GATE_ROOT/gates/nix/${config}"
+                fi
+                if [ ! -e "$verify_path" ]; then
+                  verify_path="$ORN_GATE_ROOT/gates/ornament/ornament_verify.py"
+                fi
+                set +e
+                "${self.packages.${system}.r9-vm}/bin/r9-vm" "$config_path" "$@"
+                vm_rc=$?
+                set -e
+                if [ "$vm_rc" -ne 0 ]; then
+                  echo "ORN-QEMU-GATE FAIL ${arch}: r9-vm exited $vm_rc (captures under $R9_GATE_OUT)" >&2
+                  exit "$vm_rc"
+                fi
+                python3 -I "$verify_path" \
+                  --arch ${arch} \
+                  --out-dir "$R9_GATE_OUT" \
+                  --boot1 "$R9_GATE_OUT/${series}-boot1.log" \
+                  --boot2 "$R9_GATE_OUT/${series}-boot2.log"
+              '';
+            };
         in
         {
           build = { type = "app"; program = "${r9-build}/bin/r9-build"; };
@@ -1581,6 +1627,12 @@ EARLY
             if system == "x86_64-linux" then "desktop-x64.nix" else "desktop-a64.nix"
           );
           boot-r9-desktop-a64 = mkVmApp "boot-r9-desktop-a64" "desktop-a64.nix";
+          # O5.1: aarch64 Rio living-window ornaments QEMU gate (four labeled
+          # windows, all four by-label themes, move/resize/hide, classic control).
+          boot-r9-ornaments-a64 = {
+            type = "app";
+            program = "${mkOrnamentApp "aarch64" "boot-r9-ornaments-a64" "ornaments-a64.nix" "rio-living-window-ornaments-a64"}/bin/boot-r9-ornaments-a64";
+          };
           # LB-3: the launcher, on every host a configuration boots on.
           # nix run .#r9-vm -- <configuration.nix> (packages.<system>.r9-vm).
           r9-vm = {
@@ -1739,6 +1791,12 @@ EARLY
           # gfx05 in the set and NO test: the tail leaves the seat to the
           # window until it closes.  The image's generation is realized at
           # build, so a launch boots in seconds.  No CI job (D-32).
+          # O5.1: x86_64 Rio living-window ornaments QEMU gate (symmetric with
+          # boot-r9-ornaments-a64).
+          boot-r9-ornaments-x64 = {
+            type = "app";
+            program = "${mkOrnamentApp "x86_64" "boot-r9-ornaments-x64" "ornaments-x64.nix" "rio-living-window-ornaments-x64"}/bin/boot-r9-ornaments-x64";
+          };
           boot-r9-desktop-x64 = {
             type = "app";
             program = "${pkgs.writeShellApplication {
