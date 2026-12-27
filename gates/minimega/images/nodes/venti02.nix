@@ -26,10 +26,12 @@ in
   # termrc starts a fallback r9-cc before activation; stop that arg-bearing
   # instance before the configured r9-cc unit starts so the supervisor owns the port.
   boot.preActivationCommands = [
-    "r9cc_old=`{/bin/ps -a | /bin/awk '/virtio-ports.cc/ {print $2}'}"
+    "/bin/sleep 0.5"
+    "r9cc_old=`{/bin/ps -a | /bin/awk '/r9[-]cc .*virtio-ports.cc/ {print $2}'}"
     "for(p in $r9cc_old) {"
     "  /bin/echo kill > /proc/$p/note"
     "}"
+    "/bin/sleep 0"
   ];
 
   services.ccAgent.enable = "always";
