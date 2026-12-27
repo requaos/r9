@@ -23,13 +23,13 @@ use std::sync::{Arc, Mutex};
 use crypto::key::Key;
 use crypto::session::{self, Direction, DirectionKeys, Transcript};
 use port::chan::msg::{self, Msg};
-use port::chan::tlv::Exts;
+use port::chan::tlv::{self, Exts};
 use port::chan::transport::{
     ExchangeStep, Handshake, REKEY_AFTER_PACKETS, Role, SessionExchange, Superseded, TransportConfig,
     config_for_cmdline, is_rekey_traffic, parse_rekey_after,
 };
 use port::chan::wire;
-use port::chan::{IngressStage, PAGE_LEN};
+use port::chan::{HEADER_LEN, IngressStage, PAGE_LEN};
 use port::dat::Qid;
 use port::devmnt::MntIo;
 use port::mesh_route::{Endpoint, MeshPeer, MeshRouteError};
@@ -4097,4 +4097,25 @@ fn aead_transport_mesh_route_payload_mac_failure_keeps_detailed_reject() {
     assert_eq!(server.path_epoch(), 0, "initial rekey generation is zero");
     assert_eq!(server.last_reject(), Some(reject));
     assert!(!server.is_closed(), "mesh route receive is lossy on ingress failure");
+}
+
+#[test]
+fn aead_sealed_soft_mount_and_relative_deadline_reach_wire_header() {
+    let mut client = fixture_session(Role::Client, secret());
+    let exts = Exts {
+        deadline: Some(250_000_000),
+        soft_mount: true,
+        ..Exts::default()
+    };
+    let body = body_of(&Msg::Tattach { fid: 1, afid: 0, uname: b"glenda".to_vec(), aname: Vec::new() });
+    let packet = client
+        .seal(wire::TCOMPOUND, 0x44, [0u8; 8], &exts, &body, 0)
+        .expect("sealed compound frame");
+    let header = wire::Header::decode(packet[..HEADER_LEN].try_into().unwrap());
+    assert_ne!(header.flags & wire::FrameFlags::SOFT_MOUNT, 0);
+    let tlv_start = HEADER_LEN;
+    let tlv_end = tlv_start + header.ext_len as usize;
+    let parsed = tlv::parse(header.ext_mask, &packet[tlv_start..tlv_end]).unwrap();
+    assert_eq!(parsed.deadline, Some(250_000_000));
+    assert!(!parsed.soft_mount, "soft mount is carried in FrameFlags, not a TLV");
 }

@@ -1180,6 +1180,9 @@ fn seal_into(
     if page_aligned {
         flags |= wire::FrameFlags::PAGE_ALIGNED;
     }
+    if exts.soft_mount {
+        flags |= wire::FrameFlags::SOFT_MOUNT;
+    }
     let header = Header {
         size: size as u32,
         typ,

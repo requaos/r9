@@ -352,6 +352,9 @@ pub struct Exts<'a> {
     pub stream_prio: Option<u32>,
     /// `EXT_OBINARY`: the binary-open marker.
     pub obinary: bool,
+    /// Non-TLV framing hint: set `FrameFlags::SOFT_MOUNT` on the sealed or
+    /// local extended request header.
+    pub soft_mount: bool,
     /// `EXT_STATELESS_CAP`: the 36-byte capability (RFC §5.2).
     pub stateless_cap: Option<&'a [u8; LEN_STATELESS_CAP]>,
     /// Derived by the transport from logical data on send.

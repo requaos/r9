@@ -43,8 +43,8 @@ use crate::chan::wire::MeshRouteHeader;
 use crate::chan::{self, tlv, wire, MESH_ROUTE_HDR_LEN, PAGE_LEN};
 use crate::dat::{Chan, Qid, QTDIR, QTFILE};
 use crate::devmnt::{
-    Dialect, FactotumExchange, FactotumRpcChan, Mnt, MntIo, Negotiated, RekeyPump, SealedHandles,
-    SealedReadDone, SealedTransport, StreamCredit, Volatility,
+    Dialect, FactotumExchange, FactotumRpcChan, Mnt, MntIo, MntWriteOpts, Negotiated, RekeyPump,
+    SealedHandles, SealedReadDone, SealedTransport, StreamCredit, Volatility,
 };
 use crate::exportfs::{ExportVfs, StreamEngine, StreamReply};
 use crate::features::{
@@ -2050,6 +2050,13 @@ impl MntIo for SealedWriteIo {
     }
 
     fn write_msg_ext(&mut self, buf: &[u8], obinary: bool) -> Result<u64> {
+        self.write_msg_opts(buf, obinary, MntWriteOpts::default())
+    }
+
+    fn write_msg_opts(&mut self, buf: &[u8], obinary: bool, opts: MntWriteOpts) -> Result<u64> {
+        if opts.deadline_ns == Some(0) {
+            return Err("aeadloop: request deadline expired before send");
+        }
         if buf.len() < 7 {
             return Err("aeadloop: runt client frame");
         }
@@ -2137,7 +2144,10 @@ impl MntIo for SealedWriteIo {
                 lease_gen: 0,
                 granted_mode: 0,
             }),
-            obinary: obinary && matches!(typ, wire::TOPEN | wire::TCREATE),
+            deadline: opts.deadline_ns,
+            obinary: obinary
+                && matches!(typ, wire::TOPEN | wire::TCREATE | wire::TCOMPOUND),
+            soft_mount: opts.soft_mount,
             lease_fence,
             ..crate::chan::tlv::Exts::default()
         };

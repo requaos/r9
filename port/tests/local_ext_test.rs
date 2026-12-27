@@ -46,6 +46,8 @@ struct State {
     acked: Vec<(u64, u64, u8)>,
     requests: Vec<(u8, u16)>,
     compound_obinary: bool,
+    compound_soft_mount: bool,
+    compound_deadline_ns: Option<u64>,
     callback_sent: bool,
     answer_extended: bool,
 }
@@ -86,6 +88,9 @@ impl State {
         let exts = tlv::parse(header.ext_mask, &frame[28..28 + ext_len])?;
         if header.typ == wire::TCOMPOUND {
             self.compound_obinary = exts.obinary;
+            self.compound_soft_mount =
+                header.flags & wire::FrameFlags::SOFT_MOUNT != 0;
+            self.compound_deadline_ns = exts.deadline;
         }
         let tag = header.tag;
         self.requests.push((header.typ, tag));
@@ -422,7 +427,7 @@ fn compound_probe_read_carries_obinary_volatility_and_byte_counts() {
             OpenFormat::BINARY_V1,
             0,
             2,
-            0,
+            250,
         )
         .expect("compound probe read");
     assert_eq!(probe.qid.path, 3);
@@ -430,5 +435,8 @@ fn compound_probe_read_carries_obinary_volatility_and_byte_counts() {
     assert_eq!(probe.volatility.unwrap().class, 0x80);
     assert!(probe.request_bytes > 0);
     assert!(probe.reply_bytes > 0);
-    assert!(state.borrow().compound_obinary, "outer Tcompound carried EXT_OBINARY");
+    let state = state.borrow();
+    assert!(state.compound_obinary, "outer Tcompound carried EXT_OBINARY");
+    assert!(state.compound_soft_mount, "outer Tcompound carried SOFT_MOUNT");
+    assert_eq!(state.compound_deadline_ns, Some(250_000_000));
 }

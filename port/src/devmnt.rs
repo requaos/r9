@@ -413,6 +413,16 @@ impl<'a> RepCur<'a> {
 /// Submit one 9P frame per write; reads may split the header or body.
 /// `MntIo` has no `Send` bound. See the `MntIoBox` safety contract in
 /// `mcslock.rs` for the per-half `BusyCell` exclusion requirement.
+/// Per-message wire metadata for the local extended and sealed adapters.
+/// Plain transports ignore it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MntWriteOpts {
+    /// Relative `EXT_DEADLINE` budget in nanoseconds.
+    pub deadline_ns: Option<u64>,
+    /// Set the `SOFT_MOUNT` frame flag on the request header.
+    pub soft_mount: bool,
+}
+
 pub trait MntIo {
     /// Attempt one complete message. The caller treats a short count as an error.
     fn write_msg(&mut self, buf: &[u8]) -> Result<u64>;
@@ -421,6 +431,15 @@ pub trait MntIo {
     /// ignore the marker and remain legacy-compatible.
     fn write_msg_ext(&mut self, buf: &[u8], _obinary: bool) -> Result<u64> {
         self.write_msg(buf)
+    }
+    /// Write one message with OBIN plus relative-deadline/soft-mount metadata.
+    fn write_msg_opts(
+        &mut self,
+        buf: &[u8],
+        obinary: bool,
+        _opts: MntWriteOpts,
+    ) -> Result<u64> {
+        self.write_msg_ext(buf, obinary)
     }
     /// Read available bytes (blocks on empty); 0 = EOF (the peer hung up).
     fn read_some(&mut self, buf: &mut [u8]) -> Result<u64>;
@@ -1206,6 +1225,13 @@ impl MntIo for LocalExtWriteIo {
     }
 
     fn write_msg_ext(&mut self, buf: &[u8], obinary: bool) -> Result<u64> {
+        self.write_msg_opts(buf, obinary, MntWriteOpts::default())
+    }
+
+    fn write_msg_opts(&mut self, buf: &[u8], obinary: bool, opts: MntWriteOpts) -> Result<u64> {
+        if opts.deadline_ns == Some(0) {
+            return Err("devmnt: request deadline expired before send");
+        }
         if buf.len() < 7 {
             return Err("devmnt: malformed request frame");
         }
@@ -1229,12 +1255,16 @@ impl MntIo for LocalExtWriteIo {
                 handle.copy_from_slice(&(fid as u64).to_le_bytes());
             }
         }
-        let flags = if body.is_empty() {
+        let mut flags = if body.is_empty() {
             0
         } else {
             wire::FrameFlags::HAS_PAYLOAD
         };
-        let mut exts = Exts { obinary, ..Exts::default() };
+        if opts.soft_mount {
+            flags |= wire::FrameFlags::SOFT_MOUNT;
+        }
+        let mut exts =
+            Exts { obinary, deadline: opts.deadline_ns, ..Exts::default() };
         if self.shared.features & FEAT_BURST_FENCED_WRITES != 0
             && matches!(typ, wire::TWRITE | wire::TSTREAM)
             && let Some(fid) = request_fid
@@ -1760,14 +1790,16 @@ pub struct Mnt {
 struct TxEntry {
     msg: Vec<u8>,
     obinary: bool,
+    opts: MntWriteOpts,
     outcome: Lock<Option<Result<()>>>,
 }
 
 impl TxEntry {
-    fn new(msg: Vec<u8>, obinary: bool) -> TxEntry {
+    fn new(msg: Vec<u8>, obinary: bool, opts: MntWriteOpts) -> TxEntry {
         TxEntry {
             msg,
             obinary,
+            opts,
             outcome: Lock::new("mnttx-entry", None),
         }
     }
@@ -1964,7 +1996,17 @@ impl Mnt {
     }
 
     fn send_lane_ext(&self, lane: MeshLane, msg: &[u8], obinary: bool) -> Result<()> {
-        let entry = Arc::new(TxEntry::new(msg.to_vec(), obinary));
+        self.send_lane_opts(lane, msg, obinary, MntWriteOpts::default())
+    }
+
+    fn send_lane_opts(
+        &self,
+        lane: MeshLane,
+        msg: &[u8],
+        obinary: bool,
+        opts: MntWriteOpts,
+    ) -> Result<()> {
+        let entry = Arc::new(TxEntry::new(msg.to_vec(), obinary, opts));
         {
             let node = LockNode::new();
             let mut tx = self.tx.lock(&node);
@@ -2012,7 +2054,7 @@ impl Mnt {
                 entry
             };
             let Some(entry) = entry else { continue };
-            let res = match io.0.write_msg_ext(&entry.msg, entry.obinary) {
+            let res = match io.0.write_msg_opts(&entry.msg, entry.obinary, entry.opts) {
                 Ok(w) if w as usize == entry.msg.len() => Ok(()),
                 Ok(_) => Err("devmnt: short write on the 9P connection"),
                 Err(e) => Err(e),
@@ -2507,6 +2549,7 @@ impl Mnt {
             allow_rekey,
             allow_rekey,
             request_obinary,
+            false,
         )
     }
 
@@ -2519,6 +2562,7 @@ impl Mnt {
         allow_rekey: bool,
         allow_callbacks: bool,
         request_obinary: bool,
+        request_soft_mount: bool,
     ) -> Result<Vec<u8>> {
         if allow_rekey {
             self.maybe_rekey()?;
@@ -2531,8 +2575,17 @@ impl Mnt {
             let node = LockNode::new();
             self.queue.lock(&node).push_back(slot.clone());
         }
-        let send = if request_obinary {
-            self.send_lane_ext(lane_of(msg[4]), msg, true)
+        let deadline_ns = if deadline_ms == 0 {
+            None
+        } else {
+            Some(
+                crate::clock::ms_to_ns_checked(deadline_ms)
+                    .ok_or("devmnt: request deadline overflow")?,
+            )
+        };
+        let opts = MntWriteOpts { deadline_ns, soft_mount: request_soft_mount };
+        let send = if request_obinary || request_soft_mount || deadline_ns.is_some() {
+            self.send_lane_opts(lane_of(msg[4]), msg, request_obinary, opts)
         } else {
             self.send(msg)
         };
@@ -2666,6 +2719,7 @@ impl Mnt {
             allow_rekey,
             allow_callbacks,
             request_obinary,
+            false,
         )?;
         Self::check_reply(&reply, expect_type, expect_tag)?;
         Ok(reply)
@@ -4207,7 +4261,7 @@ impl Mnt {
     /// decoded result frames.
     pub fn compound(&self, ops: &[Msg]) -> Result<(u16, u16, Vec<Msg>)> {
         let (completed, status, results, _, _, _) =
-            self.compound_exchange(ops, 0, OpenFormat::Ascii)?;
+            self.compound_exchange(ops, 0, OpenFormat::Ascii, false)?;
         Ok((completed, status, results))
     }
 
@@ -4216,6 +4270,7 @@ impl Mnt {
         ops: &[Msg],
         deadline_ms: u64,
         format: OpenFormat,
+        soft_mount: bool,
     ) -> Result<(
         u16,
         u16,
@@ -4255,6 +4310,7 @@ impl Mnt {
                 true,
                 true,
                 format.is_binary(),
+                soft_mount,
             )?;
             Self::check_reply(&reply, RCOMPOUND, tag)?;
             reply
@@ -4316,7 +4372,7 @@ impl Mnt {
             Msg::Tclunk { fid: crate::chan::FID_CURRENT },
         ];
         let (completed, status, results, volatility, request_bytes, reply_bytes) =
-            self.compound_exchange(&ops, deadline_ms, format)?;
+            self.compound_exchange(&ops, deadline_ms, format, true)?;
         if completed != 4 || status != 0 || results.len() != 4 {
             return Err("devmnt: compound probe read failed");
         }
@@ -4403,7 +4459,7 @@ impl Mnt {
             Msg::Tcreate { fid: newfid, name: name.to_vec(), perm, mode },
         ];
         let (completed, status, results, volatility, _, _) =
-            self.compound_exchange(&ops, deadline_ms, format)?;
+            self.compound_exchange(&ops, deadline_ms, format, false)?;
         if completed != 2
             || status != 0
             || results.len() != 2
