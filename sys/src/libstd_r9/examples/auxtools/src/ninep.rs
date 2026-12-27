@@ -3,6 +3,7 @@
 
 use std::io::{self, BufRead, Read, Write};
 
+use crypto::mac::blake3_hash;
 use r9_9p::{Handler, Msg, Server};
 
 pub use r9_9p::client::{Client, Error};
@@ -89,15 +90,41 @@ impl<H: Handler> Write for Loopback<H> {
 /// The `9pcon` command interpreter.
 pub struct NinepCon<S: Read + Write> {
     client: Client<S>,
-    current: u32,
+    current: Option<u32>,
     next_fid: u32,
     log: Vec<String>,
+    authenticated: bool,
+    negotiated_msize: u32,
+    had_error: bool,
 }
 
 impl<S: Read + Write> NinepCon<S> {
     /// A console over a stream.
     pub fn new(stream: S) -> Self {
-        Self { client: Client::new(stream), current: 0, next_fid: 1, log: Vec::new() }
+        Self {
+            client: Client::new(stream),
+            current: Some(0),
+            next_fid: 1,
+            log: Vec::new(),
+            authenticated: false,
+            negotiated_msize: 16 * 1024 + 24,
+            had_error: false,
+        }
+    }
+
+    /// A console over an already authenticated `9P2000.aead` stream.  The
+    /// bootstrap negotiated `msize`; `version` reports it and never sends a
+    /// second `Tversion`.
+    pub fn new_authenticated(stream: S, msize: u32) -> Self {
+        Self {
+            client: Client::from_session(stream, msize),
+            current: None,
+            next_fid: 1,
+            log: Vec::new(),
+            authenticated: true,
+            negotiated_msize: msize,
+            had_error: false,
+        }
     }
 
     /// The client.
@@ -108,6 +135,26 @@ impl<S: Read + Write> NinepCon<S> {
     /// The output so far.
     pub fn log(&self) -> &[String] {
         &self.log
+    }
+
+    /// Whether any command failed.
+    pub fn had_error(&self) -> bool {
+        self.had_error
+    }
+
+    fn error(&mut self, out: &mut Vec<String>, error: impl std::fmt::Display) {
+        self.had_error = true;
+        out.push(format!("error: {error}"));
+    }
+
+    fn current(&mut self, out: &mut Vec<String>) -> Option<u32> {
+        match self.current {
+            Some(fid) => Some(fid),
+            None => {
+                self.error(out, "no current fid");
+                None
+            }
+        }
     }
 
     /// Execute one command line and answer the lines to print.
@@ -123,10 +170,14 @@ impl<S: Read + Write> NinepCon<S> {
         let mut out = Vec::new();
         match verb {
             "version" | "V" => {
-                let msize = rest.parse().unwrap_or(16 * 1024 + 24);
-                match self.client.version(msize, "9P2000") {
-                    Ok(msize) => out.push(format!("9P2000 msize {msize}")),
-                    Err(error) => out.push(format!("error: {error}")),
+                if self.authenticated {
+                    out.push(format!("9P2000.aead msize {}", self.negotiated_msize));
+                } else {
+                    let msize = rest.parse().unwrap_or(16 * 1024 + 24);
+                    match self.client.version(msize, "9P2000") {
+                        Ok(msize) => out.push(format!("9P2000 msize {msize}")),
+                        Err(error) => self.error(&mut out, error),
+                    }
                 }
             }
             "attach" | "A" => {
@@ -136,62 +187,111 @@ impl<S: Read + Write> NinepCon<S> {
                 let fid = self.alloc();
                 match self.client.attach(fid, uname, aname) {
                     Ok(qid) => {
-                        self.current = fid;
+                        self.current = Some(fid);
                         out.push(format!("attached fid {fid} qid {qid:?}"));
                     }
-                    Err(error) => out.push(format!("error: {error}")),
+                    Err(error) => self.error(&mut out, error),
                 }
             }
             "walk" | "W" => {
+                let Some(fid_from) = self.current(&mut out) else {
+                    self.log.extend(out.clone());
+                    return out;
+                };
                 let names: Vec<&str> = rest.split_whitespace().collect();
                 let fid = self.alloc();
-                match self.client.walk(self.current, fid, &names) {
+                match self.client.walk(fid_from, fid, &names) {
                     Ok(qids) => {
                         if qids.len() == names.len() {
-                            self.current = fid;
+                            self.current = Some(fid);
+                        } else {
+                            self.current = None;
+                            self.had_error = true;
                         }
                         out.push(format!("walk {qids:?}"));
                     }
-                    Err(error) => out.push(format!("error: {error}")),
+                    Err(error) => {
+                        self.current = None;
+                        self.error(&mut out, error);
+                    }
                 }
             }
             "open" | "O" => {
+                let Some(fid) = self.current(&mut out) else {
+                    self.log.extend(out.clone());
+                    return out;
+                };
                 let mode = parse_mode(rest);
-                match self.client.open(self.current, mode) {
+                match self.client.open(fid, mode) {
                     Ok(qid) => out.push(format!("open qid {qid:?} mode {mode}")),
-                    Err(error) => out.push(format!("error: {error}")),
+                    Err(error) => self.error(&mut out, error),
                 }
             }
             "read" | "R" => {
+                let Some(fid) = self.current(&mut out) else {
+                    self.log.extend(out.clone());
+                    return out;
+                };
                 let count = rest.parse().unwrap_or(4096);
-                match self.client.read(self.current, 0, count) {
+                match self.client.read(fid, 0, count) {
                     Ok(data) => out.push(format!("read {} bytes", data.len())),
-                    Err(error) => out.push(format!("error: {error}")),
+                    Err(error) => self.error(&mut out, error),
+                }
+            }
+            "readhash" | "H" => {
+                let Some(fid) = self.current(&mut out) else {
+                    self.log.extend(out.clone());
+                    return out;
+                };
+                let count = rest.parse().unwrap_or(4096);
+                match self.client.read(fid, 0, count) {
+                    Ok(data) => {
+                        let digest = blake3_hash(&data);
+                        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                        out.push(format!("read {} bytes blake3 {hex}", data.len()));
+                    }
+                    Err(error) => self.error(&mut out, error),
                 }
             }
             "write" | "X" => {
+                let Some(fid) = self.current(&mut out) else {
+                    self.log.extend(out.clone());
+                    return out;
+                };
                 let bytes = parse_bytes(rest);
-                match self.client.write(self.current, 0, &bytes) {
+                match self.client.write(fid, 0, &bytes) {
                     Ok(count) => out.push(format!("wrote {count} bytes")),
-                    Err(error) => out.push(format!("error: {error}")),
+                    Err(error) => self.error(&mut out, error),
                 }
             }
-            "stat" | "S" => match self.client.stat(self.current) {
-                Ok(stat) => out.push(format!(
-                    "stat {} mode {:o} length {}",
-                    String::from_utf8_lossy(&stat.name),
-                    stat.mode,
-                    stat.length
-                )),
-                Err(error) => out.push(format!("error: {error}")),
-            },
-            "clunk" | "C" => match self.client.clunk(self.current) {
-                Ok(()) => {
-                    out.push(format!("clunked {}", self.current));
-                    self.current = 0;
+            "stat" | "S" => {
+                let Some(fid) = self.current(&mut out) else {
+                    self.log.extend(out.clone());
+                    return out;
+                };
+                match self.client.stat(fid) {
+                    Ok(stat) => out.push(format!(
+                        "stat {} mode {:o} length {}",
+                        String::from_utf8_lossy(&stat.name),
+                        stat.mode,
+                        stat.length
+                    )),
+                    Err(error) => self.error(&mut out, error),
                 }
-                Err(error) => out.push(format!("error: {error}")),
-            },
+            }
+            "clunk" | "C" => {
+                let Some(fid) = self.current(&mut out) else {
+                    self.log.extend(out.clone());
+                    return out;
+                };
+                match self.client.clunk(fid) {
+                    Ok(()) => {
+                        out.push(format!("clunked {fid}"));
+                        self.current = None;
+                    }
+                    Err(error) => self.error(&mut out, error),
+                }
+            }
             "quit" | "q" => out.push(String::from("quit")),
             "?" | "help" => out.extend([
                 String::from("version [msize]"),
@@ -199,12 +299,16 @@ impl<S: Read + Write> NinepCon<S> {
                 String::from("walk name ..."),
                 String::from("open [r|w|rw]"),
                 String::from("read [count]"),
+                String::from("readhash [count]"),
                 String::from("write text"),
                 String::from("stat"),
                 String::from("clunk"),
                 String::from("quit"),
             ]),
-            other => out.push(format!("unknown command {other}")),
+            other => {
+                self.had_error = true;
+                out.push(format!("unknown command {other}"));
+            }
         }
         self.log.extend(out.clone());
         out
@@ -466,5 +570,63 @@ mod tests {
             reply,
             Msg::Rcompound { num_completed: 3, status: 0, .. }
         ));
+    }
+    #[test]
+    fn authenticated_console_reports_negotiated_msize_and_hashes_without_payload() {
+        let body = b"Confidential_AB_Payload_9481";
+        let stream = Loopback::new(TestFs { file: body.to_vec() });
+        let mut console = NinepCon::new_authenticated(stream, 8192);
+        let out = console.execute("version");
+        assert_eq!(out, vec!["9P2000.aead msize 8192".to_string()]);
+        assert!(!console.had_error());
+        console.execute("attach native:1001");
+        console.execute("walk hello");
+        console.execute("open r");
+        let out = console.execute("readhash 512");
+        let digest = blake3_hash(body);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(out, vec![format!("read {} bytes blake3 {hex}", body.len())]);
+        assert!(!out[0].contains("Confidential"));
+        assert!(!console.had_error());
+        assert!(console.execute("walk missing")[0].starts_with("error:"));
+        assert!(console.had_error());
+        let out = console.execute("open r");
+        assert_eq!(out[0], "error: no current fid");
+    }
+
+}
+
+#[cfg(test)]
+mod auth_console_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct Recorder(Arc<Mutex<Vec<u8>>>);
+
+    impl Read for Recorder {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for Recorder {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn authenticated_version_is_local_and_sends_no_second_tversion() {
+        let wire = Arc::new(Mutex::new(Vec::new()));
+        let mut console = NinepCon::new_authenticated(Recorder(wire.clone()), 8192);
+        let out = console.execute("version");
+        assert_eq!(out, vec!["9P2000.aead msize 8192".to_string()]);
+        assert!(wire.lock().unwrap().is_empty(), "version must not write a clear Tversion");
+        assert!(!console.had_error());
     }
 }

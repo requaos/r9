@@ -609,3 +609,221 @@ fn a_node_certificate_opens_no_user_session() {
     assert!(derive_user(1001, CertFlags::USER, Some("1001"), "", true).is_err());
     assert_eq!(derive_user(1001, CertFlags::USER, Some("glenda"), "", true), Ok("glenda".into()));
 }
+
+#[test]
+fn expected_peer_node_is_enforced_and_parsed() {
+    let server = super::parse_node_id_hex(&server_node()).expect("server node id");
+    assert_eq!(super::node_id_hex(&server), server_node());
+    assert!(super::parse_node_id_hex("nothex").is_err());
+    assert!(super::check_expected_peer(&server, Some(server)).is_ok());
+    let mut wrong = server;
+    wrong[0] ^= 0x01;
+    let err = super::check_expected_peer(&server, Some(wrong)).unwrap_err();
+    assert!(err.contains("expected node"), "{err}");
+
+    let (mut cs, mut ss) = UnixStream::pair().unwrap();
+    let srv = thread::spawn(move || {
+        let mut p = Params::new(DOM, "rexexec");
+        p.framing = Framing::Ninep;
+        p.expected_peer_node = Some([0x55; 16]);
+        handshake_with(&mut ss, server_core(None), Role::Server, &p)
+    });
+    let keyspec = format!("node={}", server_node());
+    let mut p = Params::new(DOM, "rexexec");
+    p.framing = Framing::Ninep;
+    p.keyspec = &keyspec;
+    p.expected_peer_node = Some([0x55; 16]);
+    let client = handshake_with(&mut cs, client_core(DOM, 3), Role::Client, &p);
+    assert!(client.err().expect("client refuses wrong node").contains("expected node"));
+    assert!(srv.join().unwrap().err().expect("server refuses wrong node").contains("expected node"));
+}
+
+struct SealedFs {
+    data: Vec<u8>,
+}
+
+impl r9_9p::Handler for SealedFs {
+    type Aux = u64;
+
+    fn attach(
+        &mut self,
+        fid: &mut r9_9p::Fid<u64>,
+        _uname: &[u8],
+        _aname: &[u8],
+    ) -> r9_9p::Result<r9_9p::Qid> {
+        fid.aux = Some(1);
+        Ok(r9_9p::Qid::new(r9_9p::Qid::QTDIR, 0, 1))
+    }
+
+    fn clone(&mut self, from: &r9_9p::Fid<u64>, to: &mut r9_9p::Fid<u64>) -> r9_9p::Result<()> {
+        to.aux = from.aux;
+        Ok(())
+    }
+
+    fn walk1(
+        &mut self,
+        fid: &mut r9_9p::Fid<u64>,
+        name: &[u8],
+    ) -> r9_9p::Result<r9_9p::Qid> {
+        if name == b"spec.txt" {
+            fid.aux = Some(2);
+            Ok(r9_9p::Qid::new(r9_9p::Qid::QTFILE, 0, 2))
+        } else {
+            Err("file does not exist".into())
+        }
+    }
+
+    fn read(
+        &mut self,
+        fid: &mut r9_9p::Fid<u64>,
+        offset: i64,
+        buf: &mut [u8],
+    ) -> r9_9p::Result<usize> {
+        if fid.aux != Some(2) {
+            return Ok(0);
+        }
+        let start = (offset.max(0) as usize).min(self.data.len());
+        let n = (self.data.len() - start).min(buf.len());
+        buf[..n].copy_from_slice(&self.data[start..start + n]);
+        Ok(n)
+    }
+
+    fn write(
+        &mut self,
+        _fid: &mut r9_9p::Fid<u64>,
+        _offset: i64,
+        _data: &[u8],
+    ) -> r9_9p::Result<u32> {
+        Err("read only".into())
+    }
+
+    fn stat(&mut self, fid: &r9_9p::Fid<u64>) -> r9_9p::Result<r9_9p::Stat> {
+        Ok(r9_9p::Stat {
+            qid: r9_9p::Qid::new(r9_9p::Qid::QTFILE, 0, fid.aux.unwrap_or(1)),
+            mode: 0o644,
+            length: self.data.len() as i64,
+            name: b"spec.txt".to_vec(),
+            ..r9_9p::Stat::default()
+        })
+    }
+}
+
+#[test]
+fn sealed_ninep_responder_serves_a_console_over_the_sealed_duplex() {
+    let (c, s, cs, ss) =
+        run(Framing::Ninep, client_core(DOM, 3), DOM, server_core(None), "rexexec", 0);
+    let client = c.expect("client handshake");
+    let server = s.expect("server handshake");
+    let msize = client.msize;
+    assert_eq!(client.identity.peer_node_id, super::parse_node_id_hex(&server_node()).unwrap());
+    assert_ne!(server.identity.peer_node_id, super::parse_node_id_hex(&server_node()).unwrap());
+    let client_duplex = client.sealed_duplex(cs.try_clone().unwrap(), cs);
+    let server_duplex = server.sealed_duplex(ss.try_clone().unwrap(), ss);
+    let join = thread::spawn(move || {
+        let mut server_duplex = server_duplex;
+        let mut fs = SealedFs { data: b"sealed-spec-body".to_vec() };
+        r9_9p::serve_with_msize(&mut server_duplex, &mut fs, msize).expect("sealed serve");
+    });
+    let mut client = r9_9p::client::Client::from_session(client_duplex, msize);
+    assert_eq!(client.session_msize(), msize);
+    let qid = client.attach(1, "native:1001", "").expect("attach over sealed");
+    assert!(qid.is_dir());
+    client.walk(1, 2, &["spec.txt"]).expect("walk over sealed");
+    client.open(2, r9_9p::OREAD).expect("open over sealed");
+    assert_eq!(client.read(2, 0, 512).expect("read over sealed"), b"sealed-spec-body");
+    let st = client.stat(2).expect("stat over sealed");
+    assert_eq!(st.name, b"spec.txt");
+    assert_eq!(st.length, 16);
+    client.clunk(2).expect("clunk over sealed");
+    drop(client);
+    join.join().expect("server thread");
+}
+
+#[test]
+fn the_ninep_responder_refuses_plain_9p2000_before_factotum() {
+    use r9_9p::{Msg, NOTAG, read_message, write_message};
+    let (mut client, mut server) = UnixStream::pair().unwrap();
+    let join = thread::spawn(move || {
+        let mut p = Params::new(DOM, "rexexec");
+        p.framing = Framing::Ninep;
+        handshake_with(&mut server, server_core(None), Role::Server, &p)
+    });
+    let plain = Msg::Tversion {
+        tag: NOTAG,
+        msize: 8192,
+        version: b"9P2000".to_vec(),
+    }
+    .to_vec()
+    .unwrap();
+    write_message(&mut client, &plain).unwrap();
+    let err = join.join().unwrap().err().expect("plain 9P2000 refused");
+    assert!(err.contains("9P2000.aead"), "{err}");
+    assert!(read_message(&mut client, 8192).unwrap().is_none(), "no plain reply");
+}
+
+#[test]
+fn ninep_framing_refuses_other_domain_service_wrong_ca_and_revocation() {
+    for framing in [Framing::Raw, Framing::Ninep] {
+        let (c, s, _, _) = run(
+            framing,
+            client_core("other.dom", 3),
+            "other.dom",
+            server_core(None),
+            "rexexec",
+            0,
+        );
+        assert!(s.is_err(), "{framing:?}: other domain");
+        assert!(c.is_err(), "{framing:?}: other domain client");
+
+        let (c, s, _, _) =
+            run(framing, client_core(DOM, 3), DOM, server_core(None), "telnet", 0);
+        assert!(s.err().unwrap().contains("telnet"), "{framing:?}");
+        assert!(c.is_err());
+
+        let (c, s, _, _) =
+            run(framing, client_core(DOM, 3), DOM, server_core(Some(9)), "rexexec", 0);
+        assert!(s.err().is_some(), "{framing:?}: revoked");
+        assert!(c.is_err(), "{framing:?}: revoked client");
+
+        let (c, s, _, _) = run(
+            framing,
+            client_core_wrong_ca(DOM, 3),
+            DOM,
+            server_core(None),
+            "rexexec",
+            0,
+        );
+        assert!(s.is_err(), "{framing:?}: wrong CA");
+        assert!(c.is_err(), "{framing:?}: wrong CA client");
+    }
+}
+
+fn client_core_wrong_ca(dom: &str, groups: u64) -> Core {
+    let pubkey = X25519.pubkey_from_secret(&CLIENT_SEED);
+    let mut cert = MeshCert::empty();
+    cert.version = MESH_CERT_VERSION;
+    cert.cert_flags = CertFlags::NODE | CertFlags::USER;
+    cert.valid_from_epoch_le = 1u16.to_le_bytes();
+    cert.expires_epoch_le = 100u16.to_le_bytes();
+    cert.issuer_key_id_le = 1u16.to_le_bytes();
+    cert.serial_id_le = 9u32.to_le_bytes();
+    cert.principal_uid_le = 1001u32.to_le_bytes();
+    cert.groups_mask_le = groups.to_le_bytes();
+    cert.domain_hash = hash_auth_domain(dom);
+    cert.node_id = node_id_from_pubkey(&pubkey);
+    cert.static_x25519_pub = pubkey;
+    cert.sign_in_place(&DalekEd25519, &[0x99u8; 32]);
+    let mut c = Core::new(0x8765_4321);
+    c.ctl(&format!(
+        "key proto=mesh_id role=client dom={dom} !priv={} cert={}",
+        hex(&CLIENT_SEED),
+        hex(&cert.to_bytes())
+    ));
+    c.ctl(&format!(
+        "key proto=mesh_peer dom={dom} node={} rs={} !psk={}",
+        server_node(),
+        hex(&X25519.pubkey_from_secret(&SERVER_SEED)),
+        hex(&PSK)
+    ));
+    c
+}

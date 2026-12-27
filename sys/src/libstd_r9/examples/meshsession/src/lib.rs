@@ -43,7 +43,7 @@ pub mod segmented;
 
 pub use crl::LiveCrl;
 pub use factotum::{ClientFactotum, FileRpc, InitiatorFactotum, RpcLine, ServerFactotum};
-pub use sealed::{Guard, SealedReader, SealedStream, SealedWriter};
+pub use sealed::{Guard, SealedDuplex, SealedReader, SealedStream, SealedWriter};
 
 /// factotum's rpc file.
 pub const FACTOTUM_RPC: &str = "/mnt/factotum/rpc";
@@ -86,8 +86,12 @@ pub struct Params<'a> {
     /// the user must have a directory entry ([`derive_user`]).
     pub interactive: bool,
     /// The domain CRL a server admits new sessions by
-    /// ([`LiveCrl::admit_new`]) and checks the caller's grant against.
+    /// ([`LiveCrl::admit_new`]) and checks the caller's grant against; a
+    /// client also refuses to dial while its local view is stale.
     pub crl: Option<&'a LiveCrl>,
+    /// The peer's 16-byte node id both ends expect; the handshake is
+    /// refused when the authenticated peer names another node.
+    pub expected_peer_node: Option<[u8; 16]>,
 }
 
 impl<'a> Params<'a> {
@@ -104,8 +108,42 @@ impl<'a> Params<'a> {
             epoch: 1,
             interactive: false,
             crl: None,
+            expected_peer_node: None,
         }
     }
+}
+
+/// Parse a 32-hex-digit mesh node id.
+pub fn parse_node_id_hex(text: &str) -> Result<[u8; 16], String> {
+    let text = text.trim();
+    if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("mesh node id must be 32 hex digits".into());
+    }
+    let mut out = [0u8; 16];
+    for (index, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
+            .map_err(|_| "mesh node id is not hex".to_string())?;
+    }
+    Ok(out)
+}
+
+/// Format a 16-byte mesh node id as 32 lowercase hex digits.
+pub fn node_id_hex(node: &[u8; 16]) -> String {
+    node.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Check an authenticated session's peer node id against an expectation.
+pub fn check_expected_peer(peer: &[u8; 16], expected: Option<[u8; 16]>) -> Result<(), String> {
+    if let Some(expected) = expected
+        && *peer != expected
+    {
+        return Err(format!(
+            "Eperm: authenticated peer node {} is not expected node {}",
+            node_id_hex(peer),
+            node_id_hex(&expected)
+        ));
+    }
+    Ok(())
 }
 
 /// Who the other end proved to be.  On a server every field comes from
@@ -120,6 +158,7 @@ pub struct MeshIdentity {
     pub delegated_parent_serial: u32,
     pub delegated_parent_uid: u32,
     pub groups_mask: u64,
+    pub cert_flags: u8,
     pub server_epoch: u16,
     pub cap_token: [u8; 32],
     pub peer_node_id: [u8; 16],
@@ -141,6 +180,7 @@ impl MeshIdentity {
             delegated_parent_serial: g.delegated_parent_serial,
             delegated_parent_uid: g.delegated_parent_uid,
             groups_mask: g.groups_mask,
+            cert_flags: g.cert_flags,
             server_epoch: g.server_epoch,
             cap_token: g.cap_token,
             peer_node_id: g.peer_node_id,
@@ -167,6 +207,11 @@ impl MeshSession {
     /// (`try_clone`s of one stream).
     pub fn sealed<R: Read, W: Write>(self, r: R, w: W) -> SealedStream<R, W> {
         SealedStream::new(self.role, &self.secret, &self.h0, self.msize, r, w)
+    }
+
+    /// Seal the rest of the conversation as one synchronous duplex.
+    pub fn sealed_duplex<R: Read, W: Write>(self, r: R, w: W) -> SealedDuplex<R, W> {
+        self.sealed(r, w).into_duplex()
     }
 
     /// The secrets cpusrv's sealed `/mnt/cpu` clone starts from (a client's).
@@ -257,6 +302,9 @@ pub fn handshake_with<S: Read + Write, R: RpcLine>(
 ) -> Result<MeshSession, String> {
     match (role, p.framing) {
         (Role::Client, framing) => {
+            if let Some(crl) = p.crl {
+                crl.admit_new()?;
+            }
             let mut f = ClientFactotum::new(rpc);
             let params = format!("dom={} {}", p.dom, p.keyspec);
             let (done, h0, msize) = match framing {
@@ -274,6 +322,7 @@ pub fn handshake_with<S: Read + Write, R: RpcLine>(
                         p.aname,
                         p.max_msize,
                     )?;
+                    check_expected_peer(&b.peer_node_id, p.expected_peer_node)?;
                     return Ok(MeshSession {
                         role,
                         identity: MeshIdentity {
@@ -288,6 +337,7 @@ pub fn handshake_with<S: Read + Write, R: RpcLine>(
                     });
                 }
             };
+            check_expected_peer(&done.peer_node_id, p.expected_peer_node)?;
             Ok(MeshSession {
                 role,
                 identity: MeshIdentity {
@@ -312,6 +362,7 @@ pub fn handshake_with<S: Read + Write, R: RpcLine>(
                 p.interactive,
                 p.crl,
             )?;
+            check_expected_peer(&out.identity.peer_node_id, p.expected_peer_node)?;
             Ok(MeshSession {
                 role,
                 identity: out.mesh_identity(),
@@ -333,6 +384,7 @@ pub fn handshake_with<S: Read + Write, R: RpcLine>(
                 p.interactive,
                 p.crl,
             )?;
+            check_expected_peer(&out.identity.peer_node_id, p.expected_peer_node)?;
             Ok(MeshSession {
                 role,
                 identity: out.mesh_identity(),
