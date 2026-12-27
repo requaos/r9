@@ -358,3 +358,40 @@ fn anonymous_sessions_are_isolated_and_bounded() {
     assert_eq!(service.reset_sessions(Some(&anon)).unwrap(), 1);
     assert_eq!(service.total_session_count(), 0);
 }
+
+
+#[test]
+fn capability_wire_form_matches_m43_bridge_layout_and_rejects_tamper() {
+    let bridge = SealedTransportBridge::new(BRIDGE_KEY);
+    let member = member_cap(&bridge, 1000, 4_294_967_297, admin_perms());
+    let bytes = member.to_bytes();
+    assert_eq!(bytes.len(), 40);
+    let decoded = bridge.decode(&bytes).expect("compact capability decodes");
+    assert_eq!(decoded, member);
+    assert_eq!(PrincipalCapability::from_bytes(&bytes).unwrap(), member);
+    let mut tampered = bytes;
+    tampered[39] ^= 1;
+    assert_eq!(bridge.decode(&tampered), Err(GuardrailError::InvalidCapability));
+    assert_eq!(
+        SealedTransportBridge::new([0x11; 32]).decode(&bytes),
+        Err(GuardrailError::InvalidCapability)
+    );
+
+    // Pin the canonical claim/MAC layout independently of the helper.
+    let claims = member.claims();
+    let mut canonical = [0u8; 24];
+    canonical[0..2].copy_from_slice(&claims.provider_slot.to_le_bytes());
+    canonical[2..6].copy_from_slice(&claims.principal_uid.to_le_bytes());
+    canonical[6..10].copy_from_slice(&claims.mapped_local_uid.to_le_bytes());
+    canonical[10] = claims.auth_tier;
+    canonical[11] = claims.scope as u8;
+    canonical[12..14].copy_from_slice(&claims.scope_id.to_le_bytes());
+    canonical[14..16].copy_from_slice(&claims.perm_mask.to_le_bytes());
+    canonical[16..24].copy_from_slice(&claims.policy_seq.to_le_bytes());
+    assert_eq!(&bytes[..24], &canonical);
+    let mut hasher = crypto::mac::Blake3::new_keyed(&BRIDGE_KEY);
+    hasher.update(b"r9 infer principal capability bridge v1");
+    hasher.update(&canonical);
+    let digest = hasher.finalize();
+    assert_eq!(&bytes[24..], &digest[..16]);
+}

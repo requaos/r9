@@ -4,7 +4,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use r9_9p::{Msg, NOFID, ORDWR, OREAD, OWRITE, Qid, Stat, VERSION, read_message, stat_check};
-use r9_infer::vfs::LlmServer;
+use r9_infer::guardrail::{
+    InferenceLimits, InferenceScope, PrincipalCapability, SealedPrincipalClaims,
+    SealedTransportBridge,
+};
+use r9_infer::vfs::{DEFAULT_MAX_TOKENS, LlmServer};
+use r9_rbac::PermMask;
+
+const BRIDGE_KEY: [u8; 32] = [0x77; 32];
 
 struct PipeState {
     data: VecDeque<u8>,
@@ -117,6 +124,10 @@ impl Client {
         message
     }
 
+    fn close(&mut self) {
+        self.conn.outgoing.close();
+    }
+
     fn version(&mut self) {
         match self.call(Msg::Tversion { tag: 0, msize: 64 * 1024, version: VERSION.to_vec() }) {
             Msg::Rversion { msize, version, .. } => {
@@ -127,14 +138,18 @@ impl Client {
         }
     }
 
-    fn attach(&mut self, fid: u32) {
-        match self.call(Msg::Tattach {
+    fn attach_reply(&mut self, fid: u32, uname: &str) -> Msg {
+        self.call(Msg::Tattach {
             tag: 0,
             fid,
             afid: NOFID,
-            uname: b"glenda".to_vec(),
+            uname: uname.as_bytes().to_vec(),
             aname: Vec::new(),
-        }) {
+        })
+    }
+
+    fn attach(&mut self, fid: u32) {
+        match self.attach_reply(fid, "glenda") {
             Msg::Rattach { .. } => {}
             other => panic!("expected Rattach, got {other:?}"),
         }
@@ -195,12 +210,89 @@ impl Client {
     }
 }
 
+fn claims(
+    auth_tier: u8,
+    provider_slot: u16,
+    principal_uid: u32,
+    mapped_local_uid: u32,
+    policy_seq: u64,
+    perms: PermMask,
+    scope: InferenceScope,
+) -> SealedPrincipalClaims {
+    SealedPrincipalClaims {
+        provider_slot,
+        principal_uid,
+        mapped_local_uid,
+        auth_tier,
+        policy_seq,
+        scope_id: 7,
+        perm_mask: perms.0,
+        scope,
+    }
+}
+
+fn admin_perms() -> PermMask {
+    PermMask::READ
+        .union(PermMask::WALK)
+        .union(PermMask::STREAM)
+        .union(PermMask::DELEGATE)
+}
+
+fn member_cap(bridge: &SealedTransportBridge, uid: u32, policy_seq: u64) -> PrincipalCapability {
+    bridge
+        .issue(claims(
+            2,
+            0,
+            uid,
+            uid,
+            policy_seq,
+            admin_perms(),
+            InferenceScope::RemoteLlm,
+        ))
+        .expect("valid member capability")
+}
+
+fn anon_cap(bridge: &SealedTransportBridge) -> PrincipalCapability {
+    bridge
+        .issue(claims(
+            0,
+            0,
+            r9_rbac::ANON_UID,
+            r9_rbac::ANON_UID,
+            1,
+            PermMask::READ.union(PermMask::STREAM),
+            InferenceScope::RemoteLlm,
+        ))
+        .expect("valid anonymous capability")
+}
+
+fn root_names(client: &mut Client) -> Vec<String> {
+    client.walk(0, 20, &[]);
+    client.open(20, OREAD);
+    let listing = client.read(20, 0, 8192);
+    let mut at = 0usize;
+    let mut names = Vec::new();
+    while at < listing.len() {
+        let (stat, used) = Stat::decode(&listing[at..]).expect("directory stat");
+        names.push(String::from_utf8_lossy(&stat.name).into_owned());
+        at += used;
+    }
+    client.clunk(20);
+    names
+}
+
 #[test]
 fn llm_namespace_serves_a_conversation() {
+    let bridge = SealedTransportBridge::new(BRIDGE_KEY);
+    let admin = member_cap(&bridge, 1000, 1);
     let solo = {
-        let mut server = LlmServer::demo().unwrap();
-        server.submit_prompt("chat", b"hello").unwrap();
-        server.session_output("chat").unwrap().to_vec()
+        let mut server = LlmServer::demo()
+            .unwrap()
+            .with_guardrails(BRIDGE_KEY, InferenceLimits::default());
+        server
+            .submit_prompt(Some(&admin), "chat", b"hello", DEFAULT_MAX_TOKENS)
+            .unwrap();
+        server.session_output(Some(&admin), "chat").unwrap().to_vec()
     };
     assert!(!solo.is_empty());
 
@@ -211,7 +303,10 @@ fn llm_namespace_serves_a_conversation() {
     let client_side =
         End { incoming: Arc::clone(&server_to_client), outgoing: Arc::clone(&client_to_server) };
     let server_thread = thread::spawn(move || {
-        let mut server = LlmServer::demo().unwrap();
+        let mut server = LlmServer::demo()
+            .unwrap()
+            .with_guardrails(BRIDGE_KEY, InferenceLimits::default());
+        server.bind_capability(admin);
         let mut side = server_side;
         let result = r9_9p::serve(&mut side, &mut server);
         (result, server.session_count())
@@ -319,4 +414,218 @@ fn llm_namespace_serves_a_conversation() {
     let (result, sessions) = server_thread.join().expect("server thread");
     assert!(result.is_ok());
     assert_eq!(sessions, 2);
+}
+
+
+fn spawn_guarded_server<F>(configure: F) -> (Client, thread::JoinHandle<(std::io::Result<()>, LlmServer)>)
+where
+    F: FnOnce(&mut LlmServer) + Send + 'static,
+{
+    let client_to_server = Pipe::new();
+    let server_to_client = Pipe::new();
+    let server_side =
+        End { incoming: Arc::clone(&client_to_server), outgoing: Arc::clone(&server_to_client) };
+    let client_side =
+        End { incoming: Arc::clone(&server_to_client), outgoing: Arc::clone(&client_to_server) };
+    let server_thread = thread::spawn(move || {
+        let mut server = LlmServer::demo()
+            .unwrap()
+            .with_guardrails(BRIDGE_KEY, InferenceLimits::default());
+        configure(&mut server);
+        let mut side = server_side;
+        let result = r9_9p::serve(&mut side, &mut server);
+        (result, server)
+    });
+    let client = Client::new(client_side);
+    (client, server_thread)
+}
+
+#[test]
+fn llm_vfs_fails_closed_without_bridge_or_verified_capability() {
+    // No bridge configured: attach fails closed, even with a synthetic uname.
+    let client_to_server = Pipe::new();
+    let server_to_client = Pipe::new();
+    let server_side =
+        End { incoming: Arc::clone(&client_to_server), outgoing: Arc::clone(&server_to_client) };
+    let client_side =
+        End { incoming: Arc::clone(&server_to_client), outgoing: Arc::clone(&client_to_server) };
+    let no_bridge = thread::spawn(move || {
+        let mut server = LlmServer::demo().unwrap();
+        let mut side = server_side;
+        let _ = r9_9p::serve(&mut side, &mut server);
+        server
+    });
+    let mut client = Client::new(client_side);
+    client.version();
+    match client.attach_reply(0, "root") {
+        Msg::Rerror { ename, .. } => {
+            let text = String::from_utf8_lossy(&ename);
+            assert!(text.contains("permission denied"), "{text}");
+        }
+        other => panic!("attach without bridge must fail closed, got {other:?}"),
+    }
+    client.close();
+    client_to_server.close();
+    let server = no_bridge.join().unwrap();
+    assert_eq!(server.session_count(), 0);
+
+    // Bridge configured but no capability bound: same fail-closed result.
+    let (mut client, server_thread) = spawn_guarded_server(|_server| {});
+    client.version();
+    match client.attach_reply(0, "glenda") {
+        Msg::Rerror { ename, .. } => {
+            let text = String::from_utf8_lossy(&ename);
+            assert!(text.contains("permission denied"), "{text}");
+        }
+        other => panic!("attach without capability must fail closed, got {other:?}"),
+    }
+    client.close();
+    let (result, server) = server_thread.join().unwrap();
+    assert!(result.is_ok());
+    assert_eq!(server.session_count(), 0);
+
+    // A capability minted under another bridge key is rejected.
+    let other_bridge = SealedTransportBridge::new([0x11; 32]);
+    let foreign = member_cap(&other_bridge, 1000, 1);
+    let (mut client, server_thread) = spawn_guarded_server(move |server| {
+        server.bind_capability(foreign);
+    });
+    client.version();
+    match client.attach_reply(0, "root") {
+        Msg::Rerror { ename, .. } => {
+            let text = String::from_utf8_lossy(&ename);
+            assert!(text.contains("permission denied"), "{text}");
+        }
+        other => panic!("foreign bridge capability must fail closed, got {other:?}"),
+    }
+    client.close();
+    let (result, server) = server_thread.join().unwrap();
+    assert!(result.is_ok());
+    assert_eq!(server.session_count(), 0);
+
+    // ExportedGpu capability is outside the remote /mnt/llm scope.
+    let bridge = SealedTransportBridge::new(BRIDGE_KEY);
+    let gpu = bridge
+        .issue(claims(
+            2,
+            0,
+            1000,
+            1000,
+            1,
+            admin_perms(),
+            InferenceScope::ExportedGpu,
+        ))
+        .unwrap();
+    let mut server = LlmServer::demo()
+        .unwrap()
+        .with_guardrails(BRIDGE_KEY, InferenceLimits::default());
+    server.bind_capability(gpu);
+    assert_eq!(
+        server.create_session(Some(&gpu), "gpu"),
+        Err("permission denied: scope".to_owned())
+    );
+    assert_eq!(
+        server.submit_prompt(Some(&gpu), "gpu", b"hi", 1),
+        Err("permission denied: scope".to_owned())
+    );
+    assert_eq!(server.session_output(Some(&gpu), "gpu"), None);
+}
+
+#[test]
+fn llm_vfs_ignores_uname_and_isolates_foreign_sessions() {
+    let bridge = SealedTransportBridge::new(BRIDGE_KEY);
+    let admin = member_cap(&bridge, 1000, 1);
+    let anon = anon_cap(&bridge);
+    let secret_output = {
+        let mut prepare = LlmServer::demo()
+            .unwrap()
+            .with_guardrails(BRIDGE_KEY, InferenceLimits::default());
+        prepare
+            .submit_prompt(Some(&admin), "secret", b"private", DEFAULT_MAX_TOKENS)
+            .unwrap();
+        prepare.session_output(Some(&admin), "secret").unwrap().to_vec()
+    };
+    assert!(!secret_output.is_empty());
+
+    let (mut client, server_thread) = spawn_guarded_server(move |server| {
+        // Seed an admin-owned session, then bind the anonymous principal.
+        server
+            .submit_prompt(Some(&admin), "secret", b"private", DEFAULT_MAX_TOKENS)
+            .unwrap();
+        server.bind_capability(anon);
+    });
+    client.version();
+    // `uname=root` is ignored; identity and permissions come from the bound
+    // anonymous capability.
+    match client.attach_reply(0, "root") {
+        Msg::Rattach { .. } => {}
+        other => panic!("anonymous capability can attach with READ, got {other:?}"),
+    }
+    assert_eq!(root_names(&mut client), vec!["ctl", "status", "models"]);
+
+    // Anonymous session output does not expose the admin session of the same
+    // name; walking creates an isolated anonymous session.
+    let session_qid = client.walk(0, 1, &["secret"]);
+    assert_eq!(session_qid.len(), 1);
+    assert!(session_qid[0].is_dir());
+    client.walk(1, 2, &["output"]);
+    client.open(2, OREAD);
+    assert!(client.read(2, 0, 8192).is_empty());
+    client.clunk(2);
+    client.clunk(1);
+
+    // `uname=root` cannot load or reset the model without DELEGATE capability.
+    client.walk(0, 3, &["ctl"]);
+    client.open(3, ORDWR);
+    match client.call(Msg::Twrite {
+        tag: 0,
+        fid: 3,
+        offset: 0,
+        data: b"demo\n".to_vec(),
+    }) {
+        Msg::Rerror { ename, .. } => {
+            let text = String::from_utf8_lossy(&ename);
+            assert!(text.contains("permission denied"), "{text}");
+        }
+        other => panic!("anonymous model control must fail, got {other:?}"),
+    }
+    client.close();
+    let (result, server) = server_thread.join().unwrap();
+    assert!(result.is_ok());
+    assert_eq!(server.session_count(), 2, "admin + isolated anonymous session");
+}
+
+#[test]
+fn llm_vfs_bounds_sessions_and_fences_stale_policy() {
+    let bridge = SealedTransportBridge::new(BRIDGE_KEY);
+    let admin = member_cap(&bridge, 1000, 1);
+    let limits = InferenceLimits {
+        max_sessions_total: 1,
+        max_sessions_per_principal: 1,
+        max_principals: 2,
+        ..InferenceLimits::default()
+    };
+    let mut server = LlmServer::demo()
+        .unwrap()
+        .with_guardrails(BRIDGE_KEY, limits);
+    server.create_session(Some(&admin), "one").unwrap();
+    assert_eq!(
+        server.create_session(Some(&admin), "two"),
+        Err("session limit exceeded".to_owned())
+    );
+    server
+        .submit_prompt(Some(&admin), "one", b"hi", 1)
+        .unwrap();
+    assert_eq!(server.session_count(), 1);
+
+    let newer = member_cap(&bridge, 1000, 2);
+    server
+        .submit_prompt(Some(&newer), "one", b"hi", 1)
+        .unwrap();
+    assert_eq!(
+        server.submit_prompt(Some(&admin), "one", b"hi", 1),
+        Err("stale policy sequence".to_owned())
+    );
+    assert_eq!(server.session_output(Some(&admin), "one"), None);
+    assert!(server.session_output(Some(&newer), "one").is_some());
 }

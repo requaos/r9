@@ -105,6 +105,10 @@ impl PrincipalCapability {
         self.claims.auth_tier == 0 && self.claims.principal_uid == ANON_UID
     }
 
+    pub fn claims(&self) -> SealedPrincipalClaims {
+        self.claims
+    }
+
     fn canonical_bytes(&self) -> [u8; 24] {
         let mut out = [0u8; 24];
         out[0..2].copy_from_slice(&self.claims.provider_slot.to_le_bytes());
@@ -137,6 +141,32 @@ impl PrincipalCapability {
         }
         diff == 0
     }
+
+    /// The 40-byte wire form shared with the M4.3 sealed probe bridge:
+    /// canonical claims (24 bytes) followed by the 16-byte keyed-BLAKE3 MAC.
+    pub fn to_bytes(&self) -> [u8; 40] {
+        let mut out = [0u8; 40];
+        out[..24].copy_from_slice(&self.canonical_bytes());
+        out[24..].copy_from_slice(&self.mac);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8; 40]) -> Result<Self, GuardrailError> {
+        let claims = SealedPrincipalClaims {
+            provider_slot: u16::from_le_bytes([bytes[0], bytes[1]]),
+            principal_uid: u32::from_le_bytes(bytes[2..6].try_into().expect("4")),
+            mapped_local_uid: u32::from_le_bytes(bytes[6..10].try_into().expect("4")),
+            auth_tier: bytes[10],
+            scope: InferenceScope::from_byte(bytes[11]).ok_or(GuardrailError::ScopeDenied)?,
+            scope_id: u16::from_le_bytes([bytes[12], bytes[13]]),
+            perm_mask: u16::from_le_bytes([bytes[14], bytes[15]]),
+            policy_seq: u64::from_le_bytes(bytes[16..24].try_into().expect("8")),
+        };
+        validate_claims(&claims)?;
+        let mut mac = [0u8; 16];
+        mac.copy_from_slice(&bytes[24..]);
+        Ok(Self { claims, mac })
+    }
 }
 
 /// The sealed transport side that issues authenticated principal capabilities.
@@ -157,6 +187,33 @@ impl SealedTransportBridge {
         validate_claims(&claims)?;
         let mac = PrincipalCapability::compute_mac(&self.bridge_key, &claims);
         Ok(PrincipalCapability { claims, mac })
+    }
+
+    /// Verify a capability issued by this bridge; missing or forged
+    /// capabilities fail closed.
+    pub fn verify<'a>(
+        &self,
+        capability: Option<&'a PrincipalCapability>,
+    ) -> Result<&'a PrincipalCapability, GuardrailError> {
+        let capability = capability.ok_or(GuardrailError::MissingCapability)?;
+        validate_claims(&capability.claims)?;
+        if !capability.verify_mac(&self.bridge_key) {
+            return Err(GuardrailError::InvalidCapability);
+        }
+        Ok(capability)
+    }
+
+    /// Decode and verify the compact 40-byte capability wire form exported by
+    /// the M4.3 sealed-transport bridge.
+    pub fn decode(
+        &self,
+        bytes: &[u8; 40],
+    ) -> Result<PrincipalCapability, GuardrailError> {
+        let capability = PrincipalCapability::from_bytes(bytes)?;
+        if !capability.verify_mac(&self.bridge_key) {
+            return Err(GuardrailError::InvalidCapability);
+        }
+        Ok(capability)
     }
 }
 
@@ -323,6 +380,46 @@ impl GuardedInference {
         self.limits
     }
 
+    /// Verify a capability against this service's bridge key and return its
+    /// authenticated principal key. Missing/invalid capabilities fail closed.
+    pub fn authorize(
+        &self,
+        cap: Option<&PrincipalCapability>,
+    ) -> Result<PrincipalKey, GuardrailError> {
+        Ok(self.verify(cap)?.key())
+    }
+
+    /// Require an explicit permission bit on a verified capability.
+    pub fn require_permission(
+        &self,
+        cap: Option<&PrincipalCapability>,
+        permission: PermMask,
+    ) -> Result<PrincipalKey, GuardrailError> {
+        let cap = self.verify(cap)?;
+        if !cap.perm_mask().contains(permission) {
+            return Err(GuardrailError::PermissionDenied);
+        }
+        Ok(cap.key())
+    }
+
+    /// Model load/reset control requires a verified, non-anonymous capability
+    /// carrying explicit DELEGATE permission. Checking this before I/O keeps
+    /// failed loads from changing service state.
+    pub fn require_model_control(
+        &self,
+        cap: Option<&PrincipalCapability>,
+    ) -> Result<PrincipalKey, GuardrailError> {
+        let cap = self.verify(cap)?;
+        if cap.is_anonymous() || !cap.perm_mask().contains(PermMask::DELEGATE) {
+            return Err(GuardrailError::UnauthorizedModelControl);
+        }
+        Ok(cap.key())
+    }
+
+    pub(crate) fn preload_model_label(&mut self, label: &str) {
+        self.model_label = Some(label.to_owned());
+    }
+
     pub fn model_label(&self) -> Option<&str> {
         self.model_label.as_deref()
     }
@@ -335,7 +432,7 @@ impl GuardedInference {
         self.principals.len()
     }
 
-    fn verify<'a>(
+    pub fn verify<'a>(
         &self,
         cap: Option<&'a PrincipalCapability>,
     ) -> Result<&'a PrincipalCapability, GuardrailError> {
@@ -343,6 +440,11 @@ impl GuardedInference {
         validate_claims(&cap.claims)?;
         if !cap.verify_mac(&self.bridge_key) {
             return Err(GuardrailError::InvalidCapability);
+        }
+        if let Some(state) = self.principals.get(&cap.key())
+            && cap.policy_seq() < state.policy_seq
+        {
+            return Err(GuardrailError::StalePolicySequence);
         }
         Ok(cap)
     }
