@@ -1,0 +1,69 @@
+{
+  "schemaVersion": "minimega.fixtures.common.v1",
+  "title": "Frozen common minimega guest fixtures",
+  "description": "Manifest of fixture data and example files. Every loader verifies these hashes and fails closed on mismatch, missing files, or unlisted files under data/ and examples/.",
+  "frozen": true,
+  "generatedBy": "M1.9 guest/fixture API agent",
+  "files": [
+    {
+      "path": "data/certs.json",
+      "kind": "data",
+      "sha256": "ab9fbd42e63abd4e6b4461c025d309401c032a162fbe5e3cf32f857b62796aac",
+      "bytes": 2858
+    },
+    {
+      "path": "data/groups.json",
+      "kind": "data",
+      "sha256": "e19c1b29f9da76c0c9500f0ee1bdc410c16eafc8f2a84d37e1dd0ca7cd4524f6",
+      "bytes": 2288
+    },
+    {
+      "path": "data/image_roles.json",
+      "kind": "data",
+      "sha256": "ad09bbbc743b87e04cd6ba97233c87cbb81f02645ad0230241bd8fcde16a9025",
+      "bytes": 3042
+    },
+    {
+      "path": "data/personas.json",
+      "kind": "data",
+      "sha256": "0ea4b5b6362b0b8770ce4dc1a6cfce42503956a4865a79487bb76532252313b5",
+      "bytes": 3548
+    },
+    {
+      "path": "data/policies/discovery_relay.json",
+      "kind": "data",
+      "sha256": "8305d851c214278a9f9693ff0a40755548fcfa121c6c3500c70ffae9e083865f",
+      "bytes": 1386
+    },
+    {
+      "path": "data/policies/pair_share.nix",
+      "kind": "data",
+      "sha256": "913835858d0ac70f1f25f17223c42dccc1287e2d59bd5fcba79095b7366a3b91",
+      "bytes": 3275
+    },
+    {
+      "path": "data/policies/team_explicit_deny.nix",
+      "kind": "data",
+      "sha256": "30c42918f2eab4c7673ceffe7179458716225dc0863f1e1d6c00c7fd3bbe2880",
+      "bytes": 3338
+    },
+    {
+      "path": "data/topologies.json",
+      "kind": "data",
+      "sha256": "635715d4bee4eadb3e2622e8fd9f7ec356eb87299a8a844bd22c421dee3cf1d1",
+      "bytes": 2107
+    },
+    {
+      "path": "examples/pair_share_guest.rc",
+      "kind": "example",
+      "sha256": "185e05c2fcef2bdb653a05bf64510a8c257a515280fc614f2fc1cb22e31cb4d9",
+      "bytes": 2036
+    },
+    {
+      "path": "examples/relay_flood_guest.rc",
+      "kind": "example",
+      "sha256": "491169d2c9319fd8bea0a790d60962713f61c254c5922299f228bd515d2ee5ec",
+      "bytes": 1492
+    }
+  ]
+}
