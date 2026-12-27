@@ -872,6 +872,8 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
                 scene.push(ScenePrimitive::Shadow(shadow));
             }
 
+            // O4: emit `desk.ornaments.quads_for_window(w.id)` here via
+            // `emit_ornament_quads` after the optional shadow, before borders.
             if geom.has_border() {
                 let base = theme.border(focused);
                 let border_color = to_draw_color(base);
@@ -2711,6 +2713,23 @@ fn extract_subrect(rgba: &[u8], full_w: u32, full_rect: Rectangle, sub: Rectangl
 
 fn px_to_color(p: Px) -> Color {
     Color::rgba(p.r, p.g, p.b, p.a)
+}
+
+/// Appends ornament quads in retained order as plain screen-clipped quads.
+/// O4 wires this into `prepaint` once `WindowedDesktop` owns the manager.
+#[allow(dead_code)]
+pub(super) fn emit_ornament_quads(
+    scene: &mut Scene,
+    screen: Rectangle,
+    quads: &[crate::ornament::OrnamentQuad],
+) -> usize {
+    let screen = screen.canonical();
+    for quad in quads {
+        let mut q = Quad::new(quad.rect, to_draw_color(quad.color));
+        q.clip = screen;
+        scene.push(ScenePrimitive::Quad(q));
+    }
+    quads.len()
 }
 
 fn emit_frame_outline(scene: &mut Scene, rect: Rectangle, thickness: i32, color: Color) {
@@ -5606,4 +5625,521 @@ mod tests {
         assert_eq!(desktop.phase_counts(), phases_before);
     }
 
+}
+
+#[cfg(test)]
+mod ornament_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use r9_desktop_config::Rgba;
+    use r9_draw::{Color, Rectangle};
+    use r9_gpui::scene::{Quad, Scene, ScenePrimitive, Shadow};
+    use r9_gpui::theme::to_draw_color;
+    use r9_gpui::{ScenePresenter, SoftwareScenePresenter, SoftwareSurface};
+
+    use super::emit_ornament_quads;
+    use crate::ornament::OrnamentQuad;
+
+    const SCENE_W: u32 = 32;
+    const SCENE_H: u32 = 24;
+
+    struct OracleSurface {
+        width: u32,
+        height: u32,
+        pixels: RefCell<Vec<u8>>,
+        fills: RefCell<Vec<(Rectangle, Color)>>,
+    }
+
+    impl OracleSurface {
+        fn new(width: u32, height: u32) -> Self {
+            Self {
+                width,
+                height,
+                pixels: RefCell::new(vec![0; (width as usize) * (height as usize) * 4]),
+                fills: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn snapshot(&self) -> Vec<u8> {
+            self.pixels.borrow().clone()
+        }
+
+        fn fills(&self) -> Vec<(Rectangle, Color)> {
+            self.fills.borrow().clone()
+        }
+    }
+
+    impl SoftwareSurface for OracleSurface {
+        fn fill_rect(&self, rect: Rectangle, color: Color) -> std::io::Result<()> {
+            self.fills.borrow_mut().push((rect, color));
+            let screen = Rectangle::from_coords(0, 0, self.width as i32, self.height as i32);
+            let Some(rect) = rect.canonical().intersect(screen) else {
+                return Ok(());
+            };
+            if rect.is_empty() || color.a() == 0 {
+                return Ok(());
+            }
+            let mut pixels = self.pixels.borrow_mut();
+            let src = [color.r(), color.g(), color.b(), color.a()];
+            for y in rect.min.y..rect.max.y {
+                for x in rect.min.x..rect.max.x {
+                    let off = ((y as usize) * (self.width as usize) + x as usize) * 4;
+                    let dst = [pixels[off], pixels[off + 1], pixels[off + 2], pixels[off + 3]];
+                    let out = source_over(dst, src);
+                    pixels[off..off + 4].copy_from_slice(&out);
+                }
+            }
+            Ok(())
+        }
+
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn source_over(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
+        let a = u32::from(src[3]);
+        let inv = 255 - a;
+        let blend = |s: u8, d: u8| -> u8 {
+            ((u32::from(s) * a + u32::from(d) * inv + 127) / 255) as u8
+        };
+        [blend(src[0], dst[0]), blend(src[1], dst[1]), blend(src[2], dst[2]), 255]
+    }
+
+    fn oracle_fill(
+        pixels: &mut [u8],
+        width: u32,
+        height: u32,
+        bounds: Rectangle,
+        clip: Rectangle,
+        color: Color,
+    ) {
+        let screen = Rectangle::from_coords(0, 0, width as i32, height as i32);
+        let Some(rect) = bounds
+            .canonical()
+            .intersect(clip.canonical())
+            .and_then(|rect| rect.intersect(screen))
+        else {
+            return;
+        };
+        if color.a() == 0 {
+            return;
+        }
+        let src = [color.r(), color.g(), color.b(), color.a()];
+        for y in rect.min.y..rect.max.y {
+            for x in rect.min.x..rect.max.x {
+                let off = ((y as usize) * (width as usize) + x as usize) * 4;
+                let dst = [pixels[off], pixels[off + 1], pixels[off + 2], pixels[off + 3]];
+                let out = source_over(dst, src);
+                pixels[off..off + 4].copy_from_slice(&out);
+            }
+        }
+    }
+
+    fn oracle_frame(scene: &Scene, width: u32, height: u32) -> Vec<u8> {
+        let screen = Rectangle::from_coords(0, 0, width as i32, height as i32);
+        let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+        oracle_fill(&mut pixels, width, height, screen, screen, scene.background);
+        for primitive in scene.primitives() {
+            match primitive {
+                ScenePrimitive::Quad(quad) => {
+                    if quad.bounds.is_empty() {
+                        continue;
+                    }
+                    assert!(
+                        quad.border_widths.iter().all(|width| *width <= 0.0),
+                        "oracle scenes use fill-only quads"
+                    );
+                    oracle_fill(
+                        &mut pixels,
+                        width,
+                        height,
+                        quad.bounds,
+                        quad.clip,
+                        quad.background,
+                    );
+                }
+                ScenePrimitive::Shadow(shadow) => {
+                    if !shadow.bounds.is_empty() {
+                        oracle_fill(
+                            &mut pixels,
+                            width,
+                            height,
+                            shadow.bounds,
+                            shadow.clip,
+                            shadow.color,
+                        );
+                    }
+                }
+                _ => panic!("oracle scene contains an unsupported primitive"),
+            }
+        }
+        pixels
+    }
+
+    fn render_software(
+        scene: &Scene,
+        width: u32,
+        height: u32,
+    ) -> (Vec<u8>, Vec<(Rectangle, Color)>) {
+        let surface = Rc::new(OracleSurface::new(width, height));
+        let mut presenter = SoftwareScenePresenter::new(
+            surface.clone() as Rc<dyn SoftwareSurface>,
+            width,
+            height,
+        );
+        let frame = presenter.render(scene).expect("software presenter renders scene");
+        assert_eq!(frame.primitives, scene.len());
+        assert_eq!(frame.draw_calls, scene.len());
+        assert!(frame.software);
+        (surface.snapshot(), surface.fills())
+    }
+
+    fn assert_frame_eq(expected: &[u8], actual: &[u8], width: u32) {
+        assert_eq!(expected.len(), actual.len());
+        for (i, (want, got)) in expected.iter().zip(actual).enumerate() {
+            if want != got {
+                let px = i / 4;
+                let x = px as u32 % width;
+                let y = px as u32 / width;
+                let off = px * 4;
+                panic!(
+                    "pixel ({x},{y}) mismatch: expected {:?}, got {:?}",
+                    &expected[off..off + 4],
+                    &actual[off..off + 4]
+                );
+            }
+        }
+    }
+
+    fn pixel_at(pixels: &[u8], width: u32, x: usize, y: usize) -> [u8; 4] {
+        let off = (y * width as usize + x) * 4;
+        [pixels[off], pixels[off + 1], pixels[off + 2], pixels[off + 3]]
+    }
+
+    fn assert_ornament_quad(primitive: &ScenePrimitive, quad: &OrnamentQuad, screen: Rectangle) {
+        let ScenePrimitive::Quad(emitted) = primitive else {
+            panic!("ornament primitive must be ScenePrimitive::Quad");
+        };
+        assert_eq!(emitted.bounds, quad.rect);
+        assert_eq!(emitted.clip, screen);
+        assert_eq!(emitted.background, to_draw_color(quad.color));
+        assert_eq!(emitted.border, Color::TRANSPARENT);
+        assert_eq!(emitted.corner_radii, [0.0; 4]);
+        assert_eq!(emitted.border_widths, [0.0; 4]);
+    }
+
+    struct SceneFixture {
+        scene: Scene,
+        quads_lower: [OrnamentQuad; 3],
+        quads_upper: [OrnamentQuad; 2],
+    }
+
+    fn ordered_scene_fixture() -> SceneFixture {
+        let screen = Rectangle::from_coords(0, 0, SCENE_W as i32, SCENE_H as i32);
+        let mut scene = Scene::new(screen);
+        scene.background = to_draw_color(Rgba { r: 16, g: 24, b: 32, a: 0xFF });
+
+        let quads_lower = [
+            OrnamentQuad {
+                rect: Rectangle::from_coords(1, 6, 5, 10),
+                color: Rgba { r: 220, g: 180, b: 60, a: 0xFF },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(2, 8, 5, 14),
+                color: Rgba { r: 60, g: 140, b: 220, a: 128 },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(2, 8, 5, 14),
+                color: Rgba { r: 240, g: 80, b: 120, a: 64 },
+            },
+        ];
+        let quads_upper = [
+            OrnamentQuad {
+                rect: Rectangle::from_coords(4, 12, 20, 14),
+                color: Rgba { r: 250, g: 250, b: 250, a: 160 },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(16, 15, 20, 20),
+                color: Rgba { r: 10, g: 30, b: 20, a: 0xFF },
+            },
+        ];
+
+        let mut shadow = Shadow::new(
+            Rectangle::from_coords(4, 4, 20, 20),
+            to_draw_color(Rgba { r: 0, g: 0, b: 0, a: 96 }),
+            3.0,
+        );
+        shadow.clip = screen;
+        scene.push(ScenePrimitive::Shadow(shadow));
+        assert_eq!(emit_ornament_quads(&mut scene, screen, &quads_lower), 3);
+        scene.push(ScenePrimitive::Quad(
+            Quad::new(Rectangle::from_coords(6, 5, 18, 18), Color::rgba(180, 180, 180, 255))
+                .with_radius([2.0; 4]),
+        ));
+        scene.push(ScenePrimitive::Quad(Quad::new(
+            Rectangle::from_coords(7, 6, 17, 17),
+            Color::rgba(30, 70, 110, 255),
+        )));
+
+        let mut shadow = Shadow::new(
+            Rectangle::from_coords(18, 7, 32, 23),
+            to_draw_color(Rgba { r: 0, g: 0, b: 0, a: 80 }),
+            3.0,
+        );
+        shadow.clip = screen;
+        scene.push(ScenePrimitive::Shadow(shadow));
+        assert_eq!(emit_ornament_quads(&mut scene, screen, &quads_upper), 2);
+        scene.push(ScenePrimitive::Quad(Quad::new(
+            Rectangle::from_coords(20, 8, 31, 21),
+            Color::rgba(180, 180, 180, 255),
+        )));
+        scene.push(ScenePrimitive::Quad(Quad::new(
+            Rectangle::from_coords(21, 9, 30, 20),
+            Color::rgba(60, 40, 90, 255),
+        )));
+
+        SceneFixture { scene, quads_lower, quads_upper }
+    }
+
+    #[test]
+    fn emit_ornament_quads_preserves_fields_order_and_straight_alpha() {
+        let screen = Rectangle::from_coords(0, 0, 64, 48);
+        let quads = [
+            OrnamentQuad {
+                rect: Rectangle::from_coords(1, 2, 5, 7),
+                color: Rgba { r: 0x11, g: 0x22, b: 0x33, a: 0xFF },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(5, 4, 12, 9),
+                color: Rgba { r: 0xAA, g: 0xBB, b: 0xCC, a: 0x80 },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(5, 4, 12, 9),
+                color: Rgba { r: 0x01, g: 0x02, b: 0x03, a: 0x40 },
+            },
+        ];
+        let mut scene = Scene::new(screen);
+        assert_eq!(emit_ornament_quads(&mut scene, screen, &quads), quads.len());
+        assert_eq!(scene.len(), quads.len());
+        for (i, quad) in quads.iter().enumerate() {
+            assert_ornament_quad(&scene.primitives()[i], quad, screen);
+        }
+        let ScenePrimitive::Quad(translucent) = &scene.primitives()[1] else {
+            unreachable!("checked above");
+        };
+        assert_eq!(translucent.background, Color(0xAABB_CC80));
+        assert_eq!(translucent.background.a(), 0x80);
+    }
+
+    #[test]
+    fn emit_ornament_quads_handles_empty_input_and_canonical_screen_clip() {
+        let screen = Rectangle::from_coords(0, 0, 16, 12);
+        let mut scene = Scene::new(screen);
+        assert_eq!(emit_ornament_quads(&mut scene, screen, &[]), 0);
+        assert!(scene.is_empty());
+
+        let reversed = Rectangle::from_coords(16, 12, 0, 0);
+        let quads = [OrnamentQuad {
+            rect: Rectangle::from_coords(2, 3, 4, 5),
+            color: Rgba::rgb(1, 2, 3),
+        }];
+        assert_eq!(emit_ornament_quads(&mut scene, reversed, &quads), 1);
+        assert_ornament_quad(&scene.primitives()[0], &quads[0], screen);
+
+        let empty_screen = Rectangle::from_coords(0, 0, 0, 0);
+        let mut empty = Scene::new(empty_screen);
+        assert_eq!(emit_ornament_quads(&mut empty, empty_screen, &quads), 1);
+        assert_ornament_quad(&empty.primitives()[0], &quads[0], empty_screen);
+    }
+
+    #[test]
+    fn scene_orders_ornaments_after_shadow_and_before_border_and_body() {
+        let fixture = ordered_scene_fixture();
+        let screen = Rectangle::from_coords(0, 0, SCENE_W as i32, SCENE_H as i32);
+        let primitives = fixture.scene.primitives();
+        assert_eq!(primitives.len(), 11);
+
+        assert!(matches!(primitives[0], ScenePrimitive::Shadow(_)));
+        for (i, quad) in fixture.quads_lower.iter().enumerate() {
+            assert_ornament_quad(&primitives[1 + i], quad, screen);
+        }
+        let ScenePrimitive::Quad(lower_border) = &primitives[4] else {
+            panic!("lower border must follow lower ornaments");
+        };
+        assert_eq!(lower_border.bounds, Rectangle::from_coords(6, 5, 18, 18));
+        assert_eq!(lower_border.corner_radii, [2.0; 4]);
+        let ScenePrimitive::Quad(lower_body) = &primitives[5] else {
+            panic!("lower body must follow lower border");
+        };
+        assert_eq!(lower_body.bounds, Rectangle::from_coords(7, 6, 17, 17));
+
+        assert!(matches!(primitives[6], ScenePrimitive::Shadow(_)));
+        for (i, quad) in fixture.quads_upper.iter().enumerate() {
+            assert_ornament_quad(&primitives[7 + i], quad, screen);
+        }
+        let ScenePrimitive::Quad(upper_border) = &primitives[9] else {
+            panic!("upper border must follow upper ornaments");
+        };
+        assert_eq!(upper_border.bounds, Rectangle::from_coords(20, 8, 31, 21));
+        let ScenePrimitive::Quad(upper_body) = &primitives[10] else {
+            panic!("upper body must follow upper border");
+        };
+        assert_eq!(upper_body.bounds, Rectangle::from_coords(21, 9, 30, 20));
+    }
+
+    #[test]
+    fn full_scene_oracle_matches_ordered_ornament_occlusion_pixels() {
+        let fixture = ordered_scene_fixture();
+        let expected = oracle_frame(&fixture.scene, SCENE_W, SCENE_H);
+        let (actual, fills) = render_software(&fixture.scene, SCENE_W, SCENE_H);
+        assert_frame_eq(&expected, &actual, SCENE_W);
+
+        let screen = Rectangle::from_coords(0, 0, SCENE_W as i32, SCENE_H as i32);
+        assert_eq!(fills.len(), 12);
+        assert_eq!(fills[0], (screen, fixture.scene.background));
+        for (i, quad) in fixture.quads_lower.iter().enumerate() {
+            assert_eq!(fills[2 + i], (quad.rect, to_draw_color(quad.color)));
+        }
+        for (i, quad) in fixture.quads_upper.iter().enumerate() {
+            assert_eq!(fills[8 + i], (quad.rect, to_draw_color(quad.color)));
+        }
+    }
+
+    #[test]
+    fn software_oracle_matches_canonical_rounding_for_opaque_and_overlapping_translucent_quads() {
+        let screen = Rectangle::from_coords(0, 0, 24, 16);
+        let background = Rgba { r: 32, g: 48, b: 64, a: 0xFF };
+        let quads = [
+            OrnamentQuad {
+                rect: Rectangle::from_coords(2, 2, 12, 10),
+                color: Rgba { r: 200, g: 50, b: 20, a: 0xFF },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(5, 5, 15, 13),
+                color: Rgba { r: 40, g: 150, b: 180, a: 0x80 },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(8, 3, 18, 8),
+                color: Rgba { r: 240, g: 64, b: 128, a: 0x60 },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(10, 4, 16, 7),
+                color: Rgba { r: 16, g: 224, b: 48, a: 0x37 },
+            },
+        ];
+        let mut scene = Scene::new(screen);
+        scene.background = to_draw_color(background);
+        assert_eq!(emit_ornament_quads(&mut scene, screen, &quads), 4);
+
+        let (pixels, fills) = render_software(&scene, 24, 16);
+        let expected = oracle_frame(&scene, 24, 16);
+        assert_frame_eq(&expected, &pixels, 24);
+        assert_eq!(fills.len(), 5);
+        for (i, quad) in quads.iter().enumerate() {
+            assert_eq!(fills[1 + i], (quad.rect, to_draw_color(quad.color)));
+        }
+
+        assert_eq!(pixel_at(&pixels, 24, 0, 0), [32, 48, 64, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 3, 3), [200, 50, 20, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 6, 12), [36, 99, 122, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 6, 6), [120, 100, 100, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 13, 7), [113, 86, 124, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 16, 4), [110, 54, 88, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 12, 4), [90, 91, 79, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 11, 5), [133, 116, 97, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 10, 4), [172, 91, 58, 255]);
+        assert_eq!(pixel_at(&pixels, 24, 13, 5), [92, 116, 108, 255]);
+    }
+
+    #[test]
+    fn translucent_overlap_order_is_observable_in_oracle_pixels() {
+        let screen = Rectangle::from_coords(0, 0, 12, 8);
+        let background = Rgba { r: 32, g: 48, b: 64, a: 0xFF };
+        let first = OrnamentQuad {
+            rect: Rectangle::from_coords(2, 1, 10, 7),
+            color: Rgba { r: 240, g: 64, b: 128, a: 0x60 },
+        };
+        let second = OrnamentQuad {
+            rect: Rectangle::from_coords(4, 2, 11, 6),
+            color: Rgba { r: 16, g: 224, b: 48, a: 0x37 },
+        };
+        let build = |quads: &[OrnamentQuad]| {
+            let mut scene = Scene::new(screen);
+            scene.background = to_draw_color(background);
+            assert_eq!(emit_ornament_quads(&mut scene, screen, quads), quads.len());
+            scene
+        };
+        let forward = build(&[first.clone(), second.clone()]);
+        let swapped = build(&[second, first]);
+
+        let forward_expected = oracle_frame(&forward, 12, 8);
+        let swapped_expected = oracle_frame(&swapped, 12, 8);
+        let (forward_pixels, _) = render_software(&forward, 12, 8);
+        let (swapped_pixels, _) = render_software(&swapped, 12, 8);
+        assert_frame_eq(&forward_expected, &forward_pixels, 12);
+        assert_frame_eq(&swapped_expected, &swapped_pixels, 12);
+
+        assert_eq!(pixel_at(&forward_pixels, 12, 5, 3), [90, 91, 79, 255]);
+        assert_eq!(pixel_at(&swapped_pixels, 12, 5, 3), [108, 78, 86, 255]);
+        assert_ne!(forward_pixels, swapped_pixels);
+    }
+
+    #[test]
+    fn software_oracle_crops_quads_to_screen_and_skips_off_screen_quads() {
+        let width = 20;
+        let height = 14;
+        let screen = Rectangle::from_coords(0, 0, width, height);
+        let background = Rgba { r: 10, g: 20, b: 30, a: 0xFF };
+        let quads = [
+            OrnamentQuad {
+                rect: Rectangle::from_coords(-4, -3, 6, 5),
+                color: Rgba { r: 200, g: 100, b: 50, a: 0xFF },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(14, 10, 30, 25),
+                color: Rgba { r: 80, g: 160, b: 240, a: 0x80 },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(-2, 6, 25, 9),
+                color: Rgba { r: 240, g: 200, b: 80, a: 0x64 },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(25, 0, 30, 5),
+                color: Rgba { r: 255, g: 0, b: 0, a: 0xFF },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(-10, -10, -2, -2),
+                color: Rgba { r: 0, g: 255, b: 0, a: 0xFF },
+            },
+            OrnamentQuad {
+                rect: Rectangle::from_coords(20, 14, 22, 16),
+                color: Rgba { r: 0, g: 0, b: 255, a: 0xFF },
+            },
+        ];
+        let mut scene = Scene::new(screen);
+        scene.background = to_draw_color(background);
+        assert_eq!(emit_ornament_quads(&mut scene, screen, &quads), quads.len());
+        assert_eq!(scene.len(), quads.len());
+
+        let (pixels, fills) = render_software(&scene, width as u32, height as u32);
+        let expected = oracle_frame(&scene, width as u32, height as u32);
+        assert_frame_eq(&expected, &pixels, width as u32);
+        assert_eq!(
+            fills,
+            [
+                (screen, scene.background),
+                (Rectangle::from_coords(0, 0, 6, 5), to_draw_color(quads[0].color)),
+                (Rectangle::from_coords(14, 10, 20, 14), to_draw_color(quads[1].color)),
+                (Rectangle::from_coords(0, 6, 20, 9), to_draw_color(quads[2].color)),
+            ]
+        );
+
+        assert_eq!(pixel_at(&pixels, width as u32, 0, 0), [200, 100, 50, 255]);
+        assert_eq!(pixel_at(&pixels, width as u32, 19, 13), [45, 90, 135, 255]);
+        assert_eq!(pixel_at(&pixels, width as u32, 0, 7), [100, 91, 50, 255]);
+        assert_eq!(pixel_at(&pixels, width as u32, 5, 10), [10, 20, 30, 255]);
+        assert_eq!(pixel_at(&pixels, width as u32, 13, 13), [10, 20, 30, 255]);
+    }
 }
