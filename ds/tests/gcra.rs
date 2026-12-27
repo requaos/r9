@@ -146,14 +146,14 @@ fn cached_feedback_publishes_coherent_generations_and_rejects_stale() {
     let s1 = cell.load_or_refresh(1000 * 64, |_| snap(950, 390, 20, 2048));
     assert!(s1.heavy_congestion);
     assert_eq!(s1.base_fp10[3], 51);
-    let gen = cell.published_generation();
-    assert!(gen >= 1);
+    let generation = cell.published_generation();
+    assert!(generation >= 1);
     assert_eq!(cell.diagnostic_scavenger_scale_q8(), 13);
 
     // A stale tick cannot overwrite the newer publication.
     let stale = cell.load_or_refresh(900 * 64, |_| snap(400, 390, 20, 2048));
     assert_eq!(stale.base_fp10, s1.base_fp10);
-    assert_eq!(cell.published_generation(), gen);
+    assert_eq!(cell.published_generation(), generation);
 
     // Nested refresh while a publish is in progress returns the prior coherent state.
     let nested = cell.load_or_refresh(1001 * 64, |now| {
@@ -162,5 +162,5 @@ fn cached_feedback_publishes_coherent_generations_and_rejects_stale() {
         snap(400, 390, 20, 2048)
     });
     assert_eq!(nested.base_fp10, [1024; 4]);
-    assert!(cell.published_generation() > gen);
+    assert!(cell.published_generation() > generation);
 }
