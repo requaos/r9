@@ -20,26 +20,39 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crypto::key::Key;
+use ds::gcra::CachedFeedbackCell;
+use ds::rate_ring::{RateAccumulatorRing, RateRingSnapshot};
 use ds::roaring::RoaringBitmap;
+use r9_rbac::{
+    ANON_UID, DecodedPolicy, DecodedPolicyV2, FEDERATED_UID_HIGH_BIT, PermMask, PolicyScopeIndex,
+    ResolvedPrincipalCtx,
+};
 
 use crate::chan::transport::Role;
 use crate::dat::{Chan, DEV_MESH, OMASK, OREAD, ORDWR, OWRITE, QTDIR, QTFILE, Qid};
 use crate::devmnt::{ChanIo, FactotumRpcChan, Mnt, MntAuthError, MntIo};
-use crate::exportfs::{ExportSession, ExportVfs, ServerBootstrapDriver, SessionControl};
+use crate::exportfs::{ExportSession, ExportVfs, RbacPolicyHandle, ServerBootstrapDriver, SessionControl};
 use crate::lease::LeaseBroker;
 use crate::mesh_route::RouteHealth;
+use crate::mesh_stats::{
+    CoherentFeedbackRecord, ConnFlags, ConnStatWire, EdgeFlags, MeshEdgeStatWire, OwnerKind,
+    PaginationError, Q8_SEMANTIC_MIN, encode_r9cs, encode_r9ms,
+    format_r9cs_text_with_drops, format_r9ms_line, page_record_range,
+};
+use crate::quota_enforcer::{PrincipalMeterTable, SYSTEM_AUTH_TIER, VerifiedIdentity};
+use crate::ras::{OpenFormat, RasEvent, RasEventKind, RasSeverity};
 use crate::ring::{MappedRing, RingError, RingIo};
 use crate::mcslock::{Lock, LockNode};
 use crate::namec::NamecMode;
 use crate::pgrp::Pgrp;
-use crate::ras::{RasEvent, RasEventKind, RasSeverity};
 use crate::Result;
 
 mod certified;
@@ -69,6 +82,8 @@ pub const MESH_CTL: u64 = 1;
 const MESH_STATUS: u64 = 2;
 const MESH_HEALTH: u64 = 3;
 const MESH_RING: u64 = 4;
+pub const MESH_STATS: u64 = 5;
+pub const MESH_FEEDBACK: u64 = 6;
 /// A per-connection synthetic directory (`#m/<conn>`): the low 32 bits are
 /// the connection/mount id.
 const MESH_CONN_DIR: u64 = 1 << 40;
@@ -141,40 +156,1077 @@ pub fn ctl_chan() -> Chan {
     c
 }
 
+// ---------------------------------------------------------------------------
+// R9MS telemetry namespace (M4.2)
+// ---------------------------------------------------------------------------
+
+/// Maximum concurrent telemetry rows on the mesh device.
+pub const MAX_STATS_SLOTS: usize = 64;
+/// Maximum live authorized snapshot tokens.
+pub const MAX_STATS_SNAPSHOTS: usize = 64;
+/// Maximum records returned by one aggregate/feedback read.
+pub const MAX_STATS_PAGE_RECORDS: usize = 512;
+
+/// Explicit RBAC permission bit on a `/net/mesh` scope that grants aggregate
+/// audit visibility. This is a real configured policy permission, not a
+/// hardcoded legacy group bit; user deny/guardrails/provider ceilings and the
+/// anonymous ceiling are applied by `effective_permission` before it is read.
+const STATS_AUDIT_PERM: PermMask = PermMask::DELEGATE;
+
+/// The authenticated caller context for the R9MS namespace.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MeshStatsCaller {
+    /// Verified identity, when the transport supplied one. Legacy UID-only
+    /// callers are accepted for v1 policies only.
+    pub identity: Option<VerifiedIdentity>,
+    pub uid: u32,
+    pub claims_mask: u64,
+}
+
+impl MeshStatsCaller {
+    /// A verified provider/principal session identity.
+    pub fn verified(identity: VerifiedIdentity) -> MeshStatsCaller {
+        MeshStatsCaller {
+            uid: identity.principal_uid,
+            claims_mask: identity.claims_mask,
+            identity: Some(identity),
+        }
+    }
+
+    /// The real anonymous Tier-0 principal.
+    pub const fn anonymous() -> MeshStatsCaller {
+        MeshStatsCaller {
+            identity: Some(VerifiedIdentity::anonymous(0, 0)),
+            uid: ANON_UID,
+            claims_mask: 0,
+        }
+    }
+
+    /// A legacy UID/claims caller (used only by v1 policies).
+    pub const fn legacy(uid: u32, claims_mask: u64) -> MeshStatsCaller {
+        MeshStatsCaller { identity: None, uid, claims_mask }
+    }
+}
+
+/// Kernel/test hook resolving the caller identity for the `#m` device.
+#[derive(Clone, Copy)]
+pub struct MeshStatsHooks {
+    pub caller: fn() -> Option<MeshStatsCaller>,
+}
+
+static STATS_HOOKS: Lock<Option<MeshStatsHooks>> = Lock::new("mesh-stats-hooks", None);
+static STATS_POLICY: Lock<Option<RbacPolicyHandle>> = Lock::new("mesh-stats-policy", None);
+
+/// Install or clear the `#m` stats caller hook.
+pub fn set_stats_hooks(hooks: Option<MeshStatsHooks>) {
+    let node = LockNode::new();
+    *STATS_HOOKS.lock(&node) = hooks;
+}
+
+/// Install or clear the active RBAC policy used by the mesh device.
+pub fn set_stats_policy(policy: Option<RbacPolicyHandle>) {
+    let node = LockNode::new();
+    *STATS_POLICY.lock(&node) = policy;
+}
+
+fn stats_policy_handle() -> Option<RbacPolicyHandle> {
+    let node = LockNode::new();
+    STATS_POLICY.lock(&node).clone()
+}
+
+fn stats_device_context() -> Result<(RbacPolicyHandle, MeshStatsCaller)> {
+    let policy = stats_policy_handle().ok_or("permission denied")?;
+    let caller = {
+        let node = LockNode::new();
+        let hooks = *STATS_HOOKS.lock(&node);
+        hooks.and_then(|h| (h.caller)())
+    }
+    .ok_or("permission denied")?;
+    Ok((policy, caller))
+}
+
+fn stats_device_context_opt() -> Option<(RbacPolicyHandle, MeshStatsCaller)> {
+    let policy = stats_policy_handle()?;
+    let caller = {
+        let node = LockNode::new();
+        let hooks = *STATS_HOOKS.lock(&node);
+        hooks.and_then(|h| (h.caller)())
+    }?;
+    Some((policy, caller))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StatsOwner {
+    kind: OwnerKind,
+    provider_slot: u16,
+    principal_uid: u32,
+}
+
+/// One live conversation registered for R9MS/feedback exposition.
+pub struct MeshStatsRegistration {
+    pub conv_id: u32,
+    pub peer_node_id: [u8; 16],
+    pub owner: OwnerKind,
+    pub owner_provider_slot: u16,
+    pub owner_principal_uid: u32,
+    pub ring: Option<Arc<RateAccumulatorRing>>,
+    pub feedback: Option<Arc<CachedFeedbackCell>>,
+    pub meter_table: Option<Arc<PrincipalMeterTable>>,
+    pub identity: Option<VerifiedIdentity>,
+    pub active_lanes: u8,
+    pub state_flags: EdgeFlags,
+    pub hop_count_est: u16,
+}
+
+impl MeshStatsRegistration {
+    /// A registration skeleton with fresh telemetry sources.
+    pub fn new(
+        conv_id: u32,
+        peer_node_id: [u8; 16],
+        owner: OwnerKind,
+        owner_provider_slot: u16,
+        owner_principal_uid: u32,
+    ) -> MeshStatsRegistration {
+        MeshStatsRegistration {
+            conv_id,
+            peer_node_id,
+            owner,
+            owner_provider_slot,
+            owner_principal_uid,
+            ring: None,
+            feedback: None,
+            meter_table: None,
+            identity: None,
+            active_lanes: 0,
+            state_flags: EdgeFlags(0),
+            hop_count_est: 1,
+        }
+    }
+}
+
+struct FeedbackPublished {
+    tick: u64,
+    policy_seq: u64,
+    generation: u64,
+    baseline_after_drops: u64,
+    record: CoherentFeedbackRecord,
+}
+
+struct StatsRow {
+    reg: MeshStatsRegistration,
+    ring: Arc<RateAccumulatorRing>,
+    feedback: Arc<CachedFeedbackCell>,
+    feedback_published: Option<FeedbackPublished>,
+}
+
+static STATS_ROWS: Lock<Vec<Option<StatsRow>>> = Lock::new("mesh-stats-rows", Vec::new());
+static STATS_ROW_GEN: AtomicU64 = AtomicU64::new(0);
+static STATS_QUOTA_TABLE: Lock<Option<Arc<PrincipalMeterTable>>> =
+    Lock::new("mesh-stats-quota", None);
+
+fn stats_quota_table() -> Arc<PrincipalMeterTable> {
+    let node = LockNode::new();
+    let mut guard = STATS_QUOTA_TABLE.lock(&node);
+    if let Some(table) = guard.as_ref() {
+        return Arc::clone(table);
+    }
+    let table = Arc::new(PrincipalMeterTable::new());
+    *guard = Some(Arc::clone(&table));
+    table
+}
+
+fn stats_register_from_session(
+    conv_id: u32,
+    peer_node_id: [u8; 16],
+    caller: MeshStatsCaller,
+    ring: Arc<RateAccumulatorRing>,
+    table: Arc<PrincipalMeterTable>,
+) {
+    let Some(owner) = stats_caller_owner(&caller) else { return };
+    let mut reg = MeshStatsRegistration::new(
+        conv_id,
+        peer_node_id,
+        owner.kind,
+        owner.provider_slot,
+        owner.principal_uid,
+    );
+    reg.ring = Some(ring);
+    reg.meter_table = Some(table);
+    reg.identity = caller.identity;
+    reg.active_lanes = 0x07;
+    let _ = register_stats_connection(reg);
+}
+
+struct StatsRowGuard {
+    conv_id: u32,
+}
+
+impl Drop for StatsRowGuard {
+    fn drop(&mut self) {
+        let _ = unregister_stats_connection(self.conv_id);
+    }
+}
+
+fn bump_stats_row_gen() {
+    let _ = STATS_ROW_GEN.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        Some(cur.saturating_add(1))
+    });
+}
+
+/// Register one bounded conversation row. Duplicate conversation ids and a
+/// full fixed-capacity table are refused without mutating existing rows.
+pub fn register_stats_connection(mut reg: MeshStatsRegistration) -> Result<()> {
+    if reg.active_lanes & !0x07 != 0 {
+        return Err("mesh: invalid stats lanes");
+    }
+    if reg.state_flags.bits() & !EdgeFlags::KNOWN_BITS != 0 {
+        return Err("mesh: invalid stats flags");
+    }
+    reg.owner.validate_wire().map_err(|_| "mesh: invalid stats owner")?;
+    if reg.hop_count_est == 0 {
+        reg.hop_count_est = 1;
+    }
+    let ring = reg.ring.take().unwrap_or_else(|| Arc::new(RateAccumulatorRing::new()));
+    let feedback = reg.feedback.take().unwrap_or_else(|| Arc::new(CachedFeedbackCell::new()));
+    let conv_id = reg.conv_id;
+    let node = LockNode::new();
+    let mut rows = STATS_ROWS.lock(&node);
+    if rows.iter().any(|slot| slot.as_ref().is_some_and(|row| row.reg.conv_id == conv_id)) {
+        return Err("mesh: stats conv already registered");
+    }
+    let row = StatsRow { reg, ring, feedback, feedback_published: None };
+    if let Some(slot) = rows.iter_mut().find(|slot| slot.is_none()) {
+        *slot = Some(row);
+    } else if rows.len() < MAX_STATS_SLOTS {
+        rows.push(Some(row));
+    } else {
+        return Err("mesh: stats table full");
+    }
+    bump_stats_row_gen();
+    Ok(())
+}
+
+/// Remove one conversation row, bumping the row-set generation.
+pub fn unregister_stats_connection(conv_id: u32) -> bool {
+    let node = LockNode::new();
+    let mut rows = STATS_ROWS.lock(&node);
+    let Some(slot) = rows.iter_mut().find(|slot| slot.as_ref().is_some_and(|r| r.reg.conv_id == conv_id))
+    else {
+        return false;
+    };
+    *slot = None;
+    bump_stats_row_gen();
+    true
+}
+
+/// Update live non-owner row metadata without changing row membership.
+pub fn update_stats_connection(
+    conv_id: u32,
+    active_lanes: u8,
+    state_flags: EdgeFlags,
+    hop_count_est: u16,
+) -> Result<()> {
+    if active_lanes & !0x07 != 0 {
+        return Err("mesh: invalid stats lanes");
+    }
+    if state_flags.bits() & !EdgeFlags::KNOWN_BITS != 0 {
+        return Err("mesh: invalid stats flags");
+    }
+    let node = LockNode::new();
+    let mut rows = STATS_ROWS.lock(&node);
+    let Some(row) = rows.iter_mut().find_map(|slot| {
+        slot.as_mut().filter(|row| row.reg.conv_id == conv_id)
+    }) else {
+        return Err("mesh: unknown stats conv");
+    };
+    row.reg.active_lanes = active_lanes;
+    row.reg.state_flags = state_flags;
+    row.reg.hop_count_est = hop_count_est.max(1);
+    Ok(())
+}
+
+fn stats_row_metadata() -> Vec<(u32, [u8; 16], StatsOwner)> {
+    let node = LockNode::new();
+    let rows = STATS_ROWS.lock(&node);
+    rows.iter()
+        .filter_map(|slot| {
+            let row = slot.as_ref()?;
+            Some((
+                row.reg.conv_id,
+                row.reg.peer_node_id,
+                StatsOwner {
+                    kind: row.reg.owner,
+                    provider_slot: row.reg.owner_provider_slot,
+                    principal_uid: row.reg.owner_principal_uid,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn stats_row_exists(conv_id: u32) -> bool {
+    let node = LockNode::new();
+    let rows = STATS_ROWS.lock(&node);
+    rows.iter().any(|slot| slot.as_ref().is_some_and(|row| row.reg.conv_id == conv_id))
+}
+
+fn stats_caller_owner(caller: &MeshStatsCaller) -> Option<StatsOwner> {
+    if let Some(identity) = caller.identity {
+        if identity.validate().is_err() || identity.principal_uid != caller.uid {
+            return None;
+        }
+        let kind = match identity.auth_tier {
+            0 => OwnerKind::Anonymous,
+            1 => OwnerKind::Federated { uid: identity.principal_uid },
+            2 => OwnerKind::DomainMember { uid: identity.principal_uid },
+            SYSTEM_AUTH_TIER => OwnerKind::SystemPool,
+            _ => return None,
+        };
+        return Some(StatsOwner {
+            kind,
+            provider_slot: identity.provider_slot,
+            principal_uid: identity.principal_uid,
+        });
+    }
+    if caller.uid == ANON_UID {
+        Some(StatsOwner { kind: OwnerKind::Anonymous, provider_slot: 0, principal_uid: 0 })
+    } else if caller.uid >= FEDERATED_UID_HIGH_BIT {
+        Some(StatsOwner {
+            kind: OwnerKind::Federated { uid: caller.uid },
+            provider_slot: 0,
+            principal_uid: caller.uid,
+        })
+    } else {
+        Some(StatsOwner {
+            kind: OwnerKind::DomainMember { uid: caller.uid },
+            provider_slot: 0,
+            principal_uid: caller.uid,
+        })
+    }
+}
+
+fn stats_owner_matches(caller: Option<StatsOwner>, row: StatsOwner) -> bool {
+    let Some(caller) = caller else { return false };
+    match (caller.kind, row.kind) {
+        (OwnerKind::Anonymous, OwnerKind::Anonymous) => true,
+        (OwnerKind::DomainMember { uid: a }, OwnerKind::DomainMember { uid: b }) => {
+            a == b && caller.provider_slot == row.provider_slot
+        }
+        (OwnerKind::Federated { uid: a }, OwnerKind::Federated { uid: b }) => {
+            a == b && caller.provider_slot == row.provider_slot
+        }
+        (OwnerKind::SystemPool, OwnerKind::SystemPool) => true,
+        _ => false,
+    }
+}
+
+fn resolve_stats_ctx(policy: &DecodedPolicy, caller: &MeshStatsCaller) -> Option<ResolvedPrincipalCtx> {
+    if let Some(identity) = caller.identity {
+        if identity.principal_uid != caller.uid || identity.validate().is_err() {
+            return None;
+        }
+        if identity.is_anonymous() {
+            return Some(policy.resolve_anonymous());
+        }
+        let mut ctx = policy.resolve_principal(
+            identity.provider_slot,
+            identity.principal_uid,
+            identity.claims_mask,
+        )?;
+        ctx.validated_policy_seq = policy.header.policy_seq;
+        ctx.mapped_local_uid = identity.mapped_local_uid;
+        return Some(ctx);
+    }
+    if caller.uid == ANON_UID {
+        return Some(policy.resolve_anonymous());
+    }
+    if policy.header.version < 2 {
+        for principal in &policy.principals {
+            if principal.principal_uid == caller.uid || principal.mapped_local_uid == caller.uid {
+                return policy.resolve_principal(
+                    principal.provider_slot,
+                    principal.principal_uid,
+                    caller.claims_mask,
+                );
+            }
+        }
+    }
+    None
+}
+
+fn eval_stats_perms(
+    policy: &DecodedPolicyV2,
+    caller: &MeshStatsCaller,
+    scope_id: u16,
+) -> Option<PermMask> {
+    let ctx = resolve_stats_ctx(&policy.base, caller)?;
+    if policy.header.version < 2 {
+        let index = PolicyScopeIndex::new(&policy.base);
+        return Some(ctx.evaluate_scope(&index, scope_id));
+    }
+    policy.effective_permission(&ctx, scope_id).ok().map(|e| e.perm_mask)
+}
+
+fn stats_scope(policy: &DecodedPolicyV2, path: &str) -> u16 {
+    policy.scope_by_path(path).map_or(0, |scope| scope.scope_id)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StatsFileKind {
+    AggregateStats,
+    AggregateFeedback,
+    ConnStats(u32),
+    ConnFeedback(u32),
+}
+
+impl StatsFileKind {
+    fn path(self) -> String {
+        match self {
+            StatsFileKind::AggregateStats => String::from("/net/mesh/stats"),
+            StatsFileKind::AggregateFeedback => String::from("/net/mesh/feedback"),
+            StatsFileKind::ConnStats(conv) => format!("/net/mesh/{conv}/stats"),
+            StatsFileKind::ConnFeedback(conv) => format!("/net/mesh/{conv}/feedback"),
+        }
+    }
+
+    fn is_feedback(self) -> bool {
+        matches!(self, StatsFileKind::AggregateFeedback | StatsFileKind::ConnFeedback(_))
+    }
+
+    fn record_len(self) -> usize {
+        match self {
+            StatsFileKind::AggregateStats => crate::mesh_stats::R9MS_LEN,
+            StatsFileKind::AggregateFeedback | StatsFileKind::ConnFeedback(_) => {
+                crate::mesh_stats::R9CF_LEN
+            }
+            StatsFileKind::ConnStats(_) => crate::mesh_stats::R9CS_LEN,
+        }
+    }
+
+    fn conv_id(self) -> Option<u32> {
+        match self {
+            StatsFileKind::ConnStats(conv) | StatsFileKind::ConnFeedback(conv) => Some(conv),
+            _ => None,
+        }
+    }
+}
+
+fn stats_kind_for_qid(path: u64, devno: u32) -> Option<StatsFileKind> {
+    match path {
+        MESH_STATS if devno == 0 => Some(StatsFileKind::AggregateStats),
+        MESH_STATS => Some(StatsFileKind::ConnStats(devno)),
+        MESH_FEEDBACK if devno == 0 => Some(StatsFileKind::AggregateFeedback),
+        MESH_FEEDBACK => Some(StatsFileKind::ConnFeedback(devno)),
+        _ => None,
+    }
+}
+
+fn stats_conn_file_path(conv: u32) -> String {
+    format!("/net/mesh/{conv}/stats")
+}
+
+fn stats_conn_dir_path(conv: u32) -> String {
+    format!("/net/mesh/{conv}")
+}
+
+fn stats_authorized_rows(
+    policy: &DecodedPolicyV2,
+    caller: &MeshStatsCaller,
+    kind: StatsFileKind,
+) -> core::result::Result<Vec<u32>, &'static str> {
+    let file_path = kind.path();
+    let file_scope = stats_scope(policy, &file_path);
+    let file_perms = eval_stats_perms(policy, caller, file_scope).ok_or("permission denied")?;
+    if !file_perms.contains(PermMask::READ) {
+        return Err("permission denied");
+    }
+    match kind {
+        StatsFileKind::AggregateStats | StatsFileKind::AggregateFeedback => {
+            let audit_file = file_perms.contains(STATS_AUDIT_PERM);
+            let caller_owner = stats_caller_owner(caller);
+            let metadata = stats_row_metadata();
+            let mut rows = Vec::new();
+            for (conv, peer, owner) in metadata {
+                let row_scope = stats_scope(policy, &stats_conn_file_path(conv));
+                let row_perms = eval_stats_perms(policy, caller, row_scope).unwrap_or(PermMask::EMPTY);
+                if !row_perms.contains(PermMask::READ) {
+                    continue;
+                }
+                let audit = audit_file || row_perms.contains(STATS_AUDIT_PERM);
+                if audit || stats_owner_matches(caller_owner, owner) {
+                    rows.push((peer, conv));
+                }
+            }
+            rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            Ok(rows.into_iter().map(|(_, conv)| conv).collect())
+        }
+        StatsFileKind::ConnStats(conv) | StatsFileKind::ConnFeedback(conv) => {
+            let caller_owner = stats_caller_owner(caller);
+            let metadata = stats_row_metadata();
+            let Some((_, _, owner)) = metadata.into_iter().find(|(id, _, _)| *id == conv) else {
+                return Err("mesh: no such file");
+            };
+            let audit = file_perms.contains(STATS_AUDIT_PERM);
+            if audit || stats_owner_matches(caller_owner, owner) {
+                Ok(vec![conv])
+            } else {
+                Err("permission denied")
+            }
+        }
+    }
+}
+
+fn stats_can(policy: &DecodedPolicyV2, caller: &MeshStatsCaller, path: &str, required: PermMask) -> bool {
+    eval_stats_perms(policy, caller, stats_scope(policy, path))
+        .is_some_and(|perms| perms.contains(required))
+}
+
+fn stats_conn_visible(policy: &DecodedPolicyV2, caller: &MeshStatsCaller, conv: u32) -> bool {
+    if !stats_can(policy, caller, &stats_conn_dir_path(conv), PermMask::WALK) {
+        return false;
+    }
+    let file_perms = eval_stats_perms(
+        policy,
+        caller,
+        stats_scope(policy, &stats_conn_file_path(conv)),
+    )
+    .unwrap_or(PermMask::EMPTY);
+    if !file_perms.contains(PermMask::READ) {
+        return false;
+    }
+    let Some(caller_owner) = stats_caller_owner(caller) else { return false; };
+    let Some((_, _, owner)) = stats_row_metadata()
+        .into_iter()
+        .find(|(id, _, _)| *id == conv)
+    else {
+        return false;
+    };
+    file_perms.contains(STATS_AUDIT_PERM) || stats_owner_matches(Some(caller_owner), owner)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StatsSample {
+    conv_id: u32,
+    peer_node_id: [u8; 16],
+    owner: OwnerKind,
+    active_lanes: u8,
+    state_flags: EdgeFlags,
+    hop_count_est: u16,
+    snap: RateRingSnapshot,
+    feedback: CoherentFeedbackRecord,
+    shaping_active: bool,
+    q8: u8,
+}
+
+fn sample_stats_row(
+    row: &mut StatsRow,
+    policy_seq: u64,
+    now_ms: u64,
+) -> core::result::Result<StatsSample, &'static str> {
+    let ring = Arc::clone(&row.ring);
+    let snap = ring.snapshot(now_ms);
+    let feedback_cell = Arc::clone(&row.feedback);
+    let ring_for_refresh = Arc::clone(&row.ring);
+    let scales = feedback_cell.load_or_refresh(now_ms, |tick| ring_for_refresh.snapshot(tick));
+    let mut shaping_active = scales.shaping_active();
+    if let (Some(table), Some(identity)) = (&row.reg.meter_table, row.reg.identity) {
+        let identity = VerifiedIdentity { policy_seq, ..identity };
+        if identity.validate().is_ok() {
+            if let Some(meter) = table.snapshot(&identity, &scales, now_ms) {
+                shaping_active |= meter.shaping_active;
+            }
+        }
+    }
+    let q8 = scales.anon_scale_q8().max(Q8_SEMANTIC_MIN);
+    let tick = now_ms >> 6;
+    let feedback = match &row.feedback_published {
+        Some(published) if published.tick == tick && published.policy_seq == policy_seq => {
+            published.record.clone()
+        }
+        previous => {
+            let baseline = previous.as_ref().map_or(0, |p| p.baseline_after_drops);
+            let generation = previous.as_ref().map_or(0, |p| p.generation).saturating_add(1);
+            let window_drops = snap
+                .auth_drops_total
+                .saturating_sub(baseline)
+                .min(u32::MAX as u64) as u32;
+            let flags = (scales.heavy_congestion as u16) | ((shaping_active as u16) << 1);
+            let record = CoherentFeedbackRecord {
+                version: 1,
+                algorithm_version: 1,
+                flags,
+                conv_id: row.reg.conv_id,
+                window_ms: snap.window_ms,
+                peer_node_id: row.reg.peer_node_id,
+                owner: row.reg.owner,
+                active_lanes: row.reg.active_lanes,
+                policy_seq,
+                feedback_tick: tick,
+                published_generation: generation,
+                window_start_ms: now_ms.saturating_sub(snap.window_ms as u64),
+                window_end_ms: now_ms,
+                srtt_us: snap.srtt_us,
+                rttvar_us: snap.rttvar_us,
+                min_rtt_us: snap.min_rtt_us,
+                inflight_bytes: snap.inflight_bytes,
+                prev_drop_count: baseline.min(u32::MAX as u64) as u32,
+                window_drop_count: window_drops,
+                total_auth_drops: snap.auth_drops_total,
+                total_security_rejects: snap.security_rejects_total,
+                base_fp10: scales.base_fp10,
+                elastic_fp10: scales.elastic_fp10,
+            };
+            row.feedback_published = Some(FeedbackPublished {
+                tick,
+                policy_seq,
+                generation,
+                baseline_after_drops: snap.auth_drops_total,
+                record: record.clone(),
+            });
+            record
+        }
+    };
+    Ok(StatsSample {
+        conv_id: row.reg.conv_id,
+        peer_node_id: row.reg.peer_node_id,
+        owner: row.reg.owner,
+        active_lanes: row.reg.active_lanes,
+        state_flags: row.reg.state_flags,
+        hop_count_est: row.reg.hop_count_est,
+        snap,
+        feedback,
+        shaping_active,
+        q8,
+    })
+}
+
+fn stats_samples_for(
+    conv_ids: &[u32],
+    policy_seq: u64,
+    now_ms: u64,
+) -> core::result::Result<Vec<StatsSample>, &'static str> {
+    let node = LockNode::new();
+    let mut rows = STATS_ROWS.lock(&node);
+    let mut out = Vec::with_capacity(conv_ids.len());
+    for &conv in conv_ids {
+        let Some(slot) = rows
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|row| row.reg.conv_id == conv))
+        else {
+            return Err("mesh: stale snapshot");
+        };
+        let Some(row) = slot.as_mut() else { return Err("mesh: stale snapshot"); };
+        out.push(sample_stats_row(row, policy_seq, now_ms)?);
+    }
+    Ok(out)
+}
+
+fn stats_r9ms_row(sample: &StatsSample, policy_seq: u64) -> MeshEdgeStatWire {
+    let mut state_flags = sample.state_flags;
+    if sample.shaping_active {
+        state_flags = state_flags | EdgeFlags::RBAC_SHAPING;
+    }
+    MeshEdgeStatWire {
+        conv_id: sample.conv_id,
+        peer_node_id: sample.peer_node_id,
+        owner: sample.owner,
+        active_lanes: sample.active_lanes,
+        state_flags,
+        window_ms: sample.snap.window_ms,
+        hop_count_est: sample.hop_count_est,
+        feedback_scale_q8: sample.q8,
+        rx_bps: sample.snap.rx_bytes_per_sec,
+        tx_bps: sample.snap.tx_bytes_per_sec,
+        total_rx_bytes: sample.snap.total_rx_bytes,
+        total_tx_bytes: sample.snap.total_tx_bytes,
+        srtt_us: sample.snap.srtt_us,
+        rttvar_us: sample.snap.rttvar_us,
+        min_rtt_us: sample.snap.min_rtt_us,
+        inflight_bytes: sample.snap.inflight_bytes,
+        drop_count: sample.snap.drop_count_u32(),
+        policy_seq,
+    }
+}
+
+fn stats_r9cs_row(sample: &StatsSample, shaping_active: bool) -> ConnStatWire {
+    let mut edge = sample.state_flags;
+    if shaping_active {
+        edge = edge | EdgeFlags::RBAC_SHAPING;
+    }
+    let mut flags = edge.to_conn_overlap();
+    if sample.active_lanes & 0x01 != 0 {
+        flags = flags | ConnFlags::CONTROL_ACTIVE;
+    }
+    if sample.active_lanes & 0x02 != 0 {
+        flags = flags | ConnFlags::METADATA_ACTIVE;
+    }
+    if sample.active_lanes & 0x04 != 0 {
+        flags = flags | ConnFlags::BULK_ACTIVE;
+    }
+    ConnStatWire {
+        window_ms: sample.snap.window_ms,
+        flags,
+        rx_bps: sample.snap.rx_bytes_per_sec,
+        tx_bps: sample.snap.tx_bytes_per_sec,
+        total_rx_bytes: sample.snap.total_rx_bytes,
+        total_tx_bytes: sample.snap.total_tx_bytes,
+        srtt_us: sample.snap.srtt_us,
+        rttvar_us: sample.snap.rttvar_us,
+        min_rtt_us: sample.snap.min_rtt_us,
+        inflight_bytes: sample.snap.inflight_bytes,
+    }
+}
+
+struct StatsSnapshot {
+    token: u32,
+    kind: StatsFileKind,
+    policy_seq: u64,
+    row_gen: u64,
+    caller: MeshStatsCaller,
+    rows: Vec<u32>,
+}
+
+static STATS_SNAPSHOTS: Lock<VecDeque<StatsSnapshot>> = Lock::new("mesh-stats-snaps", VecDeque::new());
+static NEXT_SNAPSHOT_TOKEN: AtomicU32 = AtomicU32::new(1);
+
+fn stats_snapshot_store(
+    kind: StatsFileKind,
+    policy_seq: u64,
+    row_gen: u64,
+    caller: MeshStatsCaller,
+    rows: Vec<u32>,
+) -> u32 {
+    let node = LockNode::new();
+    let mut snapshots = STATS_SNAPSHOTS.lock(&node);
+    let token = loop {
+        let candidate = NEXT_SNAPSHOT_TOKEN.fetch_add(1, Ordering::AcqRel);
+        if candidate != 0 && !snapshots.iter().any(|snap| snap.token == candidate) {
+            break candidate;
+        }
+    };
+    while snapshots.len() >= MAX_STATS_SNAPSHOTS {
+        let _ = snapshots.pop_front();
+    }
+    snapshots.push_back(StatsSnapshot { token, kind, policy_seq, row_gen, caller, rows });
+    token
+}
+
+fn stats_snapshot_lookup(
+    token: u32,
+    kind: StatsFileKind,
+    policy_seq: u64,
+    row_gen: u64,
+    caller: MeshStatsCaller,
+) -> core::result::Result<Vec<u32>, &'static str> {
+    if token == 0 {
+        return Err("mesh: stale snapshot");
+    }
+    let node = LockNode::new();
+    let snapshots = STATS_SNAPSHOTS.lock(&node);
+    let Some(snapshot) = snapshots.iter().find(|snap| snap.token == token) else {
+        return Err("mesh: stale snapshot");
+    };
+    if snapshot.kind != kind
+        || snapshot.policy_seq != policy_seq
+        || snapshot.row_gen != row_gen
+        || snapshot.caller != caller
+    {
+        return Err("mesh: stale snapshot");
+    }
+    Ok(snapshot.rows.clone())
+}
+
+fn stats_authorized_snapshot(
+    policy: &DecodedPolicyV2,
+    caller: &MeshStatsCaller,
+    kind: StatsFileKind,
+) -> core::result::Result<(u64, Vec<u32>), &'static str> {
+    let rows = stats_authorized_rows(policy, caller, kind)?;
+    Ok((policy.header.policy_seq, rows))
+}
+
+fn stats_snapshot_at_open(kind: StatsFileKind) -> core::result::Result<u32, &'static str> {
+    let (policy_handle, caller) = stats_device_context()?;
+    let node = LockNode::new();
+    let policy = policy_handle.lock(&node);
+    let (policy_seq, rows) = stats_authorized_snapshot(&policy, &caller, kind)?;
+    drop(policy);
+    let row_gen = STATS_ROW_GEN.load(Ordering::Acquire);
+    Ok(stats_snapshot_store(kind, policy_seq, row_gen, caller, rows))
+}
+
+
+fn stats_build_binary_records(
+    kind: StatsFileKind,
+    conv_ids: &[u32],
+    policy_seq: u64,
+    now_ms: u64,
+) -> core::result::Result<Vec<u8>, &'static str> {
+    let samples = stats_samples_for(conv_ids, policy_seq, now_ms)?;
+    let mut out = Vec::new();
+    match kind {
+        StatsFileKind::AggregateStats => {
+            for sample in &samples {
+                let row = stats_r9ms_row(sample, policy_seq);
+                let encoded = encode_r9ms(&row).map_err(|err| match err {
+                    crate::mesh_stats::StatEncodeError::PolicySeqOverflow => {
+                        "mesh: policy sequence overflow"
+                    }
+                    _ => "mesh: r9ms encode failed",
+                })?;
+                out.extend_from_slice(&encoded);
+            }
+        }
+        StatsFileKind::ConnStats(_) => {
+            for sample in &samples {
+                let row = stats_r9cs_row(sample, sample.shaping_active);
+                out.extend_from_slice(&encode_r9cs(&row));
+            }
+        }
+        StatsFileKind::AggregateFeedback | StatsFileKind::ConnFeedback(_) => {
+            for sample in &samples {
+                let encoded = sample
+                    .feedback
+                    .encode()
+                    .map_err(|_| "mesh: feedback encode failed")?;
+                out.extend_from_slice(&encoded);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn stats_build_text(
+    kind: StatsFileKind,
+    conv_ids: &[u32],
+    policy_seq: u64,
+    now_ms: u64,
+) -> core::result::Result<Vec<u8>, &'static str> {
+    if kind.is_feedback() {
+        return Err("mesh: feedback requires binary open");
+    }
+    let samples = stats_samples_for(conv_ids, policy_seq, now_ms)?;
+    let mut out = Vec::new();
+    match kind {
+        StatsFileKind::AggregateStats => {
+            for sample in &samples {
+                let row = stats_r9ms_row(sample, policy_seq);
+                let _ = encode_r9ms(&row).map_err(|err| match err {
+                    crate::mesh_stats::StatEncodeError::PolicySeqOverflow => {
+                        "mesh: policy sequence overflow"
+                    }
+                    _ => "mesh: r9ms encode failed",
+                })?;
+                out.extend_from_slice(format_r9ms_line(&row).as_bytes());
+                out.push(b'\n');
+            }
+        }
+        StatsFileKind::ConnStats(_) => {
+            for sample in &samples {
+                let row = stats_r9cs_row(sample, sample.shaping_active);
+                out.extend_from_slice(
+                    format_r9cs_text_with_drops(&row, sample.snap.auth_drops_total).as_bytes(),
+                );
+            }
+        }
+        StatsFileKind::AggregateFeedback | StatsFileKind::ConnFeedback(_) => unreachable!(),
+    }
+    Ok(out)
+}
+
+fn stats_render_page(
+    kind: StatsFileKind,
+    caller: MeshStatsCaller,
+    policy_seq: u64,
+    row_gen: u64,
+    token: u32,
+    refresh_token: bool,
+    conv_ids: &[u32],
+    offset: u64,
+    count: u32,
+    format: OpenFormat,
+) -> core::result::Result<(Vec<u8>, Option<u32>), &'static str> {
+    let now_ms = crate::clock::now_ms();
+    if format.is_binary() {
+        if kind.is_feedback() && format.version() != 1 {
+            return Err("mesh: unsupported feedback format version");
+        }
+        let record_len = kind.record_len();
+        if count == 0 {
+            return Ok((Vec::new(), refresh_token.then_some(token)));
+        }
+        if (count as usize) < record_len {
+            return Err("mesh: short buffer");
+        }
+        let max_count = MAX_STATS_PAGE_RECORDS.saturating_mul(record_len).min(u32::MAX as usize) as u32;
+        let count = count.min(max_count);
+        let range = page_record_range(conv_ids.len(), record_len, offset, count).map_err(|err| {
+            match err {
+                PaginationError::InvalidOffset => "mesh: invalid offset",
+                PaginationError::ShortBuffer => "mesh: short buffer",
+                PaginationError::StaleSnapshot => "mesh: stale snapshot",
+            }
+        })?;
+        if range.is_empty() {
+            return Ok((Vec::new(), refresh_token.then_some(token)));
+        }
+        let bytes = stats_build_binary_records(kind, &conv_ids[range], policy_seq, now_ms)?;
+        let _ = (caller, row_gen);
+        Ok((bytes, refresh_token.then_some(token)))
+    } else {
+        let full = stats_build_text(kind, conv_ids, policy_seq, now_ms)?;
+        let start = usize::try_from(offset).map_err(|_| "mesh: invalid offset")?.min(full.len());
+        let end = start.saturating_add(count as usize).min(full.len());
+        Ok((full[start..end].to_vec(), refresh_token.then_some(token)))
+    }
+}
+
+fn stats_device_authorize_and_rows(
+    kind: StatsFileKind,
+) -> core::result::Result<(MeshStatsCaller, u64, Vec<u32>, u64), &'static str> {
+    let (policy_handle, caller) = stats_device_context()?;
+    let node = LockNode::new();
+    let policy = policy_handle.lock(&node);
+    let file_perms = eval_stats_perms(&policy, &caller, stats_scope(&policy, &kind.path()))
+        .ok_or("permission denied")?;
+    if !file_perms.contains(PermMask::READ) {
+        return Err("permission denied");
+    }
+    let (policy_seq, rows) = stats_authorized_snapshot(&policy, &caller, kind)?;
+    drop(policy);
+    let row_gen = STATS_ROW_GEN.load(Ordering::Acquire);
+    Ok((caller, policy_seq, rows, row_gen))
+}
+
+fn stats_write_device_read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+    let kind = stats_kind_for_qid(c.qid.path, c.devno).ok_or("mesh: not a stats file")?;
+    let format = OpenFormat::from_open_mode(c.mode);
+    if kind.is_feedback() && !format.is_binary() {
+        return Err("mesh: feedback requires binary open");
+    }
+    let (caller, policy_seq, fresh_rows, row_gen) = stats_device_authorize_and_rows(kind)?;
+    let streaming = offset == u64::MAX;
+    let off = if streaming { c.offset } else { offset };
+    let (rows, token, refresh_token) = if off == 0 {
+        let token = stats_snapshot_store(kind, policy_seq, row_gen, caller, fresh_rows.clone());
+        c.qid.vers = token;
+        (fresh_rows, token, true)
+    } else {
+        let token = c.qid.vers;
+        let rows = stats_snapshot_lookup(token, kind, policy_seq, row_gen, caller)?;
+        (rows, token, false)
+    };
+    let (bytes, _) = stats_render_page(
+        kind,
+        caller,
+        policy_seq,
+        row_gen,
+        token,
+        refresh_token,
+        &rows,
+        off,
+        buf.len().min(u32::MAX as usize) as u32,
+        format,
+    )?;
+    let n = bytes.len().min(buf.len());
+    buf[..n].copy_from_slice(&bytes[..n]);
+    if streaming {
+        c.offset = off.saturating_add(n as u64);
+    }
+    Ok(n as u64)
+}
+
+fn stats_walk_authorized(kind: StatsFileKind) -> Result<()> {
+    let (policy_handle, caller) = stats_device_context()?;
+    let node = LockNode::new();
+    let policy = policy_handle.lock(&node);
+    if !stats_can(&policy, &caller, &kind.path(), PermMask::WALK) {
+        return Err("permission denied");
+    }
+    if let Some(conv) = kind.conv_id()
+        && !stats_conn_visible(&policy, &caller, conv)
+    {
+        return Err("mesh: no such file");
+    }
+    Ok(())
+}
+
+fn stats_device_stat_authorized(kind: StatsFileKind) -> Result<()> {
+    let (policy_handle, caller) = stats_device_context()?;
+    let node = LockNode::new();
+    let policy = policy_handle.lock(&node);
+    if !stats_can(&policy, &caller, &kind.path(), PermMask::STAT) {
+        return Err("permission denied");
+    }
+    if let Some(conv) = kind.conv_id()
+        && !stats_conn_visible(&policy, &caller, conv)
+    {
+        return Err("mesh: no such file");
+    }
+    Ok(())
+}
+
 /// Walk one `#m` name.
 pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
     if c.qid.typ != QTDIR {
         return Err("mesh: walk of a non-directory");
     }
-    let (path, typ) = if c.qid.path & !MESH_CONN_MASK == MESH_CONN_DIR {
+    let (path, typ, devno) = if c.qid.path & !MESH_CONN_MASK == MESH_CONN_DIR {
+        let conn = (c.qid.path & MESH_CONN_MASK) as u32;
         match name {
-            b"ring" => (MESH_RING, QTFILE),
+            b"ring" => (MESH_RING, QTFILE, conn),
+            b"stats" => {
+                let kind = StatsFileKind::ConnStats(conn);
+                stats_walk_authorized(kind)?;
+                (MESH_STATS, QTFILE, conn)
+            }
+            b"feedback" => {
+                let kind = StatsFileKind::ConnFeedback(conn);
+                stats_walk_authorized(kind)?;
+                (MESH_FEEDBACK, QTFILE, conn)
+            }
             _ => return Err("mesh: name not found"),
         }
     } else {
         match name {
-            b"ctl" => (MESH_CTL, QTFILE),
-            b"status" => (MESH_STATUS, QTFILE),
-            b"healthy_replicas" => (MESH_HEALTH, QTFILE),
-            b"ring" => (MESH_RING, QTFILE),
+            b"ctl" => (MESH_CTL, QTFILE, c.devno),
+            b"status" => (MESH_STATUS, QTFILE, c.devno),
+            b"healthy_replicas" => (MESH_HEALTH, QTFILE, c.devno),
+            b"ring" => (MESH_RING, QTFILE, c.devno),
+            b"stats" => {
+                let kind = StatsFileKind::AggregateStats;
+                stats_walk_authorized(kind)?;
+                (MESH_STATS, QTFILE, 0)
+            }
+            b"feedback" => {
+                let kind = StatsFileKind::AggregateFeedback;
+                stats_walk_authorized(kind)?;
+                (MESH_FEEDBACK, QTFILE, 0)
+            }
             _ => match core::str::from_utf8(name).ok().and_then(|n| n.parse::<u32>().ok()) {
-                Some(conn) => (MESH_CONN_DIR | u64::from(conn), QTDIR),
+                Some(conn) => {
+                    if let Some((policy_handle, caller)) = stats_device_context_opt() {
+                        let node = LockNode::new();
+                        let policy = policy_handle.lock(&node);
+                        if !stats_row_exists(conn) || !stats_conn_visible(&policy, &caller, conn) {
+                            return Err("mesh: name not found");
+                        }
+                    }
+                    (MESH_CONN_DIR | u64::from(conn), QTDIR, conn)
+                }
                 None => return Err("mesh: name not found"),
             },
         }
     };
     let mut nc = Chan::new(DEV_MESH, Qid { path, vers: 0, typ }, 0);
-    nc.devno = c.devno;
-    if typ == QTDIR && path != MESH_DIR {
-        nc.devno = (path & MESH_CONN_MASK) as u32;
-    }
+    nc.devno = devno;
     nc.path = c.path.clone();
     nc.path.extend_from_slice(b"/");
     nc.path.extend_from_slice(name);
     Ok(nc)
 }
 
-/// Open a `#m` file (`ctl` write/read-write, `status` read-only).
+/// Open a `#m` file (`ctl` write/read-write, `status` read-only, stats read-only).
 pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     let access = mode & OMASK;
     if (c.qid.path == MESH_STATUS || c.qid.path == MESH_HEALTH) && access != OREAD {
@@ -182,6 +1234,38 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     }
     if c.qid.path == MESH_CTL && access == OREAD {
         return Err("mesh: ctl is write-only");
+    }
+    if c.qid.typ == QTDIR {
+        if access != OREAD {
+            return Err("mesh: directory opens OREAD only");
+        }
+        if OpenFormat::from_open_mode(mode).is_binary() {
+            return Err("mesh: binary format applies to files only");
+        }
+        let mut nc = Chan::new(DEV_MESH, c.qid, access);
+        nc.path = c.path.clone();
+        nc.devno = c.devno;
+        nc.copen = true;
+        return Ok(nc);
+    }
+    if let Some(kind) = stats_kind_for_qid(c.qid.path, c.devno) {
+        if access != OREAD {
+            return Err("mesh: file is read-only");
+        }
+        let format = OpenFormat::from_open_mode(mode);
+        if kind.is_feedback() && !format.is_binary() {
+            return Err("mesh: feedback requires binary open");
+        }
+        let token = stats_snapshot_at_open(kind)?;
+        let mut nc = Chan::new(
+            DEV_MESH,
+            Qid { path: c.qid.path, vers: token, typ: QTFILE },
+            format.apply_open_mode(access),
+        );
+        nc.devno = c.devno;
+        nc.path = c.path.clone();
+        nc.copen = true;
+        return Ok(nc);
     }
     let mut nc = Chan::new(DEV_MESH, c.qid, mode);
     nc.path = c.path.clone();
@@ -249,8 +1333,137 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     Ok(nc)
 }
 
-/// Read `#m/status`.
+fn write_mesh_stat_record(
+    sb: &mut [u8],
+    name: &[u8],
+    qid_path: u64,
+    typ: u8,
+    mode: u32,
+    length: u64,
+) -> Result<u64> {
+    let need = 2 + 39 + (2 + name.len()) + 3 * (2 + 6);
+    if sb.len() < need {
+        return Err("mesh: stat buffer too small");
+    }
+    let mut w = crate::dat::StatWriter::new(sb);
+    w.u16(0);
+    w.u32(DEV_MESH as u32);
+    w.u8(typ);
+    w.u32(0);
+    w.u64(qid_path);
+    w.u32(mode);
+    w.u32(0);
+    w.u32(0);
+    w.u64(length);
+    w.string(name);
+    w.string(b"glenda");
+    w.string(b"glenda");
+    w.string(b"glenda");
+    Ok(w.finish())
+}
+
+fn emit_mesh_stat(
+    listing: &mut Vec<u8>,
+    name: &[u8],
+    qid_path: u64,
+    typ: u8,
+    mode: u32,
+) -> Result<()> {
+    let need = 2 + 39 + (2 + name.len()) + 3 * (2 + 6);
+    let start = listing.len();
+    listing.resize(start + need, 0);
+    write_mesh_stat_record(&mut listing[start..], name, qid_path, typ, mode, 0)?;
+    Ok(())
+}
+
+fn mesh_dir_listing(c: &Chan) -> Result<Vec<u8>> {
+    let mut listing = Vec::new();
+    if c.qid.path == MESH_DIR {
+        emit_mesh_stat(&mut listing, b"ctl", MESH_CTL, QTFILE, 0o666)?;
+        emit_mesh_stat(&mut listing, b"status", MESH_STATUS, QTFILE, 0o444)?;
+        emit_mesh_stat(&mut listing, b"healthy_replicas", MESH_HEALTH, QTFILE, 0o444)?;
+        emit_mesh_stat(&mut listing, b"ring", MESH_RING, QTFILE, 0o666)?;
+        if let Some((policy_handle, caller)) = stats_device_context_opt() {
+            let node = LockNode::new();
+            let policy = policy_handle.lock(&node);
+            if stats_can(&policy, &caller, "/net/mesh/stats", PermMask::WALK) {
+                emit_mesh_stat(&mut listing, b"stats", MESH_STATS, QTFILE, 0o444)?;
+            }
+            if stats_can(&policy, &caller, "/net/mesh/feedback", PermMask::WALK) {
+                emit_mesh_stat(&mut listing, b"feedback", MESH_FEEDBACK, QTFILE, 0o444)?;
+            }
+            let metadata = stats_row_metadata();
+            let mut convs: Vec<u32> = metadata.into_iter().map(|(conv, _, _)| conv).collect();
+            convs.sort_unstable();
+            for conv in convs {
+                if stats_conn_visible(&policy, &caller, conv) {
+                    let name = format!("{conv}");
+                    emit_mesh_stat(
+                        &mut listing,
+                        name.as_bytes(),
+                        MESH_CONN_DIR | u64::from(conv),
+                        QTDIR,
+                        0o555,
+                    )?;
+                }
+            }
+        }
+        return Ok(listing);
+    }
+    if c.qid.path & !MESH_CONN_MASK == MESH_CONN_DIR {
+        let conn = (c.qid.path & MESH_CONN_MASK) as u32;
+        if let Some((policy_handle, caller)) = stats_device_context_opt() {
+            let node = LockNode::new();
+            let policy = policy_handle.lock(&node);
+            if !stats_conn_visible(&policy, &caller, conn) {
+                return Err("permission denied");
+            }
+            if !stats_can(&policy, &caller, &stats_conn_dir_path(conn), PermMask::READ) {
+                return Err("permission denied");
+            }
+            emit_mesh_stat(&mut listing, b"ring", MESH_RING, QTFILE, 0o666)?;
+            if stats_can(&policy, &caller, &stats_conn_file_path(conn), PermMask::WALK) {
+                emit_mesh_stat(&mut listing, b"stats", MESH_STATS, QTFILE, 0o444)?;
+            }
+            if stats_can(
+                &policy,
+                &caller,
+                &format!("/net/mesh/{conn}/feedback"),
+                PermMask::WALK,
+            ) {
+                emit_mesh_stat(&mut listing, b"feedback", MESH_FEEDBACK, QTFILE, 0o444)?;
+            }
+        } else {
+            emit_mesh_stat(&mut listing, b"ring", MESH_RING, QTFILE, 0o666)?;
+        }
+        return Ok(listing);
+    }
+    Err("mesh: read of a non-directory")
+}
+
+fn copy_read_window(listing: &[u8], buf: &mut [u8], off: u64) -> u64 {
+    let start = (off as usize).min(listing.len());
+    let avail = &listing[start..];
+    let n = avail.len().min(buf.len());
+    buf[..n].copy_from_slice(&avail[..n]);
+    n as u64
+}
+
+/// Read `#m/status`, stats files, or directory listings.
 pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+    if c.qid.typ == QTDIR {
+        let listing = mesh_dir_listing(c)?;
+        let streaming = offset == u64::MAX;
+        let off = if streaming { c.offset } else { offset };
+        let n = copy_read_window(&listing, buf, off);
+        if streaming {
+            c.offset = off.saturating_add(n);
+        }
+        return Ok(n);
+    }
+    if stats_kind_for_qid(c.qid.path, c.devno).is_some() {
+        return stats_write_device_read(c, buf, offset);
+    }
     let text = if c.qid.path == MESH_RING {
         if c.devno != 0 {
             alloc::format!("ring {}\n", c.devno)
@@ -280,13 +1493,11 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         )
     };
     let off = if offset == u64::MAX { c.offset } else { offset };
-    let start = (off as usize).min(text.len());
-    let n = text.len().saturating_sub(start).min(buf.len());
-    buf[..n].copy_from_slice(&text.as_bytes()[start..start + n]);
+    let n = copy_read_window(text.as_bytes(), buf, off);
     if offset == u64::MAX {
-        c.offset += n as u64;
+        c.offset = off.saturating_add(n);
     }
-    Ok(n as u64)
+    Ok(n)
 }
 
 /// Write `#m/ctl`.
@@ -380,11 +1591,24 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
 
 /// Stat one `#m` file.
 pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
+    if let Some(kind) = stats_kind_for_qid(c.qid.path, c.devno) {
+        stats_device_stat_authorized(kind)?;
+        let name: &[u8] = if kind.is_feedback() { b"feedback" } else { b"stats" };
+        return write_mesh_stat_record(sb, name, c.qid.path, QTFILE, 0o444, 0);
+    }
     let conn_name;
     let name: &[u8] = match c.qid.path {
         MESH_DIR => b"m",
         path if path & !MESH_CONN_MASK == MESH_CONN_DIR => {
-            conn_name = alloc::format!("{}", path & MESH_CONN_MASK);
+            let conn = (path & MESH_CONN_MASK) as u32;
+            if let Some((policy_handle, caller)) = stats_device_context_opt() {
+                let node = LockNode::new();
+                let policy = policy_handle.lock(&node);
+                if !stats_row_exists(conn) || !stats_conn_visible(&policy, &caller, conn) {
+                    return Err("mesh: unknown qid");
+                }
+            }
+            conn_name = alloc::format!("{}", conn);
             conn_name.as_bytes()
         }
         MESH_CTL => b"ctl",
@@ -394,21 +1618,8 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
         _ => return Err("mesh: unknown qid"),
     };
     let typ = if c.qid.typ == QTDIR { QTDIR } else { QTFILE };
-    let mut w = crate::dat::StatWriter::new(sb);
-    w.u16(0);
-    w.u32(DEV_MESH as u32);
-    w.u8(typ);
-    w.u32(0);
-    w.u64(c.qid.path);
-    w.u32(if c.qid.typ == QTDIR { 0o555 } else { 0o666 });
-    w.u32(0);
-    w.u32(0);
-    w.u64(0);
-    w.string(name);
-    w.string(b"glenda");
-    w.string(b"glenda");
-    w.string(b"glenda");
-    Ok(w.finish())
+    let mode = if c.qid.typ == QTDIR { 0o555 } else { 0o666 };
+    write_mesh_stat_record(sb, name, c.qid.path, typ, mode, 0)
 }
 
 fn is_secret(text: &str) -> bool {
@@ -1263,6 +2474,30 @@ fn serve_with(
             ));
             hub.register(client_id, control);
             let _registration = LeaseReg { hub: Arc::clone(&hub), client_id };
+            let table = stats_quota_table();
+            let (stats_caller, stats_ring) = {
+                let node = LockNode::new();
+                let mut guard = session.lock(&node);
+                guard.set_quota_table(Arc::clone(&table));
+                let verified = guard.verified_identity();
+                let caller = MeshStatsCaller {
+                    identity: verified,
+                    uid: guard.principal_uid(),
+                    claims_mask: guard.claims_mask(),
+                };
+                let ring = guard.session_mut().telemetry_ring();
+                (caller, ring)
+            };
+            vfs.set_stats_caller(stats_caller);
+            let stats_peer = peer.unwrap_or([0u8; 16]);
+            stats_register_from_session(
+                client_id,
+                stats_peer,
+                stats_caller,
+                stats_ring,
+                table,
+            );
+            let _stats_row = StatsRowGuard { conv_id: client_id };
             {
                 let node = LockNode::new();
                 session.lock(&node).set_lease(hub.clone(), client_id, crate::smp::ticks);
@@ -1336,10 +2571,267 @@ fn write_frame(io: &mut dyn MntIo, frame: &[u8]) -> Result<()> {
 /// counts (`dispatch_base` forwards `Tread.count` unclamped).
 const MAX_ROOT_VFS_READ: usize = 64 * 1024;
 
-/// The exported tree: the boot paqfs root, with refcounted chans per walked qid.
+const VNET_NET: u64 = 1 << 63;
+const VNET_MESH: u64 = VNET_NET | 1;
+const VNET_STATS: u64 = VNET_NET | 2;
+const VNET_FEEDBACK: u64 = VNET_NET | 3;
+const VNET_CONN_MASK: u64 = 0xffff_ffff;
+const VNET_CONN_BASE: u64 = 1 << 62;
+const VNET_CONN_STATS_BASE: u64 = 1 << 61;
+const VNET_CONN_FEEDBACK_BASE: u64 = 1 << 60;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RootVfsKind {
+    Net,
+    Mesh,
+    Stats,
+    Feedback,
+    ConnDir(u32),
+    ConnStats(u32),
+    ConnFeedback(u32),
+}
+
+fn root_vfs_kind(path: u64) -> Option<RootVfsKind> {
+    match path {
+        VNET_NET => Some(RootVfsKind::Net),
+        VNET_MESH => Some(RootVfsKind::Mesh),
+        VNET_STATS => Some(RootVfsKind::Stats),
+        VNET_FEEDBACK => Some(RootVfsKind::Feedback),
+        p if p & !VNET_CONN_MASK == VNET_CONN_BASE => {
+            Some(RootVfsKind::ConnDir((p & VNET_CONN_MASK) as u32))
+        }
+        p if p & !VNET_CONN_MASK == VNET_CONN_STATS_BASE => {
+            Some(RootVfsKind::ConnStats((p & VNET_CONN_MASK) as u32))
+        }
+        p if p & !VNET_CONN_MASK == VNET_CONN_FEEDBACK_BASE => {
+            Some(RootVfsKind::ConnFeedback((p & VNET_CONN_MASK) as u32))
+        }
+        _ => None,
+    }
+}
+
+fn root_vfs_file_kind(kind: RootVfsKind) -> Option<StatsFileKind> {
+    match kind {
+        RootVfsKind::Stats => Some(StatsFileKind::AggregateStats),
+        RootVfsKind::Feedback => Some(StatsFileKind::AggregateFeedback),
+        RootVfsKind::ConnStats(conv) => Some(StatsFileKind::ConnStats(conv)),
+        RootVfsKind::ConnFeedback(conv) => Some(StatsFileKind::ConnFeedback(conv)),
+        _ => None,
+    }
+}
+
+fn root_vfs_walk_auth(
+    caller: MeshStatsCaller,
+    kind: RootVfsKind,
+) -> core::result::Result<(), &'static str> {
+    let (policy_handle, caller) = (
+        stats_policy_handle().ok_or("permission denied")?,
+        caller,
+    );
+    let node = LockNode::new();
+    let policy = policy_handle.lock(&node);
+    match kind {
+        RootVfsKind::Net => Ok(()),
+        RootVfsKind::Mesh => {
+            if stats_can(&policy, &caller, "/net/mesh", PermMask::WALK) {
+                Ok(())
+            } else {
+                Err("permission denied")
+            }
+        }
+        RootVfsKind::Stats | RootVfsKind::Feedback
+        | RootVfsKind::ConnStats(_) | RootVfsKind::ConnFeedback(_) => {
+            let file = root_vfs_file_kind(kind).ok_or("mesh: no such file")?;
+            if !stats_can(&policy, &caller, &file.path(), PermMask::WALK) {
+                return Err("permission denied");
+            }
+            if let Some(conv) = file.conv_id()
+                && !stats_conn_visible(&policy, &caller, conv)
+            {
+                return Err("mesh: no such file");
+            }
+            Ok(())
+        }
+        RootVfsKind::ConnDir(conv) => {
+            if !stats_row_exists(conv) || !stats_conn_visible(&policy, &caller, conv) {
+                return Err("mesh: no such file");
+            }
+            if !stats_can(&policy, &caller, &stats_conn_dir_path(conv), PermMask::WALK) {
+                return Err("permission denied");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn root_vfs_dir_listing(
+    vfs: &RootVfs,
+    kind: RootVfsKind,
+) -> core::result::Result<Vec<u8>, &'static str> {
+    let caller = vfs.stats_caller.ok_or("permission denied")?;
+    let policy_handle = stats_policy_handle().ok_or("permission denied")?;
+    let node = LockNode::new();
+    let policy = policy_handle.lock(&node);
+    let mut listing = Vec::new();
+    match kind {
+        RootVfsKind::Net => {
+            emit_mesh_stat(&mut listing, b"mesh", VNET_MESH, QTDIR, 0o555)
+                .map_err(|_| "mesh: stat encoding failed")?;
+        }
+        RootVfsKind::Mesh => {
+            if !stats_can(&policy, &caller, "/net/mesh", PermMask::READ) {
+                return Err("permission denied");
+            }
+            if stats_can(&policy, &caller, "/net/mesh/stats", PermMask::WALK) {
+                emit_mesh_stat(&mut listing, b"stats", VNET_STATS, QTFILE, 0o444)
+                    .map_err(|_| "mesh: stat encoding failed")?;
+            }
+            if stats_can(&policy, &caller, "/net/mesh/feedback", PermMask::WALK) {
+                emit_mesh_stat(&mut listing, b"feedback", VNET_FEEDBACK, QTFILE, 0o444)
+                    .map_err(|_| "mesh: stat encoding failed")?;
+            }
+            let metadata = stats_row_metadata();
+            let mut convs: Vec<u32> = metadata.into_iter().map(|(conv, _, _)| conv).collect();
+            convs.sort_unstable();
+            for conv in convs {
+                if stats_conn_visible(&policy, &caller, conv) {
+                    let name = format!("{conv}");
+                    emit_mesh_stat(
+                        &mut listing,
+                        name.as_bytes(),
+                        VNET_CONN_BASE | u64::from(conv),
+                        QTDIR,
+                        0o555,
+                    )
+                    .map_err(|_| "mesh: stat encoding failed")?;
+                }
+            }
+        }
+        RootVfsKind::ConnDir(conv) => {
+            if !stats_row_exists(conv) || !stats_conn_visible(&policy, &caller, conv) {
+                return Err("mesh: no such file");
+            }
+            if !stats_can(&policy, &caller, &stats_conn_dir_path(conv), PermMask::READ) {
+                return Err("permission denied");
+            }
+            if stats_can(&policy, &caller, &stats_conn_file_path(conv), PermMask::WALK) {
+                emit_mesh_stat(
+                    &mut listing,
+                    b"stats",
+                    VNET_CONN_STATS_BASE | u64::from(conv),
+                    QTFILE,
+                    0o444,
+                )
+                .map_err(|_| "mesh: stat encoding failed")?;
+            }
+            if stats_can(
+                &policy,
+                &caller,
+                &format!("/net/mesh/{conv}/feedback"),
+                PermMask::WALK,
+            ) {
+                emit_mesh_stat(
+                    &mut listing,
+                    b"feedback",
+                    VNET_CONN_FEEDBACK_BASE | u64::from(conv),
+                    QTFILE,
+                    0o444,
+                )
+                .map_err(|_| "mesh: stat encoding failed")?;
+            }
+        }
+        _ => return Err("mesh: not a directory"),
+    }
+    Ok(listing)
+}
+
+fn root_vfs_open_stats(
+    vfs: &mut RootVfs,
+    qid: &Qid,
+    format: OpenFormat,
+) -> core::result::Result<(), &'static str> {
+    let kind = root_vfs_kind(qid.path)
+        .and_then(root_vfs_file_kind)
+        .ok_or("mesh: no such file")?;
+    if kind.is_feedback() && !format.is_binary() {
+        return Err("mesh: feedback requires binary open");
+    }
+    let caller = vfs.stats_caller.ok_or("permission denied")?;
+    let policy_handle = stats_policy_handle().ok_or("permission denied")?;
+    let node = LockNode::new();
+    let policy = policy_handle.lock(&node);
+    let file_perms = eval_stats_perms(&policy, &caller, stats_scope(&policy, &kind.path()))
+        .ok_or("permission denied")?;
+    if !file_perms.contains(PermMask::READ) {
+        return Err("permission denied");
+    }
+    let (policy_seq, rows) = stats_authorized_snapshot(&policy, &caller, kind)?;
+    drop(policy);
+    let row_gen = STATS_ROW_GEN.load(Ordering::Acquire);
+    let token = stats_snapshot_store(kind, policy_seq, row_gen, caller, rows);
+    vfs.stats_snapshots.insert(qid.path, token);
+    Ok(())
+}
+
+fn root_vfs_read_stats(
+    vfs: &mut RootVfs,
+    qid: &Qid,
+    offset: u64,
+    count: u32,
+    format: OpenFormat,
+) -> core::result::Result<Vec<u8>, &'static str> {
+    let kind = root_vfs_kind(qid.path)
+        .and_then(root_vfs_file_kind)
+        .ok_or("mesh: no such file")?;
+    if kind.is_feedback() && !format.is_binary() {
+        return Err("mesh: feedback requires binary open");
+    }
+    let caller = vfs.stats_caller.ok_or("permission denied")?;
+    let policy_handle = stats_policy_handle().ok_or("permission denied")?;
+    let node = LockNode::new();
+    let policy = policy_handle.lock(&node);
+    let file_perms = eval_stats_perms(&policy, &caller, stats_scope(&policy, &kind.path()))
+        .ok_or("permission denied")?;
+    if !file_perms.contains(PermMask::READ) {
+        return Err("permission denied");
+    }
+    let policy_seq = policy.header.policy_seq;
+    let (rows, token, refresh_token, row_gen) = if offset == 0 {
+        let rows = stats_authorized_rows(&policy, &caller, kind)?;
+        let row_gen = STATS_ROW_GEN.load(Ordering::Acquire);
+        drop(policy);
+        let token = stats_snapshot_store(kind, policy_seq, row_gen, caller, rows.clone());
+        vfs.stats_snapshots.insert(qid.path, token);
+        (rows, token, true, row_gen)
+    } else {
+        let row_gen = STATS_ROW_GEN.load(Ordering::Acquire);
+        drop(policy);
+        let token = *vfs.stats_snapshots.get(&qid.path).ok_or("mesh: stale snapshot")?;
+        let rows = stats_snapshot_lookup(token, kind, policy_seq, row_gen, caller)?;
+        (rows, token, false, row_gen)
+    };
+    let (bytes, _) = stats_render_page(
+        kind,
+        caller,
+        policy_seq,
+        row_gen,
+        token,
+        refresh_token,
+        &rows,
+        offset,
+        count,
+        format,
+    )?;
+    Ok(bytes)
+}
+
+/// The exported tree: the boot paqfs root, with refcounted chans per walked qid
+/// plus the synthetic `/net/mesh` R9MS namespace.
 struct RootVfs {
     root: Chan,
     chans: BTreeMap<u64, (Chan, usize)>,
+    stats_caller: Option<MeshStatsCaller>,
+    stats_snapshots: BTreeMap<u64, u32>,
 }
 
 impl RootVfs {
@@ -1347,7 +2839,16 @@ impl RootVfs {
         let root = crate::devroot::root()
             .ok_or("mesh: devroot not mounted")?
             .attach_root()?;
-        Ok(RootVfs { root, chans: BTreeMap::new() })
+        Ok(RootVfs {
+            root,
+            chans: BTreeMap::new(),
+            stats_caller: None,
+            stats_snapshots: BTreeMap::new(),
+        })
+    }
+
+    fn set_stats_caller(&mut self, caller: MeshStatsCaller) {
+        self.stats_caller = Some(caller);
     }
 
     fn opened(&mut self, qid: &Qid, mode: u32) -> core::result::Result<&mut Chan, &'static str> {
@@ -1375,6 +2876,96 @@ impl ExportVfs for RootVfs {
     }
 
     fn walk(&mut self, from: &Qid, name: &[u8]) -> core::result::Result<Qid, &'static str> {
+        let from_real_net = self.chans.get(&from.path).is_some_and(|(c, _)| {
+            c.qid.typ == QTDIR && (c.path == b"/net" || c.path.ends_with(b"/net"))
+        });
+        if name == b"mesh" && (from.path == VNET_NET || from_real_net) {
+            let caller = self.stats_caller.ok_or("permission denied")?;
+            root_vfs_walk_auth(caller, RootVfsKind::Mesh)?;
+            return Ok(Qid { path: VNET_MESH, vers: 0, typ: QTDIR });
+        }
+        if let Some(kind) = root_vfs_kind(from.path) {
+            let qid = match kind {
+                RootVfsKind::Net => {
+                    if name == b"mesh" {
+                        let caller = self.stats_caller.ok_or("permission denied")?;
+                        root_vfs_walk_auth(caller, RootVfsKind::Mesh)?;
+                        Qid { path: VNET_MESH, vers: 0, typ: QTDIR }
+                    } else {
+                        return Err("mesh: no such file");
+                    }
+                }
+                RootVfsKind::Mesh => {
+                    let caller = self.stats_caller.ok_or("permission denied")?;
+                    match name {
+                        b"stats" => {
+                            root_vfs_walk_auth(caller, RootVfsKind::Stats)?;
+                            Qid { path: VNET_STATS, vers: 0, typ: QTFILE }
+                        }
+                        b"feedback" => {
+                            root_vfs_walk_auth(caller, RootVfsKind::Feedback)?;
+                            Qid { path: VNET_FEEDBACK, vers: 0, typ: QTFILE }
+                        }
+                        _ => match core::str::from_utf8(name).ok().and_then(|n| n.parse::<u32>().ok()) {
+                            Some(conv) => {
+                                root_vfs_walk_auth(caller, RootVfsKind::ConnDir(conv))?;
+                                Qid {
+                                    path: VNET_CONN_BASE | u64::from(conv),
+                                    vers: 0,
+                                    typ: QTDIR,
+                                }
+                            }
+                            None => return Err("mesh: no such file"),
+                        },
+                    }
+                }
+                RootVfsKind::ConnDir(conv) => {
+                    let caller = self.stats_caller.ok_or("permission denied")?;
+                    match name {
+                        b"stats" => {
+                            root_vfs_walk_auth(caller, RootVfsKind::ConnStats(conv))?;
+                            Qid {
+                                path: VNET_CONN_STATS_BASE | u64::from(conv),
+                                vers: 0,
+                                typ: QTFILE,
+                            }
+                        }
+                        b"feedback" => {
+                            root_vfs_walk_auth(caller, RootVfsKind::ConnFeedback(conv))?;
+                            Qid {
+                                path: VNET_CONN_FEEDBACK_BASE | u64::from(conv),
+                                vers: 0,
+                                typ: QTFILE,
+                            }
+                        }
+                        _ => return Err("mesh: no such file"),
+                    }
+                }
+                _ => return Err("mesh: not a directory"),
+            };
+            return Ok(qid);
+        }
+        // A missing real /net in the boot image is served by the synthetic
+        // namespace; a real /net (if ever baked) keeps its existing entries.
+        if from.path == self.root.qid.path && name == b"net" {
+            match crate::namec::walk_one(&self.root, name) {
+                Ok(nc) => {
+                    let qid = nc.qid;
+                    if let Some((_, refs)) = self.chans.get_mut(&qid.path) {
+                        *refs = refs.saturating_add(1);
+                        crate::namec::close_chan(&nc);
+                    } else {
+                        self.chans.insert(qid.path, (nc, 1));
+                    }
+                    return Ok(qid);
+                }
+                Err(_) => {
+                    let caller = self.stats_caller.ok_or("permission denied")?;
+                    root_vfs_walk_auth(caller, RootVfsKind::Net)?;
+                    return Ok(Qid { path: VNET_NET, vers: 0, typ: QTDIR });
+                }
+            }
+        }
         let nc = if let Some((base, _)) = self.chans.get(&from.path) {
             crate::namec::walk_one(base, name).map_err(|_| "mesh: no such file")?
         } else if from.path == self.root.qid.path {
@@ -1392,17 +2983,72 @@ impl ExportVfs for RootVfs {
         Ok(qid)
     }
 
+    fn open(
+        &mut self,
+        qid: &Qid,
+        mode: u8,
+        format: OpenFormat,
+    ) -> core::result::Result<(), &'static str> {
+        if let Some(kind) = root_vfs_kind(qid.path) {
+            if mode & (OMASK as u8) != OREAD as u8 {
+                return Err("mesh: file is read-only");
+            }
+            if root_vfs_file_kind(kind).is_some() {
+                return root_vfs_open_stats(self, qid, format);
+            }
+            if format.is_binary() {
+                return Err("mesh: binary format applies to files only");
+            }
+            return Ok(());
+        }
+        Ok(())
+    }
+
     fn read(
         &mut self,
         qid: &Qid,
         offset: u64,
         count: u32,
     ) -> core::result::Result<Vec<u8>, &'static str> {
+        self.read_with_format(qid, offset, count, OpenFormat::Ascii)
+    }
+
+    fn read_with_format(
+        &mut self,
+        qid: &Qid,
+        offset: u64,
+        count: u32,
+        format: OpenFormat,
+    ) -> core::result::Result<Vec<u8>, &'static str> {
+        if let Some(kind) = root_vfs_kind(qid.path) {
+            if root_vfs_file_kind(kind).is_some() {
+                return root_vfs_read_stats(self, qid, offset, count, format);
+            }
+            let listing = root_vfs_dir_listing(self, kind)?;
+            let start = usize::try_from(offset).map_err(|_| "mesh: invalid offset")?.min(listing.len());
+            let end = start.saturating_add(count as usize).min(listing.len());
+            return Ok(listing[start..end].to_vec());
+        }
+        let is_real_net = self.chans.get(&qid.path).is_some_and(|(c, _)| {
+            c.qid.typ == QTDIR && (c.path == b"/net" || c.path.ends_with(b"/net"))
+        });
         let c = self.opened(qid, OREAD)?;
         let cap = (count as usize).min(MAX_ROOT_VFS_READ);
         let mut buf = vec![0u8; cap];
         let n = crate::namec::pread(c, &mut buf, offset).map_err(|_| "mesh: read failed")? as usize;
         buf.truncate(n.min(cap));
+        let can_see_mesh = self.stats_caller.is_some_and(|caller| {
+            stats_policy_handle().is_some_and(|policy_handle| {
+                let node = LockNode::new();
+                let policy = policy_handle.lock(&node);
+                stats_can(&policy, &caller, "/net/mesh", PermMask::WALK)
+            })
+        });
+        if is_real_net && offset == 0 && can_see_mesh && !buf.is_empty() {
+            let mut merged = buf;
+            let _ = emit_mesh_stat(&mut merged, b"mesh", VNET_MESH, QTDIR, 0o555);
+            return Ok(merged);
+        }
         Ok(buf)
     }
 
@@ -1415,7 +3061,21 @@ impl ExportVfs for RootVfs {
         Err("mesh: the boot tree is read-only")
     }
 
+    fn volatility(&self, qid: &Qid) -> crate::fid::VolatilityClass {
+        if root_vfs_kind(qid.path).and_then(root_vfs_file_kind).is_some() {
+            crate::fid::VolatilityClass::Volatile
+        } else {
+            crate::fid::VolatilityClass::Immutable
+        }
+    }
+
     fn clunk(&mut self, qid: &Qid) {
+        if let Some(kind) = root_vfs_kind(qid.path) {
+            if root_vfs_file_kind(kind).is_some() {
+                self.stats_snapshots.remove(&qid.path);
+            }
+            return;
+        }
         let drop_chan = match self.chans.get_mut(&qid.path) {
             Some((_, refs)) if *refs > 1 => {
                 *refs -= 1;
@@ -1973,7 +3633,12 @@ mod tests {
     #[test]
     fn root_vfs_refcounts_multi_fid_walks_rejects_bogus_from_qid_and_caps_huge_reads() {
         let root = attach(b"").expect("#m root");
-        let mut vfs = RootVfs { root, chans: BTreeMap::new() };
+        let mut vfs = RootVfs {
+            root,
+            chans: BTreeMap::new(),
+            stats_caller: None,
+            stats_snapshots: BTreeMap::new(),
+        };
         let root_qid = vfs.root_qid();
 
         // Unknown `from` qid must fail instead of silently walking from `self.root`!
@@ -2002,4 +3667,155 @@ mod tests {
         vfs.clunk(&q2);
         assert!(vfs.read(&q2, 0, 64).is_err(), "final clunk drops the qid chan");
     }
+    #[test]
+    fn root_vfs_serves_volatile_unpadded_r9ms_namespace() {
+        use crate::exportfs::rbac_v1_policy;
+        use crate::fid::VolatilityClass;
+        use r9_rbac::{
+            DecodedPolicy, DecodedRbacHeader, PermMask, PrincipalRecord, ProviderRecord, ScopeMode,
+            ScopeRecord, ScopeRuleEntry,
+        };
+
+        let allow = PermMask::WALK.union(PermMask::READ).union(PermMask::STAT);
+        let rules = vec![ScopeRuleEntry {
+            scope_id: 2,
+            role_id: 1,
+            allow,
+            guard_deny: PermMask::EMPTY,
+        }];
+        let scopes = vec![
+            ScopeRecord {
+                scope_id: 0,
+                parent_scope_id: 0,
+                canon_path: "/".to_string(),
+                path_hash64: 1,
+                scope_mode: ScopeMode::LegacyGroups64,
+                stateless_epoch: 1,
+                flags: 0,
+            },
+            ScopeRecord {
+                scope_id: 2,
+                parent_scope_id: 0,
+                canon_path: "/net/mesh".to_string(),
+                path_hash64: 2,
+                scope_mode: ScopeMode::ExplicitAcl,
+                stateless_epoch: 1,
+                flags: 0,
+            },
+        ];
+        let base = DecodedPolicy {
+            header: DecodedRbacHeader {
+                version: 1,
+                issuer_kid: 1,
+                flags: 0,
+                policy_seq: 9,
+                issued_epoch: 1,
+                min_valid_epoch: 0,
+                anon_perm_ceiling: allow,
+                domain_hash: [0u8; 16],
+                provider_count: 1,
+                claim_count: 0,
+                scope_count: scopes.len() as u16,
+                rule_count: rules.len() as u32,
+                principal_count: 1,
+                arena_byte_len: 0,
+                body_blake3: [0u8; 32],
+                ed25519_sig: [0u8; 64],
+            },
+            providers: vec![ProviderRecord {
+                provider_slot: 0,
+                enabled: true,
+                crl_fail_closed: true,
+                provider_domain_hash: [0u8; 16],
+                allowed_groups64_ceiling: u64::MAX,
+                allowed_perm_ceiling: PermMask::ALL_V1,
+                default_roles: Vec::new(),
+                max_crl_staleness_sec: 0,
+            }],
+            claim_maps: Vec::new(),
+            scopes,
+            scope_role_rules: rules,
+            principals: vec![PrincipalRecord {
+                provider_slot: 0,
+                flags: 1,
+                principal_uid: 1001,
+                mapped_local_uid: 1001,
+                projected_groups64: 0,
+                active_roles: vec![1],
+                overrides: Vec::new(),
+            }],
+        };
+        let policy = Arc::new(Lock::new("mesh-test-policy", rbac_v1_policy(base)));
+        set_stats_policy(Some(Arc::clone(&policy)));
+
+        let ring = Arc::new(RateAccumulatorRing::new());
+        ring.record_rx(0, 300);
+        ring.record_tx(0, 100, false);
+        let mut reg = MeshStatsRegistration::new(
+            21,
+            [0x21; 16],
+            OwnerKind::DomainMember { uid: 1001 },
+            0,
+            1001,
+        );
+        reg.ring = Some(ring);
+        reg.active_lanes = 0x07;
+        register_stats_connection(reg).expect("row registers");
+
+        let caller =
+            MeshStatsCaller::verified(VerifiedIdentity::domain_member(0, 1001, 1001, 9));
+        let root = attach(b"").expect("#m root");
+        let mut vfs = RootVfs {
+            root,
+            chans: BTreeMap::new(),
+            stats_caller: Some(caller),
+            stats_snapshots: BTreeMap::new(),
+        };
+        let root_qid = vfs.root_qid();
+        let net = vfs.walk(&root_qid, b"net").expect("synthetic net walks");
+        assert_eq!(net.path, VNET_NET);
+        let mesh_dir = vfs.walk(&net, b"mesh").expect("synthetic mesh walks");
+        assert_eq!(mesh_dir.path, VNET_MESH);
+        assert_eq!(vfs.volatility(&mesh_dir), VolatilityClass::Immutable);
+        let stats = vfs.walk(&mesh_dir, b"stats").expect("stats walks");
+        assert_eq!(stats.path, VNET_STATS);
+        assert_eq!(vfs.volatility(&stats), VolatilityClass::Volatile);
+        vfs.open(&stats, OREAD as u8, OpenFormat::BINARY_V1).expect("stats opens OBIN");
+        let bytes = vfs
+            .read_with_format(&stats, 0, 100, OpenFormat::BINARY_V1)
+            .expect("stats binary read");
+        assert_eq!(bytes.len(), crate::mesh_stats::R9MS_LEN, "unpadded exact record");
+        let row = crate::mesh_stats::decode_r9ms(&bytes).expect("R9MS decodes");
+        assert_eq!(row.conv_id, 21);
+        assert_eq!(row.policy_seq, 9);
+        // Text parity from the same snapshot generation.
+        let text = vfs
+            .read_with_format(&stats, 0, 512, OpenFormat::Ascii)
+            .expect("stats text read");
+        let line = core::str::from_utf8(&text).expect("utf-8").trim_end_matches('\n');
+        assert_eq!(line, crate::mesh_stats::format_r9ms_line(&row));
+
+        let fb = vfs.walk(&mesh_dir, b"feedback").expect("feedback walks");
+        assert_eq!(
+            vfs.open(&fb, OREAD as u8, OpenFormat::Ascii).err(),
+            Some("mesh: feedback requires binary open")
+        );
+        vfs.open(&fb, OREAD as u8, OpenFormat::BINARY_V1).expect("feedback OBIN opens");
+        let fb_bytes = vfs
+            .read_with_format(&fb, 0, crate::mesh_stats::R9CF_LEN as u32, OpenFormat::BINARY_V1)
+            .expect("feedback read");
+        assert_eq!(fb_bytes.len(), crate::mesh_stats::R9CF_LEN);
+        let record = crate::mesh_stats::CoherentFeedbackRecord::decode(&fb_bytes)
+            .expect("R9CF decodes");
+        assert_eq!(record.conv_id, 21);
+
+        let listing = vfs.read(&mesh_dir, 0, 4096).expect("mesh dir listing");
+        assert!(listing.windows(5).any(|w| w == b"stats"));
+        assert!(listing.windows(2).any(|w| w == b"21"));
+        vfs.clunk(&stats);
+        vfs.clunk(&fb);
+        let _ = unregister_stats_connection(21);
+        set_stats_policy(None);
+    }
+
 }
