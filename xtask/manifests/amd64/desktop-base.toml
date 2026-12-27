@@ -199,6 +199,12 @@ source = "rust"
 from = "target/std/x86_64/echo.elf"
 mode = "0755"
 
+[[file]]
+path = "/amd64/bin/ramfs"
+source = "rust"
+from = "target/std/x86_64/ramfs.elf"
+mode = "0755"
+
 # The fifteen fixtures of today's desktop manifest, each from
 # xtask/fixtures/, plus the launch-base files the root disk boots from
 # and the test domain's user record.
