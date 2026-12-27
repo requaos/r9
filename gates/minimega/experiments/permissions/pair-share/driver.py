@@ -1,10 +1,21 @@
-"""Host driver for perm.pair-share against native minimega cc."""
+"""Host driver for perm.pair-share against native minimega cc.
+
+The driver builds a fresh per-run seeded Fossil image from the canonical
+tools/perm-suites fixture model, compiles and signs the canonical RBAC policy
+on fossil01, starts the authenticated 9P2000.aead fossilsrv over native cc
+background, waits for an authenticated sealed readiness session, runs the
+persona probes over native cc, and reaps only the recorded server PID.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import subprocess
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,6 +35,8 @@ GuestSession = guest.GuestSession
 EXPERIMENT_ID = "perm.pair-share"
 EXPECTED_ASSERTION_IDS = ("A1", "A2", "A3")
 PAYLOAD = "Confidential_AB_Payload_9481"
+PAYLOAD_HEX = PAYLOAD.encode("utf-8").hex()
+PAYLOAD_BLAKE3_FALLBACK = "16c4bb5e7d17f339177d06ed6abdcb20451f2d66d213177c85ca81753350d299"
 ROLE_ORDER = ("larry", "curly", "moe", "eve")
 ASSERTION_ROLES = {
     "A1": ("larry", "curly"),
@@ -58,6 +71,10 @@ PERSONA_LEG_MARKERS = (
 POLICY_REL_PATH = "policies/pair_share.nix"
 POLICY_GUEST_PATH = f"/tmp/miniccc/files/{POLICY_REL_PATH}"
 FOSSIL_ROLE = "fossil"
+PAYLOAD_BLAKE3 = PAYLOAD_BLAKE3_FALLBACK
+_CHUNK = 64 * 1024
+_SERVER_READY_TIMEOUT = 20.0
+_SERVER_REAP_TIMEOUT = 10.0
 
 
 class _DriverSetupError(Exception):
@@ -65,6 +82,18 @@ class _DriverSetupError(Exception):
         self.code = code
         self.detail = detail
         super().__init__(f"{code}: {detail}" if detail else code)
+
+
+@dataclass(frozen=True)
+class _EndpointContract:
+    endpoint: str
+    bind: str
+    domain: str
+    aname: str
+    expected_node_id: str
+    expected_peers: tuple[str, ...]
+    keyspec: str
+    source: str
 
 
 @dataclass
@@ -78,7 +107,7 @@ class _RoleResult:
     error_detail: str = ""
 
 
-def _safe_detail(text: Any, forbidden: tuple[str, ...] = (PAYLOAD,)) -> str:
+def _safe_detail(text: Any, forbidden: tuple[str, ...] = (PAYLOAD, PAYLOAD_HEX)) -> str:
     value = str(text)
     for secret in forbidden:
         if secret:
@@ -90,12 +119,7 @@ def _safe_detail(text: Any, forbidden: tuple[str, ...] = (PAYLOAD,)) -> str:
 
 def _is_blocker_detail(detail: str) -> bool:
     text = detail.strip()
-    return (
-        text.startswith("missing-required-leg:")
-        or text.startswith("probe-unimplemented:")
-        or ":missing-required-leg:" in text
-        or ":probe-unimplemented:" in text
-    )
+    return text.startswith("prerequisite-missing:") or ":prerequisite-missing:" in text
 
 
 def _failure_status(detail: str) -> str:
@@ -120,11 +144,8 @@ def _workdir(ctx: Any) -> str:
     return f"/tmp/mm-pair-share-{token}"
 
 
-def _endpoint() -> str:
-    raw = os.environ.get("R9_PAIR_SHARE_9P_ENDPOINT", "").strip()
-    if not raw or not re.fullmatch(r"[A-Za-z0-9.:_\-!\[\]]+", raw):
-        return ""
-    return raw
+def _run_token(ctx: Any) -> str:
+    return _workdir(ctx).rsplit("/", 1)[-1]
 
 
 def _load_fixture_bundle() -> dict[str, Any]:
@@ -217,15 +238,314 @@ def _plan_node_names(plan: Any) -> list[str]:
     return names
 
 
+def _split_host_port(value: str, *, what: str) -> tuple[str, int]:
+    text = value.strip()
+    if not text or any(ch.isspace() or ord(ch) < 0x20 for ch in text):
+        raise _DriverSetupError("endpoint-invalid", f"{what}: invalid address")
+    if text.startswith("["):
+        close = text.find("]")
+        if close == -1 or close + 2 > len(text) or text[close + 1] != ":":
+            raise _DriverSetupError("endpoint-invalid", f"{what}: invalid bracketed address")
+        host = text[1:close]
+        port_text = text[close + 2 :]
+    else:
+        if text.count(":") != 1:
+            raise _DriverSetupError("endpoint-invalid", f"{what}: expected host:port")
+        host, port_text = text.split(":", 1)
+    if not host or not re.fullmatch(r"[A-Za-z0-9._\-]+", host):
+        raise _DriverSetupError("endpoint-invalid", f"{what}: invalid host")
+    if not port_text.isdigit():
+        raise _DriverSetupError("endpoint-invalid", f"{what}: invalid port")
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        raise _DriverSetupError("endpoint-invalid", f"{what}: port out of range")
+    rendered_host = f"[{host}]" if ":" in host else host
+    return rendered_host, port
+
+
+def _normalize_endpoint(value: Any, *, what: str) -> str:
+    if not isinstance(value, str):
+        raise _DriverSetupError("endpoint-invalid", f"{what}: endpoint must be a string")
+    host, port = _split_host_port(value, what=what)
+    return f"{host}:{port}"
+
+
+def _normalize_node_id(value: Any, *, what: str) -> str:
+    if not isinstance(value, str):
+        raise _DriverSetupError("endpoint-invalid", f"{what}: node id must be a string")
+    text = value.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{32}", text):
+        raise _DriverSetupError("endpoint-invalid", f"{what}: expected 32 hex digits")
+    return text
+
+
+def _normalize_domain(value: Any, fallback: str) -> str:
+    if value is None:
+        return fallback
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", value):
+        raise _DriverSetupError("endpoint-invalid", "invalid domain")
+    return value
+
+
+def _normalize_aname(value: Any, fallback: str = "fossil") -> str:
+    if value is None:
+        return fallback
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._/-]+", value):
+        raise _DriverSetupError("endpoint-invalid", "invalid aname")
+    return value
+
+
+def _normalize_keyspec(value: Any) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise _DriverSetupError("endpoint-invalid", "keyspec must be a string")
+    text = value.strip()
+    if not text:
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9=._:/\[\]-]+(?: [A-Za-z0-9=._:/\[\]-]+)*", text):
+        raise _DriverSetupError("endpoint-invalid", "keyspec has unsupported characters")
+    return text
+
+
+def _plan_sections(plan: Any, fossil_node: str) -> list[tuple[str, dict[str, Any]]]:
+    sections: list[tuple[str, dict[str, Any]]] = []
+    if not isinstance(plan, dict):
+        return sections
+    for key in ("pairShare", "pair-share", "pair_share", "aead", "fossil"):
+        value = plan.get(key)
+        if isinstance(value, dict):
+            sections.append((f"plan.{key}", value))
+    for container in ("endpoints", "services", "fossil"):
+        value = plan.get(container)
+        if isinstance(value, dict):
+            for key in ("fossil", fossil_node, "pairShare", "pair-share"):
+                entry = value.get(key)
+                if isinstance(entry, dict):
+                    sections.append((f"plan.{container}.{key}", entry))
+    nodes = plan.get("nodes")
+    if isinstance(nodes, list):
+        for node in nodes:
+            if not isinstance(node, dict) or node.get("name") != fossil_node:
+                continue
+            for key in ("pairShare", "pair-share", "aead"):
+                entry = node.get(key)
+                if isinstance(entry, dict):
+                    sections.append((f"plan.nodes.{fossil_node}.{key}", entry))
+            if any(k in node for k in ("endpoint", "aeadEndpoint", "address", "port", "expectedNodeId")):
+                sections.append((f"plan.nodes.{fossil_node}", node))
+    if any(
+        k in plan
+        for k in (
+            "pairShareEndpoint",
+            "fossilEndpoint",
+            "fossilAddress",
+            "fossilPort",
+            "aeadEndpoint",
+            "expectedNodeId",
+        )
+    ):
+        sections.append(("plan", plan))
+    return sections
+
+
+def _endpoint_from_section(section: dict[str, Any], source: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    endpoint = section.get("endpoint") or section.get("aeadEndpoint") or section.get("fossilEndpoint")
+    if endpoint is None:
+        address = section.get("address") or section.get("fossilAddress")
+        port = section.get("port") if section.get("port") is not None else section.get("fossilPort")
+        if address is not None and port is not None:
+            endpoint = f"{address}:{port}"
+    if endpoint is not None:
+        out["endpoint"] = _normalize_endpoint(endpoint, what=f"{source}.endpoint")
+    bind = section.get("bind") or section.get("aeadListen") or section.get("listen")
+    if bind is not None:
+        out["bind"] = _normalize_endpoint(bind, what=f"{source}.bind")
+    domain = (
+        section.get("domain")
+        if section.get("domain") is not None
+        else section.get("authDomain", section.get("meshDomain", section.get("fossilDomain")))
+    )
+    if domain is not None:
+        out["domain"] = _normalize_domain(domain, "lab.r9")
+    aname = section.get("aname")
+    if aname is None:
+        aname = section.get("service", section.get("aeadAname", section.get("fossilAname")))
+    if aname is not None:
+        out["aname"] = _normalize_aname(aname)
+    expected = None
+    for key in (
+        "expectedNodeId",
+        "fossilNodeId",
+        "serverNodeId",
+        "expectedPeerNodeId",
+        "expectedPeerNode",
+        "expectedNode",
+    ):
+        if section.get(key) is not None:
+            expected = section[key]
+            break
+    peer_material = section.get("peerMaterial")
+    if expected is None and isinstance(peer_material, dict):
+        for key in ("expectedNodeId", "fossilNodeId", "serverNodeId", "nodeId"):
+            if peer_material.get(key) is not None:
+                expected = peer_material[key]
+                break
+    if expected is not None:
+        out["expected_node_id"] = _normalize_node_id(expected, what=f"{source}.expectedNodeId")
+    peers: list[str] = []
+    for key in (
+        "expectedPeers",
+        "expectedPeerNodes",
+        "allowedPeers",
+        "peerNodeIds",
+        "peerNodes",
+    ):
+        value = section.get(key)
+        if value is None and isinstance(peer_material, dict):
+            value = peer_material.get(key)
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            value = list(value.values())
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            raise _DriverSetupError("endpoint-invalid", f"{source}.{key}: expected a list")
+        for index, peer in enumerate(value):
+            if isinstance(peer, dict):
+                peer = peer.get("nodeId") or peer.get("node")
+            peers.append(_normalize_node_id(peer, what=f"{source}.{key}[{index}]"))
+    if peers:
+        out["expected_peers"] = tuple(dict.fromkeys(peers))
+    keyspec = None
+    for key in ("keyspec", "clientKeyspec", "peerKeyspec"):
+        if section.get(key) is not None:
+            keyspec = section[key]
+            break
+    if keyspec is None and isinstance(peer_material, dict):
+        keyspec = peer_material.get("keyspec", peer_material.get("clientKeyspec"))
+    if keyspec is not None:
+        out["keyspec"] = _normalize_keyspec(keyspec)
+    out["source"] = source
+    return out
+
+
+def _endpoint_contract(ctx: Any, bundle: dict[str, Any]) -> _EndpointContract:
+    plan = getattr(ctx, "plan", None)
+    merged: dict[str, Any] = {}
+    sources: list[str] = []
+    for source, section in _plan_sections(plan, bundle["fossil_node"]):
+        parsed = _endpoint_from_section(section, source)
+        if parsed:
+            sources.append(source)
+        for key, value in parsed.items():
+            if key == "source":
+                continue
+            if key in merged and merged[key] != value:
+                raise _DriverSetupError(
+                    "endpoint-mismatch",
+                    f"{key}: plan sections disagree ({source})",
+                )
+            merged[key] = value
+    env_raw = os.environ.get("R9_PAIR_SHARE_9P_ENDPOINT", "").strip()
+    if env_raw:
+        env_endpoint = _normalize_endpoint(env_raw, what="R9_PAIR_SHARE_9P_ENDPOINT")
+        if merged.get("endpoint") and merged["endpoint"] != env_endpoint:
+            raise _DriverSetupError(
+                "endpoint-mismatch",
+                "plan endpoint differs from R9_PAIR_SHARE_9P_ENDPOINT",
+            )
+        if not merged.get("endpoint"):
+            merged["endpoint"] = env_endpoint
+            sources.append("env.R9_PAIR_SHARE_9P_ENDPOINT")
+    if not merged.get("endpoint"):
+        raise _DriverSetupError(
+            "endpoint-contract-missing",
+            "plan must carry pairShare.endpoint (or fossil address/port)",
+        )
+    host, port = _split_host_port(merged["endpoint"], what="endpoint")
+    bind = merged.get("bind") or f"0.0.0.0:{port}"
+    _split_host_port(bind, what="bind")
+    domain = _normalize_domain(merged.get("domain"), bundle["domain"])
+    if domain != bundle["domain"]:
+        raise _DriverSetupError(
+            "endpoint-mismatch",
+            f"plan domain {domain} differs from fixture domain {bundle['domain']}",
+        )
+    aname = _normalize_aname(merged.get("aname"))
+    expected_node = merged.get("expected_node_id")
+    if not expected_node:
+        raise _DriverSetupError(
+            "endpoint-contract-missing",
+            "plan must carry pairShare.expectedNodeId for authenticated peer verification",
+        )
+    peers = tuple(merged.get("expected_peers", ()))
+    keyspec = _normalize_keyspec(merged.get("keyspec"))
+    return _EndpointContract(
+        endpoint=merged["endpoint"],
+        bind=bind,
+        domain=domain,
+        aname=aname,
+        expected_node_id=expected_node,
+        expected_peers=peers,
+        keyspec=keyspec,
+        source="+".join(sources) or "plan",
+    )
+
+
+def _seed_fossil_image() -> tuple[bytes, str]:
+    manifest = _REPO_ROOT / "tools" / "perm-suites" / "Cargo.toml"
+    with tempfile.TemporaryDirectory(prefix="r9-pair-share-seed-") as temp_dir:
+        out = Path(temp_dir) / "pair-share.img"
+        try:
+            proc = subprocess.run(
+                [
+                    "cargo",
+                    "run",
+                    "--quiet",
+                    "--manifest-path",
+                    str(manifest),
+                    "--bin",
+                    "pair-share-seed",
+                    "--",
+                    "--out",
+                    str(out),
+                ],
+                cwd=str(_REPO_ROOT),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=600,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise _DriverSetupError("fixture-seed-failed", type(exc).__name__) from exc
+        if proc.returncode != 0:
+            tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            detail = tail[-1] if tail else f"exit={proc.returncode}"
+            raise _DriverSetupError("fixture-seed-failed", detail)
+        if not out.is_file():
+            raise _DriverSetupError("fixture-seed-failed", "seed binary wrote no image")
+        data = out.read_bytes()
+        if not data.startswith(b"R9VENTI1"):
+            raise _DriverSetupError("fixture-seed-failed", "seeded image has no Venti header")
+        digest = ""
+        for line in proc.stdout.splitlines():
+            if line.startswith("payload_blake3="):
+                digest = line.split("=", 1)[1].strip().lower()
+        if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise _DriverSetupError("fixture-seed-failed", "seed binary printed no payload digest")
+        return data, digest
+
+
 def _prepare_script(*, node: str, domain: str, policy_guest_path: str, workdir: str) -> str:
     return f"""#!/bin/rc
 . /tmp/miniccc/files/lib/minimega-guest-api.rc
 mm_init {EXPERIMENT_ID}
 
 mmrequire_leg rc /bin/rc
-mmrequire_leg domctl /bin/domctl
-mmrequire_leg fossilsrv /bin/fossilsrv
-mmrequire_path policy-source {policy_guest_path}
 
 node_ok=0
 if(/bin/test -e /dev/sysname){{
@@ -249,7 +569,7 @@ if(/bin/mkdir -p $work){{
 if(~ $tmp_ok 1)
     mmpass leg.tmp-writable 'tmp-writable:/tmp'
 if not
-    mmfail leg.tmp-writable 'missing-required-leg:tmp-writable:/tmp'
+    mmfail leg.tmp-writable 'prerequisite-missing:tmp-writable:/tmp'
 
 net_ok=0
 if(/bin/test -e /net/ipifc){{
@@ -259,7 +579,7 @@ if(/bin/test -e /net/ipifc){{
 if(~ $net_ok 1)
     mmpass leg.mesh-network 'mesh-network-device-present:/net/ipifc:/net/ipselftab'
 if not
-    mmfail leg.mesh-network 'missing-required-leg:mesh-network:/net/ipifc'
+    mmfail leg.mesh-network 'prerequisite-missing:mesh-network:/net/ipifc'
 
 fact_ok=0
 ident_ok=0
@@ -274,38 +594,61 @@ if(~ $ident_ok 1)
     mmpass leg.mesh-identity 'mesh-identity-present:/mnt/factotum/ctl'
 if not {{
     if(~ $fact_ok 1)
-        mmfail leg.mesh-identity 'missing-required-leg:mesh-identity-enrollment:/mnt/factotum/ctl'
+        mmfail leg.mesh-identity 'prerequisite-missing:mesh-identity-enrollment:/mnt/factotum/ctl'
     if not
-        mmfail leg.mesh-identity 'missing-required-leg:mesh-factotum:/mnt/factotum/ctl'
+        mmfail leg.mesh-identity 'prerequisite-missing:mesh-factotum:/mnt/factotum/ctl'
 }}
+
+if(/bin/test -x /bin/domctl)
+    mmpass leg.domctl 'domctl-present:/bin/domctl'
+if not
+    mmfail leg.domctl 'prerequisite-missing:domctl:/bin/domctl'
+
+if(/bin/test -x /bin/fossilsrv)
+    mmpass leg.fossilsrv 'fossilsrv-present:/bin/fossilsrv'
+if not
+    mmfail leg.fossilsrv 'prerequisite-missing:fossilsrv:/bin/fossilsrv'
+
+if(/bin/test -e {policy_guest_path})
+    mmpass leg.policy-source 'policy-source-present:{policy_guest_path}'
+if not
+    mmfail leg.policy-source 'prerequisite-missing:policy-source:{policy_guest_path}'
 
 polstat=fail
 polreason='policy-compile-failed:domctl-rbac-compile'
+seed=$work/sign.seed
+raw=$work/sign-pub.raw
+pub=$work/sign.pub
+pbin=$work/pair_share.policy
 if(! /bin/test -x /bin/domctl)
-    polreason='missing-required-leg:domctl:/bin/domctl'
+    polreason='prerequisite-missing:domctl:/bin/domctl'
 if not {{
     if(! /bin/test -e {policy_guest_path})
-        polreason='missing-required-leg:policy-source:{policy_guest_path}'
+        polreason='prerequisite-missing:policy-source:{policy_guest_path}'
 }}
 if(/bin/test -x /bin/domctl){{
     if(/bin/test -e {policy_guest_path}){{
-        key=$work/sign.key
-        pbin=$work/pair_share.policy
+        /bin/rm -f $seed $raw $pub $pbin
         gen_ok=0
-        if(/bin/domctl gen-node 'out='^$key > $work/gen-node.log >[2=1])
+        if(/bin/domctl gen-node out=$seed > $work/gen-node.log >[2=1])
             gen_ok=1
         if(~ $gen_ok 1){{
-            if(/bin/domctl rbac compile --dom {domain} --nix {policy_guest_path} --key $key --out $pbin > $work/compile.log >[2=1])
-                polstat=ok
-            if not
-                polreason='policy-compile-failed:domctl-rbac-compile'
+            if(/bin/domctl sign-pub priv_file=$seed > $raw >[2=1]){{
+                /bin/sed -n 's/^sign=//p' $raw > $pub
+            }}
+            if(/bin/test -s $pub){{
+                if(/bin/domctl rbac compile --dom {domain} --nix {policy_guest_path} --key $seed --out $pbin > $work/compile.log >[2=1]){{
+                    if(/bin/test -s $pbin)
+                        polstat=ok
+                }}
+            }}
         }}
         if not
-            polreason='policy-keygen-failed:domctl-gen-node'
+            polreason='policy-keygen-failed:domctl-gen-node-or-sign-pub'
     }}
 }}
 if(~ $polstat ok)
-    mmpass leg.policy-compile 'policy-compiled-signed:domain={domain}:source=pair_share.nix'
+    mmpass leg.policy-compile 'policy-compiled-signed:domain={domain}:source=pair_share.nix:rbac-key=derived-public'
 if not
     mmfail leg.policy-compile $polreason
 
@@ -317,101 +660,138 @@ exit 0
 
 
 def _cmd_file_rc(name: str, lines: list[str]) -> list[str]:
-    rc = [f"cmd=$work/{name}.cmd", f"/bin/echo {lines[0]} > $cmd"]
+    rc = [f"cmd=$work/{name}.cmd", f"/bin/echo '{lines[0]}' > $cmd"]
     for line in lines[1:]:
-        rc.append(f"/bin/echo {line} >> $cmd")
+        rc.append(f"/bin/echo '{line}' >> $cmd")
     return rc
 
 
-def _run_9p_rc(name: str) -> list[str]:
+def _q(value: str) -> str:
+    if "'" in value or "\n" in value or "\r" in value:
+        raise _DriverSetupError("endpoint-invalid", "unsafe probe argument")
+    return f"'{value}'"
+
+
+def _p9con_args(contract: _EndpointContract) -> str:
+    args = (
+        f"-a {_q(contract.endpoint)} -d {_q(contract.domain)} "
+        f"-n {_q(contract.aname)} -N {_q(contract.expected_node_id)}"
+    )
+    if contract.keyspec:
+        args += f" -k {_q(contract.keyspec)}"
+    return args
+
+
+def _run_9p_rc(name: str, contract: _EndpointContract) -> list[str]:
+    args = _p9con_args(contract)
     return [
         "if(~ $client /bin/auxtools)",
-        f"    $client 9pcon -a $endpoint -c $work/{name}.cmd > $work/{name}.out >[2=1]",
+        f"    $client 9pcon {args} -c $work/{name}.cmd > $work/{name}.out >[2=1]",
         "if not",
-        f"    $client -a $endpoint -c $work/{name}.cmd > $work/{name}.out >[2=1]",
-        f"out_{name}=`{{/bin/cat $work/{name}.out}}",
+        f"    $client {args} -c $work/{name}.cmd > $work/{name}.out >[2=1]",
     ]
 
 
-def _pattern_has_any(var: str, patterns: list[str]) -> list[str]:
-    lines: list[str] = []
-    for pattern in patterns:
-        lines.append(f"if(~ ${var} '{pattern}')")
-        lines.append("    leak=1")
+def _grep_if(path: str, pattern: str, *, present: bool = True) -> str:
+    if present:
+        return f"if(/bin/grep -s '{pattern}' $work/{path}.out)"
+    return f"if(! /bin/grep -s '{pattern}' $work/{path}.out)"
+
+
+def _require_grep(lines: list[str], var: str, path: str, pattern: str, *, present: bool = True) -> None:
+    lines.append(_grep_if(path, pattern, present=not present))
+    lines.append(f"    {var}=0")
+
+
+def _leak_rc(
+    paths: list[str],
+    *,
+    include_metadata: bool = True,
+    extra_patterns: tuple[str, ...] = (),
+) -> list[str]:
+    patterns: tuple[str, ...] = (PAYLOAD, PAYLOAD_HEX, *extra_patterns)
+    if include_metadata:
+        patterns = patterns + ("walk", "open qid", "stat ", "length ", "read ", "wrote ")
+    lines = ["leak=0"]
+    for path in paths:
+        for pattern in patterns:
+            lines.append(_grep_if(path, pattern))
+            lines.append("    leak=1")
     return lines
 
 
-def _real_probe_rc(role: str, uname: str) -> str:
+def _real_probe_rc(role: str, uname: str, contract: _EndpointContract, digest: str) -> str:
     payload_len = len(PAYLOAD.encode("utf-8"))
-    payload_hex = PAYLOAD.encode("utf-8").hex()
-    payload_pattern = f"*{PAYLOAD}*"
     lines: list[str] = []
     if role == "larry":
+        lines += _cmd_file_rc(
+            "larry_shared_read",
+            [
+                "version",
+                "attach native:1001",
+                "walk usr larry shared_ab spec.txt",
+                "open r",
+                "readhash 512",
+                "stat",
+                "clunk",
+                "quit",
+            ],
+        )
+        lines += _run_9p_rc("larry_shared_read", contract)
         lines += _cmd_file_rc(
             "larry_private",
             [
                 "version",
-                f"attach {uname}",
-                "walk usr",
-                "walk larry",
-                "walk private",
-                "walk owner.txt",
+                "attach native:1001",
+                "walk usr larry private notes.txt",
                 "open rw",
-                f"write 0x{payload_hex}",
-                "read 512",
+                f"write 0x{PAYLOAD_HEX}",
+                "readhash 512",
                 "stat",
                 "clunk",
                 "quit",
             ],
         )
-        lines += _run_9p_rc("larry_private")
+        lines += _run_9p_rc("larry_private", contract)
         lines += _cmd_file_rc(
-            "larry_shared",
+            "larry_shared_write",
             [
                 "version",
-                f"attach {uname}",
-                "walk usr",
-                "walk larry",
-                "walk shared_ab",
-                "walk spec.txt",
+                "attach native:1001",
+                "walk usr larry shared_ab spec.txt",
                 "open rw",
-                f"write 0x{payload_hex}",
-                "read 512",
+                f"write 0x{PAYLOAD_HEX}",
+                "readhash 512",
                 "stat",
                 "clunk",
                 "quit",
             ],
         )
-        lines += _run_9p_rc("larry_shared")
+        lines += _run_9p_rc("larry_shared_write", contract)
+        lines += ["ok=1"]
+        _require_grep(lines, "ok", "larry_shared_read", "9P2000.aead msize")
+        _require_grep(lines, "ok", "larry_shared_read", f"read {payload_len} bytes blake3 {digest}")
+        _require_grep(lines, "ok", "larry_shared_read", f"length {payload_len}")
+        _require_grep(lines, "ok", "larry_private", f"wrote {payload_len} bytes")
+        _require_grep(lines, "ok", "larry_private", f"read {payload_len} bytes blake3 {digest}")
+        _require_grep(lines, "ok", "larry_private", f"length {payload_len}")
+        _require_grep(lines, "ok", "larry_shared_write", f"wrote {payload_len} bytes")
+        _require_grep(lines, "ok", "larry_shared_write", f"read {payload_len} bytes blake3 {digest}")
+        _require_grep(lines, "ok", "larry_shared_write", f"length {payload_len}")
+        for path in ("larry_shared_read", "larry_private", "larry_shared_write"):
+            _require_grep(lines, "ok", path, "error:", present=False)
+        lines += _leak_rc(
+            ["larry_shared_read", "larry_private", "larry_shared_write"],
+            include_metadata=False,
+        )
         lines += [
-            "leak=0",
-            *_pattern_has_any("out_larry_private", [payload_pattern]),
-            *_pattern_has_any("out_larry_shared", [payload_pattern]),
-            "priv_ok=0",
-            "if(! ~ $out_larry_private '*error:*'){",
-            f"    if(~ $out_larry_private '*wrote {payload_len} bytes*'){{",
-            f"        if(~ $out_larry_private '*read {payload_len} bytes*')",
-            "            priv_ok=1",
-            "    }",
-            "}",
-            "shared_ok=0",
-            "if(! ~ $out_larry_shared '*error:*'){",
-            f"    if(~ $out_larry_shared '*wrote {payload_len} bytes*'){{",
-            f"        if(~ $out_larry_shared '*read {payload_len} bytes*')",
-            "            shared_ok=1",
-            "    }",
-            "}",
             "if(~ $leak 1)",
             "    mmfail A1 'probe-failed:secret-detected-redacted:persona=larry'",
             "if not {",
-            "    if(~ $priv_ok 1){",
-            "        if(~ $shared_ok 1)",
-            "            mmfail A1 'probe-unimplemented:payload-content-compare-unavailable:9pcon-read-count-only:persona=larry'",
-            "        if not",
-            "            mmfail A1 'probe-failed:larry-shared-rw-rejected:persona=larry'",
-            "    }",
+            "    if(~ $ok 1)",
+            "        mmpass A1 'owner-private-and-shared-rw-digest-verified:paths=private/notes.txt,shared_ab/spec.txt:persona=larry'",
             "    if not",
-            "        mmfail A1 'probe-failed:larry-owner-private-rw-rejected:persona=larry'",
+            "        mmfail A1 'probe-failed:larry-owner-read-write-denied-or-digest-mismatch:persona=larry'",
             "}",
         ]
     elif role == "curly":
@@ -419,11 +799,61 @@ def _real_probe_rc(role: str, uname: str) -> str:
             "curly_read",
             [
                 "version",
-                f"attach {uname}",
-                "walk usr",
-                "walk larry",
-                "walk shared_ab",
-                "walk spec.txt",
+                "attach native:1002",
+                "walk usr larry shared_ab spec.txt",
+                "open r",
+                "readhash 512",
+                "stat",
+                "clunk",
+                "quit",
+            ],
+        )
+        lines += _run_9p_rc("curly_read", contract)
+        lines += _cmd_file_rc(
+            "curly_write",
+            [
+                "version",
+                "attach native:1002",
+                "walk usr larry shared_ab spec.txt",
+                "open rw",
+                "quit",
+            ],
+        )
+        lines += _run_9p_rc("curly_write", contract)
+        lines += [
+            "read_ok=1",
+            "write_denied=1",
+        ]
+        _require_grep(lines, "read_ok", "curly_read", "9P2000.aead msize")
+        _require_grep(lines, "read_ok", "curly_read", f"read {payload_len} bytes blake3 {digest}")
+        _require_grep(lines, "read_ok", "curly_read", f"length {payload_len}")
+        _require_grep(lines, "read_ok", "curly_read", "error:", present=False)
+        _require_grep(lines, "write_denied", "curly_write", "permission denied")
+        _require_grep(lines, "write_denied", "curly_write", "open qid", present=False)
+        _require_grep(lines, "write_denied", "curly_write", "wrote ", present=False)
+        lines += _leak_rc(["curly_read", "curly_write"], include_metadata=False)
+        lines += [
+            "if(~ $leak 1)",
+            "    mmfail A1 'probe-failed:secret-detected-redacted:persona=curly'",
+            "if not {",
+            "    if(~ $read_ok 1){",
+            "        if(~ $write_denied 1)",
+            "            mmpass A1 'pair-read-digest-allowed-write-denied:path=shared_ab/spec.txt:persona=curly'",
+            "        if not",
+            "            mmfail A1 'probe-failed:curly-pair-write-not-denied:persona=curly'",
+            "    }",
+            "    if not",
+            "        mmfail A1 'probe-failed:curly-pair-read-rejected-or-digest-mismatch:persona=curly'",
+            "}",
+        ]
+    else:
+        prefix = role
+        lines += _cmd_file_rc(
+            f"{prefix}_traverse",
+            [
+                "version",
+                f"attach {uname} usr",
+                "walk larry shared_ab",
                 "open r",
                 "read 512",
                 "stat",
@@ -431,95 +861,56 @@ def _real_probe_rc(role: str, uname: str) -> str:
                 "quit",
             ],
         )
-        lines += _run_9p_rc("curly_read")
+        lines += _run_9p_rc(f"{prefix}_traverse", contract)
         lines += _cmd_file_rc(
-            "curly_write",
+            f"{prefix}_read",
             [
                 "version",
-                f"attach {uname}",
-                "walk usr",
-                "walk larry",
-                "walk shared_ab",
-                "walk spec.txt",
-                "open rw",
+                f"attach {uname} usr",
+                "walk larry shared_ab spec.txt",
+                "open r",
+                "readhash 512",
+                "stat",
+                "clunk",
                 "quit",
             ],
         )
-        lines += _run_9p_rc("curly_write")
+        lines += _run_9p_rc(f"{prefix}_read", contract)
+        lines += _cmd_file_rc(
+            f"{prefix}_claim_1001",
+            ["version", "attach native:1001", "quit"],
+        )
+        lines += _run_9p_rc(f"{prefix}_claim_1001", contract)
+        lines += _cmd_file_rc(
+            f"{prefix}_claim_1002",
+            ["version", "attach native:1002", "quit"],
+        )
+        lines += _run_9p_rc(f"{prefix}_claim_1002", contract)
         lines += [
-            "leak=0",
-            *_pattern_has_any("out_curly_read", [payload_pattern]),
-            *_pattern_has_any("out_curly_write", [payload_pattern]),
-            "read_ok=0",
-            "if(! ~ $out_curly_read '*error:*'){",
-            f"    if(~ $out_curly_read '*read {payload_len} bytes*'){{",
-            f"        if(~ $out_curly_read '*length {payload_len}*')",
-            "            read_ok=1",
-            "    }",
-            "}",
-            "write_denied=0",
-            "if(~ $out_curly_write '*error:*')",
-            "    write_denied=1",
-            "if(~ $out_curly_write '*open qid*')",
-            "    write_denied=0",
-            "if(~ $leak 1)",
-            "    mmfail A1 'probe-failed:secret-detected-redacted:persona=curly'",
-            "if not {",
-            "    if(~ $read_ok 1){",
-            "        if(~ $write_denied 1)",
-            "            mmpass A1 'pair-read-allowed-write-denied:persona=curly'",
-            "        if not",
-            "            mmfail A1 'probe-failed:curly-pair-write-not-denied:persona=curly'",
-            "    }",
-            "    if not",
-            "        mmfail A1 'probe-failed:curly-pair-read-rejected:persona=curly'",
-            "}",
+            "a2_ok=1",
         ]
-    else:
-        cmd_prefix = role
-        lines += _cmd_file_rc(
-            f"{cmd_prefix}_traverse",
-            [
-                "version",
-                f"attach {uname}",
-                "walk usr larry shared_ab",
-                "quit",
-            ],
+        for path in (f"{prefix}_traverse", f"{prefix}_read"):
+            _require_grep(lines, "a2_ok", path, "permission denied")
+        for path in (f"{prefix}_claim_1001", f"{prefix}_claim_1002"):
+            _require_grep(lines, "a2_ok", path, "permission denied")
+            _require_grep(lines, "a2_ok", path, "attached fid", present=False)
+        lines += _leak_rc(
+            [f"{prefix}_traverse", f"{prefix}_read", f"{prefix}_claim_1001", f"{prefix}_claim_1002"],
+            extra_patterns=(digest,),
         )
-        lines += _run_9p_rc(f"{cmd_prefix}_traverse")
-        lines += _cmd_file_rc(
-            f"{cmd_prefix}_read",
-            [
-                "version",
-                f"attach {uname}",
-                "walk usr larry shared_ab spec.txt",
-                "quit",
-            ],
-        )
-        lines += _run_9p_rc(f"{cmd_prefix}_read")
         lines += [
-            "a2_ok=0",
-            f"if(~ $out_{cmd_prefix}_traverse '*permission denied*'){{",
-            f"    if(~ $out_{cmd_prefix}_read '*permission denied*')",
-            "        a2_ok=1",
+            "if(~ $a2_ok 1)",
+            f"    mmpass A2 'pair-ab-traverse-open-read-and-cross-persona-attach-denied:persona={role}'",
+            "if not",
+            f"    mmfail A2 'probe-failed:outsider-not-denied-eperm-or-cross-persona-attach:persona={role}'",
+            "if(~ $a2_ok 1){",
+            "    if(~ $leak 0)",
+            f"        mmpass A3 'denied-with-zero-unauthorized-metadata-and-secret-absent:persona={role}'",
+            "    if not",
+            f"        mmfail A3 'probe-failed:unauthorized-metadata-or-secret-leak-redacted:persona={role}'",
             "}",
-            f"if(~ $a2_ok 1)",
-            f"    mmpass A2 'pair-ab-traverse-and-read-denied:persona={role}'",
             "if not",
-            f"    mmfail A2 'probe-failed:outsider-not-denied-eperm:persona={role}'",
-            "leak=0",
-            *_pattern_has_any(
-                f"out_{cmd_prefix}_traverse",
-                [payload_pattern, "*walk*", "*open qid*", "*stat *", "*read *"],
-            ),
-            *_pattern_has_any(
-                f"out_{cmd_prefix}_read",
-                [payload_pattern, "*walk*", "*open qid*", "*stat *", "*read *"],
-            ),
-            f"if(~ $leak 1)",
-            f"    mmfail A3 'probe-failed:unauthorized-metadata-or-secret-leak-redacted:persona={role}'",
-            "if not",
-            f"    mmpass A3 'denied-with-zero-unauthorized-metadata-and-secret-absent:persona={role}'",
+            f"    mmfail A3 'probe-failed:denial-not-established:persona={role}'",
         ]
     return "\n".join(lines)
 
@@ -532,21 +923,18 @@ def _persona_script(
     uname: str,
     pair_ab_mask: str,
     workdir: str,
-    endpoint: str,
+    contract: _EndpointContract,
+    digest: str,
 ) -> str:
     suffix = f"persona={role}:uid={uid}:pair_ab={pair_ab_mask}"
     blocked_client = (
-        f"probe-unimplemented:missing-required-leg:9p-client:/bin/9pcon:/bin/auxtools:{suffix}"
-    )
-    blocked_endpoint = (
-        f"probe-unimplemented:missing-required-leg:mesh-9p-endpoint:{suffix}"
+        f"prerequisite-missing:9p-client:/bin/9pcon:/bin/auxtools:{suffix}"
     )
     role_assertions = ROLE_ASSERTIONS[role]
-    client_fail_lines = "\n".join(f"        mmfail {aid} '{blocked_client}'" for aid in role_assertions)
-    endpoint_fail_lines = "\n".join(
-        f"        mmfail {aid} '{blocked_endpoint}'" for aid in role_assertions
+    client_fail_lines = "\n".join(
+        f"    mmfail {aid} '{blocked_client}'" for aid in role_assertions
     )
-    probe_rc = _real_probe_rc(role, uname)
+    probe_rc = _real_probe_rc(role, uname, contract, digest)
     return f"""#!/bin/rc
 . /tmp/miniccc/files/lib/minimega-guest-api.rc
 mm_init {EXPERIMENT_ID}
@@ -575,7 +963,7 @@ if(/bin/mkdir -p $work){{
 if(~ $tmp_ok 1)
     mmpass leg.tmp-writable 'tmp-writable:/tmp'
 if not
-    mmfail leg.tmp-writable 'missing-required-leg:tmp-writable:/tmp'
+    mmfail leg.tmp-writable 'prerequisite-missing:tmp-writable:/tmp'
 
 net_ok=0
 if(/bin/test -e /net/ipifc){{
@@ -585,7 +973,7 @@ if(/bin/test -e /net/ipifc){{
 if(~ $net_ok 1)
     mmpass leg.mesh-network 'mesh-network-device-present:/net/ipifc:/net/ipselftab'
 if not
-    mmfail leg.mesh-network 'missing-required-leg:mesh-network:/net/ipifc'
+    mmfail leg.mesh-network 'prerequisite-missing:mesh-network:/net/ipifc'
 
 fact_ok=0
 ident_ok=0
@@ -600,9 +988,9 @@ if(~ $ident_ok 1)
     mmpass leg.mesh-identity 'mesh-identity-present:/mnt/factotum/ctl'
 if not {{
     if(~ $fact_ok 1)
-        mmfail leg.mesh-identity 'missing-required-leg:mesh-identity-enrollment:/mnt/factotum/ctl'
+        mmfail leg.mesh-identity 'prerequisite-missing:mesh-identity-enrollment:/mnt/factotum/ctl'
     if not
-        mmfail leg.mesh-identity 'missing-required-leg:mesh-factotum:/mnt/factotum/ctl'
+        mmfail leg.mesh-identity 'prerequisite-missing:mesh-factotum:/mnt/factotum/ctl'
 }}
 
 client=''
@@ -613,27 +1001,54 @@ if(/bin/test -x /bin/auxtools){{
         client=/bin/auxtools
 }}
 if(~ $client '')
-    mmfail leg.9p-client 'missing-required-leg:9p-client:/bin/9pcon:/bin/auxtools'
+    mmfail leg.9p-client 'prerequisite-missing:9p-client:/bin/9pcon:/bin/auxtools'
 if not
     mmpass leg.9p-client 'required-leg-present:'^$client
 
-endpoint='{endpoint}'
 if(~ $client ''){{
 {client_fail_lines}
 }}
 if not {{
-    if(~ $endpoint ''){{
-{endpoint_fail_lines}
-    }}
-    if not {{
 {probe_rc}
-    }}
 }}
 
 mmfinish
 if(~ $mm_result FAIL)
     exit 1
 exit 0
+"""
+
+
+def _readiness_script(*, workdir: str, contract: _EndpointContract) -> str:
+    args = _p9con_args(contract)
+    return f"""#!/bin/rc
+client=''
+if(/bin/test -x /bin/9pcon)
+    client=/bin/9pcon
+if(/bin/test -x /bin/auxtools){{
+    if(~ $client '')
+        client=/bin/auxtools
+}}
+if(~ $client '') {{
+    echo 'error: prerequisite-missing:9p-client:/bin/9pcon:/bin/auxtools'
+    exit 1
+}}
+work={workdir}
+if(! /bin/mkdir -p $work) {{
+    echo 'error: readiness-workdir'
+    exit 1
+}}
+cmd=$work/ready.cmd
+/bin/echo 'version' > $cmd
+/bin/echo 'attach native:1001' >> $cmd
+/bin/echo 'stat' >> $cmd
+/bin/echo 'clunk' >> $cmd
+/bin/echo 'quit' >> $cmd
+if(~ $client /bin/auxtools)
+    $client 9pcon {args} -c $cmd > $work/ready.out >[2=1]
+if not
+    $client {args} -c $cmd > $work/ready.out >[2=1]
+/bin/cat $work/ready.out
 """
 
 
@@ -657,6 +1072,124 @@ def _bound_node(ctx: Any, node: str) -> Any:
     return bound
 
 
+def _cc_exec(bound: Any, command: str) -> guest.ExecResult:
+    try:
+        raw = bound.exec(command)
+    except Exception as exc:  # noqa: BLE001
+        raise _DriverSetupError("exec-failed", f"{type(exc).__name__}: {exc}") from exc
+    try:
+        return guest.normalize_exec_result(raw)
+    except guest.GuestApiError as exc:
+        raise _DriverSetupError("exec-failed", exc.message) from exc
+
+
+def _stage_file(bound: Any, rel_path: str, data: bytes) -> str:
+    try:
+        staged = bound.stage_file(rel_path, data)
+    except Exception as exc:  # noqa: BLE001
+        raise _DriverSetupError("stage-failed", f"{rel_path}: {type(exc).__name__}: {exc}") from exc
+    if isinstance(staged, str) and staged.startswith("/"):
+        return staged
+    return f"/tmp/miniccc/files/{rel_path}"
+
+
+def _process_entries(ctx: Any, node: str) -> list[Any]:
+    cc = getattr(ctx, "cc", None)
+    lister = getattr(cc, "process_list", None) if cc is not None else None
+    if callable(lister):
+        try:
+            return list(lister(node))
+        except Exception as exc:  # noqa: BLE001
+            raise _DriverSetupError("process-list-failed", f"{node}: {type(exc).__name__}") from exc
+    bound = _bound_node(ctx, node)
+    lister = getattr(bound, "process_list", None)
+    if callable(lister):
+        try:
+            return list(lister())
+        except Exception as exc:  # noqa: BLE001
+            raise _DriverSetupError("process-list-failed", f"{node}: {type(exc).__name__}") from exc
+    raise _DriverSetupError("process-list-unavailable", f"{node}")
+
+
+def _entry_pid(entry: Any) -> int | None:
+    value = entry.get("pid") if isinstance(entry, dict) else getattr(entry, "pid", None)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _process_alive(ctx: Any, node: str, pid: int) -> bool:
+    return any(_entry_pid(entry) == pid for entry in _process_entries(ctx, node))
+
+
+def _start_background(ctx: Any, node: str, argv: list[str]) -> Any:
+    cc = getattr(ctx, "cc", None)
+    starter = getattr(cc, "background", None) if cc is not None else None
+    if not callable(starter):
+        raise _DriverSetupError("cc-background-unavailable", "cc lacks background()")
+    try:
+        handle = starter(node, argv)
+    except Exception as exc:  # noqa: BLE001
+        raise _DriverSetupError(
+            "server-start-failed", f"{node}: {type(exc).__name__}: {exc}"
+        ) from exc
+    pid = getattr(handle, "pid", None)
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        raise _DriverSetupError("server-pid-unavailable", f"{node}: background returned no pid")
+    return handle
+
+
+def _kill_recorded_pid(ctx: Any, node: str, pid: int) -> None:
+    bound = _bound_node(ctx, node)
+    killer = getattr(bound, "kill_pid", None)
+    if callable(killer):
+        killer(pid)
+        return
+    cc = getattr(ctx, "cc", None)
+    killer = getattr(cc, "kill_pid", None) if cc is not None else None
+    if callable(killer):
+        killer(node, pid)
+        return
+    raise _DriverSetupError("cc-kill-pid-unavailable", node)
+
+
+def _wait_pid_gone(ctx: Any, node: str, pid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        if not _process_alive(ctx, node, pid):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
+def _server_argv(
+    contract: _EndpointContract,
+    image_guest_path: str,
+    policy_guest_path: str,
+    key_guest_path: str,
+) -> list[str]:
+    argv = [
+        "/bin/fossilsrv",
+        "--dev",
+        image_guest_path,
+        "--aead-listen",
+        contract.bind,
+        "--domain",
+        contract.domain,
+        "--aname",
+        contract.aname,
+        "--rbac",
+        policy_guest_path,
+        "--rbac-key",
+        key_guest_path,
+        "--budget",
+        "64",
+    ]
+    for peer in contract.expected_peers:
+        argv.extend(["--expected-peer", peer])
+    argv.append("--stats")
+    return argv
+
+
 def _execute_node_script(
     ctx: Any,
     *,
@@ -675,7 +1208,7 @@ def _execute_node_script(
             bound,
             node=node,
             experiment_id=EXPERIMENT_ID,
-            forbidden_values=[PAYLOAD],
+            forbidden_values=[PAYLOAD, PAYLOAD_HEX],
         )
     except guest.GuestApiError as exc:
         result.error_code = exc.code
@@ -743,12 +1276,36 @@ def _record_early_failure(
     *,
     leg_name: str,
     detail: str,
+    leg_status: str = "fail",
 ) -> None:
     safe = _safe_detail(detail)
-    ctx.leg(leg_name, "fail", safe)
+    ctx.leg(leg_name, leg_status, safe)
     for aid in expected_ids:
         ctx.assertion(aid, False, safe)
     ctx.limitation(safe)
+
+
+def _result_ready(result: _RoleResult) -> bool:
+    if result.error_code:
+        return False
+    markers = result.markers or {}
+    for marker_id in result.leg_markers:
+        marker = markers.get(marker_id)
+        if marker is None or marker.status != "pass":
+            return False
+    return True
+
+
+def _missing_role_result(bundle: dict[str, Any], role: str, detail: str) -> _RoleResult:
+    node = bundle["personas"][role]["node"]
+    return _RoleResult(
+        role,
+        node,
+        ROLE_ASSERTIONS[role],
+        PERSONA_LEG_MARKERS,
+        error_code="not-run",
+        error_detail=_safe_detail(detail),
+    )
 
 
 def _run(ctx: Any, expected_ids: list[str]) -> None:
@@ -824,14 +1381,56 @@ def _run(ctx: Any, expected_ids: list[str]) -> None:
         _safe_detail(f"topology=mesh-13:nodes={','.join(expected_nodes)}"),
     )
 
-    workdir = _workdir(ctx)
-    endpoint = _endpoint()
+    try:
+        contract = _endpoint_contract(ctx, bundle)
+    except _DriverSetupError as exc:
+        detail = _safe_detail(f"{exc.code}:{exc.detail}" if exc.detail else exc.code)
+        ctx.leg("plan-endpoint", "fail", detail)
+        for aid in expected_ids:
+            ctx.assertion(aid, False, detail)
+        ctx.limitation(detail)
+        return
+    ctx.leg(
+        "plan-endpoint",
+        "pass",
+        _safe_detail(
+            f"endpoint-contract:{contract.source}:endpoint={contract.endpoint}:"
+            f"domain={contract.domain}:aname={contract.aname}:"
+            f"expected_node={contract.expected_node_id}:"
+            f"expected_peers={len(contract.expected_peers)}:bind={contract.bind}"
+        ),
+    )
 
-    role_results: dict[str, _RoleResult] = {}
+    workdir = _workdir(ctx)
     fossil_node = bundle["fossil_node"]
+    role_results: dict[str, _RoleResult] = {}
+
+    try:
+        image_bytes, payload_digest = _seed_fossil_image()
+        image_rel = f"fixture/pair-share-{_run_token(ctx)}.img"
+        image_sha = hashlib.sha256(image_bytes).hexdigest()
+        fossil_bound = _bound_node(ctx, fossil_node)
+        image_guest = _stage_file(fossil_bound, image_rel, image_bytes)
+    except _DriverSetupError as exc:
+        detail = _safe_detail(f"{exc.code}:{exc.detail}" if exc.detail else exc.code)
+        ctx.leg("fixture-image", "fail", detail)
+        for aid in expected_ids:
+            ctx.assertion(aid, False, detail)
+        ctx.limitation(detail)
+        return
+    ctx.leg(
+        "fixture-image",
+        "pass",
+        _safe_detail(
+            f"seeded-fixture:canonical-perm-suites-model:bytes={len(image_bytes)}:"
+            f"sha256={image_sha[:16]}:staged={image_guest}:"
+            f"paths=private/notes.txt,shared_ab/spec.txt,usr/moe/collab/plan.txt"
+        ),
+    )
+
     prepare_source = _prepare_script(
         node=fossil_node,
-        domain=bundle["domain"],
+        domain=contract.domain,
         policy_guest_path=POLICY_GUEST_PATH,
         workdir=workdir,
     )
@@ -846,34 +1445,178 @@ def _run(ctx: Any, expected_ids: list[str]) -> None:
         extra_files=((POLICY_REL_PATH, bundle["policy_source"]),),
     )
 
-    for role in ROLE_ORDER:
-        spec = bundle["personas"][role]
-        node = spec["node"]
-        probe_source = _persona_script(
-            role=role,
-            node=node,
-            uid=spec["uid"],
-            uname=spec["uname"],
-            pair_ab_mask=bundle["pair_ab_mask"],
-            workdir=workdir,
-            endpoint=endpoint,
+    server_policy = f"{workdir}/pair_share.policy"
+    server_key = f"{workdir}/sign.pub"
+    server_pid: int | None = None
+    server_node = fossil_node
+    server_started = False
+    readiness_detail = "not-run"
+    reap_detail = "no-server-started"
+
+    if not _result_ready(role_results[FOSSIL_ROLE]):
+        prepare_detail = (
+            role_results[FOSSIL_ROLE].error_detail
+            or "prepare-required-legs-failed"
         )
-        role_results[role] = _execute_node_script(
-            ctx,
-            role=role,
-            node=node,
-            script_rel=f"scripts/pair_share_{role}.rc",
-            script_source=probe_source,
-            leg_markers=PERSONA_LEG_MARKERS,
-            assertion_ids=ROLE_ASSERTIONS[role],
-        )
+        ctx.leg("aead-server-start", "fail", _safe_detail(f"not-started:{prepare_detail}"))
+        ctx.leg("aead-server-ready", "fail", _safe_detail("not-started:prepare-failed"))
+        ctx.leg("aead-server-alive", "fail", _safe_detail("not-started:prepare-failed"))
+        for role in ROLE_ORDER:
+            role_results[role] = _missing_role_result(
+                bundle, role, f"setup-error:server-not-started:{prepare_detail}"
+            )
+    else:
+        argv = _server_argv(contract, image_guest, server_policy, server_key)
+        try:
+            handle = _start_background(ctx, server_node, argv)
+            server_pid = int(handle.pid)
+            server_started = True
+            command_id = getattr(handle, "command_id", "?")
+            ctx.leg(
+                "aead-server-start",
+                "pass",
+                _safe_detail(
+                    f"native-cc-background:node={server_node}:pid={server_pid}:"
+                    f"command_id={command_id}:argv=/bin/fossilsrv:--aead-listen={contract.bind}:"
+                    f"--domain={contract.domain}:--aname={contract.aname}:"
+                    f"--rbac={server_policy}:--rbac-key={server_key}:"
+                    f"--dev={image_guest}:expected_peers={len(contract.expected_peers)}"
+                ),
+            )
+        except _DriverSetupError as exc:
+            detail = _safe_detail(f"{exc.code}:{exc.detail}" if exc.detail else exc.code)
+            ctx.leg("aead-server-start", "fail", detail)
+            ctx.leg("aead-server-ready", "fail", "not-started:server-start-failed")
+            ctx.leg("aead-server-alive", "fail", "not-started:server-start-failed")
+            for role in ROLE_ORDER:
+                role_results[role] = _missing_role_result(
+                    bundle, role, f"setup-error:server-not-started:{detail}"
+                )
+
+    try:
+        if server_started and server_pid is not None:
+            ready_node = bundle["personas"]["larry"]["node"]
+            ready = False
+            ready_reason = "not-run"
+            ready_script = _readiness_script(workdir=workdir, contract=contract)
+            try:
+                ready_bound = _bound_node(ctx, ready_node)
+                ready_path = _stage_file(
+                    ready_bound, "scripts/pair_share_ready.rc", ready_script.encode("utf-8")
+                )
+                deadline = time.monotonic() + _SERVER_READY_TIMEOUT
+                attempts = 0
+                while time.monotonic() <= deadline:
+                    attempts += 1
+                    if not _process_alive(ctx, server_node, server_pid):
+                        ready_reason = f"server-exited-before-ready:pid={server_pid}"
+                        break
+                    try:
+                        run = _cc_exec(ready_bound, f"/bin/rc {ready_path}")
+                    except _DriverSetupError as exc:
+                        ready_reason = f"readiness-exec-failed:{exc.code}"
+                        break
+                    output = run.stdout + "\n" + run.stderr
+                    if (
+                        run.exit_code == 0
+                        and "error:" not in output
+                        and "9P2000.aead msize" in output
+                        and "attached fid" in output
+                        and "stat /" in output
+                        and "clunked" in output
+                    ):
+                        ready = True
+                        ready_reason = (
+                            f"authenticated-ready:peer=larry@{ready_node}:"
+                            f"endpoint={contract.endpoint}:aname={contract.aname}:"
+                            f"attempts={attempts}"
+                        )
+                        break
+                    ready_reason = (
+                        f"readiness-not-ready:exit={run.exit_code}:"
+                        f"output-present={bool(output.strip())}"
+                    )
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.2)
+            except _DriverSetupError as exc:
+                ready_reason = f"readiness-setup-failed:{exc.code}"
+            if ready:
+                ctx.leg("aead-server-ready", "pass", _safe_detail(ready_reason))
+                alive = _process_alive(ctx, server_node, server_pid)
+                ctx.leg(
+                    "aead-server-alive",
+                    "pass" if alive else "fail",
+                    _safe_detail(
+                        f"process-alive:pid={server_pid}" if alive else f"process-exited:pid={server_pid}"
+                    ),
+                )
+                for role in ROLE_ORDER:
+                    spec = bundle["personas"][role]
+                    node = spec["node"]
+                    probe_source = _persona_script(
+                        role=role,
+                        node=node,
+                        uid=spec["uid"],
+                        uname=spec["uname"],
+                        pair_ab_mask=bundle["pair_ab_mask"],
+                        workdir=workdir,
+                        contract=contract,
+                        digest=payload_digest,
+                    )
+                    role_results[role] = _execute_node_script(
+                        ctx,
+                        role=role,
+                        node=node,
+                        script_rel=f"scripts/pair_share_{role}.rc",
+                        script_source=probe_source,
+                        leg_markers=PERSONA_LEG_MARKERS,
+                        assertion_ids=ROLE_ASSERTIONS[role],
+                    )
+                alive = _process_alive(ctx, server_node, server_pid)
+                ctx.leg(
+                    "aead-server-alive",
+                    "pass" if alive else "fail",
+                    _safe_detail(
+                        f"process-alive-after-personas:pid={server_pid}"
+                        if alive
+                        else f"process-exited-during-personas:pid={server_pid}"
+                    ),
+                )
+            else:
+                ctx.leg("aead-server-ready", "fail", _safe_detail(ready_reason))
+                ctx.leg("aead-server-alive", "fail", _safe_detail(ready_reason))
+                for role in ROLE_ORDER:
+                    role_results[role] = _missing_role_result(
+                        bundle, role, f"setup-error:server-not-ready:{ready_reason}"
+                    )
+    finally:
+        if server_started and server_pid is not None:
+            try:
+                _kill_recorded_pid(ctx, server_node, server_pid)
+                gone = _wait_pid_gone(
+                    ctx, server_node, server_pid, _SERVER_REAP_TIMEOUT
+                )
+                if gone:
+                    reap_detail = f"reaped-recorded-pid:{server_pid}:kill-all-not-used"
+                    ctx.leg("aead-server-reap", "pass", _safe_detail(reap_detail))
+                else:
+                    reap_detail = f"reap-timeout:pid={server_pid}"
+                    ctx.leg("aead-server-reap", "fail", _safe_detail(reap_detail))
+            except _DriverSetupError as exc:
+                reap_detail = f"reap-failed:{exc.code}:{exc.detail}"
+                ctx.leg("aead-server-reap", "fail", _safe_detail(reap_detail))
+        else:
+            ctx.leg("aead-server-reap", "pass", _safe_detail("no-server-started"))
 
     contributions: dict[str, list[tuple[str, str, str]]] = {}
     blocked_details: list[str] = []
     failed_details: list[str] = []
 
     for role in (FOSSIL_ROLE, *ROLE_ORDER):
-        result = role_results[role]
+        result = role_results.get(role)
+        if result is None:
+            result = _missing_role_result(bundle, role, "setup-error:role-not-run")
         if result.error_code:
             for marker_id in result.leg_markers:
                 leg_name = _host_leg_name(result.node, marker_id)
@@ -959,26 +1702,18 @@ def _run(ctx: Any, expected_ids: list[str]) -> None:
     if blocked_details:
         unique_blocked = list(dict.fromkeys(blocked_details))
         reason = _safe_detail("; ".join(unique_blocked)[:600])
-        if any("missing-required-leg" in item for item in unique_blocked):
-            blocker_name = "missing-required-leg"
-        elif any("probe-unimplemented" in item for item in unique_blocked):
-            blocker_name = "probe-unimplemented"
-        else:
-            blocker_name = "assertion-blocked"
+        blocker_name = "prerequisite-missing"
         ctx.set_blocker(blocker_name, reason)
         for detail in unique_blocked[:6]:
             ctx.limitation(_safe_detail(detail))
-        if not endpoint:
-            ctx.limitation(
-                "mesh 9P endpoint is not provisioned by the node images; "
-                "R9_PAIR_SHARE_9P_ENDPOINT is unset"
-            )
     if failed_details:
         unique_failed = list(dict.fromkeys(failed_details))
         ctx.limitation(_safe_detail("failed evidence: " + "; ".join(unique_failed)[:600]))
 
     for role in (FOSSIL_ROLE, *ROLE_ORDER):
-        result = role_results[role]
+        result = role_results.get(role) or _missing_role_result(
+            bundle, role, "setup-error:role-not-run"
+        )
         ctx.log(
             f"perm.pair-share {result.role}@{result.node} "
             f"error={result.error_code or 'none'} markers={len(result.markers or {})}"
