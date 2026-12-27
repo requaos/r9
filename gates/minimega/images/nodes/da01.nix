@@ -40,7 +40,7 @@ in
   services.webfs.enable = false;
 
   environment.systemPackages = [
-    "archivetools" "beacon" "bind" "boot" "cat" "coreutils" "devtools"
+    "archivetools" "auxtools" "beacon" "bind" "boot" "cat" "coreutils" "devtools"
     "discover" "domctl" "echo" "enroll" "factotum" "init" "ipconfig" "ls"
     "meshsetup" "mount" "nettools" "paqfs" "ramfs" "r9-cc" "rc" "wc"
     "enrollsrv" "r9-rebuild" "roadssrv"
