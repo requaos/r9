@@ -87,6 +87,26 @@ pub enum RbacMutation {
         roads_domain: String,
         enabled: bool,
     },
+    QuotaProfileSet {
+        name: String,
+        sustained_bps: String,
+        burst_bytes: String,
+        max_iops: u32,
+        max_fids: u16,
+        qos_class: String,
+        elastic: bool,
+        hard_reject: bool,
+        deny_bulk_on_congestion: bool,
+    },
+    ScopeQuota {
+        scope: String,
+        role: Option<String>,
+        quota: String,
+    },
+    ProviderCeilingQuota {
+        provider: String,
+        quota: String,
+    },
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -172,6 +192,57 @@ fn apply_single_mutation(src: &str, mutation: &RbacMutation) -> Result<String, C
             src,
             &["mesh", "rbac", "roadsProviders", roads_domain.as_str(), "enabled"],
             *enabled,
+        ),
+        RbacMutation::QuotaProfileSet {
+            name,
+            sustained_bps,
+            burst_bytes,
+            max_iops,
+            max_fids,
+            qos_class,
+            elastic,
+            hard_reject,
+            deny_bulk_on_congestion,
+        } => {
+            let mut fields = format!(
+                "sustainedBps = \"{}\"; burstBytes = \"{}\"; maxIops = {}; maxFids = {}; qosClass = \"{}\";",
+                escape_nix_str(sustained_bps),
+                escape_nix_str(burst_bytes),
+                max_iops,
+                max_fids,
+                escape_nix_str(qos_class),
+            );
+            if *elastic {
+                fields.push_str(" elastic = true;");
+            }
+            if *hard_reject {
+                fields.push_str(" hardReject = true;");
+            }
+            if *deny_bulk_on_congestion {
+                fields.push_str(" denyBulkOnCongestion = true;");
+            }
+            mutate_expr_at_path(
+                src,
+                &["mesh", "rbac", "quotaProfiles", name.as_str()],
+                &format!("{{ {fields} }}"),
+            )
+        }
+        RbacMutation::ScopeQuota { scope, role, quota } => match role {
+            Some(role) => mutate_string_at_path(
+                src,
+                &["mesh", "rbac", "scopes", scope.as_str(), "roleQuotas", role.as_str()],
+                quota,
+            ),
+            None => mutate_string_at_path(
+                src,
+                &["mesh", "rbac", "scopes", scope.as_str(), "guardrailQuota"],
+                quota,
+            ),
+        },
+        RbacMutation::ProviderCeilingQuota { provider, quota } => mutate_string_at_path(
+            src,
+            &["mesh", "rbac", "federation", "providers", provider.as_str(), "ceilingQuota"],
+            quota,
         ),
     }
 }
@@ -338,6 +409,39 @@ fn mutate_string_list_at_path(
                 .join(" ");
             let list_literal = format!("[ {formatted_items} ]");
             insert_binding_into_attrset(src, &set, &path[matched_depth..], &list_literal)
+        }
+    }
+}
+
+fn mutate_string_at_path(
+    src: &str,
+    path: &[&str],
+    value: &str,
+) -> Result<String, CstEditError> {
+    let literal = format!("\"{}\"", escape_nix_str(value));
+    mutate_expr_at_path(src, path, &literal)
+}
+
+fn mutate_expr_at_path(
+    src: &str,
+    path: &[&str],
+    literal: &str,
+) -> Result<String, CstEditError> {
+    let root = parse_checked(src)?;
+    let top = root_attrset(&root)?;
+    match locate_path(top, path)? {
+        LookupOutcome::Found(expr) => {
+            let range = expr.syntax().text_range();
+            let start: usize = range.start().into();
+            let end: usize = range.end().into();
+            let mut out = String::with_capacity(src.len() + literal.len());
+            out.push_str(&src[..start]);
+            out.push_str(literal);
+            out.push_str(&src[end..]);
+            Ok(out)
+        }
+        LookupOutcome::PartialAttrSet { set, matched_depth } => {
+            insert_binding_into_attrset(src, &set, &path[matched_depth..], literal)
         }
     }
 }

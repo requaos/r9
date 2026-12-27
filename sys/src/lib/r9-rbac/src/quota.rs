@@ -328,7 +328,7 @@ impl QuotaPolicy {
         for (index, profile) in self.profiles.iter().enumerate() {
             profile.validate()?;
             if index >= 2
-                && self.profiles[..index].iter().any(|previous| previous == profile)
+                && self.profiles[2..index].iter().any(|previous| previous == profile)
             {
                 return Err(QuotaError::DuplicateProfile);
             }

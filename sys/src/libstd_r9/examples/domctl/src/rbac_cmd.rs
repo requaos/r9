@@ -185,7 +185,7 @@ fn compile_and_publish_atomic(
         min_valid_epoch: 1,
     };
     let signed = encode_signed_rbac_policy(&DalekEd25519, seed, &ir, &params)
-        .map_err(|e| format!("serialize R9RBAC01 failed: {e:?}"))?;
+        .map_err(|e| format!("serialize RBAC policy failed: {e:?}"))?;
 
     let _ = decode_and_verify_rbac_policy(&DalekEd25519, &signed, &domain_hash, next_seq, |_| {
         Some(authority_pub)
@@ -276,6 +276,71 @@ pub fn parse_mutation_tokens(args: &[String]) -> Result<RbacMutation, String> {
             roads_domain: flag_val(flags, "provider")?,
             enabled: command == "provider-enable",
         }),
+        "set-quota-profile" => {
+            let name = flags
+                .first()
+                .filter(|arg| !arg.starts_with("--"))
+                .cloned()
+                .ok_or("set-quota-profile needs a profile name")?;
+            let rest = &flags[1..];
+            let sustained_bps = flag_val(rest, "bps")?;
+            let burst_bytes = flag_val(rest, "burst")?;
+            r9_rbac::parse_quantity(&sustained_bps)
+                .map_err(|_| format!("--bps: invalid quantity `{sustained_bps}`"))?;
+            r9_rbac::parse_quantity(&burst_bytes)
+                .map_err(|_| format!("--burst: invalid quantity `{burst_bytes}`"))?;
+            let max_iops: u32 = flag_val(rest, "iops")?
+                .parse()
+                .map_err(|_| "--iops: not a u32".to_owned())?;
+            let max_fids: u16 = flag_val(rest, "fids")?
+                .parse()
+                .map_err(|_| "--fids: not a u16".to_owned())?;
+            let qos_class = flag_val(rest, "qos")?;
+            r9_rbac::parse_qos_class(&qos_class)
+                .map_err(|_| format!("--qos: unknown class `{qos_class}`"))?;
+            Ok(RbacMutation::QuotaProfileSet {
+                name,
+                sustained_bps,
+                burst_bytes,
+                max_iops,
+                max_fids,
+                qos_class,
+                elastic: has_flag(rest, "elastic"),
+                hard_reject: has_flag(rest, "hard-reject"),
+                deny_bulk_on_congestion: has_flag(rest, "deny-bulk-congested"),
+            })
+        }
+        "scope-quota" => {
+            let scope = normalize_scope_path(
+                &flags
+                    .first()
+                    .filter(|arg| !arg.starts_with("--"))
+                    .cloned()
+                    .ok_or("scope-quota needs a scope path")?,
+            );
+            let rest = &flags[1..];
+            if let Some(role) = flag_opt(rest, "role") {
+                let quota = flag_val(rest, "quota")?;
+                Ok(RbacMutation::ScopeQuota { scope, role: Some(role), quota })
+            } else {
+                let quota = flag_opt(rest, "guardrail")
+                    .or_else(|| flag_opt(rest, "quota"))
+                    .ok_or("scope-quota needs --guardrail <profile>")?;
+                Ok(RbacMutation::ScopeQuota { scope, role: None, quota })
+            }
+        }
+        "provider-ceiling" => {
+            let provider = flags
+                .first()
+                .filter(|arg| !arg.starts_with("--"))
+                .cloned()
+                .ok_or("provider-ceiling needs a provider name")?;
+            let rest = &flags[1..];
+            let quota = flag_opt(rest, "quota")
+                .or_else(|| flag_opt(rest, "profile"))
+                .ok_or("provider-ceiling needs --quota <profile>")?;
+            Ok(RbacMutation::ProviderCeilingQuota { provider, quota })
+        }
         other => Err(format!("unknown `domctl rbac` subcommand `{other}`\n{}", usage_text())),
     }
 }
@@ -379,7 +444,81 @@ fn print_explain_report(
         format_perms(effective),
         effective.0
     );
+    let snapshot = DecodedPolicySnapshot::from_ir(ir);
+    let base_policy = snapshot.to_decoded_policy();
+    let ctx = if uid == r9_rbac::ANON_UID {
+        base_policy.resolve_anonymous()
+    } else {
+        base_policy
+            .resolve_principal(slot, uid, 0)
+            .ok_or_else(|| format!("cannot resolve principal {principal_spec}"))?
+    };
+    let effective_quota = ir
+        .quota
+        .effective_permission(&base_policy, &ctx, matched_scope.scope_id)
+        .map_err(|error| format!("quota evaluation failed: {error:?}"))?;
+    let profile_label = if effective_quota.quota_id == r9_rbac::QuotaProfileId::INVALID {
+        "composed".to_owned()
+    } else {
+        ir.quota_profile_names
+            .get(effective_quota.quota_id.0 as usize)
+            .cloned()
+            .unwrap_or_else(|| format!("profile#{}", effective_quota.quota_id.0))
+    };
+    let provider_quota_id = ir
+        .quota
+        .bindings
+        .iter()
+        .find(|binding| {
+            binding.kind == r9_rbac::QuotaBindingKind::ProviderCeiling
+                && binding.provider_slot == slot
+        })
+        .map(|binding| binding.quota_id.0);
+    let guardrail_quota_ids: Vec<u16> = ir
+        .quota
+        .bindings
+        .iter()
+        .filter(|binding| {
+            binding.kind == r9_rbac::QuotaBindingKind::ScopeGuardrail
+                && ir
+                    .scopes
+                    .iter()
+                    .any(|scope| scope.scope_id == binding.scope_id && domain_part_matches(&scope.canon_path, &target))
+        })
+        .map(|binding| binding.quota_id.0)
+        .collect();
+    println!("quota_profile: {profile_label} (quota_id={})", effective_quota.quota_id.0);
+    println!(
+        "quota:         sustained_bps={} burst_bytes={} max_iops={} max_stateful_fids={} qos_class={} flags=0x{:02x}",
+        effective_quota.quota.sustained_bps,
+        effective_quota.quota.burst_bytes,
+        effective_quota.quota.max_iops,
+        effective_quota.quota.max_stateful_fids,
+        effective_quota.quota.qos_class,
+        effective_quota.quota.flags,
+    );
+    println!(
+        "provider_clamp: {}",
+        provider_quota_id
+            .map(|id| format!("provider_ceiling_quota_id={id}"))
+            .unwrap_or_else(|| "none".to_owned())
+    );
+    println!(
+        "guardrail_clamp: {}",
+        if guardrail_quota_ids.is_empty() {
+            "none".to_owned()
+        } else {
+            format!(
+                "guardrail_quota_ids={:?}",
+                guardrail_quota_ids
+            )
+        }
+    );
     Ok(())
+}
+
+fn domain_part_matches(scope_path: &str, target: &str) -> bool {
+    scope_matches_scope(scope_path, target)
 }
 
 fn scope_matches_scope(scope_path: &str, target: &str) -> bool {
@@ -422,6 +561,11 @@ fn flag_val(args: &[String], name: &str) -> Result<String, String> {
     flag_opt(args, name).ok_or_else(|| format!("missing required flag `--{name}`"))
 }
 
+fn has_flag(args: &[String], name: &str) -> bool {
+    let dashed = format!("--{name}");
+    args.iter().any(|arg| arg == &dashed)
+}
+
 fn flag_opt(args: &[String], name: &str) -> Option<String> {
     let dashed = format!("--{name}");
     let dashed_eq = format!("--{name}=");
@@ -460,6 +604,10 @@ fn usage_text() -> String {
         "  user-deny  | user-undeny            --principal <dom:uid> --scope <path> --perms <p1,p2>",
         "  user-role-add | user-role-drop      --principal <dom:uid> --role <r>",
         "  provider-enable | provider-disable  --provider <roads_domain>",
+        "  set-quota-profile <name> --bps <q> --burst <q> --iops <n> --fids <n> --qos <class> [--elastic] [--hard-reject] [--deny-bulk-congested]",
+        "  scope-quota <path> --guardrail <profile>",
+        "  scope-quota <path> --role <role> --quota <profile>",
+        "  provider-ceiling <provider> --quota <profile>",
         "  explain                             --principal <dom:uid> --scope <path>",
         "  batch                               (newline-delimited commands on stdin)",
         "",

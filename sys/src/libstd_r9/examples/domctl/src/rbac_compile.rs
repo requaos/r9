@@ -11,8 +11,9 @@ use crypto::identity::RootPin;
 use crypto::mac::Blake3;
 use r9_rbac::membership::{self, PolicyLimits, writer};
 use r9_rbac::{
-    ANON_ROLE_ID, ANON_UID, ClaimMapRecord, PermMask, PrincipalRecord, ProviderRecord, ScopeMode,
-    ScopeRecord, ScopeRuleEntry, UserScopeOverride,
+    ANON_ROLE_ID, ANON_UID, ClaimMapRecord, PermMask, PrincipalRecord, ProviderRecord,
+    QuotaBinding, QuotaBindingKind, QuotaPolicy, QuotaProfile, QuotaProfileId, ScopeMode,
+    ScopeRecord, ScopeRuleEntry, UserScopeOverride, parse_qos_class, parse_quantity,
 };
 use rnix::ast::{self, HasEntry};
 use rowan::ast::AstNode;
@@ -35,6 +36,8 @@ pub enum CompileError {
     CyclicRoleHierarchy(Vec<String>),
     TooManyRoles(usize),
     TooManyScopes(usize),
+    InvalidQuotaProfile(String),
+    UnknownQuotaProfile(String),
 }
 
 impl fmt::Display for CompileError {
@@ -70,6 +73,8 @@ impl fmt::Display for CompileError {
             }
             Self::TooManyRoles(count) => write!(f, "too many roles: {count} exceeds 65535"),
             Self::TooManyScopes(count) => write!(f, "too many scopes: {count} exceeds 65535"),
+            Self::InvalidQuotaProfile(message) => write!(f, "invalid quota profile: {message}"),
+            Self::UnknownQuotaProfile(name) => write!(f, "unknown quota profile `{name}`"),
         }
     }
 }
@@ -90,6 +95,14 @@ pub struct RoleSpec {
     pub includes: Vec<String>,
     pub groups64: Vec<String>,
     pub acls: BTreeMap<String, ScopeDeltaSpec>,
+    pub quota: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ScopeQuotaSpec {
+    pub guardrail_quota: Option<String>,
+    pub default_quota: Option<String>,
+    pub role_quotas: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +116,7 @@ pub struct RoadsProviderSpec {
     pub allowed_perm_ceiling: PermMask,
     pub default_roles: Vec<String>,
     pub claim_role_map: BTreeMap<u64, Vec<String>>,
+    pub ceiling_quota: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -116,6 +130,7 @@ pub struct PrincipalOverrideSpec {
     pub add_roles: Vec<String>,
     pub drop_roles: Vec<String>,
     pub acls: BTreeMap<String, UserAclOverrideSpec>,
+    pub quota: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +143,8 @@ pub struct ParsedRbacConfig {
     pub providers: BTreeMap<String, RoadsProviderSpec>,
     pub memberships: BTreeMap<String, Vec<String>>,
     pub principal_overrides: BTreeMap<String, PrincipalOverrideSpec>,
+    pub quota_profiles: BTreeMap<String, QuotaProfile>,
+    pub scope_quotas: BTreeMap<String, ScopeQuotaSpec>,
 }
 
 /// The compiler's canonical intermediate representation.
@@ -142,6 +159,8 @@ pub struct CompiledPolicyIr {
     pub scopes: Vec<CompiledScopeIr>,
     pub scope_role_rules: Vec<CompiledScopeRoleRuleIr>,
     pub principals: Vec<CompiledPrincipalIr>,
+    pub quota: QuotaPolicy,
+    pub quota_profile_names: Vec<String>,
 }
 
 pub type CompiledProviderIr = ProviderRecord;
@@ -273,6 +292,9 @@ pub fn compile_parsed_config(
         for path in overrides.acls.keys() {
             all_paths.insert(normalize_scope_path(path));
         }
+    }
+    for path in cfg.scope_quotas.keys() {
+        all_paths.insert(normalize_scope_path(path));
     }
     if all_paths.len() > u16::MAX as usize {
         return Err(CompileError::TooManyScopes(all_paths.len()));
@@ -584,6 +606,123 @@ pub fn compile_parsed_config(
         Ok((slot, uid))
     };
 
+    let mut profiles = vec![QuotaProfile::unlimited(), QuotaProfile::default_anon()];
+    let mut quota_profile_names = vec!["unlimited".to_owned(), "defaultAnon".to_owned()];
+    let mut profile_ids: BTreeMap<String, QuotaProfileId> = BTreeMap::new();
+    profile_ids.insert("unlimited".to_owned(), QuotaProfileId::UNLIMITED);
+    profile_ids.insert("defaultAnon".to_owned(), QuotaProfileId::DEFAULT_ANON);
+    for (name, profile) in &cfg.quota_profiles {
+        if profiles.len() >= u16::MAX as usize {
+            return Err(CompileError::TooManyScopes(profiles.len()));
+        }
+        profile.validate().map_err(|_| {
+            CompileError::InvalidQuotaProfile(format!("profile `{name}` failed validation"))
+        })?;
+        let id = QuotaProfileId(profiles.len() as u16);
+        profile_ids.insert(name.clone(), id);
+        quota_profile_names.push(name.clone());
+        profiles.push(*profile);
+    }
+    let resolve_quota_id = |name: &str| -> Result<QuotaProfileId, CompileError> {
+        profile_ids
+            .get(name)
+            .copied()
+            .ok_or_else(|| CompileError::UnknownQuotaProfile(name.to_owned()))
+    };
+    let mut quota_bindings: Vec<QuotaBinding> = Vec::new();
+    for (role_name, role) in &cfg.roles {
+        if let Some(quota_name) = &role.quota {
+            let role_id = role_id_by_name[role_name.as_str()];
+            quota_bindings.push(QuotaBinding {
+                kind: QuotaBindingKind::RoleDefault,
+                scope_id: 0xFFFF,
+                provider_slot: 0,
+                subject_id: role_id,
+                principal_uid: 0,
+                quota_id: resolve_quota_id(quota_name)?,
+            });
+        }
+    }
+    for (scope_path, spec) in &cfg.scope_quotas {
+        let normalized = normalize_scope_path(scope_path);
+        let scope_id = scope_id_by_path[normalized.as_str()];
+        if let Some(quota_name) = &spec.guardrail_quota {
+            quota_bindings.push(QuotaBinding {
+                kind: QuotaBindingKind::ScopeGuardrail,
+                scope_id,
+                provider_slot: 0,
+                subject_id: 0,
+                principal_uid: 0,
+                quota_id: resolve_quota_id(quota_name)?,
+            });
+        }
+        if let Some(quota_name) = &spec.default_quota {
+            quota_bindings.push(QuotaBinding {
+                kind: QuotaBindingKind::ScopeDefault,
+                scope_id,
+                provider_slot: 0,
+                subject_id: 0,
+                principal_uid: 0,
+                quota_id: resolve_quota_id(quota_name)?,
+            });
+        }
+        for (role_name, quota_name) in &spec.role_quotas {
+            let &role_id = role_id_by_name.get(role_name.as_str()).ok_or_else(|| {
+                CompileError::UnknownRoleReference {
+                    context: format!("scopes.{scope_path}.roleQuotas"),
+                    role: role_name.clone(),
+                }
+            })?;
+            quota_bindings.push(QuotaBinding {
+                kind: QuotaBindingKind::RoleScopeQuota,
+                scope_id,
+                provider_slot: 0,
+                subject_id: role_id,
+                principal_uid: 0,
+                quota_id: resolve_quota_id(quota_name)?,
+            });
+        }
+    }
+    for provider in cfg.providers.values() {
+        if let Some(quota_name) = &provider.ceiling_quota {
+            quota_bindings.push(QuotaBinding {
+                kind: QuotaBindingKind::ProviderCeiling,
+                scope_id: 0xFFFF,
+                provider_slot: provider.slot,
+                subject_id: 0,
+                principal_uid: 0,
+                quota_id: resolve_quota_id(quota_name)?,
+            });
+        }
+    }
+    for (principal_spec, overrides) in &cfg.principal_overrides {
+        if let Some(quota_name) = &overrides.quota {
+            let (slot, uid) = parse_principal_key(principal_spec)?;
+            quota_bindings.push(QuotaBinding {
+                kind: QuotaBindingKind::PrincipalOverride,
+                scope_id: 0xFFFF,
+                provider_slot: slot,
+                subject_id: 0,
+                principal_uid: uid,
+                quota_id: resolve_quota_id(quota_name)?,
+            });
+        }
+    }
+    quota_bindings.sort_by_key(|binding| {
+        (
+            binding.kind as u8,
+            binding.scope_id,
+            binding.provider_slot,
+            binding.subject_id,
+            binding.principal_uid,
+            binding.quota_id.0,
+        )
+    });
+    let quota = QuotaPolicy { profiles, bindings: quota_bindings };
+    quota
+        .validate()
+        .map_err(|error| CompileError::InvalidQuotaProfile(format!("{error:?}")))?;
+
     let mut raw_principal_roles: BTreeMap<(u16, u32), BTreeSet<u16>> = BTreeMap::new();
     for (role_name, members) in &cfg.memberships {
         let &role_id = role_id_by_name.get(role_name.as_str()).ok_or_else(|| {
@@ -725,6 +864,8 @@ pub fn compile_parsed_config(
         scopes: provisional_scopes,
         scope_role_rules: scope_role_rules.clone(),
         principals: principals.clone(),
+        quota,
+        quota_profile_names,
     };
     let stateless_epochs =
         compute_next_stateless_epochs(&ordered_paths, &scope_topo, &candidate_ir, prev_snapshot);
@@ -870,6 +1011,8 @@ pub fn extract_rbac_config_from_nix(nix_src: &str) -> Result<ParsedRbacConfig, C
         providers: BTreeMap::new(),
         memberships: BTreeMap::new(),
         principal_overrides: BTreeMap::new(),
+        quota_profiles: BTreeMap::new(),
+        scope_quotas: BTreeMap::new(),
     };
     visit_attrset_prefix(&top, &[], &mut cfg)?;
     Ok(cfg)
@@ -994,9 +1137,126 @@ fn visit_attrset_prefix(
             ["mesh", "rbac", "roles"]
             | ["mesh", "rbac", "roadsProviders"]
             | ["mesh", "rbac", "memberships"]
-            | ["mesh", "rbac", "principalOverrides"] => {
+            | ["mesh", "rbac", "principalOverrides"]
+            | ["mesh", "rbac", "quotaProfiles"]
+            | ["mesh", "rbac", "scopes"]
+            | ["mesh", "rbac", "federation"]
+            | ["mesh", "rbac", "federation", "providers"] => {
                 if let ast::Expr::AttrSet(subset) = value {
                     visit_attrset_prefix(&subset, &full, cfg)?;
+                }
+            }
+            ["mesh", "rbac", "quotaProfiles", profile_name] => {
+                if let ast::Expr::AttrSet(profile_set) = value {
+                    cfg.quota_profiles.insert(
+                        (*profile_name).to_owned(),
+                        extract_quota_profile(profile_name, &profile_set)?,
+                    );
+                }
+            }
+            ["mesh", "rbac", "roles", role_name, "quota"] => {
+                if let ast::Expr::Str(string) = value
+                    && let Some(quota) = decode_simple_nix_str(&string)
+                {
+                    cfg.roles.entry((*role_name).to_owned()).or_default().quota = Some(quota);
+                }
+            }
+            ["mesh", "rbac", "scopes", scope_name] => {
+                if let ast::Expr::AttrSet(scope_set) = value {
+                    let spec = cfg.scope_quotas.entry((*scope_name).to_owned()).or_default();
+                    populate_scope_quota(&scope_set, spec)?;
+                }
+            }
+            ["mesh", "rbac", "scopes", scope_name, "guardrailQuota"] => {
+                if let ast::Expr::Str(string) = value
+                    && let Some(quota) = decode_simple_nix_str(&string)
+                {
+                    cfg.scope_quotas
+                        .entry((*scope_name).to_owned())
+                        .or_default()
+                        .guardrail_quota = Some(quota);
+                }
+            }
+            ["mesh", "rbac", "scopes", scope_name, "quota"] => {
+                if let ast::Expr::Str(string) = value
+                    && let Some(quota) = decode_simple_nix_str(&string)
+                {
+                    cfg.scope_quotas
+                        .entry((*scope_name).to_owned())
+                        .or_default()
+                        .default_quota = Some(quota);
+                }
+            }
+            ["mesh", "rbac", "scopes", scope_name, "roleQuotas"] => {
+                if let ast::Expr::AttrSet(subset) = value {
+                    let spec = cfg.scope_quotas.entry((*scope_name).to_owned()).or_default();
+                    for item in subset.attrpath_values() {
+                        if let (Some(role), Some(ast::Expr::Str(string))) =
+                            (single_key(&item), item.value())
+                            && let Some(quota) = decode_simple_nix_str(&string)
+                        {
+                            spec.role_quotas.insert(role, quota);
+                        }
+                    }
+                }
+            }
+            ["mesh", "rbac", "scopes", scope_name, "roleQuotas", role] => {
+                if let ast::Expr::Str(string) = value
+                    && let Some(quota) = decode_simple_nix_str(&string)
+                {
+                    cfg.scope_quotas
+                        .entry((*scope_name).to_owned())
+                        .or_default()
+                        .role_quotas
+                        .insert((*role).to_owned(), quota);
+                }
+            }
+            ["mesh", "rbac", "federation", "providers", provider_domain] => {
+                if let ast::Expr::AttrSet(provider_set) = value {
+                    let parsed = extract_provider_spec(provider_domain, &provider_set)?;
+                    match cfg.providers.get_mut(*provider_domain) {
+                        Some(existing) => {
+                            if parsed.slot != 0 {
+                                existing.slot = parsed.slot;
+                            }
+                            if parsed.ceiling_quota.is_some() {
+                                existing.ceiling_quota = parsed.ceiling_quota;
+                            }
+                            if !parsed.allowed_groups64_ceiling.is_empty() {
+                                existing.allowed_groups64_ceiling =
+                                    parsed.allowed_groups64_ceiling;
+                            }
+                            if !parsed.default_roles.is_empty() {
+                                existing.default_roles = parsed.default_roles;
+                            }
+                        }
+                        None => {
+                            cfg.providers.insert((*provider_domain).to_owned(), parsed);
+                        }
+                    }
+                }
+            }
+            ["mesh", "rbac", "federation", "providers", provider_domain, "ceilingQuota"] => {
+                if let ast::Expr::Str(string) = value
+                    && let Some(quota) = decode_simple_nix_str(&string)
+                {
+                    cfg.providers
+                        .entry((*provider_domain).to_owned())
+                        .or_insert_with(|| RoadsProviderSpec {
+                            domain: (*provider_domain).to_owned(),
+                            slot: 0,
+                            enabled: true,
+                            crl_fail_closed: true,
+                            max_crl_staleness_sec: 300,
+                            allowed_groups64_ceiling: Vec::new(),
+                            allowed_perm_ceiling: PermMask::WALK
+                                .union(PermMask::READ)
+                                .union(PermMask::STAT),
+                            default_roles: Vec::new(),
+                            claim_role_map: BTreeMap::new(),
+                            ceiling_quota: None,
+                        })
+                        .ceiling_quota = Some(quota);
                 }
             }
             ["mesh", "rbac", "roles", role_name] => {
@@ -1035,6 +1295,19 @@ fn visit_attrset_prefix(
                     let overrides =
                         cfg.principal_overrides.entry((*principal).to_owned()).or_default();
                     populate_principal_override(&override_set, overrides)?;
+                } else if let ast::Expr::Str(string) = value
+                    && let Some(quota) = decode_simple_nix_str(&string)
+                {
+                    cfg.principal_overrides.entry((*principal).to_owned()).or_default().quota =
+                        Some(quota);
+                }
+            }
+            ["mesh", "rbac", "principalOverrides", principal, "quota"] => {
+                if let ast::Expr::Str(string) = value
+                    && let Some(quota) = decode_simple_nix_str(&string)
+                {
+                    cfg.principal_overrides.entry((*principal).to_owned()).or_default().quota =
+                        Some(quota);
                 }
             }
             ["mesh", "rbac", "principalOverrides", principal, "addRoles"] => {
@@ -1091,6 +1364,13 @@ fn populate_role_spec(role_set: &ast::AttrSet, role: &mut RoleSpec) -> Result<()
             ["acls", scope] => {
                 if let ast::Expr::AttrSet(scope_set) = value {
                     role.acls.insert((*scope).to_owned(), extract_scope_delta(&scope_set)?);
+                }
+            }
+            ["quota"] => {
+                if let ast::Expr::Str(string) = value
+                    && let Some(quota) = decode_simple_nix_str(&string)
+                {
+                    role.quota = Some(quota);
                 }
             }
             _ => {}
@@ -1170,6 +1450,13 @@ fn populate_principal_override(
                         .insert((*scope).to_owned(), extract_user_acl_override(&scope_set)?);
                 }
             }
+            ["quota"] => {
+                if let ast::Expr::Str(string) = value
+                    && let Some(quota) = decode_simple_nix_str(&string)
+                {
+                    overrides.quota = Some(quota);
+                }
+            }
             _ => {}
         }
     }
@@ -1210,6 +1497,7 @@ fn extract_provider_spec(
         allowed_perm_ceiling: PermMask::WALK.union(PermMask::READ).union(PermMask::STAT),
         default_roles: Vec::new(),
         claim_role_map: BTreeMap::new(),
+        ceiling_quota: None,
     };
 
     for entry in provider_set.attrpath_values() {
@@ -1243,6 +1531,13 @@ fn extract_provider_spec(
             }
             "allowedPermCeiling" => spec.allowed_perm_ceiling = extract_perm_list(&value)?,
             "defaultRoles" => spec.default_roles = extract_string_list(&value)?,
+            "ceilingQuota" => {
+                if let ast::Expr::Str(string) = value
+                    && let Some(quota) = decode_simple_nix_str(&string)
+                {
+                    spec.ceiling_quota = Some(quota);
+                }
+            }
             "claimRoleMap" => {
                 if let ast::Expr::AttrSet(claim_set) = value {
                     for claim_entry in claim_set.attrpath_values() {
@@ -1261,6 +1556,168 @@ fn extract_provider_spec(
         }
     }
     Ok(spec)
+}
+
+fn populate_scope_quota(
+    scope_set: &ast::AttrSet,
+    spec: &mut ScopeQuotaSpec,
+) -> Result<(), CompileError> {
+    for entry in scope_set.attrpath_values() {
+        let Some(attrpath) = entry.attrpath() else { continue };
+        let Some(value) = entry.value() else { continue };
+        let segments: Option<Vec<String>> =
+            attrpath.attrs().map(|attr| attr_segment_text(&attr)).collect();
+        let Some(segments) = segments else { continue };
+        let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+        match refs.as_slice() {
+            ["guardrailQuota"] => {
+                if let ast::Expr::Str(string) = value
+                    && let Some(quota) = decode_simple_nix_str(&string)
+                {
+                    spec.guardrail_quota = Some(quota);
+                }
+            }
+            ["quota"] => {
+                if let ast::Expr::Str(string) = value
+                    && let Some(quota) = decode_simple_nix_str(&string)
+                {
+                    spec.default_quota = Some(quota);
+                }
+            }
+            ["roleQuotas"] => {
+                if let ast::Expr::AttrSet(subset) = value {
+                    for item in subset.attrpath_values() {
+                        if let (Some(role), Some(ast::Expr::Str(string))) =
+                            (single_key(&item), item.value())
+                            && let Some(quota) = decode_simple_nix_str(&string)
+                        {
+                            spec.role_quotas.insert(role, quota);
+                        }
+                    }
+                }
+            }
+            ["roleQuotas", role] => {
+                if let ast::Expr::Str(string) = value
+                    && let Some(quota) = decode_simple_nix_str(&string)
+                {
+                    spec.role_quotas.insert((*role).to_owned(), quota);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn extract_quota_quantity(expr: &ast::Expr, field: &str) -> Result<u64, CompileError> {
+    let raw = if let ast::Expr::Str(string) = expr {
+        decode_simple_nix_str(string)
+            .ok_or_else(|| CompileError::InvalidQuotaProfile(format!("{field}: interpolated string")))?
+    } else {
+        expr.syntax().text().to_string().trim().to_owned()
+    };
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).map_err(|_| {
+            CompileError::InvalidQuotaProfile(format!("{field}: invalid quantity `{raw}`"))
+        });
+    }
+    parse_quantity(trimmed).map_err(|_| {
+        CompileError::InvalidQuotaProfile(format!("{field}: invalid quantity `{raw}`"))
+    })
+}
+
+fn extract_quota_profile(
+    name: &str,
+    profile_set: &ast::AttrSet,
+) -> Result<QuotaProfile, CompileError> {
+    let mut sustained_bps: Option<u64> = None;
+    let mut burst_bytes: Option<u64> = None;
+    let mut max_iops: Option<u64> = None;
+    let mut max_fids: Option<u64> = None;
+    let mut qos_class: Option<u8> = None;
+    let mut flags = 0u8;
+    for entry in profile_set.attrpath_values() {
+        let Some(key) = single_key(&entry) else { continue };
+        let Some(value) = entry.value() else { continue };
+        let path = format!("quotaProfiles.{name}.{key}");
+        match key.as_str() {
+            "sustainedBps" => sustained_bps = Some(extract_quota_quantity(&value, &path)?),
+            "burstBytes" => burst_bytes = Some(extract_quota_quantity(&value, &path)?),
+            "maxIops" => max_iops = Some(extract_quota_quantity(&value, &path)?),
+            "maxFids" => max_fids = Some(extract_quota_quantity(&value, &path)?),
+            "qosClass" => {
+                let parsed = if let ast::Expr::Str(string) = &value {
+                    let text = decode_simple_nix_str(string).ok_or_else(|| {
+                        CompileError::InvalidQuotaProfile(format!("{path}: interpolated string"))
+                    })?;
+                    parse_qos_class(&text)
+                } else {
+                    let raw = extract_u64(&value, &path)?;
+                    if raw <= 3 { Ok(raw as u8) } else { Err(r9_rbac::QuotaError::InvalidQosClass) }
+                };
+                qos_class = Some(parsed.map_err(|_| {
+                    CompileError::InvalidQuotaProfile(format!("{path}: invalid qos class"))
+                })?);
+            }
+            "elastic" => {
+                if extract_bool(&value).unwrap_or(false) {
+                    flags |= r9_rbac::quota::QUOTA_FLAG_ELASTIC_BORROW;
+                }
+            }
+            "hardReject" => {
+                if extract_bool(&value).unwrap_or(false) {
+                    flags |= r9_rbac::quota::QUOTA_FLAG_HARD_REJECT;
+                }
+            }
+            "denyBulkOnCongestion" => {
+                if extract_bool(&value).unwrap_or(false) {
+                    flags |= r9_rbac::quota::QUOTA_FLAG_DENY_BULK_ON_CONGESTION;
+                }
+            }
+            other => {
+                return Err(CompileError::InvalidQuotaProfile(format!(
+                    "quotaProfiles.{name}.{other} is not a quota profile field"
+                )));
+            }
+        }
+    }
+    let sustained_bps = sustained_bps.ok_or_else(|| {
+        CompileError::InvalidQuotaProfile(format!("quotaProfiles.{name}.sustainedBps missing"))
+    })?;
+    let burst_bytes = burst_bytes.ok_or_else(|| {
+        CompileError::InvalidQuotaProfile(format!("quotaProfiles.{name}.burstBytes missing"))
+    })?;
+    let max_iops = max_iops.ok_or_else(|| {
+        CompileError::InvalidQuotaProfile(format!("quotaProfiles.{name}.maxIops missing"))
+    })?;
+    let max_fids = max_fids.ok_or_else(|| {
+        CompileError::InvalidQuotaProfile(format!("quotaProfiles.{name}.maxFids missing"))
+    })?;
+    let qos_class = qos_class.ok_or_else(|| {
+        CompileError::InvalidQuotaProfile(format!("quotaProfiles.{name}.qosClass missing"))
+    })?;
+    let burst_bytes = u32::try_from(burst_bytes).map_err(|_| {
+        CompileError::InvalidQuotaProfile(format!("quotaProfiles.{name}.burstBytes exceeds u32"))
+    })?;
+    let max_iops = u32::try_from(max_iops).map_err(|_| {
+        CompileError::InvalidQuotaProfile(format!("quotaProfiles.{name}.maxIops exceeds u32"))
+    })?;
+    let max_stateful_fids = u16::try_from(max_fids).map_err(|_| {
+        CompileError::InvalidQuotaProfile(format!("quotaProfiles.{name}.maxFids exceeds u16"))
+    })?;
+    let profile = QuotaProfile {
+        sustained_bps,
+        burst_bytes,
+        max_iops,
+        max_stateful_fids,
+        qos_class,
+        flags,
+    };
+    profile.validate().map_err(|_| {
+        CompileError::InvalidQuotaProfile(format!("quotaProfiles.{name} failed validation"))
+    })?;
+    Ok(profile)
 }
 
 fn single_key(entry: &ast::AttrpathValue) -> Option<String> {
