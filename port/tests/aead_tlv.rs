@@ -923,3 +923,24 @@ fn aead_tlv_zero_deadline_is_expired() {
         "a zero relative deadline is an expired request"
     );
 }
+
+#[test]
+fn aead_tlv_deadline_deduction_and_expiry_match_userland_codec() {
+    let exts = Exts { deadline: Some(1_000_000_000), ..Exts::default() };
+    let mut area = Vec::new();
+    tlv::encode(&exts, &mut area);
+    let mut user_area = area.clone();
+    let port_remaining = tlv::deduct_deadline(&mut area, exts.mask(), 125_000_000).unwrap();
+    let user_remaining =
+        r9_tlv::deduct_deadline(&mut user_area, exts.mask(), 125_000_000).unwrap();
+    assert_eq!(port_remaining, 875_000_000);
+    assert_eq!(user_remaining, port_remaining);
+    assert_eq!(area, user_area);
+    assert_eq!(tlv::parse(exts.mask(), &area).unwrap().deadline, Some(875_000_000));
+
+    let before = area.clone();
+    assert!(tlv::deduct_deadline(&mut area, exts.mask(), 1_000_000_000).is_err());
+    assert!(r9_tlv::deduct_deadline(&mut user_area, exts.mask(), 1_000_000_000).is_err());
+    assert_eq!(area, before);
+    assert_eq!(user_area, before);
+}

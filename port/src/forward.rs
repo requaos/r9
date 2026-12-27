@@ -70,6 +70,33 @@ pub const ERR_QUIESCED: &str = "forwarding: write quiesced for revoke";
 pub const ERR_RESTART_UNCERTAIN: &str = "forwarding: proxy restarted before durable commit";
 /// The proxy is carrying an uncertain/unconfirmed failure across a reconnect.
 pub const ERR_RECONNECT_UNCERTAIN: &str = "forwarding: upstream reconnect before durable commit";
+/// A forwarded relative `EXT_DEADLINE` expired at this relay hop.
+pub const ERR_DEADLINE_EXPIRED: &str = "forwarding: relay deadline expired";
+/// A forwarded `EXT_DEADLINE` TLV was malformed or unrepresentable.
+pub const ERR_DEADLINE_MALFORMED: &str = "forwarding: malformed relay deadline";
+
+/// Deduct local residence milliseconds from a forwarded relative
+/// `EXT_DEADLINE` record using the shared TLV helper.
+pub fn relay_deadline(
+    area: &mut [u8],
+    mask: u16,
+    arrived_ms: u64,
+    now_ms: u64,
+) -> core::result::Result<u64, &'static str> {
+    if mask & crate::chan::EXT_DEADLINE == 0 {
+        return Ok(u64::MAX);
+    }
+    let elapsed_ms = now_ms.saturating_sub(arrived_ms);
+    let residence_ns = crate::clock::ms_to_ns_checked(elapsed_ms)
+        .ok_or(ERR_DEADLINE_MALFORMED)?;
+    tlv::deduct_deadline(area, mask, residence_ns).map_err(|err| {
+        if tlv::is_deadline_expired_error(err) {
+            ERR_DEADLINE_EXPIRED
+        } else {
+            ERR_DEADLINE_MALFORMED
+        }
+    })
+}
 
 /// The four distinct durability states of locked spec §7.1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -2129,5 +2156,44 @@ fn upstream_error_word(ename: &[u8]) -> &'static str {
         b"durable sync failed" => "durable sync failed",
         b"i/o error" => "i/o error",
         _ => crate::devmnt::server_words(ename),
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deadline_area(budget_ns: u64) -> (Vec<u8>, u16) {
+        let exts = Exts { deadline: Some(budget_ns), ..Exts::default() };
+        let mut area = Vec::new();
+        tlv::encode(&exts, &mut area);
+        (area, exts.mask())
+    }
+
+    #[test]
+    fn relay_deadline_deducts_residence_and_drops_expired() {
+        let (mut area, mask) = deadline_area(1_000_000_000);
+        assert_eq!(relay_deadline(&mut area, mask, 100, 125), Ok(975_000_000));
+        let parsed = tlv::parse(mask, &area).unwrap();
+        assert_eq!(parsed.deadline, Some(975_000_000));
+
+        let unchanged = area.clone();
+        assert_eq!(
+            relay_deadline(&mut area, mask, 100, 1100),
+            Err(ERR_DEADLINE_EXPIRED)
+        );
+        assert_eq!(area, unchanged, "expired relay leaves the TLV area untouched");
+
+        assert_eq!(relay_deadline(&mut [], 0, 0, 100), Ok(u64::MAX));
+        assert_eq!(
+            relay_deadline(&mut [0u8; 8], crate::chan::EXT_DEADLINE, 0, 1),
+            Err(ERR_DEADLINE_MALFORMED)
+        );
+        let (mut area, mask) = deadline_area(1_000_000_000);
+        assert_eq!(
+            relay_deadline(&mut area, mask, 0, u64::MAX),
+            Err(ERR_DEADLINE_MALFORMED)
+        );
     }
 }
