@@ -1,0 +1,19 @@
+[package]
+name = "meshviz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone userland workspace, never a member of the kernel workspace.
+[workspace]
+
+[dependencies]
+ds = { path = "../../../../../ds" }
+r9-draw = { path = "../../../lib/r9-draw" }
+r9-gpui = { path = "../../../lib/r9-gpui" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
