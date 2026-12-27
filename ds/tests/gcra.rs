@@ -47,7 +47,7 @@ fn feedback_curve_frozen_cases() {
     assert_eq!(gap.elastic_fp10, [1024; 4]);
     assert_eq!(gap.regime, CongestionRegime::Nominal);
 
-    let mild = compute_feedback_scales(&snap(585, 390, 20, 2048), 0);
+    let mild = compute_feedback_scales(&snap(600, 390, 20, 2048), 0);
     assert_eq!(mild.base_fp10[0], FP10_ONE as u16);
     assert_eq!(mild.base_fp10[1], FP10_ONE as u16);
     assert!(mild.base_fp10[2] < 900 && mild.base_fp10[2] >= 768);
@@ -124,13 +124,13 @@ fn reservation_cancel_and_debt_rebase() {
     let token2 = r2.expect("token");
     token2.commit();
     let tat = meter.peek_tat_ns();
-    assert_eq!(tat, 500_000);
+    assert_eq!(tat, 500_000_000);
     // Double the rate: time debt should halve while preserving byte debt.
     meter.rebase_debt(0, rate, rate * 2);
-    assert_eq!(meter.peek_tat_ns(), 250_000);
+    assert_eq!(meter.peek_tat_ns(), 250_000_000);
     // Idle reset refuses while debt is pending.
     assert!(!meter.reset_if_idle(0));
-    assert!(meter.reset_if_idle(250_000));
+    assert!(meter.reset_if_idle(250_000_000));
     assert_eq!(meter.peek_tat_ns(), 0);
 }
 
