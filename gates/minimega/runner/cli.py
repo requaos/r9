@@ -428,6 +428,18 @@ def run_single_attempt(
                 repo=repo,
                 started_at=started,
             )
+        except lifecycle.LifecycleError as exc:
+            result = make_blocked_result(
+                entry=entry,
+                arch=arch,
+                attempt_id=attempt_id,
+                venue_summary=venue_summary,
+                blocker=exc.name,
+                reason=str(exc),
+                namespace=namespace,
+                repo=repo,
+                started_at=started,
+            )
         except Exception as exc:  # noqa: BLE001
             evidence.log("runner exception:\n" + traceback.format_exc())
             result = _error_result(
