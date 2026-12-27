@@ -485,6 +485,7 @@ pub struct Discovery {
     mount_id: u32,
     counters: RelayCounters,
     last_drop: Option<DropReason>,
+    last_drop_peer: Option<([u8; 16], u64)>,
 }
 
 impl Discovery {
@@ -497,6 +498,7 @@ impl Discovery {
             mount_id: 1,
             counters: RelayCounters::default(),
             last_drop: None,
+            last_drop_peer: None,
         }
     }
 
@@ -514,6 +516,12 @@ impl Discovery {
 
     pub fn last_drop(&self) -> Option<DropReason> {
         self.last_drop
+    }
+
+    /// The `(origin node_id, nonce)` of the last authenticated drop, when
+    /// the dropped frame had been parsed before the drop.
+    pub fn last_drop_peer(&self) -> Option<([u8; 16], u64)> {
+        self.last_drop_peer
     }
 
     fn drop_for(&mut self, reason: DropReason) {
@@ -547,6 +555,7 @@ impl Discovery {
         now_ms: u64,
         verifier: &mut dyn Verifier,
     ) -> Vec<Action> {
+        self.last_drop_peer = None;
         let (body, shim) = if frame.len() == 208 {
             (frame, None)
         } else if frame.len() == RELAY_DATAGRAM_LEN {
@@ -585,18 +594,22 @@ impl Discovery {
         };
         let incoming_hop = shim.map(|s| s.hop_limit).unwrap_or(beacon.hop_limit);
         if incoming_hop == 0 {
+            self.last_drop_peer = Some((beacon.node_id, beacon.nonce));
             self.drop_for(DropReason::HopLimit);
             return Vec::new();
         }
         if self.relay.contains(beacon.node_id, beacon.nonce, now_ms) {
+            self.last_drop_peer = Some((beacon.node_id, beacon.nonce));
             self.drop_for(DropReason::Duplicate);
             return Vec::new();
         }
         if let Err(Reject::Replay) = self.validator.admit_replay(&beacon) {
+            self.last_drop_peer = Some((beacon.node_id, beacon.nonce));
             self.drop_for(DropReason::Replay);
             return Vec::new();
         }
         if !self.relay.admit(beacon.node_id, beacon.nonce, now_ms) {
+            self.last_drop_peer = Some((beacon.node_id, beacon.nonce));
             self.drop_for(DropReason::Duplicate);
             return Vec::new();
         }
@@ -1166,6 +1179,7 @@ mod tests {
         assert!(duplicate.iter().all(|a| !matches!(a, Action::Dial { .. } | Action::Relay { .. })));
         assert_eq!(b.relay_counters().duplicate, 1);
         assert_eq!(b.last_drop(), Some(DropReason::Duplicate));
+        assert_eq!(b.last_drop_peer(), Some((NODE_A, 11)));
         assert_eq!(b.peers().count(), 1);
 
         let mut c = Discovery::new(policy());
@@ -1230,6 +1244,242 @@ mod tests {
         assert_eq!(g.peers().count(), 0);
         assert!(g.on_datagram(&raw[..207], 0, &mut auth).is_empty());
         assert_eq!(g.relay_counters().malformed_shim, 2);
+    }
+
+    struct CountingVerifier {
+        pubkey: [u8; 32],
+        calls: usize,
+    }
+
+    impl Verifier for CountingVerifier {
+        fn verify(&mut self, frame: &[u8; 208]) -> Auth {
+            self.calls += 1;
+            match MeshBeaconV1::decode_wire(frame) {
+                Ok(b) if b.signature_ok(&DalekEd25519, &self.pubkey) => Auth::Ok,
+                _ => Auth::Bad,
+            }
+        }
+    }
+
+    #[test]
+    fn test_mesh_relay_shim_duplicate_before_peer_and_bounds_coalesce() {
+        let (raw, key) = signed_frame_with_hop(NODE_A, 21, 3, 101, 1);
+        let mut auth = verifier(key);
+        let mut b = Discovery::new(policy());
+        let first = b.on_datagram(&raw, 0, &mut auth);
+        assert!(first.iter().any(|a| matches!(a, Action::Relay { hop_left: 2, .. })));
+        let peer_key = PeerKey {
+            node_id: NODE_A,
+            class: "gpu".to_string(),
+            instance: "compute".to_string(),
+        };
+        let seen_before = b.peer(&peer_key).unwrap().last_seen_ms;
+
+        let Action::Relay { wire, src_node, dst_node, path_epoch, lane, hop_left } = first
+            .iter()
+            .find(|a| matches!(a, Action::Relay { .. }))
+            .unwrap()
+            .clone()
+        else {
+            unreachable!()
+        };
+        assert_eq!((src_node, dst_node, path_epoch, lane, hop_left), (NODE_A, BROADCAST_DST, 0, 0, 2));
+        let shimmed = encode_relay_datagram(src_node, dst_node, 1, lane, hop_left, &wire);
+        assert_eq!(shimmed[39], 2);
+        assert_eq!(shimmed[40 + 94], 3, "the signed body hop_limit is untouched");
+        assert_eq!(&shimmed[40..], &raw);
+
+        // C receives B's shim once, relays hop 1, and a second copy of the
+        // same nonce is a duplicate before any peer or relay side effect.
+        let mut c = Discovery::new(policy());
+        let c_first = c.on_datagram(&shimmed, 100, &mut auth);
+        let c_relay = c_first
+            .iter()
+            .find_map(|a| match a {
+                Action::Relay { hop_left, src_node, dst_node, path_epoch, lane, .. } => {
+                    Some((*hop_left, *src_node, *dst_node, *path_epoch, *lane))
+                }
+                _ => None,
+            })
+            .expect("C relays B's shim");
+        assert_eq!(c_relay, (1, NODE_A, BROADCAST_DST, 1, 0));
+        assert!(c_first.iter().any(|a| matches!(a, Action::Dial { .. })));
+        assert_eq!(c.peers().count(), 1);
+        let last_seen = c.peer(&peer_key).unwrap().last_seen_ms;
+        let relayed_before = c.relay_counters().relayed;
+
+        let duplicate = c.on_datagram(&shimmed, 200, &mut auth);
+        assert!(duplicate.is_empty(), "duplicate is not relayed or re-dialed: {duplicate:?}");
+        assert_eq!(c.relay_counters().duplicate, 1);
+        assert_eq!(c.relay_counters().replay, 0, "duplicate admission precedes anti-replay");
+        assert_eq!(c.relay_counters().relayed, relayed_before);
+        assert_eq!(c.last_drop(), Some(DropReason::Duplicate));
+        assert_eq!(c.last_drop_peer(), Some((NODE_A, 21)));
+        assert_eq!(c.peers().count(), 1);
+        assert_eq!(c.peer(&peer_key).unwrap().last_seen_ms, last_seen);
+
+        let src = c_relay.1;
+        let dst = c_relay.2;
+        let win = c_relay.4;
+        let c_wire = match &c_first {
+            actions => {
+                let Action::Relay { wire, .. } = actions
+                    .iter()
+                    .find(|a| matches!(a, Action::Relay { .. }))
+                    .unwrap()
+                else {
+                    unreachable!()
+                };
+                *wire
+            }
+        };
+        let c_dg = encode_relay_datagram(src, dst, 1, win, 1, &c_wire);
+        let mut d = Discovery::new(policy());
+        let d_actions = d.on_datagram(&c_dg, 0, &mut auth);
+        let Action::Relay { hop_left: d_hop, src_node: d_src, dst_node: d_dst, .. } = d_actions
+            .iter()
+            .find(|a| matches!(a, Action::Relay { .. }))
+            .unwrap()
+            .clone()
+        else {
+            unreachable!()
+        };
+        assert_eq!((d_hop, d_src, d_dst), (0, NODE_A, BROADCAST_DST));
+        assert_eq!(d.relay_counters().relayed, 1);
+
+        // The zero-hop shim from D is dropped by its receiver before body
+        // verification or any peer/cache side effect.
+        let Action::Relay { wire: d_wire, lane: d_lane, .. } = d_actions
+            .iter()
+            .find(|a| matches!(a, Action::Relay { .. }))
+            .unwrap()
+            .clone()
+        else {
+            unreachable!()
+        };
+        let zero = encode_relay_datagram(d_src, d_dst, 1, d_lane, 0, &d_wire);
+        assert_eq!(zero[39], 0);
+        assert_eq!(&zero[40..], &raw);
+        let mut counting = CountingVerifier { pubkey: key, calls: 0 };
+        let mut e = Discovery::new(policy());
+        let dropped = e.on_datagram(&zero, 0, &mut counting);
+        assert!(dropped.is_empty());
+        assert_eq!(counting.calls, 0, "zero-hop shim is dropped before verification");
+        assert_eq!(e.relay_counters().hop_limit, 1);
+        assert_eq!(e.relay_counters().relayed, 0);
+        assert_eq!(e.peers().count(), 0);
+        assert_eq!(e.last_drop(), Some(DropReason::HopLimit));
+        assert_eq!(e.last_drop_peer(), None);
+
+        // B still holds its peer and only relayed its own first copy.
+        assert_eq!(b.peers().count(), 1);
+        assert_eq!(b.peer(&peer_key).unwrap().last_seen_ms, seen_before);
+    }
+
+    #[test]
+    fn test_mesh_relay_monotonic_antireplay_after_duplicate_admission() {
+        let seed = [7u8; 32];
+        let pubkey = DalekEd25519.pubkey_from_seed(&seed);
+        let mut auth = CountingVerifier { pubkey, calls: 0 };
+        let (newer, _) = signed_frame_with_hop(NODE_A, 30, 3, 101, 1);
+        let (older, _) = signed_frame_with_hop(NODE_A, 29, 3, 101, 1);
+        let mut d = Discovery::new(policy());
+        let accepted = d.on_datagram(&newer, 0, &mut auth);
+        assert!(accepted.iter().any(|a| matches!(a, Action::Relay { .. })));
+        assert_eq!(d.peers().count(), 1);
+
+        let duplicate = d.on_datagram(&newer, 1, &mut auth);
+        assert!(duplicate.is_empty());
+        assert_eq!(d.relay_counters().duplicate, 1);
+        assert_eq!(d.relay_counters().replay, 0);
+        assert_eq!(d.last_drop(), Some(DropReason::Duplicate));
+
+        let relayed_before = d.relay_counters().relayed;
+        let last_seen_before = d
+            .peers()
+            .next()
+            .unwrap()
+            .last_seen_ms;
+        let replay = d.on_datagram(&older, 2, &mut auth);
+        assert!(replay.is_empty(), "an older unseen nonce is rejected as Replay: {replay:?}");
+        assert_eq!(d.relay_counters().replay, 1);
+        assert_eq!(d.relay_counters().duplicate, 1, "duplicate stays distinct from replay");
+        assert_eq!(d.relay_counters().relayed, relayed_before);
+        assert_eq!(d.last_drop(), Some(DropReason::Replay));
+        assert_eq!(d.last_drop_peer(), Some((NODE_A, 29)));
+        assert_eq!(d.peers().next().unwrap().last_seen_ms, last_seen_before);
+
+        // A fresh higher nonce is admitted and its duplicate is dropped
+        // without changing the highest-nonce replay state.
+        let (newest, _) = signed_frame_with_hop(NODE_A, 31, 3, 101, 1);
+        assert!(d.on_datagram(&newest, 3, &mut auth).iter().any(|a| matches!(a, Action::Relay { .. })));
+        let dup_newest = d.on_datagram(&newest, 4, &mut auth);
+        assert!(dup_newest.is_empty());
+        assert_eq!(d.relay_counters().duplicate, 2);
+        assert_eq!(d.relay_counters().replay, 1);
+        assert_eq!(auth.calls, 5, "each received frame is structurally authenticated");
+    }
+
+    #[test]
+    fn test_mesh_shim_validation_is_ordered_before_side_effects() {
+        let (raw, key) = signed_frame_with_hop(NODE_A, 41, 3, 101, 1);
+        let shimmed = encode_relay_datagram(
+            NODE_A,
+            BROADCAST_DST,
+            7,
+            ROUTE_LANE_CONTROL,
+            2,
+            &raw,
+        );
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("payload_len", {
+                let mut v = shimmed.to_vec();
+                v[32..36].copy_from_slice(&207u32.to_le_bytes());
+                v
+            }),
+            ("lane", {
+                let mut v = shimmed.to_vec();
+                v[38] = 1;
+                v
+            }),
+            ("dst", {
+                let mut v = shimmed.to_vec();
+                v[0] = 0x11;
+                v
+            }),
+            ("short", shimmed[..247].to_vec()),
+            ("oversize", vec![0u8; 249]),
+        ];
+        for (label, frame) in cases {
+            let mut counting = CountingVerifier { pubkey: key, calls: 0 };
+            let mut d = Discovery::new(policy());
+            assert!(d.on_datagram(&frame, 0, &mut counting).is_empty(), "{label}");
+            assert_eq!(counting.calls, 0, "{label}: malformed shim never verifies the body");
+            assert_eq!(d.relay_counters().malformed_shim, 1, "{label}");
+            assert_eq!(d.relay_counters().relayed, 0, "{label}");
+            assert_eq!(d.peers().count(), 0, "{label}");
+            assert_eq!(d.last_drop(), Some(DropReason::MalformedShim), "{label}");
+            assert_eq!(d.last_drop_peer(), None, "{label}");
+            assert!(
+                d.on_datagram(&shimmed, 1, &mut counting)
+                    .iter()
+                    .any(|a| matches!(a, Action::Relay { .. })),
+                "{label}: malformed shim leaves no cache/validator side effect"
+            );
+        }
+
+        // Raw signed hop_limit 0 is authenticated and dropped before cache,
+        // anti-replay, relay, or peer update.
+        let (zero_raw, _) = signed_frame_with_hop(NODE_A, 42, 0, 101, 1);
+        let mut counting = CountingVerifier { pubkey: key, calls: 0 };
+        let mut d = Discovery::new(policy());
+        assert!(d.on_datagram(&zero_raw, 0, &mut counting).is_empty());
+        assert_eq!(counting.calls, 1);
+        assert_eq!(d.relay_counters().hop_limit, 1);
+        assert_eq!(d.relay_counters().relayed, 0);
+        assert_eq!(d.peers().count(), 0);
+        assert_eq!(d.last_drop(), Some(DropReason::HopLimit));
+        assert_eq!(d.last_drop_peer(), Some((NODE_A, 42)));
     }
 
     #[test]

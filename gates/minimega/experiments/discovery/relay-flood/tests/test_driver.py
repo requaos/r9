@@ -31,6 +31,49 @@ _SPEC.loader.exec_module(driver)
 EXPECTED_NODES = ["cpu01", "cpu02", "cpu03", "cpu04"]
 EXPECTED_ROLES = {"cpu01": "A", "cpu02": "B", "cpu03": "C", "cpu04": "D"}
 EXPECTED_LINKS = {"cpu01": "1", "cpu02": "2", "cpu03": "2", "cpu04": "1"}
+ROLE_NODES = {"A": "a" * 32, "B": "b" * 32, "C": "c" * 32, "D": "d" * 32}
+ROLE_SERIALS = {"A": 1, "B": 2, "C": 3, "D": 4}
+INTERFACES = {
+    "A": ("10.121.0.1", "255.255.255.0", "-", "-"),
+    "B": ("10.121.0.2", "255.255.255.0", "10.122.0.2", "255.255.255.0"),
+    "C": ("10.122.0.3", "255.255.255.0", "10.123.0.3", "255.255.255.0"),
+    "D": ("10.123.0.4", "255.255.255.0", "-", "-"),
+}
+
+
+def synthetic_cert(role: str) -> str:
+    serial = ROLE_SERIALS[role]
+    cert = bytearray(152)
+    cert[0] = 1
+    cert[90:94] = serial.to_bytes(4, "little")
+    return cert.hex()
+
+
+def synthetic_feed(role: str) -> str:
+    psk = f"{role.lower()}" * 64
+    lines = [
+        f"key proto=mesh_ca dom={driver.RELAY_DOMAIN} kid=1 epoch=1 pub={'ca' * 32}",
+        (
+            f"key proto=mesh_id dom={driver.RELAY_DOMAIN} "
+            f"role={'server' if role == 'A' else 'client'} "
+            f"!priv={role.lower() * 64} cert={synthetic_cert(role)}"
+        ),
+    ]
+    for peer in ("A", "B", "C", "D"):
+        if peer == role:
+            continue
+        lines.append(
+            f"key proto=mesh_peer dom={driver.RELAY_DOMAIN} node={ROLE_NODES[peer]} "
+            f"rs={peer.lower() * 64} sign={peer.lower() * 64} "
+            f"cert={synthetic_cert(peer)} !psk={psk}"
+        )
+    lines.append(f"key proto=mesh_peer dom={driver.RELAY_DOMAIN} !psk={psk}")
+    return "\n".join(lines) + "\n"
+
+
+def default_recv_handler(node: str, guest_path: str) -> bytes:
+    role = Path(guest_path).stem.upper()
+    return synthetic_feed(role).encode()
 
 
 class FakeVenue:
@@ -68,6 +111,8 @@ class FakeBoundCc:
                 exc = exc.get(self.node)
             if exc is not None:
                 raise exc
+        if "relay_flood_setup.rc" in command and self.owner.setup_handler is not None:
+            return self.owner.setup_handler(self.node, command)
         return self.owner.handler(self.node, command)
 
     def stage_file(self, rel_path: str, data: bytes | bytearray | str) -> str:
@@ -77,9 +122,8 @@ class FakeBoundCc:
 
     def recv_file(self, guest_path: str) -> bytes | str:
         self.owner.recv_calls.append((self.node, guest_path))
-        if self.owner.recv_handler is None:
-            raise FileNotFoundError(guest_path)
-        return self.owner.recv_handler(self.node, guest_path)
+        handler = self.owner.recv_handler or default_recv_handler
+        return handler(self.node, guest_path)
 
 
 class FakeCc:
@@ -87,11 +131,13 @@ class FakeCc:
         self,
         handler=None,
         *,
+        setup_handler=None,
         recv_handler=None,
         exec_error=None,
         for_node_error=None,
     ):
         self.handler = handler or fail_markers_handler
+        self.setup_handler = setup_handler or setup_pass_handler
         self.recv_handler = recv_handler
         self.exec_error = exec_error
         self.for_node_error = for_node_error
@@ -111,11 +157,24 @@ class FakeCc:
         return FakeBoundCc(self, node)
 
 
+def setup_pass_handler(node: str, command: str) -> FakeExecResult:
+    if node != "cpu01":
+        return FakeExecResult(1, "MMASSERT1 setup FAIL wrong-node\nMMRESULT1 FAIL\n")
+    meta = " ".join(f"{role}={ROLE_NODES[role]}" for role in ("A", "B", "C", "D"))
+    return FakeExecResult(
+        0,
+        f"RELAYFLOOD_META {meta}\n"
+        f"RELAYFLOOD_SERIALS A=1 B=2 C=3 D=4\n"
+        "MMASSERT1 setup PASS keys-generated:ca=mesh_ca:peers=4:feeds=4\n"
+        "MMRESULT1 PASS\n",
+    )
+
+
 def fail_markers_handler(node: str, command: str) -> FakeExecResult:
     return FakeExecResult(
         1,
-        f"MMASSERT1 A1 FAIL missing-required-leg:beacon:{node}\n"
-        f"MMASSERT1 A2 FAIL missing-required-leg:beacon:{node}\n"
+        f"MMASSERT1 A1 FAIL relay-hop-assertion-failed:{node}\n"
+        f"MMASSERT1 A2 FAIL duplicate-suppression-not-observed:{node}\n"
         "MMRESULT1 FAIL\n",
     )
 
@@ -206,8 +265,16 @@ def legs_by_name(result):
     return {item["name"]: item for item in result["requiredLegs"]}
 
 
+def probe_exec_calls(cc):
+    calls = []
+    for node, command in cc.exec_calls:
+        if "relay_flood_probe.rc" in command:
+            calls.append((node, shlex.split(command)))
+    return calls
+
+
 class RelayFloodDriverTests(unittest.TestCase):
-    def test_default_probe_executes_all_four_nodes_and_fails_closed(self) -> None:
+    def test_default_probe_executes_setup_all_four_nodes_and_fails_closed(self) -> None:
         cc = FakeCc()
         _ctx, result, _evidence = run_driver(cc)
         self.assertEqual(validate_result(result), [])
@@ -215,20 +282,31 @@ class RelayFloodDriverTests(unittest.TestCase):
         self.assertFalse(result["functional"]["passed"])
         assertions = assertions_by_id(result)
         self.assertEqual(set(assertions), {"A1", "A2"})
-        for aid in ("A1", "A2"):
-            self.assertEqual(assertions[aid]["status"], "fail")
-            self.assertIn("missing-required-leg", assertions[aid]["detail"])
-        self.assertEqual(cc.for_node_calls, EXPECTED_NODES)
-        self.assertEqual([node for node, _ in cc.exec_calls], EXPECTED_NODES)
-        for node, command in cc.exec_calls:
-            argv = shlex.split(command)
+        self.assertEqual(assertions["A1"]["status"], "fail")
+        self.assertIn("relay-hop-assertion-failed", assertions["A1"]["detail"])
+        self.assertEqual(assertions["A2"]["status"], "fail")
+        self.assertIn("duplicate-suppression-not-observed", assertions["A2"]["detail"])
+        self.assertEqual(cc.for_node_calls, ["cpu01", "cpu01", "cpu02", "cpu03", "cpu04"])
+        setup_calls = [(n, c) for n, c in cc.exec_calls if "relay_flood_setup.rc" in c]
+        self.assertEqual(len(setup_calls), 1)
+        calls = probe_exec_calls(cc)
+        self.assertEqual(sorted(node for node, _ in calls), sorted(EXPECTED_NODES))
+        self.assertEqual(sorted(node for node, _ in calls), sorted(EXPECTED_NODES))
+        self.assertEqual(
+            sorted((node, guest) for node, guest in cc.recv_calls),
+            sorted(("cpu01", f"/tmp/relay-flood-keys/{role.lower()}.feed") for role in "ABCD"),
+        )
+        for node, argv in calls:
+            role = EXPECTED_ROLES[node]
+            serial = ROLE_SERIALS[role]
+            ip0, mask0, ip1, mask1 = INTERFACES[role]
             self.assertEqual(argv[0], "/bin/rc")
             self.assertEqual(argv[1], "/tmp/miniccc/files/scripts/relay_flood_probe.rc")
             self.assertEqual(
                 argv[2:],
                 [
                     node,
-                    EXPECTED_ROLES[node],
+                    role,
                     "3",
                     "60",
                     "cpu03",
@@ -238,18 +316,39 @@ class RelayFloodDriverTests(unittest.TestCase):
                     "239.9.9.9!9999",
                     "lab.r9",
                     EXPECTED_LINKS[node],
+                    str(serial),
+                    serial.to_bytes(4, "little").hex(),
+                    ROLE_NODES[role],
+                    ROLE_NODES["A"],
+                    "1",
+                    f"/tmp/miniccc/files/keys/{role.lower()}.feed",
+                    ip0,
+                    mask0,
+                    ip1,
+                    mask1,
+                    str(driver.PROBE_RUN_SEC),
                 ],
             )
         probe_bytes = (RELAY_DIR / "probe.rc").read_bytes()
+        setup_bytes = (RELAY_DIR / "setup.rc").read_bytes()
         lib_bytes = guest_api.guest_lib_path().read_bytes()
         for node in EXPECTED_NODES:
+            role = EXPECTED_ROLES[node]
             staged = dict(cc.staged[node])
             self.assertEqual(staged["lib/minimega-guest-api.rc"], lib_bytes)
             self.assertEqual(staged["scripts/relay_flood_probe.rc"], probe_bytes)
+            self.assertEqual(
+                staged[f"keys/{role.lower()}.feed"].decode("utf-8"),
+                synthetic_feed(role),
+            )
+        setup_staged = dict(cc.staged["cpu01"])
+        self.assertEqual(setup_staged["scripts/relay_flood_setup.rc"], setup_bytes)
         legs = legs_by_name(result)
         self.assertEqual(legs["registry"]["status"], "pass")
         self.assertEqual(legs["fixture"]["status"], "pass")
         self.assertEqual(legs["topology"]["status"], "pass")
+        self.assertEqual(legs["credentials"]["status"], "pass")
+        self.assertIn("certified_mesh_id=true", legs["credentials"]["detail"])
         self.assertEqual(legs["cleanup"]["status"], "pass")
         for node in EXPECTED_NODES:
             self.assertEqual(legs[f"guest.{node}"]["status"], "fail")
@@ -269,25 +368,83 @@ class RelayFloodDriverTests(unittest.TestCase):
         for node in EXPECTED_NODES:
             self.assertEqual(legs[f"guest.{node}"]["status"], "pass")
 
+    def test_setup_failure_fails_closed_before_probes(self) -> None:
+        failed = FakeExecResult(
+            1,
+            "MMASSERT1 setup FAIL setup-failed:domctl-init-ca\nMMRESULT1 FAIL\n",
+        )
+        cc = FakeCc(pass_markers_handler, setup_handler=lambda node, command: failed)
+        _ctx, result, _evidence = run_driver(cc)
+        self.assertEqual(result["status"], "red")
+        assertions = assertions_by_id(result)
+        for aid in ("A1", "A2"):
+            self.assertIn("setup-error", assertions[aid]["detail"])
+        legs = legs_by_name(result)
+        self.assertEqual(legs["credentials"]["status"], "fail")
+        self.assertEqual(legs["cleanup"]["status"], "pass")
+        self.assertEqual(probe_exec_calls(cc), [])
+        for node in EXPECTED_NODES:
+            self.assertEqual(legs[f"guest.{node}"]["status"], "fail")
+            self.assertIn("setup-failed", legs[f"guest.{node}"]["detail"])
+
+    def test_feed_contract_requires_cert_sign_psk_and_serial_binding(self) -> None:
+        mutations = {
+            "missing-sign": lambda feed: "\n".join(
+                " ".join(tok for tok in line.split() if not tok.startswith("sign="))
+                for line in feed.splitlines()
+            ) + "\n",
+            "missing-cert": lambda feed: "\n".join(
+                " ".join(tok for tok in line.split() if not tok.startswith("cert="))
+                for line in feed.splitlines()
+            ) + "\n",
+            "missing-psk": lambda feed: feed.replace("!psk=", "psk="),
+            "wrong-serial": lambda feed: feed.replace(
+                synthetic_cert("B"), synthetic_cert("A")
+            ),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label=label):
+                def recv(node: str, guest_path: str, mutate=mutate) -> bytes:
+                    role = Path(guest_path).stem.upper()
+                    text = synthetic_feed(role)
+                    if role == "B":
+                        text = mutate(text)
+                    return text.encode("utf-8")
+
+                cc = FakeCc(pass_markers_handler, recv_handler=recv)
+                _ctx, result, _evidence = run_driver(cc)
+                self.assertEqual(result["status"], "red")
+                assertions = assertions_by_id(result)
+                for aid in ("A1", "A2"):
+                    self.assertIn("feed-contract-failed", assertions[aid]["detail"])
+                legs = legs_by_name(result)
+                self.assertEqual(legs["credentials"]["status"], "fail")
+                self.assertEqual(probe_exec_calls(cc), [])
+
     def test_guest_marker_failures_fail_closed_for_both_assertions(self) -> None:
-        cc = FakeCc(markers_handler("A1 FAIL probe-unimplemented:M2.3:A1:test", "A2 FAIL probe-unimplemented:M2.3:A2:test"))
+        cc = FakeCc(
+            markers_handler(
+                "A1 FAIL relay-hop-assertion-failed:test",
+                "A2 FAIL duplicate-suppression-not-observed:test",
+            )
+        )
         _ctx, result, _evidence = run_driver(cc)
         self.assertEqual(result["status"], "red")
         assertions = assertions_by_id(result)
         self.assertEqual(assertions["A1"]["status"], "fail")
-        self.assertIn("probe-unimplemented:M2.3:A1:test", assertions["A1"]["detail"])
+        self.assertIn("relay-hop-assertion-failed:test", assertions["A1"]["detail"])
         self.assertEqual(assertions["A2"]["status"], "fail")
-        self.assertIn("probe-unimplemented:M2.3:A2:test", assertions["A2"]["detail"])
+        self.assertIn("duplicate-suppression-not-observed:test", assertions["A2"]["detail"])
         self.assertFalse(result["functional"]["passed"])
 
         partial_cc = FakeCc(
-            markers_handler("A1 FAIL probe-unimplemented:M2.3:A1:test", "A2 PASS partial")
+            markers_handler("A1 FAIL relay-hop-assertion-failed:test", "A2 PASS partial")
         )
         _partial_ctx, partial_result, _partial_evidence = run_driver(partial_cc)
         self.assertEqual(partial_result["status"], "red")
         partial_assertions = assertions_by_id(partial_result)
         self.assertEqual(partial_assertions["A1"]["status"], "fail")
-        self.assertIn("probe-unimplemented:M2.3:A1:test", partial_assertions["A1"]["detail"])
+        self.assertIn("relay-hop-assertion-failed:test", partial_assertions["A1"]["detail"])
         self.assertEqual(partial_assertions["A2"]["status"], "fail")
         self.assertIn("bind-error:failed-assertion", partial_assertions["A2"]["detail"])
 
@@ -295,8 +452,8 @@ class RelayFloodDriverTests(unittest.TestCase):
         def handler(node: str, command: str) -> FakeExecResult:
             if node == "cpu03":
                 return markers_handler(
-                    "A1 FAIL probe-unimplemented:M2.3:A1:cpu03",
-                    "A2 FAIL probe-unimplemented:M2.3:A2:cpu03",
+                    "A1 FAIL duplicate-nonce-not-dropped-at-cpu03",
+                    "A2 FAIL duplicate-nonce-not-dropped-at-cpu03",
                 )(node, command)
             return pass_markers_handler(node, command)
 
@@ -383,7 +540,7 @@ class RelayFloodDriverTests(unittest.TestCase):
             self.assertEqual(assertions[aid]["status"], "fail")
             self.assertIn("cpu02", assertions[aid]["detail"])
             self.assertIn("exec-failed", assertions[aid]["detail"])
-        self.assertEqual(cc.for_node_calls, EXPECTED_NODES)
+        self.assertEqual(cc.for_node_calls, ["cpu01", "cpu01", "cpu02", "cpu03", "cpu04"])
         legs = legs_by_name(result)
         self.assertEqual(legs["guest.cpu02"]["status"], "fail")
         self.assertEqual(legs["guest.cpu04"]["status"], "pass")
@@ -398,12 +555,12 @@ class RelayFloodDriverTests(unittest.TestCase):
             self.assertEqual(assertions2[aid]["status"], "fail")
             self.assertIn("cpu03", assertions2[aid]["detail"])
             self.assertIn("cc-down", assertions2[aid]["detail"])
-        self.assertEqual(cc2.for_node_calls, EXPECTED_NODES)
+        self.assertEqual(cc2.for_node_calls, ["cpu01", "cpu01", "cpu02", "cpu03", "cpu04"])
 
     def test_secrets_and_large_payloads_are_redacted_and_bounded(self) -> None:
         long_detail = "x" * 1200
         handler = markers_handler(
-            "A1 FAIL token=supersecretvalue123:probe-unimplemented:M2.3:A1",
+            "A1 FAIL token=supersecretvalue123:relay-hop-assertion-failed",
             f"A2 FAIL {long_detail}",
         )
         cc = FakeCc(handler)
@@ -418,7 +575,7 @@ class RelayFloodDriverTests(unittest.TestCase):
         secret_cc = FakeCc(
             markers_handler(
                 "A1 FAIL !priv=deadbeefdeadbeefdeadbeefdeadbeef",
-                "A2 FAIL probe-unimplemented:M2.3:A2",
+                "A2 FAIL relay-hop-assertion-failed",
             )
         )
         _ctx2, result2, _evidence2 = run_driver(secret_cc)
@@ -460,7 +617,7 @@ class RelayFloodDriverTests(unittest.TestCase):
         self.assertEqual(cc3.for_node_calls, [])
         self.assertIn("registry-mismatch", assertions_by_id(result3)["A1"]["detail"])
 
-    def test_probe_script_contract_never_claims_pass_or_skips(self) -> None:
+    def test_probe_script_contract_uses_real_wire_assertions(self) -> None:
         source = (RELAY_DIR / "probe.rc").read_text(encoding="utf-8")
         self.assertTrue(source.startswith("#!/bin/rc\n"))
         self.assertIn(". /tmp/miniccc/files/lib/minimega-guest-api.rc", source)
@@ -469,28 +626,76 @@ class RelayFloodDriverTests(unittest.TestCase):
         self.assertEqual(source.count("{"), source.count("}"))
         self.assertNotIn("MMASSERT1", source)
         self.assertNotIn("MMRESULT1", source)
-        self.assertNotIn("mmpass", source)
+        self.assertNotIn("mmpass", source.replace("mmpass A1", "").replace("mmpass A2", ""))
         self.assertNotIn("SKIP", source.upper())
         self.assertNotIn("mmrequire_leg", source)
+        for blocker in ("missing-required-leg", "probe-unimplemented"):
+            self.assertNotIn(blocker, source)
         for token in (
-            "missing-required-leg",
-            "probe-unimplemented:M2.3:A1",
-            "probe-unimplemented:M2.3:A2",
-            "hop_limit",
-            "duplicate_loops",
-            "cpu03",
-            "0x0004",
-            "208",
-            "144",
-            "239.9.9.9!9999",
             "/bin/beacon",
             "/bin/discover",
-            "/bin/factotum",
-            "/mnt/factotum/ctl",
-            "/net/udp/clone",
+            "certified-mesh-id",
+            "hop_left=",
+            "expected_hop=2",
+            "expected_hop=1",
+            "expected_hop=0",
+            "body_hop=",
+            "relay node=",
+            "drop reason=duplicate",
+            "drop reason=hop_limit",
+            "discover: healthy node=",
+            "discover: srv ",
+            "initial-registration-failed",
+            "duplicate-nonce-not-dropped-at-cpu03",
+            "zero-hop-shim-not-dropped",
+            "multi-interface-listener-missing",
+            "239.9.9.9!9999",
+            "208",
+            "144",
+            "0x0004",
+            "exit 1",
         ):
             self.assertIn(token, source)
-        self.assertIn("exit 1", source)
+
+    def test_setup_script_generates_certified_ca_feeds_without_leaking_secrets(self) -> None:
+        source = (RELAY_DIR / "setup.rc").read_text(encoding="utf-8")
+        self.assertTrue(source.startswith("#!/bin/rc\n"))
+        self.assertIn(". /tmp/miniccc/files/lib/minimega-guest-api.rc", source)
+        self.assertIn("mm_init disc.relay-flood-setup", source)
+        self.assertEqual(source.count("{"), source.count("}"))
+        self.assertNotIn("probe-unimplemented", source)
+        self.assertNotIn("missing-required-leg", source)
+        for token in (
+            "/bin/domctl init-ca",
+            "/bin/domctl gen-node",
+            "/bin/domctl sign-pub",
+            "/bin/domctl issue-cert",
+            "role=server",
+            "cert=",
+            "rs=",
+            "sign=",
+            "!psk=",
+            "RELAYFLOOD_META",
+            "mmpass setup",
+            "mmfinish",
+        ):
+            self.assertIn(token, source)
+        self.assertNotIn("echo $psk", source)
+        self.assertNotIn("echo $sign\n", source)
+        self.assertNotIn("echo $pub$node", source)
+        self.assertNotIn("mmassert_no_secret", source)
+
+    def test_feed_contract_direct_validation(self) -> None:
+        node_ids = dict(ROLE_NODES)
+        for role in ("A", "B", "C", "D"):
+            ok, serial, detail = driver._validate_feed_contract(
+                synthetic_feed(role), role, node_ids
+            )
+            self.assertTrue(ok, detail)
+            self.assertEqual(serial, ROLE_SERIALS[role])
+        ok, _serial, detail = driver._validate_feed_contract("", "A", node_ids)
+        self.assertFalse(ok)
+        self.assertIn("empty", detail)
 
 
 if __name__ == "__main__":

@@ -502,9 +502,10 @@ pub fn read_ctl_rows(mut input: impl std::io::Read) -> std::io::Result<String> {
     String::from_utf8(bytes).map_err(|_| std::io::ErrorKind::InvalidData.into())
 }
 
-/// The local node id from factotum's `ctl` key list: the `mesh_id` line's
-/// `cert=` (the certificate carries its node id) or a `node=` attribute.
-pub fn node_id_from_ctl(dom: &str, text: &str) -> Option<[u8; 16]> {
+/// The certified local `mesh_id` identity from factotum's `ctl` key list:
+/// `(node_id, cert_serial)`.  An uncertified `node=` attribute is not a
+/// substitute for a certified local identity.
+pub fn certified_identity_from_ctl(dom: &str, text: &str) -> Option<([u8; 16], u32)> {
     let want_dom = format!("dom={dom}");
     for line in text.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -518,7 +519,27 @@ pub fn node_id_from_ctl(dom: &str, text: &str) -> Option<[u8; 16]> {
             && let Some(raw) = unhex(hex)
             && let Ok(cert) = crypto::cert::MeshCert::from_bytes(&raw)
         {
-            return Some(cert.node_id);
+            return Some((cert.node_id, cert.serial_id()));
+        }
+    }
+    None
+}
+
+/// The local node id from factotum's `ctl` key list: the `mesh_id` line's
+/// `cert=` (the certificate carries its node id) or an uncertified
+/// `node=` attribute for legacy test feeds.
+pub fn node_id_from_ctl(dom: &str, text: &str) -> Option<[u8; 16]> {
+    if let Some((node, _)) = certified_identity_from_ctl(dom, text) {
+        return Some(node);
+    }
+    let want_dom = format!("dom={dom}");
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if !fields.contains(&"proto=mesh_id")
+            || !fields.contains(&want_dom.as_str())
+            || fields.iter().any(|f| f.starts_with("disabled="))
+        {
+            continue;
         }
         if let Some(hex) = fields.iter().find_map(|f| f.strip_prefix("node="))
             && let Some(raw) = unhex(hex)
@@ -797,6 +818,14 @@ fe80::5254:ff:fe09:1                          1 6u
             cert.to_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>()
         );
         assert_eq!(node_id_from_ctl(DOM, &line), Some(cert.node_id));
+        assert_eq!(certified_identity_from_ctl(DOM, &line), Some((cert.node_id, 7)));
+        assert_eq!(certified_identity_from_ctl("other.dom", &line), None);
+        assert_eq!(
+            certified_identity_from_ctl(DOM, "key proto=mesh_id dom=lab.r9 node=a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\n"),
+            None,
+            "an uncertified node= line is not a certified local identity"
+        );
+        assert_eq!(certified_identity_from_ctl(DOM, ""), None);
         assert_eq!(node_id_from_ctl("other.dom", &line), None);
         assert_eq!(
             node_id_from_ctl(
