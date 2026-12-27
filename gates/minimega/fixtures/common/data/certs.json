@@ -1,0 +1,119 @@
+{
+  "schemaVersion": "minimega.fixtures.common.v1",
+  "description": "Persona certificate metadata shape (kid/domain/uid/groups/serials). Metadata only: M1 fixtures do not compile or sign; scenario drivers host-sign via domctl at run time.",
+  "authorities": {
+    "lab.r9": {
+      "domain": "lab.r9",
+      "kid": 1,
+      "seedTag": "domain ca",
+      "root": "glenda",
+      "validFromEpoch": 1,
+      "expiresEpoch": 100,
+      "initialCrl": {
+        "seq": 1,
+        "epoch": 1,
+        "empty": true
+      }
+    },
+    "partner.r9": {
+      "domain": "partner.r9",
+      "kid": 1,
+      "providerSlot": 1,
+      "scheme": "FROST",
+      "threshold": 2,
+      "participants": 3,
+      "validFromEpoch": 1,
+      "expiresEpoch": 100,
+      "allowedGroups64Ceiling": [ "archive", "federated" ],
+      "allowedPermCeiling": [ "walk", "read", "write", "append", "create", "stat", "lease_read", "lease_write" ],
+      "defaultRoles": [ "federated_guest" ],
+      "claimRoleMap": {
+        "16": [ "federated_member" ]
+      },
+      "maxCrlStalenessSec": 300
+    }
+  },
+  "certificates": [
+    {
+      "name": "glenda",
+      "domain": "lab.r9",
+      "kid": 1,
+      "uid": 1000,
+      "groupsMask": "0xffffffffffffffff",
+      "serial": null,
+      "flags": [ "AUTHORITY" ],
+      "node": "da01"
+    },
+    {
+      "name": "larry",
+      "domain": "lab.r9",
+      "kid": 1,
+      "uid": 1001,
+      "groupsMask": "0x0000000000000005",
+      "serial": 101,
+      "flags": [ "NODE", "USER" ],
+      "node": "cpu01"
+    },
+    {
+      "name": "curly",
+      "domain": "lab.r9",
+      "kid": 1,
+      "uid": 1002,
+      "groupsMask": "0x0000000000000005",
+      "serial": 102,
+      "flags": [ "NODE", "USER" ],
+      "node": "cpu02"
+    },
+    {
+      "name": "moe",
+      "domain": "lab.r9",
+      "kid": 1,
+      "uid": 1003,
+      "groupsMask": "0x0000000000000003",
+      "serial": 103,
+      "flags": [ "NODE", "USER" ],
+      "node": "cpu03"
+    },
+    {
+      "name": "bob",
+      "domain": "lab.r9",
+      "kid": 1,
+      "uid": 1004,
+      "groupsMask": "0x0000000000000008",
+      "serial": 104,
+      "flags": [ "NODE", "USER" ],
+      "node": "cpu04"
+    },
+    {
+      "name": "eve",
+      "domain": "lab.r9",
+      "kid": 1,
+      "uid": 1005,
+      "groupsMask": "0x0000000000000000",
+      "serial": 105,
+      "flags": [ "NODE", "USER" ],
+      "node": "cpu05"
+    },
+    {
+      "name": "dan",
+      "domain": "lab.r9",
+      "kid": 1,
+      "uid": 1006,
+      "groupsMask": "0x000000000000002f",
+      "serial": 106,
+      "flags": [ "NODE", "USER", "AUTHORITY" ],
+      "node": "da01"
+    },
+    {
+      "name": "alice",
+      "domain": "partner.r9",
+      "kid": 1,
+      "providerSlot": 1,
+      "uid": 2001,
+      "groupsMask": "0x0000000000000010",
+      "serial": 2101,
+      "flags": [ "USER" ],
+      "node": "cpu06"
+    }
+  ]
+}

@@ -1,0 +1,50 @@
+{
+  "schemaVersion": "minimega.fixtures.common.v1",
+  "experimentId": "disc.relay-flood",
+  "description": "Four-node A-B-C-D discovery relay flood, hop-limit, duplicate suppression, and group ACL fixture settings. Source: docs/r9-mesh-service-discovery.md sections 3-4 and TEST_MESH_RELAY_FLOOD.",
+  "topology": "relay-4",
+  "roles": {
+    "A": "cpu01",
+    "B": "cpu02",
+    "C": "cpu03",
+    "D": "cpu04"
+  },
+  "chain": [ "cpu01", "cpu02", "cpu03", "cpu04" ],
+  "edges": [
+    [ "cpu01", "cpu02" ],
+    [ "cpu02", "cpu03" ],
+    [ "cpu03", "cpu04" ]
+  ],
+  "beacon": {
+    "emitter": "cpu01",
+    "emitterRole": "A",
+    "multicastGroup": "239.9.9.9!9999",
+    "ttl": 2,
+    "initialHopLimit": 3,
+    "wireSizeBytes": 208,
+    "tbsSizeBytes": 144,
+    "hopLimitFieldOffset": 94,
+    "hopLimitDecrementPerRelay": 1,
+    "dropAtZero": true
+  },
+  "relay": {
+    "duplicateSuppression": true,
+    "duplicateWindowSec": 60,
+    "duplicateKey": [ "node_id", "nonce" ],
+    "loopPrevention": true,
+    "rateLimitPerEmitter": true,
+    "forwardsOnZeroHopLimit": false
+  },
+  "expected": {
+    "receivers": [ "cpu02", "cpu03", "cpu04" ],
+    "duplicateDropAt": "cpu03",
+    "noLoops": true,
+    "hopLimitExhaustedAt": "cpu04",
+    "droppedForwardAtZero": [ "cpu04" ]
+  },
+  "groupAcl": {
+    "requiredGroup": "pair_ab",
+    "requiredGroupMask": "0x0004",
+    "expectedError": "Eperm"
+  }
+}
