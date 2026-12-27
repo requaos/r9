@@ -65,7 +65,8 @@ Base workers on the current integration branch. If there is no budget for the is
 - Include ornament visual revision in shared snapshots and prevent stale V3D/Mali pointer-only base-scene reuse.
 - `growthTickMs` controls retained-state sampling, not intrinsic growth speed or vsync. All themes use elapsed `u64` time with bounded catch-up. Fix the prototype's missed-mutation and `last_tick_ms = 0` hazards.
 - At static maturity with sway disabled, ornaments contribute no timer deadline and no ornament-only frame. Do not claim zero unrelated process wakeups. Sway with eligible vines is intentionally periodic.
-- Enforce the plan's point/tendril/grid/quad/catch-up budgets with checked arithmetic before allocation. Global quad overflow follows deterministic back-to-front arbitration, not window ID order. Overflow sheds only the affected ornament with one bounded diagnostic; never panic, allocate without bound, or retry forever.
+- Enforce the plan's generator-count, per-theme collection, point/tendril/grid/quad/catch-up, per-window-byte, aggregate-grid-byte, and aggregate-memory budgets. Precompute ResourceRequests, use checked arithmetic before every allocation, and use `try_reserve` for Vec-like growth, including moss arrays and pillar columns; fixed-maximum map nodes require count/byte reservation instead. Low-/zero-quad grids still count.
+- Apply unified deterministic back-to-front resource admission, not window ID order. Resource-shed windows have no generator/deadline and use fixed coalesced diagnostics; never panic, allocate past a reservation, retain partial output, or retry on a timer forever.
 - No new `unsafe`, C dependency, external rasterizer, model file, proprietary artifact, `port/src` change, display-driver change, or private presenter.
 - Generic `GpuiCompositor`/`RioScenePresenter`, wsys, and `LegacyPresenter` are not native production substitutes. Do not expand them without a demonstrated production caller and an approved ownership update.
 - The `r9-desktop-config` v1 amendment requires explicit owner approval before editing the frozen contract. Preserve old fixture bytes with optional-at-default keys.
@@ -93,7 +94,7 @@ O0 baseline, API contracts, RED oracles, config-amendment approval
   -> O3 production reconciliation, scheduler, reload, CPU full-scene integration
   -> O4 V3D/Mali complete-scene parity and production caller audit
   -> O5 symmetric QEMU, stress, performance, docs, repeat checks
-  -> O6 physical VOP2/V3D/Mali acceptance or explicit pending/fail-closed status
+  -> O6 authorized physical acceptance + explicit V3D scope decision or pending/fail-closed status
 ```
 
 Configuration type signatures must be fixed before core code depends on them. O2 waits for a compiling core contract. O3 waits for all themes and configuration. O4 waits for CPU full-frame oracle parity. O6 is never replaced by host/QEMU evidence.
@@ -135,15 +136,15 @@ Configuration type signatures must be fixed before core code depends on them. O2
 ### O5 — Gates and hardening
 
 - Add symmetric x86_64/aarch64 QEMU four-window lifecycle/framebuffer coverage and full-gate wiring.
-- Stress overlapping windows, all themes, GUI/text, resize/sweep, config churn, atlas eviction, reset/fallback/recovery, oversized grids, and more than four simultaneously saturated windows for global overflow.
+- Stress overlapping windows, all themes, GUI/text, resize/sweep, config churn, atlas eviction, reset/fallback/recovery, oversized grids, more than 32 eligible windows, and low-/zero-quad generators exhausting aggregate memory/grid budgets. Assert `resource_stats` never exceeds a cap.
 - Record tick/raster/frame p50/p95/p99, primitive counts, retained memory, scheduler depth, and idle behavior.
 - Run final affected checks twice, update documentation/evidence, and safely remove completed worker worktrees.
 
 ### O6 — Physical gates
 
 - Run Orange Pi 5 Pro/RK3588S CPU/VOP2 scenarios with captures/logs/timings. Test Mali there only through a real production display backend; otherwise record explicit fail-closed evidence. RK3588S has no VideoCore/V3D path.
-- Run V3D scenarios on Raspberry Pi 4B/BCM2711 or another explicitly approved V3D-capable venue; never record Orange Pi as V3D evidence.
-- Validate full-frame correctness, ordering/clipping, physical pixel rules, no stale art/tearing/double presentation, and release/vsync under sustained input.
+- Keep V3D physical validation scope-pending: `.planning/PROJECT.md` marks Raspberry Pi hardware out of scope. Do not run Raspberry Pi 4B/BCM2711 without explicit owner approval, never record Orange Pi as V3D evidence, and otherwise report V3D physical evidence as out-of-scope/unclaimed.
+- Validate full-frame correctness, ordering/clipping, physical pixel rules, no stale art/tearing/double presentation, and release/vsync under sustained input on each authorized backend.
 - If hardware is unavailable, finish with “host/QEMU complete; physical gates pending,” not a false completion claim.
 
 ## Verification protocol
@@ -158,7 +159,7 @@ For each phase:
 6. Update `HowItWorks.md` and configuration documentation when behavior lands. Document any new unsafe site in `UNSAFE-AUDIT.md`; the intended count is zero.
 7. Keep raw logs under `target/gates/rio-living-window-ornaments/` and prune superseded logs. Reuse existing fixtures and assets.
 8. Before worktree removal, require a clean status and confirm commits remain reachable from a branch. Do not delete branches or unrelated workstreams.
-9. Stop for owner approval before any frozen-contract change not already approved, `port/src`/driver work, worktree-budget exception, architecture expansion, or push.
+9. Stop for owner approval before any frozen-contract change not already approved, `port/src`/driver work, worktree-budget exception, architecture expansion, Raspberry Pi/out-of-scope hardware work, or push.
 
 ## Completion evidence
 
@@ -167,6 +168,7 @@ Do not declare host implementation complete until all are demonstrated:
 - Default-disabled additive configuration passes all layers and old fixtures remain byte-identical.
 - All lifecycle paths reconcile correctly, including native wctl, labels, hide/workspace, close, pillar supporters, reload, and cancellation.
 - All four themes are deterministic, elapsed-time based, bounded, strictly exterior, and mature correctly.
+- `resource_stats` stays within generator-count, per-theme, per-window, aggregate-grid, aggregate-memory, and quad caps under low-/zero-quad and over-32-window pressure; overflow has deterministic admission, fixed diagnostics, and no timer retry.
 - CPU output matches a from-scratch oracle after every transition; idle frames emit no operations.
 - V3D/Mali complete scenes preserve order/clips, exactly match canonical CPU host-oracle pixels, and invalidate stale base caches; exactly one Paint render occurs.
 - No ornament hitbox, partial render/upload/scanout, private presenter, or new path backend exists.

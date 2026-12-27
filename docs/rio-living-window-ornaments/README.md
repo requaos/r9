@@ -24,12 +24,13 @@ This folder contains the executable design, concurrent workstream matrix, isolat
 - Existing Layout → Prepaint → Paint presenters and V3D → Mali → CPU selection; no private rendering or presentation path.
 - Damage only for scheduling/diagnostics. Every scheduled frame is complete and flips once; idle frames do nothing.
 - Zero ornament-owned deadlines at static maturity with sway disabled, without claiming zero unrelated process wakeups.
+- Pre-allocation per-theme, per-window, aggregate-grid, aggregate-memory, generator-count, and diagnostics budgets with deterministic back-to-front admission.
 - Default-disabled additive `services.desktop.ornaments` configuration through Nix, `r9-nixcfg`, `r9-desktop-config`, `svc/desktop.cfg`, and live activation.
 
 ## Execution and evidence
 
 Use one isolated integration worktree plus at most two worker worktrees, leaving `main` untouched and respecting existing global worktree ownership. Four theme agents and separate CPU/GPU adapter agents can work concurrently under the ownership rules in `EXECUTION.md`.
 
-The implementation follows the integrated [`rio-gpui-full-scene`](../rio-gpui-full-scene/README.md) contract. Host mocks, device/packet oracles, symmetric QEMU, and physical V3D/VOP2/Mali evidence remain separate gates. Physical completion cannot be inferred from host tests, and Mali remains fail-closed without a real production display backend.
+The implementation follows the integrated [`rio-gpui-full-scene`](../rio-gpui-full-scene/README.md) contract. Host mocks, device/packet oracles, symmetric QEMU, and authorized physical evidence remain separate gates. Physical completion cannot be inferred from host tests, Mali remains fail-closed without a real production display backend, and V3D physical work is scope-pending because Raspberry Pi hardware is out of project scope without an explicit owner decision.
 
 To execute, give the orchestrator [HANDOFF.md](HANDOFF.md). No implementation, push, frozen-config amendment, or unrelated worktree cleanup is authorized implicitly by this planning package.

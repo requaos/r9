@@ -24,15 +24,15 @@ Never promote H, D, or Q evidence to P. Production Mali remains fail-closed unle
 | **G0 baseline** | Existing rio, desktop-config, nixcfg, and full-scene checks; production presenter map; worktree inventory | H + recorded baseline | Not started |
 | **G1 configuration** | Disabled defaults; every enum; dwell/tick boundaries; invalid values; unknown/duplicate keys; old fixture byte stability; v1 round trips; canonical JSON; registered Nix/Rust fixture catalogs; real Nix/r9-nixcfg parity; option audit; enabled `ornaments.enable` fixture producing `desktop.cfg`; legacy rejection of customization | H, plus real `nix eval` parity where supported | Not started |
 | **G2 lifecycle** | Add/remove; empty desktop; dwell boundary; move/resize by mouse and native `wctl`; sweep start/end; hide/unhide; close; workspace/sticky changes; label-driven theme; config reload; stale-node removal; focus/content/cursor/restack events preserve generator incarnation, progress, per-window quads, ornament revision, and deadlines unless a pillar ledge actually changes | H | Not started |
-| **G3 generators** | All growth stages and maturity for moss, pillars, serifs, filigree; deterministic seed; cached output equals a freshly replayed generator at the same logical timestamp; finite coordinates/widths; point/tendril/grid/quad caps checked before allocation; no own-outer-rectangle intrusion; screen clipping | H | Not started |
+| **G3 generators** | All growth stages and maturity for moss, pillars, serifs, filigree; deterministic seed; cached output equals a freshly replayed generator at the same logical timestamp; finite coordinates/widths; moss border/mushroom/vine, pillar column, serif plate/path, filigree point/tendril/grid, and quad caps checked before allocation; per-window and aggregate byte accounting; no own-outer-rectangle intrusion; screen clipping | H | Not started |
 | **G4 pillar dependencies** | Screen-bottom and window ledges; only visible stationary lower windows; lower-window move/hide/close/workspace change revalidates upper pillars | H | Not started |
 | **G5 scheduling** | No frame before dwell; changed tick requests one frame; unchanged timeout requests none; late tick is bounded; mature/disabled/hidden states add no ornament deadline; `vineSway=true` is explicitly periodic | H | Not started |
 | **G6 CPU full scene** | Production `FullScenePresenter`; after-shadow/before-border/body order; overlap/occlusion; GUI holes; menu/sweep; pointer-only frames; removed art; empty scene; alternating disjoint updates; fresh-oracle pixel equality | H + D where existing redraw oracles apply | Not started |
 | **G7 hardware scene construction** | V3D/Mali `Scene` contains the same ordered clipped quads; existing r9-gpui oracle pixels exactly match canonical CPU ornament pixels for opaque and overlapping translucent quads; ornament revision defeats stale pointer-only base reuse; exactly one `presenter.render`; no new path primitive, atlas ownership, or presentation route | H mocks + host full-scene oracle | Not started |
 | **G8 input and client compatibility** | No ornament hitboxes; hit tests unchanged at exterior points; `/dev/wsys` geometry and client coordinates unchanged; console/GUI interiors unchanged except legitimately occluded by a higher window's exterior art | H + D/Q | Not started |
-| **G9 sustained load** | Four themes, overlapping windows, text and GUI updates, sweep/resize, config churn, atlas eviction, reset/fallback/recovery; oversized grid rejection; more than four simultaneously saturated windows with deterministic Z-order global overflow, affected-only shedding and bounded diagnostics; p50/p95/p99 frame/tick/raster timings | H; Q where practical | Not started |
+| **G9 sustained load** | Four themes, overlapping windows, text and GUI updates, sweep/resize, config churn, atlas eviction, reset/fallback/recovery; oversized grid rejection; more than 32 ornament-eligible windows; low-/zero-quad generators exhausting aggregate memory/grid budgets; deterministic Z-order admission, affected-only shedding, coalesced fixed diagnostics and no timer retry; resource_stats remains within every cap; p50/p95/p99 frame/tick/raster timings | H; Q where practical | Not started |
 | **G10 symmetric QEMU** | Four labeled stationary windows; before-dwell/growing/mature/after-move captures; disabled control; interior CRC; full-frame oracle; x86_64 and aarch64; registered flake app/full-gate entry | Q | Not started |
-| **G11 physical display** | Orange Pi 5 Pro CPU full upload + VOP2 complete flip and real-backend/fail-closed Mali; Raspberry Pi 4B/BCM2711 V3D; order/clips/release/vsync, sustained input, physical pixel rules, no stale art/tearing/double presentation | P | Pending venues |
+| **G11 physical display** | Orange Pi 5 Pro CPU full upload + VOP2 complete flip and real-backend/fail-closed Mali; order/clips/release/vsync, sustained input, physical pixel rules, no stale art/tearing/double presentation. V3D is scope-pending and requires an explicit owner decision before any Raspberry Pi run | P for authorized venues | Orange Pi pending; V3D scope-pending |
 | **G12 hygiene** | Affected tests twice after final integration; cross-builds; docs match behavior; no unsafe additions; worker worktrees clean/reachable and removed; logs bounded | H/P as applicable | Not started |
 
 ## 3. Required negative tests
@@ -42,8 +42,9 @@ At minimum, prove rejection or safe shedding for:
 - zero, negative, overflowing, or otherwise out-of-range growth timing values at the configuration layer;
 - unknown theme/ledge/fade strings and duplicate/unknown wire keys;
 - non-finite path coordinates/widths, degenerate rectangles, inverted/off-screen rectangles, and excessive point/tendril/primitive counts;
-- grid dimension/byte multiplication overflow or an over-budget occupancy grid before allocation;
-- simultaneous per-window/global quad overflow retaining partial output, selecting winners by window ID, shedding unrelated windows, repeating diagnostics, or retrying forever;
+- grid dimension/byte multiplication overflow, an over-budget occupancy grid, or any dimension-derived moss/pillar/theme collection allocating before its budget check;
+- low-/zero-quad generators exceeding per-window or aggregate memory/grid budgets, or more than 32 eligible generators being retained with deadlines;
+- simultaneous per-window/global resource overflow retaining partial output, selecting winners by window ID, shedding unrelated accepted lower windows, allocating past a reservation, repeating unbounded diagnostics, or retrying on a timer forever;
 - focus, content, cursor, or ledge-neutral restack events reseeding a generator or changing its progress/deadline;
 - removed windows remaining in manager state or a pillar ledge list;
 - a late timer wakeup with no visual change scheduling a frame;
@@ -121,7 +122,8 @@ Measure after correctness, using a fixed synthetic scenario and a named machine/
 | Complete CPU frame | p50/p95/p99 at a named screen size | Pending |
 | Complete V3D/Mali frame | Host mock separately from physical measurement | Pending |
 | Primitive counts | Peak per window and total; overflow count | Pending |
-| Retained memory | Manager/generators/quads plus existing frame/atlas memory | Pending |
+| Ornament resource accounting | `resource_stats` windows, allocated-capacity bytes, grid bytes, quads and shed counts must remain within every hard cap, including low-/zero-quad cases | Pending |
+| Retained memory | Manager/generators/quads plus existing frame/atlas memory; ornament totals must pass the hard caps before measurement | Pending |
 | Idle behavior | Ornament deadline count after maturity and no-op frame count | Pending |
 | Queue behavior | Scheduler pending/in-flight depth and dropped/coalesced requests | Pending |
 
@@ -134,10 +136,10 @@ Fill one row per actual run:
 | Date | Board / SoC | Screen | Backend | Commit | Scenario | Result | Logs/captures |
 |---|---|---|---|---|---|---|---|
 | Pending | Orange Pi 5 Pro / RK3588S | TBD | CPU `/dev/draw` + VOP2 | TBD | G11 | Not run | TBD |
-| Pending | Raspberry Pi 4B / BCM2711 | TBD | V3D | TBD | G11 | Not run | TBD |
+| Scope-pending | Raspberry Pi 4B / BCM2711 only after explicit owner scope approval | TBD | V3D | TBD | G11 | Out of scope; not run | TBD |
 | Pending | Orange Pi 5 Pro / RK3588S | TBD | Mali | TBD | G11 or fail-closed audit | Not run | TBD |
 
-RK3588S has no VideoCore/V3D path; V3D evidence comes only from the actual BCM2711 platform or another explicitly approved V3D-capable venue. A Mali row must name the real production display backend. If none exists, record the explicit disabled/fail-closed reason; do not substitute a mock.
+RK3588S has no VideoCore/V3D path. `.planning/PROJECT.md` marks Raspberry Pi hardware out of scope, so the V3D row remains scope-pending and no Pi run is authorized without an explicit owner decision. A Mali row must name the real production display backend. If none exists, record the explicit disabled/fail-closed reason; do not substitute a mock.
 
 ## 8. Phase ledger
 
@@ -149,7 +151,7 @@ RK3588S has no VideoCore/V3D path; V3D evidence comes only from the actual BCM27
 | O3 lifecycle/CPU/reload | TBD | TBD | Not started |
 | O4 hardware scene parity | TBD | TBD | Not started |
 | O5 QEMU/stress/docs | TBD | TBD | Not started |
-| O6 physical acceptance | TBD | TBD | Pending venue |
+| O6 physical acceptance | TBD | TBD | Orange Pi venue pending; V3D scope-pending |
 
 ## 9. Current planning validation
 

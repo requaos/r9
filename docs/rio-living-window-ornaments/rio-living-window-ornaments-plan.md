@@ -71,20 +71,27 @@ The implementation must extend production rio without changing client window coo
 ### 3.4 Safety and resource bounds
 
 1. Pure safe Rust; no new `unsafe`, C dependency, shader runtime, or external rasterizer.
-2. No unbounded loops, point lists, occupancy grids, primitive vectors, diagnostics, or frame queues.
+2. No unbounded loops, dimensions-derived arrays, generator counts, point lists, occupancy grids, primitive vectors, diagnostics, or frame queues. Native rio's window count is unchanged; only ornament retention is capped.
 3. Initial implementation budgets are constants, not public Nix options:
-   - `MAX_PATH_POINTS_PER_STROKE = 512`;
-   - `MAX_POINTS_PER_WINDOW = 16384`;
-   - `MAX_QUADS_PER_WINDOW = 4096`;
-   - `MAX_QUADS_TOTAL = 16384`;
+   - `MAX_ORNAMENTED_WINDOWS = 32`;
+   - `MAX_GENERATOR_BYTES_PER_WINDOW = 2097152` (2 MiB), covering every retained and in-flight generator allocation;
+   - `MAX_ORNAMENT_MEMORY_BYTES_TOTAL = 8388608` (8 MiB), covering manager entries, every generator/cache, and temporary growth allocations;
+   - `MAX_OCCUPANCY_GRID_BYTES_TOTAL = 2097152` (2 MiB) in addition to the aggregate memory cap;
+   - `MAX_ORNAMENT_DIAGNOSTICS = 32`, implemented as fixed-size coded entries with coalesced repeat counts, not heap strings;
+   - `MAX_PATH_POINTS_PER_STROKE = 512` and `MAX_POINTS_PER_WINDOW = 16384`;
+   - `MAX_QUADS_PER_WINDOW = 4096` and `MAX_QUADS_TOTAL = 16384`;
+   - `MAX_MOSS_BORDER_CELLS = 16384`, `MAX_MUSHROOMS_PER_WINDOW = 256`, and `MAX_VINES_PER_WINDOW = 64`;
+   - `MAX_PILLAR_COLUMNS_PER_WINDOW = 64`;
+   - `MAX_SERIF_PLATES_PER_WINDOW = 4`, `MAX_GUIDE_PATHS_PER_PLATE = 16`, and `MAX_BEZIER_PATHS_PER_PLATE = 8`;
    - `MAX_FILIGREE_TENDRILS = 28`;
-   - `MAX_OCCUPANCY_GRID_CELLS = 262144` and `MAX_OCCUPANCY_GRID_BYTES = 1048576` (the reference four-byte cell makes these equivalent);
+   - `MAX_OCCUPANCY_GRID_CELLS = 262144` and `MAX_OCCUPANCY_GRID_BYTES = 1048576` per window (the reference four-byte cell makes these equivalent);
    - `MAX_CATCH_UP_MS = 2000`;
    - `MAX_PROCEDURAL_QUANTA_PER_TICK = 16`.
-4. Check grid width/height multiplication and `cell_count × size_of::<GridCell>()` before allocation. All point/tendril/quad vectors must check their remaining budget before growth; quad caps alone do not bound generator memory.
-5. Generators must stay within these budgets without truncating a stroke into geometry that enters the owning outer rectangle. On per-generator overflow, clear/shed only the affected ornament, mark it terminal for the current generator incarnation, emit one bounded diagnostic, and remove its deadline. Do not panic or retry the same overflow every tick.
-6. Enforce `MAX_QUADS_TOTAL` by walking current visible windows back-to-front. Preserve accepted lower-window quads; shed any window whose complete quad set would exceed the remaining total, record one diagnostic for that incarnation, and continue in deterministic Z order. Never retain a partial quad set or let BTreeMap ID order determine winners.
-7. O5 may propose different budgets only with before/after memory, visual, and p50/p95/p99 evidence. Correctness and boundedness are not waived for visual fidelity.
+4. Use checked dimension/index/byte arithmetic before every allocation and `try_reserve` before Vec-like growth. The fixed-maximum manager map admits a new node only after count/byte reservation (BTreeMap has no `try_reserve`). This explicitly includes moss top/side arrays and mushroom/vine storage, pillar columns, serif/filigree paths, occupancy cells, cached quads, manager growth, and temporary raster storage. Do not use an unchecked `vec![...; width × height]` allocation.
+5. The manager computes a `ResourceRequest` before constructing a generator and reserves additional bytes before every later growth allocation. Accounting uses allocated capacities plus fixed manager/entry overhead, includes retained and in-flight memory, and never treats quad count as a proxy for grid or generator memory. Labels are borrowed during reconciliation; the manager stores the resolved theme/fixed label fingerprint, not an unbounded label copy.
+6. Generators must stay within these budgets without truncating a stroke into geometry that enters the owning outer rectangle. On per-generator overflow, clear/shed only the affected ornament, release its reservation, mark it terminal for the current generator incarnation, emit/coalesce one bounded diagnostic, and remove its deadline. Do not panic or retry the same overflow every tick.
+7. Enforce window-count, aggregate-memory, aggregate-grid, and global-quad budgets in one deterministic admission pass over current visible windows back-to-front. Preserve accepted lower-window state; shed any window whose complete resource request would exceed a remaining budget, then continue in Z order. Never retain a partial generator/quad set or let BTreeMap ID order determine winners. Resource-shed windows have no generator or timer deadline and are reconsidered only on membership/resource changes; repeated pressure updates a coalesced diagnostic counter.
+8. O5 may propose different budgets only with before/after memory, visual, and p50/p95/p99 evidence. Correctness and boundedness are not waived for visual fidelity.
 
 ## 4. Target architecture
 
@@ -155,7 +162,8 @@ RioOrnamentManager::tick(now, screen) -> OrnamentUpdate
 RioOrnamentManager::next_deadline() -> Option<absolute_ms>
 RioOrnamentManager::quads_for_window(id) -> &[OrnamentQuad]
 RioOrnamentManager::visual_revision() -> u64
-RioOrnamentManager::take_diagnostics() -> bounded iterator/vector
+RioOrnamentManager::resource_stats() -> { windows, bytes, grid_bytes, quads, shed }
+RioOrnamentManager::take_diagnostics() -> bounded fixed-size entries
 ```
 
 `z_position` is derived from `WindowManager::visible_windows()`, not independently maintained as authoritative state. `interacting` is derived from `DragMode::{Moving, Resizing, SweepResize}` for the owning ID. Reconciliation runs after input/wctl/config/seat processing and before presenters construct snapshots, so all native mutation sources converge on one seam.
@@ -429,7 +437,7 @@ Task IDs, exclusive file ownership, and concurrent agent assignments are normati
 ### O5 — Symmetric gates, stress, performance, and documentation
 
 - Add a four-window labeled QEMU scenario for before dwell, growth, maturity, move/resize, hide/close, reload, and disabled control on x86_64 and aarch64. Register its `flake.nix` app and xtask full-gate entry; every referenced app must exist.
-- Run sustained overlapping text/GUI/ornament scenes, atlas eviction, reset/fallback/recovery, oversized-grid rejection, and simultaneous per-window/global overflow tests with more than four saturated windows.
+- Run sustained overlapping text/GUI/ornament scenes, atlas eviction, reset/fallback/recovery, oversized-grid rejection, and resource-admission tests with more than 32 windows plus low- or zero-quad generators that exhaust aggregate grid/memory budgets before quad limits.
 - Measure tick/raster/frame p50/p95/p99 and retained memory at named screen sizes.
 - Run affected checks twice after final integration; update `HowItWorks.md`, config docs, `UNSAFE-AUDIT.md` if applicable, and [VERIFICATION.md](VERIFICATION.md).
 
@@ -438,10 +446,10 @@ Task IDs, exclusive file ownership, and concurrent agent assignments are normati
 ### O6 — Physical acceptance
 
 - On Orange Pi 5 Pro/RK3588S, exercise CPU full upload plus VOP2 complete flips. Exercise Mali there only if its real production display backend exists; otherwise record its explicit fail-closed status. RK3588S has no VideoCore/V3D path.
-- On Raspberry Pi 4B/BCM2711, exercise the actual V3D platform path; do not attribute V3D evidence to Orange Pi.
-- Validate ordering, screen edges, occlusion, move/resize shedding, stale-buffer resistance, release/vsync ownership, sustained input, and the physical pixel rules in §7.2 on each named board/backend.
+- V3D physical validation is scope-pending: `.planning/PROJECT.md` explicitly marks Raspberry Pi hardware out of scope. Do not run or require Raspberry Pi 4B/BCM2711 without an explicit owner scope decision. Without that decision, record V3D physical evidence as out-of-scope/pending and make no physical V3D claim; never attribute it to Orange Pi.
+- Validate ordering, screen edges, occlusion, move/resize shedding, stale-buffer resistance, release/vsync ownership, sustained input, and the physical pixel rules in §7.2 on each authorized board/backend.
 
-**Gate:** physical logs/captures/timings support each claimed backend. Host completion without this evidence is reported as “host/QEMU complete; physical gates pending,” not full release completion.
+**Gate:** physical logs/captures/timings support each claimed authorized backend, and the V3D scope decision is explicit. Host completion without required authorized evidence is reported as “host/QEMU complete; physical gates pending,” not full release completion. Out-of-scope V3D is never represented as a passed physical gate.
 
 ## 10. Verification summary
 
