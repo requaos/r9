@@ -153,7 +153,7 @@ in
       cleanup = cleanupPolicy;
       repeatPolicy = repeatPolicy2x;
       benchmarks = [ ];
-      implementation = { status = "runnable"; blocker = null; };
+      implementation = { status = "green"; blocker = null; };
       definition = "experiments/control/native-cc/experiment.nix";
     }
 
@@ -184,7 +184,7 @@ in
       cleanup = cleanupPolicy;
       repeatPolicy = repeatPolicy2x;
       benchmarks = [ ];
-      implementation = { status = "defined"; blocker = null; };
+      implementation = { status = "runnable"; blocker = null; };
       definition = "experiments/permissions/pair-share/experiment.nix";
     }
     {
@@ -960,7 +960,7 @@ in
       cleanup = cleanupPolicy;
       repeatPolicy = repeatPolicy2x;
       benchmarks = [ ];
-      implementation = { status = "defined"; blocker = null; };
+      implementation = { status = "runnable"; blocker = null; };
       definition = "experiments/discovery/relay-flood/experiment.nix";
     }
     {

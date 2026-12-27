@@ -895,7 +895,13 @@ def main():
             status = implementation.get("status")
             check(status in { "defined", "runnable", "green", "blocked" },
                   f"{ctx}: invalid implementation status {status!r}")
-            allowed_m1_status = { "defined", "runnable" } if exp_id == "control.native-cc" else { "defined" }
+            allowed_m1_status = (
+                { "runnable", "green" }
+                if exp_id == "control.native-cc"
+                else { "defined", "runnable" }
+                if exp_id in ("perm.pair-share", "disc.relay-flood")
+                else { "defined" }
+            )
             check(status in allowed_m1_status,
                   f"{ctx}: M1 implementation status must be {sorted(allowed_m1_status)}, got {status!r}")
             check(implementation.get("blocker") is None,
