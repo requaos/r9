@@ -574,6 +574,18 @@ impl<E: NativeExecutor + 'static> NativeAgent<E> {
         W: Write + Send + 'static,
     {
         exchange_ron_magic(&mut reader, &mut writer)?;
+        self.run_connection_after_ron(reader, writer)
+    }
+
+    /// Run one native connection after the RON magic has been exchanged:
+    /// first client handshake message, ack, then the mux/worker/heartbeat
+    /// session.  Returns `Ok(())` on clean host EOF and `Err` on malformed
+    /// native input.
+    pub fn run_connection_after_ron<R, W>(&self, reader: R, writer: W) -> io::Result<()>
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
         let conn = Arc::new(Connection::new(Box::new(writer)));
         let inner = self.inner.clone();
 

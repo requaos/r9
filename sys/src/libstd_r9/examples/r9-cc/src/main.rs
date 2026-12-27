@@ -10,7 +10,7 @@
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -123,6 +123,92 @@ impl PortReader {
             }
         }
     }
+
+    fn drain_available(&mut self) -> io::Result<()> {
+        self.pending.clear();
+        self.pending_pos = 0;
+        loop {
+            match self.rx.try_recv() {
+                Ok(StreamEvent::Data(_)) => continue,
+                Ok(StreamEvent::Eof) => {
+                    return Err(io::Error::new(ErrorKind::UnexpectedEof, "cc port closed"));
+                }
+                Ok(StreamEvent::Error(e)) => return Err(e),
+                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+    }
+
+    fn push_front(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let mut combined = Vec::with_capacity(data.len() + self.pending.len() - self.pending_pos);
+        combined.extend_from_slice(data);
+        combined.extend_from_slice(&self.pending[self.pending_pos..]);
+        self.pending = combined;
+        self.pending_pos = 0;
+    }
+
+    fn recv_chunk(&mut self, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
+        if self.pending_pos < self.pending.len() {
+            let data = self.pending[self.pending_pos..].to_vec();
+            self.pending.clear();
+            self.pending_pos = 0;
+            return Ok(Some(data));
+        }
+        match self.rx.recv_timeout(timeout) {
+            Ok(StreamEvent::Data(data)) => Ok(Some(data)),
+            Ok(StreamEvent::Eof) => {
+                Err(io::Error::new(ErrorKind::UnexpectedEof, "cc port closed"))
+            }
+            Ok(StreamEvent::Error(e)) => Err(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+        }
+    }
+}
+
+fn native_handshake(reader: &mut PortReader, writer: &mut File) -> io::Result<()> {
+    const MAGIC: &[u8] = b"RON";
+    reader.drain_available()?;
+    let mut received: Vec<u8> = Vec::new();
+    let mut resend_at = Instant::now();
+    loop {
+        if received.is_empty() && Instant::now() >= resend_at {
+            writer.write_all(MAGIC)?;
+            writer.flush()?;
+            resend_at = Instant::now() + Duration::from_secs(2);
+        }
+        let wait = if received.is_empty() {
+            resend_at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))
+        } else {
+            Duration::from_millis(500)
+        };
+        match reader.recv_chunk(wait)? {
+            Some(data) => {
+                received.extend_from_slice(&data);
+                if received.len() >= MAGIC.len() {
+                    if &received[..MAGIC.len()] == MAGIC {
+                        let excess = received[MAGIC.len()..].to_vec();
+                        reader.push_front(&excess);
+                        return Ok(());
+                    }
+                    received.clear();
+                    reader.drain_available()?;
+                    resend_at = Instant::now() + Duration::from_millis(200);
+                }
+            }
+            None => {
+                if !received.is_empty() {
+                    received.clear();
+                    reader.drain_available()?;
+                    resend_at = Instant::now() + Duration::from_millis(200);
+                }
+            }
+        }
+    }
 }
 
 impl Read for PortReader {
@@ -199,6 +285,15 @@ fn serve_private(
     }
 }
 
+fn serve_native_connection(
+    agent: &NativeAgent<ProcessExecutor>,
+    mut reader: PortReader,
+    mut writer: File,
+) -> io::Result<()> {
+    native_handshake(&mut reader, &mut writer)?;
+    agent.run_connection_after_ron(reader, writer)
+}
+
 fn serve_native(port_path: &str, agent: &NativeAgent<ProcessExecutor>) -> ExitCode {
     loop {
         let file = match OpenOptions::new().read(true).write(true).open(port_path) {
@@ -213,7 +308,7 @@ fn serve_native(port_path: &str, agent: &NativeAgent<ProcessExecutor>) -> ExitCo
             continue;
         };
         let reader = PortReader::spawn(file);
-        match agent.run_connection(reader, writer) {
+        match serve_native_connection(agent, reader, writer) {
             Ok(()) => thread::sleep(RECONNECT_DELAY),
             Err(e) => {
                 eprintln!("r9-cc: native session error on {port_path}: {e}");
@@ -255,7 +350,9 @@ fn serve_auto(
                 let mut buffered = io::BufReader::with_capacity(8192, reader);
                 daemon.run_stream(&mut buffered, &mut writer).map(|_| ())
             }
-            ProtocolMode::Native | ProtocolMode::Auto => agent.run_connection(reader, writer),
+            ProtocolMode::Native | ProtocolMode::Auto => {
+                serve_native_connection(agent, reader, writer)
+            }
         };
         match result {
             Ok(()) => thread::sleep(RECONNECT_DELAY),
