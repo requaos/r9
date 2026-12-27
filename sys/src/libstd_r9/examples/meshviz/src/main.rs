@@ -16,6 +16,7 @@ use meshviz::probe::{
 use meshviz::view::{
     MeshVizApp, MeshVizState, MockPresenter, SceneScheduler, read_visibility_decision,
 };
+use meshviz::wire::EdgeFlags;
 use r9_draw::input::{Keyboardctl, Mousectl};
 use r9_draw::Rectangle;
 use r9_gpui::text::TextPainter;
@@ -85,10 +86,14 @@ enum AppEvent {
 struct LiveOptions {
     domain: Option<String>,
     endpoint: Option<String>,
+    node: Option<String>,
     mount: String,
     uname: String,
     aname: String,
     rpc: String,
+    repeat: u32,
+    wait_file: Option<String>,
+    expect_denied: bool,
 }
 
 impl LiveOptions {
@@ -96,10 +101,14 @@ impl LiveOptions {
         Self {
             domain: None,
             endpoint: None,
+            node: None,
             mount: String::from("/net/mesh/stats"),
             uname: String::from("none"),
             aname: String::new(),
             rpc: String::from("/mnt/factotum/rpc"),
+            repeat: 1,
+            wait_file: None,
+            expect_denied: false,
         }
     }
 }
@@ -138,6 +147,10 @@ fn parse_args() -> Result<(RunMode, LiveOptions), String> {
                         .clone(),
                 );
             }
+            "--node" => {
+                index += 1;
+                live.node = Some(raw.get(index).ok_or("--node needs a node id")?.clone());
+            }
             "--mount" => {
                 index += 1;
                 live.mount = raw.get(index).ok_or("--mount needs a path")?.clone();
@@ -154,6 +167,23 @@ fn parse_args() -> Result<(RunMode, LiveOptions), String> {
                 index += 1;
                 live.rpc = raw.get(index).ok_or("--rpc needs a path")?.clone();
             }
+            "--repeat" => {
+                index += 1;
+                let value = raw.get(index).ok_or("--repeat needs a count")?;
+                live.repeat = value
+                    .parse::<u32>()
+                    .map_err(|_| "--repeat needs a count".to_string())?;
+                if !(1..=64).contains(&live.repeat) {
+                    return Err("--repeat must be 1..=64".into());
+                }
+            }
+            "--wait-file" => {
+                index += 1;
+                live.wait_file = Some(
+                    raw.get(index).ok_or("--wait-file needs a path")?.clone(),
+                );
+            }
+            "--expect-denied" => live.expect_denied = true,
             other => return Err(format!("unknown argument {other}")),
         }
         index += 1;
@@ -211,6 +241,7 @@ impl ProbeCloser for NetTcpCloser {
 
 struct LiveFactory {
     domain: String,
+    node: Option<String>,
     rpc: String,
     uname: String,
     aname: String,
@@ -260,8 +291,14 @@ impl ProbeConnectionFactory for LiveFactory {
         let closer: Arc<dyn ProbeCloser> =
             Arc::new(NetTcpCloser { ctl: Mutex::new(Some(ctl)) });
         let rpc = meshsession::FileRpc::open(&self.rpc).map_err(ProbeError::Sealed)?;
+        let keyspec = self
+            .node
+            .as_ref()
+            .map(|node| format!("node={node}"))
+            .unwrap_or_default();
         let mut params = meshsession::Params::new(&self.domain, &self.aname);
         params.uname = &self.uname;
+        params.keyspec = &keyspec;
         params.framing = meshsession::Framing::Ninep;
         params.max_msize = meshviz::probe::PROBE_MSIZE;
         let client = connect_sealed(data, rpc, &params)?;
@@ -388,6 +425,17 @@ fn run_window_once() -> Result<(), String> {
     Ok(())
 }
 
+fn wait_for_probe_file(path: &str) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(600);
+    while !std::path::Path::new(path).exists() {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("probe wait file {path} never appeared"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 fn run_probe_once(live: &LiveOptions) -> Result<(), String> {
     let endpoint = live
         .endpoint
@@ -396,6 +444,7 @@ fn run_probe_once(live: &LiveOptions) -> Result<(), String> {
     let domain = live.domain.clone().ok_or("--probe-once requires --domain")?;
     let mut factory = LiveFactory {
         domain,
+        node: live.node.clone(),
         rpc: live.rpc.clone(),
         uname: live.uname.clone(),
         aname: live.aname.clone(),
@@ -414,27 +463,57 @@ fn run_probe_once(live: &LiveOptions) -> Result<(), String> {
         format: meshviz::wire::RecordFormat::R9ms,
         deadline_ns: Some(deadline_ns),
     };
-    let result = connection
-        .execute(&job)
-        .map_err(|error| format!("probe execute: {error}"))?;
     let closer = connection.closer();
+    for iteration in 0..live.repeat {
+        if iteration > 0
+            && let Some(path) = &live.wait_file
+        {
+            wait_for_probe_file(path)?;
+        }
+        let result = match connection.execute(&job) {
+            Ok(result) => result,
+            Err(ProbeError::PermissionDenied) if live.expect_denied => {
+                let close_bytes = closer.close();
+                println!(
+                    "meshviz: probe-once endpoint={} denied=1 close_bytes={close_bytes}",
+                    endpoint
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                let _ = closer.close();
+                return Err(format!("probe execute: {error}"));
+            }
+        };
+        if live.expect_denied {
+            let _ = closer.close();
+            return Err("probe succeeded where permission denied was expected".into());
+        }
+        let records = if result.data.is_empty() {
+            Vec::new()
+        } else {
+            meshviz::wire::decode_r9ms_page(&result.data)
+                .map_err(|error| format!("probe decode: {error:?}"))?
+        };
+        let shaping = records
+            .iter()
+            .filter(|row| row.state_flags.contains(EdgeFlags::RBAC_SHAPING))
+            .count();
+        let policy_seq = records.first().map_or(0, |row| row.policy_seq);
+        println!(
+            "meshviz: probe-once endpoint={} records={} bytes={} shaping={} policy_seq={} iteration={} request_wire={} response_wire={}",
+            endpoint,
+            records.len(),
+            result.data.len(),
+            shaping,
+            policy_seq,
+            iteration + 1,
+            result.request_wire_bytes,
+            result.response_wire_bytes
+        );
+    }
     let close_bytes = closer.close();
-    let records = if result.data.is_empty() {
-        0
-    } else {
-        meshviz::wire::decode_r9ms_page(&result.data)
-            .map_err(|error| format!("probe decode: {error:?}"))?
-            .len()
-    };
-    println!(
-        "meshviz: probe-once endpoint={} records={} bytes={} request_wire={} response_wire={} close_bytes={}",
-        endpoint,
-        records,
-        result.data.len(),
-        result.request_wire_bytes,
-        result.response_wire_bytes,
-        close_bytes
-    );
+    println!("meshviz: probe-close bytes={close_bytes}");
     Ok(())
 }
 
@@ -459,6 +538,7 @@ fn run_gui(live: LiveOptions) -> Result<(), String> {
         state.set_viewport(viewport);
         let factory = LiveFactory {
             domain,
+            node: live.node.clone(),
             rpc: live.rpc.clone(),
             uname: live.uname.clone(),
             aname: live.aname.clone(),
