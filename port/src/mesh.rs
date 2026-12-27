@@ -1259,7 +1259,7 @@ fn serve_with(
             let control = Arc::new(SessionControl::new(
                 Arc::clone(&session),
                 Arc::clone(&io_w),
-                || 0,
+                crate::clock::now_ms,
             ));
             hub.register(client_id, control);
             let _registration = LeaseReg { hub: Arc::clone(&hub), client_id };
@@ -1270,14 +1270,19 @@ fn serve_with(
             loop {
                 let mut packet = match read_frame(&mut *io_r, msize) {
                     Ok(packet) => packet,
-                    Err(_) => return Ok(()),
+                    Err(_) => {
+                        let node = LockNode::new();
+                        session.lock(&node).cancel_deferred(crate::clock::now_ms());
+                        return Ok(());
+                    }
                 };
                 crate::exportfs::stage(12);
+                let now = crate::clock::now_ms();
                 let replies = {
                     let node = LockNode::new();
                     let mut session = session.lock(&node);
                     session
-                        .handle_packet(&mut packet, &mut vfs, 0, factotum)
+                        .handle_packet(&mut packet, &mut vfs, now, factotum)
                         .map_err(|_| "mesh: sealed handler failed")?
                 };
                 crate::exportfs::stage(13);

@@ -25,16 +25,17 @@ use crypto::cert::{CertError, CrlChecker, MeshCert, NoRevocations, RoaringCrl};
 use crypto::key::Key;
 use crypto::lane::MeshLane;
 use ds::clientset::ClientSet;
+use ds::gcra::ClassFeedbackScales;
 use r9_rbac::{
     ANON_UID, DecodedPolicy, DecodedPolicyV2, PermMask,
-    PolicyScopeIndex, QuotaPolicy, QuotaProfileId, ResolvedPrincipalCtx,
+    PolicyScopeIndex, QuotaPolicy, QuotaProfile, QuotaProfileId, ResolvedPrincipalCtx,
     resolve_child_scope_on_walk,
 };
 
 use crate::callback::{CallbackError, CallbackKind, PendingCallback, PendingCallbacks};
 use crate::callback_pump::OrderedControlQueue;
 use crate::chan::msg::{self, Msg};
-use crate::chan::tlv::{self, Exts, PageManifest, PageManifestEntry, QidVolatility};
+use crate::chan::tlv::{self, Exts, LeaseFence, PageManifest, PageManifestEntry, QidVolatility};
 use crate::chan::transport::{
     Closed, Handshake, RekeyIncoming, Role, Session, TransportConfig, is_rekey_traffic,
 };
@@ -55,7 +56,10 @@ use crate::migration_wire::{R9_TRECLAIM_MAGIC, RECLAIM_FLAG_LIVE_SWAP};
 use crate::mesh_route::{
     AffinityKey, Endpoint, RouteId, RouteInfo, RouteTable, RoutedDatagram,
 };
-use crate::quota_enforcer::VerifiedIdentity;
+use crate::quota_enforcer::{
+    ChargeReceipt, FidToken, PrincipalMeterTable, QuotaRejectReason, QuotaVerdict, RequestKind,
+    VerifiedIdentity,
+};
 use crate::reclaim_batch::{
     FidSnapshot, LeaseMode as ReclaimLeaseMode, ReclaimCallerCtx, ReclaimStore,
     process_live_swap_batch,
@@ -107,6 +111,7 @@ struct FidMeta {
     lease_mode: u8,
     lease_generation: u64,
     handle: StatefulHandle,
+    quota_fid_token: Option<FidToken>,
 }
 
 struct SessionLease {
@@ -227,6 +232,29 @@ fn resolve_principal_ctx(
     None
 }
 
+fn eval_policy_full(
+    policy: &DecodedPolicyV2,
+    verified_identity: Option<VerifiedIdentity>,
+    uid: u32,
+    claims_mask: u64,
+    scope_id: u16,
+) -> Option<(PermMask, QuotaProfileId, QuotaProfile)> {
+    let ctx = resolve_principal_ctx(&policy.base, verified_identity, uid, claims_mask)?;
+    if policy.header.version < 2 {
+        let index = PolicyScopeIndex::new(&policy.base);
+        return Some((
+            ctx.evaluate_scope(&index, scope_id),
+            QuotaProfileId::UNLIMITED,
+            QuotaProfile::unlimited(),
+        ));
+    }
+    let effective = policy.effective_permission(&ctx, scope_id).ok()?;
+    if effective.quota_id == QuotaProfileId::INVALID {
+        return None;
+    }
+    Some((effective.perm_mask, effective.quota_id, effective.quota))
+}
+
 fn eval_policy_permission(
     policy: &DecodedPolicyV2,
     verified_identity: Option<VerifiedIdentity>,
@@ -234,16 +262,8 @@ fn eval_policy_permission(
     claims_mask: u64,
     scope_id: u16,
 ) -> Option<(PermMask, QuotaProfileId)> {
-    let ctx = resolve_principal_ctx(&policy.base, verified_identity, uid, claims_mask)?;
-    if policy.header.version < 2 {
-        let index = PolicyScopeIndex::new(&policy.base);
-        return Some((ctx.evaluate_scope(&index, scope_id), QuotaProfileId::UNLIMITED));
-    }
-    let effective = policy.effective_permission(&ctx, scope_id).ok()?;
-    if effective.quota_id == QuotaProfileId::INVALID {
-        return None;
-    }
-    Some((effective.perm_mask, effective.quota_id))
+    eval_policy_full(policy, verified_identity, uid, claims_mask, scope_id)
+        .map(|(perms, quota_id, _)| (perms, quota_id))
 }
 
 /// Bound compound operations and interpret them iteratively on the kernel stack.
@@ -309,14 +329,45 @@ pub(crate) struct StreamReply {
 /// export session and the in-kernel loopback server both drive it, so the
 /// open/data/credit/fin rules have exactly one implementation.
 pub(crate) struct StreamEngine {
+    base_ceiling: u32,
     ceiling: u32,
     streams: BTreeMap<u32, StreamState>,
+    wakeups: u64,
 }
 
 impl StreamEngine {
     /// An engine whose initial and replenished window is `ceiling` bytes.
     pub(crate) fn new(ceiling: u32) -> StreamEngine {
-        StreamEngine { ceiling, streams: BTreeMap::new() }
+        StreamEngine { base_ceiling: ceiling, ceiling, streams: BTreeMap::new(), wakeups: 0 }
+    }
+
+    pub(crate) fn base_ceiling(&self) -> u32 {
+        self.base_ceiling
+    }
+
+    pub(crate) fn set_ceiling(&mut self, ceiling: u32) {
+        let ceiling = ceiling.min(self.base_ceiling);
+        if ceiling == self.ceiling {
+            return;
+        }
+        let previous = self.ceiling;
+        self.ceiling = ceiling;
+        let mut woke = previous == 0 && ceiling > 0;
+        for stream in self.streams.values_mut() {
+            if previous == 0 && ceiling > 0 && stream.credit == 0 {
+                stream.credit = ceiling;
+                woke = true;
+            } else if stream.credit > ceiling {
+                stream.credit = ceiling;
+            }
+        }
+        if woke {
+            self.wakeups = self.wakeups.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn credit_wakeups(&self) -> u64 {
+        self.wakeups
     }
 
     /// Serve one decoded `Tstream` against `qid`.  `Err` names the `Rerror`.
@@ -354,11 +405,15 @@ impl StreamEngine {
         if flags & msg::STREAM_CREDIT != 0 {
             // An empty credit frame replenishes the full window; a nonzero
             // count extends it by that many bytes.
+            let before = stream.credit;
             stream.credit = if *count == 0 {
                 self.ceiling
             } else {
                 stream.credit.saturating_add(*count).min(self.ceiling)
             };
+            if before == 0 && stream.credit > 0 {
+                self.wakeups = self.wakeups.saturating_add(1);
+            }
             return Ok(StreamReply {
                 data: Vec::new(),
                 credit: stream.credit,
@@ -381,7 +436,7 @@ impl StreamEngine {
         }
         offset.checked_add(*count as u64).ok_or("stream offset overflow")?;
         let volatile = vfs.volatility(&stream.qid) == VolatilityClass::Volatile;
-        let batch = wire::data_capacity(self.ceiling, wire::RSTREAM, volatile)
+        let batch = wire::data_capacity(self.base_ceiling, wire::RSTREAM, volatile)
             .min(crate::devmnt::BULK_BATCH_BYTES)
             .min((8 * crate::chan::PAGE_LEN) as u32);
         let (data, accepted) = if !data.is_empty() {
@@ -1059,6 +1114,9 @@ impl ServerBootstrapDriver {
                         cap_token: cap,
                         multipath: None,
                         bulk_routes: BTreeMap::new(),
+                        quota_table: None,
+                        quota_scales: ClassFeedbackScales::nominal(),
+                        deferred: BTreeMap::new(),
                     })
                 });
                 if self.require_certified {
@@ -1073,6 +1131,86 @@ impl ServerBootstrapDriver {
             _ => Err(MntAuthError::Protocol),
         }
     }
+}
+
+fn quota_reason_ename(reason: QuotaRejectReason) -> &'static str {
+    match reason {
+        QuotaRejectReason::InvalidIdentity => "permission denied",
+        QuotaRejectReason::InvalidProfile => "i/o error",
+        QuotaRejectReason::TableFull => "quota table full",
+        QuotaRejectReason::RateLimitExceeded => "rate limit exceeded",
+        QuotaRejectReason::MetadataIopsExceeded => "metadata iops quota exceeded",
+        QuotaRejectReason::StatefulFidLimitExceeded => "rbac stateful fid quota exceeded",
+        QuotaRejectReason::BulkDeniedOnCongestion => {
+            "link congested: scavenger bulk stream deferred"
+        }
+    }
+}
+
+fn message_quota_fid(message: &Msg) -> Option<u32> {
+    match message {
+        Msg::Tattach { fid, .. }
+        | Msg::Topen { fid, .. }
+        | Msg::Tcreate { fid, .. }
+        | Msg::Tread { fid, .. }
+        | Msg::Twrite { fid, .. }
+        | Msg::Tstat { fid, .. }
+        | Msg::Twstat { fid, .. } => Some(*fid),
+        Msg::Twalk { fid, .. } => Some(*fid),
+        _ => None,
+    }
+}
+
+fn message_request_kind(message: &Msg) -> RequestKind {
+    match message {
+        Msg::Topen { .. } | Msg::Tcreate { .. } => {
+            RequestKind::Metadata { mints_stateful_fid: true }
+        }
+        Msg::Tattach { .. } | Msg::Twalk { .. } | Msg::Tstat { .. } | Msg::Twstat { .. } => {
+            RequestKind::Metadata { mints_stateful_fid: false }
+        }
+        Msg::Tread { count, .. } => {
+            RequestKind::Data { bytes: *count, is_bulk_stream_open: false }
+        }
+        Msg::Twrite { data, .. } => RequestKind::Data {
+            bytes: data.len().min(u32::MAX as usize) as u32,
+            is_bulk_stream_open: false,
+        },
+        _ => RequestKind::ExemptControl,
+    }
+}
+
+/// Bounded per-session deferred paced-request table.
+pub const MAX_DEFERRED_REQUESTS: usize = 64;
+
+#[derive(Clone, Debug)]
+struct DeferredRequest {
+    tag: u16,
+    handle: [u8; 8],
+    fid: Option<u32>,
+    message: Msg,
+    request_format: OpenFormat,
+    read_volatile: bool,
+    bulk_read: bool,
+    lease_fence: Option<LeaseFence>,
+    receipt: ChargeReceipt,
+    due_ns: u64,
+    deadline_ns: Option<u64>,
+    policy_seq: u64,
+    stream_bulk_layout: Option<ds::bulk::Layout>,
+}
+
+enum QuotaAdmission {
+    None,
+    Allowed { receipt: ChargeReceipt },
+    Paced {
+        receipt: ChargeReceipt,
+        now_ns: u64,
+        wait_ns: u64,
+        deadline_ns: Option<u64>,
+        policy_seq: u64,
+    },
+    Rejected(&'static str),
 }
 
 /// One sealed server session.
@@ -1105,6 +1243,9 @@ pub struct ExportSession {
     cap_token: [u8; 32],
     multipath: Option<RouteTable>,
     bulk_routes: BTreeMap<u64, RouteId>,
+    quota_table: Option<Arc<PrincipalMeterTable>>,
+    quota_scales: ClassFeedbackScales,
+    deferred: BTreeMap<u16, DeferredRequest>,
 }
 
 impl ExportSession {
@@ -1330,8 +1471,9 @@ impl ExportSession {
         self.session = session;
         self.msize = msize;
         self.negotiated_features = negotiated_features;
-        self.streams.ceiling = msize;
+        self.streams.ceiling = msize.min(self.streams.base_ceiling);
         self.generation = 0;
+        self.cancel_all_deferred(Self::quota_now_ns(crate::clock::now_ms()));
         Ok(())
     }
 
@@ -1460,6 +1602,183 @@ impl ExportSession {
     #[doc(hidden)]
     pub fn set_rbac_policy(&mut self, policy: RbacPolicyHandle) {
         self.rbac = Some(policy);
+        if self.quota_table.is_none() {
+            self.quota_table = Some(Arc::new(PrincipalMeterTable::new()));
+        }
+        let now_ns = Self::quota_now_ns(crate::clock::now_ms());
+        self.cancel_all_deferred(now_ns);
+    }
+
+    /// Share a bounded quota meter table with this session (M4.1/M4.2 seam).
+    #[doc(hidden)]
+    pub fn set_quota_table(&mut self, table: Arc<PrincipalMeterTable>) {
+        self.quota_table = Some(table);
+    }
+
+    /// Install the current server feedback scales used for quota shaping.
+    #[doc(hidden)]
+    pub fn set_quota_scales(&mut self, scales: ClassFeedbackScales) {
+        self.quota_scales = scales;
+    }
+
+    /// Number of deferred paced requests awaiting their due timer.
+    #[doc(hidden)]
+    pub fn deferred_len(&self) -> usize {
+        self.deferred.len()
+    }
+
+    /// Cancel and roll back every deferred request (connection teardown).
+    #[doc(hidden)]
+    pub fn cancel_deferred(&mut self, now: u64) {
+        self.cancel_all_deferred(Self::quota_now_ns(now));
+    }
+
+    fn quota_now_ns(now_ms: u64) -> u64 {
+        crate::clock::ms_to_ns_checked(now_ms).unwrap_or(u64::MAX)
+    }
+
+    fn quota_admit(
+        &self,
+        message: &Msg,
+        now_ms: u64,
+        soft_mount: bool,
+        deadline_ns: Option<u64>,
+    ) -> QuotaAdmission {
+        let kind = message_request_kind(message);
+        if matches!(kind, RequestKind::ExemptControl) {
+            return QuotaAdmission::None;
+        }
+        let Some(handle) = &self.rbac else { return QuotaAdmission::None };
+        let rid = message_quota_fid(message);
+        let base = self.base_fid(rid.unwrap_or(0));
+        let node = LockNode::new();
+        let policy = handle.lock(&node);
+        if policy.header.version < 2 {
+            return QuotaAdmission::None;
+        }
+        let identity = if let Some(identity) = base.verified_identity {
+            if identity.validate().is_err() {
+                return QuotaAdmission::Rejected("permission denied");
+            }
+            VerifiedIdentity { policy_seq: policy.header.policy_seq, ..identity }
+        } else if base.principal_uid == ANON_UID {
+            VerifiedIdentity::anonymous(0, policy.header.policy_seq)
+        } else {
+            return QuotaAdmission::Rejected("permission denied");
+        };
+        let Some((_, quota_id, profile)) = eval_policy_full(
+            &policy,
+            base.verified_identity,
+            base.principal_uid,
+            base.claims_mask,
+            base.scope_id,
+        ) else {
+            return QuotaAdmission::Rejected("permission denied");
+        };
+        let policy_seq = policy.header.policy_seq;
+        drop(policy);
+        let Some(table) = &self.quota_table else {
+            return QuotaAdmission::Rejected("quota table unavailable");
+        };
+        let now_ns = Self::quota_now_ns(now_ms);
+        match table.charge_request(
+            &identity,
+            &profile,
+            quota_id,
+            &self.quota_scales,
+            kind,
+            now_ns,
+            now_ms,
+            soft_mount,
+            deadline_ns,
+        ) {
+            QuotaVerdict::Allow { receipt } => QuotaAdmission::Allowed { receipt },
+            QuotaVerdict::Pace { wait_ns, receipt } => QuotaAdmission::Paced {
+                receipt,
+                now_ns,
+                wait_ns,
+                deadline_ns: deadline_ns.map(|d| now_ns.saturating_add(d)),
+                policy_seq,
+            },
+            QuotaVerdict::Reject { reason } => QuotaAdmission::Rejected(quota_reason_ename(reason)),
+        }
+    }
+
+    fn quota_meta_eval(
+        &self,
+        meta: &FidMeta,
+    ) -> core::result::Result<Option<(VerifiedIdentity, QuotaProfileId, QuotaProfile, u64)>, &'static str> {
+        let Some(handle) = &self.rbac else { return Ok(None) };
+        let node = LockNode::new();
+        let policy = handle.lock(&node);
+        if policy.header.version < 2 {
+            return Ok(None);
+        }
+        let identity = if let Some(identity) = meta.verified_identity {
+            if identity.validate().is_err() {
+                return Err("permission denied");
+            }
+            VerifiedIdentity { policy_seq: policy.header.policy_seq, ..identity }
+        } else if meta.principal_uid == ANON_UID {
+            VerifiedIdentity::anonymous(0, policy.header.policy_seq)
+        } else {
+            return Err("permission denied");
+        };
+        let (_, quota_id, profile) = eval_policy_full(
+            &policy,
+            meta.verified_identity,
+            meta.principal_uid,
+            meta.claims_mask,
+            meta.scope_id,
+        )
+        .ok_or("permission denied")?;
+        Ok(Some((identity, quota_id, profile, policy.header.policy_seq)))
+    }
+
+    /// Number of zero-to-positive stream credit wakeups installed by quota or
+    /// replacement credit changes.
+    #[doc(hidden)]
+    pub fn stream_credit_wakeups(&self) -> u64 {
+        self.streams.credit_wakeups()
+    }
+
+    fn defer_request(&mut self, entry: DeferredRequest) -> bool {
+        if self.deferred.len() >= MAX_DEFERRED_REQUESTS || self.deferred.contains_key(&entry.tag) {
+            return false;
+        }
+        self.deferred.insert(entry.tag, entry);
+        true
+    }
+
+    fn rollback_receipt(&self, receipt: ChargeReceipt, now_ns: u64) {
+        if let Some(table) = &self.quota_table {
+            table.rollback_charge(receipt, now_ns);
+        }
+    }
+
+    fn cancel_deferred_tag(&mut self, tag: u16, now_ns: u64) -> bool {
+        let Some(entry) = self.deferred.remove(&tag) else { return false };
+        self.rollback_receipt(entry.receipt, now_ns);
+        true
+    }
+
+    fn cancel_deferred_for_fid(&mut self, fid: u32, now_ns: u64) {
+        let tags: Vec<u16> = self
+            .deferred
+            .iter()
+            .filter(|(_, entry)| entry.fid == Some(fid))
+            .map(|(tag, _)| *tag)
+            .collect();
+        for tag in tags {
+            let _ = self.cancel_deferred_tag(tag, now_ns);
+        }
+    }
+
+    fn cancel_all_deferred(&mut self, now_ns: u64) {
+        let entries = core::mem::take(&mut self.deferred);
+        for entry in entries.into_values() {
+            self.rollback_receipt(entry.receipt, now_ns);
+        }
     }
 
     /// Bind the authenticated principal this session acts for.  Unknown or
@@ -1634,6 +1953,7 @@ impl ExportSession {
             lease_mode: 0,
             lease_generation: 0,
             handle: self.peek_handle(fid),
+            quota_fid_token: None,
         }
     }
 
@@ -1835,6 +2155,7 @@ impl ExportSession {
                     lease_mode: 0,
                     lease_generation: 0,
                     handle: self.peek_handle(fid),
+                    quota_fid_token: None,
                 };
                 self.fid_meta.insert(fid, meta);
             }
@@ -1862,6 +2183,7 @@ impl ExportSession {
                     principal,
                     claims,
                     verified,
+                    previous_quota_token,
                 ) = match &previous {
                     Some(meta) => {
                         opened = meta.opened;
@@ -1873,6 +2195,7 @@ impl ExportSession {
                             meta.principal_uid,
                             meta.claims_mask,
                             meta.verified_identity,
+                            meta.quota_fid_token,
                         )
                     }
                     None => (
@@ -1883,6 +2206,7 @@ impl ExportSession {
                         principal_uid,
                         claims_mask,
                         verified_identity,
+                        None,
                     ),
                 };
                 self.fid_meta.insert(
@@ -1904,6 +2228,7 @@ impl ExportSession {
                         lease_mode,
                         lease_generation,
                         handle,
+                        quota_fid_token: previous_quota_token,
                     },
                 );
             }
@@ -1951,6 +2276,7 @@ impl ExportSession {
                         lease_mode: 0,
                         lease_generation: 0,
                         handle,
+                        quota_fid_token: None,
                     },
                 );
             }
@@ -1971,6 +2297,9 @@ impl ExportSession {
         let key = (meta.handle.shard_id, meta.handle.slot_idx);
         let next = if meta.handle.r#gen == u16::MAX { 1 } else { meta.handle.r#gen + 1 };
         self.fid_generations.insert(key, next);
+        if let (Some(table), Some(token)) = (&self.quota_table, meta.quota_fid_token) {
+            table.release_fid(token);
+        }
         self.release_lease_meta(&meta);
     }
 
@@ -2101,12 +2430,15 @@ impl ExportSession {
     }
 
     /// Serve one `Tstream` request (RFC §6.3.2): open, data, credit, fin.
+    #[allow(clippy::too_many_arguments)]
     fn handle_stream(
         &mut self,
         message: &Msg,
         exts: &Exts<'_>,
         tag: u16,
         header_handle: [u8; 8],
+        soft_mount: bool,
+        precharged: Option<ChargeReceipt>,
         vfs: &mut dyn ExportVfs,
         now: u64,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
@@ -2115,6 +2447,7 @@ impl ExportSession {
         };
         self.check_certified(message).map_err(|_| MntAuthError::Protocol)?;
         let mut stream_meta: Option<FidMeta> = None;
+        let mut stream_fid: Option<u32> = None;
         let qid = if header_handle == [0; 8] && self.fids.is_empty() && self.rbac.is_none() {
             // The unmounted test seam names the qid directly.
             Qid { path: u64::from_le_bytes(*fid_handle), vers: 0, typ: 0 }
@@ -2142,6 +2475,7 @@ impl ExportSession {
             }
             let qid = meta.qid;
             stream_meta = Some(meta.clone());
+            stream_fid = Some(fid);
             qid
         };
         if self.negotiated_features & FEAT_BURST_FENCED_WRITES != 0
@@ -2163,6 +2497,91 @@ impl ExportSession {
         if volatile && exts.bulk_layout.is_some() {
             return Err(MntAuthError::Protocol);
         }
+        let mut quota_charge: Option<ChargeReceipt> = precharged;
+        let quota_now_ns = Self::quota_now_ns(now);
+        if let Some(meta) = &stream_meta {
+            match self.quota_meta_eval(meta) {
+                Ok(Some((identity, quota_id, profile, policy_seq))) => {
+                    let ceiling = if profile.sustained_bps == 0 || profile.burst_bytes == 0 {
+                        0
+                    } else {
+                        profile
+                            .burst_bytes
+                            .min(r9_rbac::quota::MAX_EXT_CREDIT_WIRE)
+                            .min(self.streams.base_ceiling())
+                    };
+                    self.streams.set_ceiling(ceiling);
+                    if quota_charge.is_none() {
+                        let kind = if *flags & msg::STREAM_DATA != 0 {
+                            RequestKind::Data {
+                                bytes: if !data.is_empty() {
+                                    data.len().min(u32::MAX as usize) as u32
+                                } else {
+                                    *count
+                                },
+                                is_bulk_stream_open: false,
+                            }
+                        } else if *flags & (msg::STREAM_OPEN_READ | msg::STREAM_OPEN_WRITE) != 0 {
+                            RequestKind::Data { bytes: 0, is_bulk_stream_open: true }
+                        } else {
+                            RequestKind::ExemptControl
+                        };
+                        if !matches!(kind, RequestKind::ExemptControl) {
+                            let Some(table) = &self.quota_table else {
+                                return self.stream_error(tag, "quota table unavailable", now);
+                            };
+                            match table.charge_request(
+                                &identity,
+                                &profile,
+                                quota_id,
+                                &self.quota_scales,
+                                kind,
+                                quota_now_ns,
+                                now,
+                                soft_mount,
+                                exts.deadline,
+                            ) {
+                                QuotaVerdict::Allow { receipt } => quota_charge = Some(receipt),
+                                QuotaVerdict::Pace { receipt, wait_ns } => {
+                                    let entry = DeferredRequest {
+                                        tag,
+                                        handle: header_handle,
+                                        fid: stream_fid,
+                                        message: message.clone(),
+                                        request_format: OpenFormat::Ascii,
+                                        read_volatile: false,
+                                        bulk_read: false,
+                                        lease_fence: exts.lease_fence,
+                                        receipt,
+                                        due_ns: quota_now_ns.saturating_add(wait_ns),
+                                        deadline_ns: exts
+                                            .deadline
+                                            .map(|deadline| quota_now_ns.saturating_add(deadline)),
+                                        policy_seq,
+                                        stream_bulk_layout: exts.bulk_layout,
+                                    };
+                                    if !self.defer_request(entry) {
+                                        self.rollback_receipt(receipt, quota_now_ns);
+                                        return self.stream_error(
+                                            tag,
+                                            "quota deferred table full",
+                                            now,
+                                        );
+                                    }
+                                    return Ok(Vec::new());
+                                }
+                                QuotaVerdict::Reject { reason } => {
+                                    return self
+                                        .stream_error(tag, quota_reason_ename(reason), now);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(ename) => return self.stream_error(tag, ename, now),
+            }
+        }
         match self.streams.serve(message, qid, vfs) {
             Ok(reply) => {
                 let manifest = if *flags & msg::STREAM_DATA != 0
@@ -2178,14 +2597,50 @@ impl ExportSession {
                         &reply.data,
                     ) {
                         Ok(manifest) => manifest,
-                        Err(_) => return self.stream_error(tag, "invalid page manifest", now),
+                        Err(_) => {
+                            if let Some(receipt) = quota_charge {
+                                self.rollback_receipt(receipt, quota_now_ns);
+                            }
+                            return self.stream_error(tag, "invalid page manifest", now);
+                        }
                     }
                 } else {
                     None
                 };
-                self.stream_reply(tag, *stream_id, reply, volatile, manifest, now)
+                let actual = if *flags & msg::STREAM_DATA != 0 {
+                    if data.is_empty() {
+                        reply.data.len() as u32
+                    } else {
+                        reply.committed.saturating_sub(*offset) as u32
+                    }
+                } else {
+                    0
+                };
+                let frames = match self.stream_reply(tag, *stream_id, reply, volatile, manifest, now) {
+                    Ok(frames) => frames,
+                    Err(err) => {
+                        if let Some(receipt) = quota_charge {
+                            self.rollback_receipt(receipt, quota_now_ns);
+                        }
+                        return Err(err);
+                    }
+                };
+                if let Some(receipt) = quota_charge
+                    && let Some(table) = &self.quota_table
+                {
+                    let receipt = table.reconcile_short_read(receipt, quota_now_ns, actual);
+                    if let Some(token) = table.commit_charge(receipt) {
+                        table.release_fid(token);
+                    }
+                }
+                Ok(frames)
             }
-            Err(ename) => self.stream_error(tag, ename, now),
+            Err(ename) => {
+                if let Some(receipt) = quota_charge {
+                    self.rollback_receipt(receipt, quota_now_ns);
+                }
+                self.stream_error(tag, ename, now)
+            }
         }
     }
 
@@ -2657,6 +3112,7 @@ impl ExportSession {
         factotum: &mut dyn FactotumRpcChan,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
         let mut replies = self.handle_packet_inner(packet, vfs, now, factotum)?;
+        replies.append(&mut self.poll_deferred(vfs, now)?);
         if self.session.features() & FEAT_SACK_NACK != 0 {
             let mut extra = self
                 .session
@@ -2686,7 +3142,8 @@ impl ExportSession {
                 .map_err(|_| MntAuthError::Protocol)?;
         }
         let inner = &mut datagram[MESH_ROUTE_HDR_LEN..];
-        let replies = self.handle_packet_inner_routed(inner, vfs, now, factotum, Some(src))?;
+        let mut replies = self.handle_packet_inner_routed(inner, vfs, now, factotum, Some(src))?;
+        replies.append(&mut self.poll_deferred(vfs, now)?);
         let mut out = Vec::with_capacity(replies.len());
         for reply in replies {
             out.push(self.route_reply(reply)?);
@@ -2812,6 +3269,7 @@ impl ExportSession {
         let tag = verified.header().tag;
         let handle = verified.header().fid_handle;
         let ext_mask = verified.header().ext_mask;
+        let soft_mount = verified.header().flags & wire::FrameFlags::SOFT_MOUNT != 0;
         let tlvs = verified.tlvs().to_vec();
         let body = verified.body();
         if matches!(typ, wire::TACK | wire::RACK) {
@@ -2863,6 +3321,19 @@ impl ExportSession {
         } else {
             OpenFormat::Ascii
         };
+        if let Msg::Tflush { oldtag } = &message {
+            self.check_certified(&message).map_err(|_| MntAuthError::Protocol)?;
+            let _ = self.cancel_deferred_tag(*oldtag, Self::quota_now_ns(now));
+            let body = msg_body(&Msg::Rflush)?;
+            let frame = self
+                .session
+                .seal(wire::RFLUSH, tag, handle, &Exts::default(), &body, now)
+                .map_err(|_| MntAuthError::Protocol)?;
+            return Ok(alloc::vec![frame]);
+        }
+        if let Msg::Tclunk { fid } | Msg::Tremove { fid } = &message {
+            self.cancel_deferred_for_fid(*fid, Self::quota_now_ns(now));
+        }
         if let Msg::RleaseAck { qid_path, lease_gen, client_status } = &message {
             if *client_status != crate::lease::LEASE_ACK_ACCEPTED {
                 return Ok(Vec::new());
@@ -2904,39 +3375,6 @@ impl ExportSession {
         {
             return Ok(alloc::vec![self.seal_error(tag, handle, "client fenced", now)?]);
         }
-        let lease_open = match &message {
-            Msg::Topen { fid, mode } | Msg::Tcreate { fid, mode, .. } => Some((*fid, *mode)),
-            _ => None,
-        };
-        let open_fid = match &message {
-            Msg::Topen { fid, .. } | Msg::Tcreate { fid, .. } => Some(*fid),
-            _ => None,
-        };
-        let new_fid = match &message {
-            Msg::Tattach { fid, .. } | Msg::Tcreate { fid, .. } => Some(*fid),
-            Msg::Twalk { newfid, .. } => Some(*newfid),
-            _ => None,
-        };
-        let lease_clunk = match &message {
-            Msg::Tclunk { fid } | Msg::Tremove { fid } => self.fids.get(fid).copied().map(|qid| {
-                let owner = self.fid_meta.get(fid).map_or(self.client_id, |meta| meta.owner_client_id);
-                (qid, owner)
-            }),
-            _ => None,
-        };
-        let clunk_fid = match &message {
-            Msg::Tclunk { fid } => Some(*fid),
-            _ => None,
-        };
-        let sync_target = match &message {
-            Msg::Tattach { fid, .. }
-            | Msg::Topen { fid, .. }
-            | Msg::Tcreate { fid, .. }
-            | Msg::Tread { fid, .. }
-            | Msg::Twrite { fid, .. } => Some(*fid),
-            Msg::Twalk { newfid, .. } => Some(*newfid),
-            _ => None,
-        };
         let read_volatile = match &message {
             Msg::Tread { fid, .. } => self
                 .fids
@@ -2985,9 +3423,19 @@ impl ExportSession {
         }
         if let Msg::Tstream { .. } = &message {
             let exts = tlv::parse(ext_mask, &tlvs).map_err(|_| MntAuthError::Protocol)?;
-            return self.handle_stream(&message, &exts, tag, handle, vfs, now);
+            return self.handle_stream(
+                &message,
+                &exts,
+                tag,
+                handle,
+                soft_mount,
+                None,
+                vfs,
+                now,
+            );
         }
         if is_rekey_traffic(tag, &message) {
+            self.cancel_all_deferred(Self::quota_now_ns(now));
             let mut exchange = FactotumExchange::new(factotum, Role::Server);
             let mut replies = self
                 .session
@@ -3017,46 +3465,8 @@ impl ExportSession {
             }
             return Ok(replies);
         }
-        let action = match self.rbac_action(&message) {
-            Ok(action) => action,
-            Err(ename) => return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]),
-        };
-        let read_ctx = match &message {
-            Msg::Tread { fid, offset, count } => {
-                self.fids.get(fid).copied().map(|qid| (qid, *offset, *count))
-            }
-            _ => None,
-        };
-        let manifest_negotiated = self.session.features() & FEAT_PAGE_MANIFEST != 0;
-        if self.negotiated_features & FEAT_BURST_FENCED_WRITES != 0 {
-            if let Msg::Twrite { fid, .. } = &message {
-                let fid = *fid;
-                let parsed = if ext_mask == 0 {
-                    Ok(Exts::default())
-                } else {
-                    tlv::parse(ext_mask, &tlvs)
-                };
-                let fence = match parsed {
-                    Ok(exts) => match self.validate_write_fence(fid, &exts) {
-                        Ok(()) => exts.lease_fence,
-                        Err(ename) => {
-                            return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]);
-                        }
-                    },
-                    Err(_) => {
-                        return Ok(alloc::vec![
-                            self.seal_error(tag, handle, "lease fence required", now)?
-                        ]);
-                    }
-                };
-                if let Some(fence) = fence
-                    && let Some(qid) = self.fids.get(&fid).copied()
-                {
-                    vfs.on_lease_fence(&qid, fence);
-                }
-            }
-        }
         let mut message = message;
+        let manifest_negotiated = self.session.features() & FEAT_PAGE_MANIFEST != 0;
         if let Msg::Tread { count, .. } = &mut message {
             let mut cap = wire::data_capacity_with_manifest(
                 self.msize,
@@ -3071,6 +3481,165 @@ impl ExportSession {
                 cap = cap.min((8 * crate::chan::PAGE_LEN) as u32);
             }
             *count = (*count).min(cap);
+        }
+        let lease_fence = if self.negotiated_features & FEAT_BURST_FENCED_WRITES != 0 {
+            if let Msg::Twrite { fid, .. } = &message {
+                let fid = *fid;
+                let parsed = if ext_mask == 0 {
+                    Ok(Exts::default())
+                } else {
+                    tlv::parse(ext_mask, &tlvs)
+                };
+                match parsed {
+                    Ok(exts) => match self.validate_write_fence(fid, &exts) {
+                        Ok(()) => exts.lease_fence,
+                        Err(ename) => {
+                            return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]);
+                        }
+                    },
+                    Err(_) => {
+                        return Ok(alloc::vec![
+                            self.seal_error(tag, handle, "lease fence required", now)?
+                        ]);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let deadline_ns = if ext_mask == 0 {
+            None
+        } else {
+            tlv::parse(ext_mask, &tlvs).ok().and_then(|exts| exts.deadline)
+        };
+        return self.dispatch_admitted_request(
+            message,
+            handle,
+            tag,
+            request_format,
+            read_volatile,
+            bulk_read,
+            lease_fence,
+            soft_mount,
+            deadline_ns,
+            None,
+            now,
+            vfs,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_admitted_request(
+        &mut self,
+        message: Msg,
+        handle: [u8; 8],
+        tag: u16,
+        request_format: OpenFormat,
+        read_volatile: bool,
+        bulk_read: bool,
+        lease_fence: Option<LeaseFence>,
+        soft_mount: bool,
+        deadline_ns: Option<u64>,
+        precharged: Option<ChargeReceipt>,
+        now: u64,
+        vfs: &mut dyn ExportVfs,
+    ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        let lease_open = match &message {
+            Msg::Topen { fid, mode } | Msg::Tcreate { fid, mode, .. } => Some((*fid, *mode)),
+            _ => None,
+        };
+        let open_fid = match &message {
+            Msg::Topen { fid, .. } | Msg::Tcreate { fid, .. } => Some(*fid),
+            _ => None,
+        };
+        let new_fid = match &message {
+            Msg::Tattach { fid, .. } | Msg::Tcreate { fid, .. } => Some(*fid),
+            Msg::Twalk { newfid, .. } => Some(*newfid),
+            _ => None,
+        };
+        let lease_clunk = match &message {
+            Msg::Tclunk { fid } | Msg::Tremove { fid } => self.fids.get(fid).copied().map(|qid| {
+                let owner = self.fid_meta.get(fid).map_or(self.client_id, |meta| meta.owner_client_id);
+                (qid, owner)
+            }),
+            _ => None,
+        };
+        let clunk_fid = match &message {
+            Msg::Tclunk { fid } => Some(*fid),
+            _ => None,
+        };
+        let sync_target = match &message {
+            Msg::Tattach { fid, .. }
+            | Msg::Topen { fid, .. }
+            | Msg::Tcreate { fid, .. }
+            | Msg::Tread { fid, .. }
+            | Msg::Twrite { fid, .. } => Some(*fid),
+            Msg::Twalk { newfid, .. } => Some(*newfid),
+            _ => None,
+        };
+        let action = match self.rbac_action(&message) {
+            Ok(action) => action,
+            Err(ename) => return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]),
+        };
+        let was_tread = matches!(&message, Msg::Tread { .. });
+        let was_twrite = matches!(&message, Msg::Twrite { .. });
+        let quota_fid = message_quota_fid(&message);
+        let mut quota_charge = precharged;
+        if quota_charge.is_none() {
+            match self.quota_admit(&message, now, soft_mount, deadline_ns) {
+                QuotaAdmission::None => {}
+                QuotaAdmission::Rejected(ename) => {
+                    return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]);
+                }
+                QuotaAdmission::Allowed { receipt } => {
+                    quota_charge = Some(receipt);
+                }
+                QuotaAdmission::Paced {
+                    receipt,
+                    now_ns,
+                    wait_ns,
+                    deadline_ns: deadline_abs,
+                    policy_seq,
+                } => {
+                    let entry = DeferredRequest {
+                        tag,
+                        handle,
+                        fid: quota_fid,
+                        message,
+                        request_format,
+                        read_volatile,
+                        bulk_read,
+                        lease_fence,
+                        receipt,
+                        due_ns: now_ns.saturating_add(wait_ns),
+                        deadline_ns: deadline_abs,
+                        policy_seq,
+                        stream_bulk_layout: None,
+                    };
+                    if !self.defer_request(entry) {
+                        self.rollback_receipt(receipt, now_ns);
+                        return Ok(alloc::vec![
+                            self.seal_error(tag, handle, "quota deferred table full", now)?
+                        ]);
+                    }
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        let quota_now_ns = Self::quota_now_ns(now);
+        let read_ctx = match &message {
+            Msg::Tread { fid, offset, count } => {
+                self.fids.get(fid).copied().map(|qid| (qid, *offset, *count))
+            }
+            _ => None,
+        };
+        if let Some(fence) = lease_fence
+            && let Msg::Twrite { fid, .. } = &message
+            && let Some(qid) = self.fids.get(fid).copied()
+        {
+            vfs.on_lease_fence(&qid, fence);
         }
         let (reply_type, reply) = match dispatch_base_format(
             message,
@@ -3093,6 +3662,9 @@ impl ExportSession {
                     }
                     self.retire_fid(fid);
                 }
+                if let Some(receipt) = quota_charge {
+                    self.rollback_receipt(receipt, quota_now_ns);
+                }
                 return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]);
             }
         };
@@ -3100,6 +3672,9 @@ impl ExportSession {
             Some((fid, mode)) => match self.acquire_open_lease(fid, mode, now) {
                 Ok(lease) => lease,
                 Err(_) => {
+                    if let Some(receipt) = quota_charge {
+                        self.rollback_receipt(receipt, quota_now_ns);
+                    }
                     return Ok(alloc::vec![self.seal_error(tag, handle, "lease conflict", now)?]);
                 }
             },
@@ -3128,6 +3703,9 @@ impl ExportSession {
             match response_manifest(vfs, self.session.features(), &qid, offset, count, data) {
                 Ok(manifest) => manifest,
                 Err(_) => {
+                    if let Some(receipt) = quota_charge {
+                        self.rollback_receipt(receipt, quota_now_ns);
+                    }
                     return Ok(alloc::vec![
                         self.seal_error(tag, handle, "invalid page manifest", now)?
                     ]);
@@ -3136,7 +3714,15 @@ impl ExportSession {
         } else {
             None
         };
-        let body = msg_body(&reply)?;
+        let body = match msg_body(&reply) {
+            Ok(body) => body,
+            Err(err) => {
+                if let Some(receipt) = quota_charge {
+                    self.rollback_receipt(receipt, quota_now_ns);
+                }
+                return Err(err);
+            }
+        };
         let cap_token = self.cap_token;
         let reply_fid = match &reply {
             Msg::Rattach { .. } | Msg::Rwalk { .. } | Msg::Rcreate { .. } => new_fid,
@@ -3175,9 +3761,134 @@ impl ExportSession {
             _ => handle,
         };
         let lane = if bulk_reply { MeshLane::BulkPage } else { MeshLane::Control };
-        let frame = self
-            .seal_lane_outbound(lane, reply_type, tag, reply_handle, &exts, &body, now)?;
+        let frame = match self
+            .seal_lane_outbound(lane, reply_type, tag, reply_handle, &exts, &body, now)
+        {
+            Ok(frame) => frame,
+            Err(err) => {
+                if let Some(receipt) = quota_charge {
+                    self.rollback_receipt(receipt, quota_now_ns);
+                }
+                return Err(err);
+            }
+        };
+        if let Some(receipt) = quota_charge
+            && let Some(table) = &self.quota_table
+        {
+            let actual = if was_tread {
+                match &reply {
+                    Msg::Rread { data } => Some(data.len() as u32),
+                    _ => None,
+                }
+            } else if was_twrite {
+                match &reply {
+                    Msg::Rwrite { count } => Some(*count),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let receipt = if let Some(actual) = actual {
+                table.reconcile_short_read(receipt, quota_now_ns, actual)
+            } else {
+                receipt
+            };
+            let token = table.commit_charge(receipt);
+            if let Some(token) = token {
+                let target = match &reply {
+                    Msg::Ropen { .. } => open_fid,
+                    Msg::Rcreate { .. } => new_fid,
+                    _ => None,
+                };
+                if let Some(fid) = target {
+                    if let Some(meta) = self.fid_meta.get_mut(&fid) {
+                        meta.quota_fid_token = Some(token);
+                    } else {
+                        table.release_fid(token);
+                    }
+                } else {
+                    table.release_fid(token);
+                }
+            }
+        }
         Ok(alloc::vec![frame])
+    }
+
+
+    /// Advance deferred paced requests at `now`, emitting each reply exactly
+    /// once or canceling on deadline/policy change.  Never sleeps.
+    #[doc(hidden)]
+    pub fn poll_deferred(
+        &mut self,
+        vfs: &mut dyn ExportVfs,
+        now: u64,
+    ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        let now_ns = Self::quota_now_ns(now);
+        let tags: Vec<u16> = self.deferred.keys().copied().collect();
+        let mut replies = Vec::new();
+        for tag in tags {
+            let ready = self.deferred.get(&tag).is_some_and(|entry| {
+                entry.deadline_ns.is_some_and(|deadline| now_ns >= deadline)
+                    || now_ns >= entry.due_ns
+            });
+            if !ready {
+                continue;
+            }
+            let Some(entry) = self.deferred.remove(&tag) else { continue };
+            let current_seq = match &self.rbac {
+                Some(handle) => {
+                    let node = LockNode::new();
+                    handle.lock(&node).header.policy_seq
+                }
+                None => 0,
+            };
+            if entry.policy_seq != current_seq {
+                self.rollback_receipt(entry.receipt, now_ns);
+                replies.push(self.seal_error(entry.tag, entry.handle, "permission denied", now)?);
+                continue;
+            }
+            if let Some(deadline) = entry.deadline_ns
+                && now_ns >= deadline
+            {
+                self.rollback_receipt(entry.receipt, now_ns);
+                replies.push(self.seal_error(entry.tag, entry.handle, "deadline expired", now)?);
+                continue;
+            }
+            let mut frames = if matches!(&entry.message, Msg::Tstream { .. }) {
+                let exts = Exts {
+                    lease_fence: entry.lease_fence,
+                    bulk_layout: entry.stream_bulk_layout,
+                    ..Exts::default()
+                };
+                self.handle_stream(
+                    &entry.message,
+                    &exts,
+                    entry.tag,
+                    entry.handle,
+                    false,
+                    Some(entry.receipt),
+                    vfs,
+                    now,
+                )?
+            } else {
+                self.dispatch_admitted_request(
+                    entry.message,
+                    entry.handle,
+                    entry.tag,
+                    entry.request_format,
+                    entry.read_volatile,
+                    entry.bulk_read,
+                    entry.lease_fence,
+                    false,
+                    None,
+                    Some(entry.receipt),
+                    now,
+                    vfs,
+                )?
+            };
+            replies.append(&mut frames);
+        }
+        Ok(replies)
     }
 
     fn seal_error(
@@ -3812,6 +4523,7 @@ mod tests {
             lease_mode: 0,
             lease_generation: 0,
             handle,
+            quota_fid_token: None,
         }
     }
 

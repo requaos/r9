@@ -1191,3 +1191,815 @@ fn rbac_anonymous_v2_uses_default_anon_while_v1_stays_unlimited() {
         Some(r9_rbac::QuotaProfileId::UNLIMITED)
     );
 }
+
+// ---------------------------------------------------------------------------
+// M4.1 export quota enforcement, deferred pacing/flush, credit, and rebase
+// ---------------------------------------------------------------------------
+
+fn quota_v2_with_profile(
+    seq: u64,
+    profile: r9_rbac::QuotaProfile,
+) -> r9_rbac::DecodedPolicyV2 {
+    let mut base = rbac_policy(seq, false);
+    base.header.version = 2;
+    let quota = r9_rbac::QuotaPolicy {
+        profiles: vec![
+            r9_rbac::QuotaProfile::unlimited(),
+            r9_rbac::QuotaProfile::default_anon(),
+            profile,
+        ],
+        bindings: vec![r9_rbac::QuotaBinding {
+            kind: r9_rbac::QuotaBindingKind::PrincipalOverride,
+            scope_id: 1,
+            provider_slot: 0,
+            subject_id: 0,
+            principal_uid: 1001,
+            quota_id: r9_rbac::QuotaProfileId(2),
+        }],
+    };
+    quota.validate().expect("quota tables validate");
+    r9_rbac::DecodedPolicyV2 { base, quota }
+}
+
+fn quota_policy_with_profile(
+    seq: u64,
+    profile: r9_rbac::QuotaProfile,
+) -> RbacPolicyHandle {
+    Arc::new(Lock::new(
+        "rbac-v2-policy",
+        quota_v2_with_profile(seq, profile),
+    ))
+}
+
+fn quota_profile(
+    sustained_bps: u64,
+    burst_bytes: u32,
+    max_iops: u32,
+    max_stateful_fids: u16,
+) -> r9_rbac::QuotaProfile {
+    r9_rbac::QuotaProfile {
+        sustained_bps,
+        burst_bytes,
+        max_iops,
+        max_stateful_fids,
+        qos_class: 1,
+        flags: 0,
+    }
+}
+
+fn send_request_at(
+    client: &mut Session,
+    server: &mut ExportSession,
+    vfs: &mut dyn ExportVfs,
+    typ: u8,
+    tag: u16,
+    exts: &Exts<'_>,
+    message: &Msg,
+    now: u64,
+) -> Vec<Msg> {
+    let mut packet = client
+        .seal(typ, tag, [0u8; 8], exts, &body(message), now)
+        .expect("the client seals");
+    let mut factotum = MockFactotum;
+    let replies = server
+        .handle_packet(&mut packet, vfs, now, &mut factotum)
+        .expect("the server handles");
+    let lane = match message {
+        Msg::Tread { offset, count, .. }
+            if *offset % port::chan::PAGE_LEN as u64 == 0
+                && *count >= port::chan::PAGE_LEN as u32 =>
+        {
+            crypto::lane::MeshLane::BulkPage
+        }
+        _ => crypto::lane::MeshLane::Control,
+    };
+    let mut out = Vec::new();
+    for mut reply in replies {
+        let verified = client
+            .open_lane(lane, Unverified::new(&mut reply, 8192).expect("reply frames"), now, true)
+            .expect("client opens reply");
+        out.push(
+            msg::decode_body(verified.header().typ, verified.body()).expect("reply decodes"),
+        );
+    }
+    out
+}
+
+fn one_rpc_at(
+    client: &mut Session,
+    server: &mut ExportSession,
+    vfs: &mut dyn ExportVfs,
+    typ: u8,
+    tag: u16,
+    exts: &Exts<'_>,
+    message: &Msg,
+    now: u64,
+) -> Msg {
+    send_request_at(client, server, vfs, typ, tag, exts, message, now)
+        .into_iter()
+        .next()
+        .expect("one reply")
+}
+
+fn stream_rpc_at(
+    client: &mut Session,
+    server: &mut ExportSession,
+    vfs: &mut dyn ExportVfs,
+    handle: [u8; 8],
+    stream_id: u32,
+    flags: u16,
+    offset: u64,
+    count: u32,
+    data: Vec<u8>,
+    now: u64,
+) -> (Msg, u32) {
+    let mut factotum = MockFactotum;
+    let request = Msg::Tstream { fid_handle: handle, stream_id, flags, offset, count, data };
+    let mut packet = client
+        .seal_lane(
+            crypto::lane::MeshLane::BulkPage,
+            wire::TSTREAM,
+            7,
+            handle,
+            &Exts::default(),
+            &body(&request),
+            now,
+        )
+        .expect("client seals Tstream");
+    let replies = server
+        .handle_packet(&mut packet, vfs, now, &mut factotum)
+        .expect("server handles Tstream");
+    let mut reply = replies.into_iter().next().expect("one stream reply");
+    let verified = client
+        .open_lane(
+            crypto::lane::MeshLane::BulkPage,
+            Unverified::new(&mut reply, 8192).expect("stream reply frames"),
+            now,
+            true,
+        )
+        .expect("client opens stream reply");
+    let exts = port::chan::tlv::parse(verified.header().ext_mask, verified.tlvs())
+        .expect("stream reply TLVs");
+    let credit = exts.stream_prio.map_or(0, |value| value & 0x3fff_ffff);
+    let message =
+        msg::decode_body(verified.header().typ, verified.body()).expect("stream reply decodes");
+    (message, credit)
+}
+
+#[test]
+fn quota_stateful_open_is_rejected_early_and_clunk_releases_fid_token() {
+    let table = Arc::new(port::quota_enforcer::PrincipalMeterTable::new());
+    let blocked = quota_policy_with_profile(7, quota_profile(1_000_000, 1_000_000, 100, 0));
+    let (mut server, mut client) = new_session();
+    server.set_quota_table(Arc::clone(&table));
+    server
+        .set_verified_identity(port::quota_enforcer::VerifiedIdentity::domain_member(
+            0, 1001, 1001, 7,
+        ))
+        .expect("verified identity");
+    server.set_rbac_policy(Arc::clone(&blocked));
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"hello", b"hello");
+    attach(&mut client, &mut server, &mut vfs);
+    assert!(matches!(
+        walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"hello"),
+        Msg::Rwalk { .. }
+    ));
+    let reply = one_rpc_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TOPEN,
+        3,
+        &Exts::default(),
+        &Msg::Topen { fid: 2, mode: OREAD as u8 },
+        0,
+    );
+    match reply {
+        Msg::Rerror { ename } => assert_eq!(ename, b"rbac stateful fid quota exceeded"),
+        other => panic!("expected stateful quota Rerror, got {other:?}"),
+    }
+    assert_eq!(vfs.open_format_of(2), None, "quota rejected before vfs.open");
+    let identity = port::quota_enforcer::VerifiedIdentity::domain_member(0, 1001, 1001, 7);
+    let scales = ds::gcra::ClassFeedbackScales::nominal();
+    assert_eq!(table.snapshot(&identity, &scales, 0).unwrap().open_fids, 0);
+
+    {
+        let node = LockNode::new();
+        *blocked.lock(&node) =
+            quota_v2_with_profile(8, quota_profile(1_000_000, 1_000_000, 100, 2));
+    }
+    let reply = one_rpc_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TOPEN,
+        4,
+        &Exts::default(),
+        &Msg::Topen { fid: 2, mode: OREAD as u8 },
+        0,
+    );
+    assert!(matches!(reply, Msg::Ropen { .. }));
+    assert_eq!(table.snapshot(&identity, &scales, 0).unwrap().open_fids, 1);
+    assert!(matches!(
+        one_rpc_at(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TCLUNK,
+            5,
+            &Exts::default(),
+            &Msg::Tclunk { fid: 2 },
+            0,
+        ),
+        Msg::Rclunk
+    ));
+    assert_eq!(table.snapshot(&identity, &scales, 0).unwrap().open_fids, 0);
+}
+
+#[test]
+fn quota_short_read_refunds_unused_bytes_exactly_once() {
+    let table = Arc::new(port::quota_enforcer::PrincipalMeterTable::new());
+    let policy = quota_policy_with_profile(7, quota_profile(1_000_000, 1_000_000, 100, 10));
+    let (mut server, mut client) = new_session();
+    server.set_quota_table(Arc::clone(&table));
+    server
+        .set_verified_identity(port::quota_enforcer::VerifiedIdentity::domain_member(
+            0, 1001, 1001, 7,
+        ))
+        .unwrap();
+    server.set_rbac_policy(policy);
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"hello", &[b'x'; 50]);
+    attach(&mut client, &mut server, &mut vfs);
+    assert!(matches!(
+        walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"hello"),
+        Msg::Rwalk { .. }
+    ));
+    assert!(matches!(
+        one_rpc_at(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TOPEN,
+            3,
+            &Exts::default(),
+            &Msg::Topen { fid: 2, mode: OREAD as u8 },
+            0,
+        ),
+        Msg::Ropen { .. }
+    ));
+    match one_rpc_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TREAD,
+        4,
+        &Exts::default(),
+        &Msg::Tread { fid: 2, offset: 0, count: 8000 },
+        0,
+    ) {
+        Msg::Rread { data } => assert_eq!(data.len(), 50),
+        other => panic!("expected short Rread, got {other:?}"),
+    }
+    let identity = port::quota_enforcer::VerifiedIdentity::domain_member(0, 1001, 1001, 7);
+    let scales = ds::gcra::ClassFeedbackScales::nominal();
+    assert_eq!(
+        table.snapshot(&identity, &scales, 0).unwrap().byte_tat_ns,
+        50_000,
+        "8000 requested bytes are reconciled to the 50 emitted bytes"
+    );
+}
+
+#[test]
+fn quota_deferred_pacing_replies_once_and_flush_cancels_exactly_once() {
+    let table = Arc::new(port::quota_enforcer::PrincipalMeterTable::new());
+    let cap = wire::data_capacity_with_manifest(8192, wire::RREAD, false, false);
+    let profile = quota_profile(cap as u64, cap, 100, 10);
+    let policy = quota_policy_with_profile(7, profile);
+    let (mut server, mut client) = new_session();
+    server.set_quota_table(Arc::clone(&table));
+    server
+        .set_verified_identity(port::quota_enforcer::VerifiedIdentity::domain_member(
+            0, 1001, 1001, 7,
+        ))
+        .unwrap();
+    server.set_rbac_policy(Arc::clone(&policy));
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"hello", &vec![b'z'; 20_000]);
+    attach(&mut client, &mut server, &mut vfs);
+    assert!(matches!(
+        walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"hello"),
+        Msg::Rwalk { .. }
+    ));
+    assert!(matches!(
+        one_rpc_at(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TOPEN,
+            3,
+            &Exts::default(),
+            &Msg::Topen { fid: 2, mode: OREAD as u8 },
+            0,
+        ),
+        Msg::Ropen { .. }
+    ));
+    match one_rpc_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TREAD,
+        4,
+        &Exts::default(),
+        &Msg::Tread { fid: 2, offset: 0, count: cap },
+        0,
+    ) {
+        Msg::Rread { data } => assert_eq!(data.len(), cap as usize),
+        other => panic!("expected burst-filling Rread, got {other:?}"),
+    }
+    let identity = port::quota_enforcer::VerifiedIdentity::domain_member(0, 1001, 1001, 7);
+    let scales = ds::gcra::ClassFeedbackScales::nominal();
+    let before_pace = table.snapshot(&identity, &scales, 0).unwrap().byte_tat_ns;
+
+    let deadline = Exts { deadline: Some(100_000_000), ..Exts::default() };
+    let paced = send_request_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TREAD,
+        5,
+        &deadline,
+        &Msg::Tread { fid: 2, offset: 0, count: 100 },
+        0,
+    );
+    assert!(paced.is_empty(), "paced request has no immediate reply");
+    assert_eq!(server.deferred_len(), 1);
+    assert!(server.poll_deferred(&mut vfs, 0).unwrap().is_empty());
+    let mut replies = server.poll_deferred(&mut vfs, 20).expect("deferred timer");
+    assert_eq!(replies.len(), 1);
+    let mut packet = replies.pop().unwrap();
+    let verified = client
+        .open(Unverified::new(&mut packet, 8192).unwrap(), 20)
+        .unwrap();
+    match msg::decode_body(verified.header().typ, verified.body()).unwrap() {
+        Msg::Rread { data } => assert_eq!(data.len(), 100),
+        other => panic!("expected deferred Rread, got {other:?}"),
+    }
+    assert_eq!(server.deferred_len(), 0);
+    assert!(server.poll_deferred(&mut vfs, 40).unwrap().is_empty(), "exact-once reply");
+
+    // Flush a second paced request: Rflush immediately, no original reply later,
+    // and the reserved debt is rolled back.
+    let before_flush = table.snapshot(&identity, &scales, 20).unwrap().byte_tat_ns;
+    let paced = send_request_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TREAD,
+        6,
+        &deadline,
+        &Msg::Tread { fid: 2, offset: 0, count: 100 },
+        20,
+    );
+    assert!(paced.is_empty());
+    assert_eq!(server.deferred_len(), 1);
+    let flush_reply = one_rpc_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TFLUSH,
+        7,
+        &Exts::default(),
+        &Msg::Tflush { oldtag: 6 },
+        20,
+    );
+    assert!(matches!(flush_reply, Msg::Rflush));
+    assert_eq!(server.deferred_len(), 0);
+    assert_eq!(
+        table.snapshot(&identity, &scales, 20).unwrap().byte_tat_ns,
+        before_flush,
+        "flush cancels the paced reservation"
+    );
+    assert!(
+        server.poll_deferred(&mut vfs, 100).unwrap().is_empty(),
+        "flushed request never replies later"
+    );
+    let _ = before_pace;
+}
+
+#[test]
+fn quota_stream_credit_replaces_exactly_and_zero_to_positive_wakes() {
+    let table = Arc::new(port::quota_enforcer::PrincipalMeterTable::new());
+    let policy = quota_policy_with_profile(7, quota_profile(1_000_000, 1000, 100, 10));
+    let (mut server, mut client) = new_session();
+    server.set_quota_table(Arc::clone(&table));
+    server
+        .set_verified_identity(port::quota_enforcer::VerifiedIdentity::domain_member(
+            0, 1001, 1001, 7,
+        ))
+        .unwrap();
+    server.set_rbac_policy(Arc::clone(&policy));
+    let mut vfs = SimpleVfs::new();
+    let file = vfs.add_file(b"hello", &vec![b's'; 4096]);
+    attach(&mut client, &mut server, &mut vfs);
+    assert!(matches!(
+        walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"hello"),
+        Msg::Rwalk { .. }
+    ));
+    assert!(matches!(
+        one_rpc_at(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TOPEN,
+            3,
+            &Exts::default(),
+            &Msg::Topen { fid: 2, mode: OREAD as u8 },
+            0,
+        ),
+        Msg::Ropen { .. }
+    ));
+    let handle = server.fid_handle(2).expect("stream fid handle").to_wire();
+    assert_eq!(file.path, 2);
+
+    let (reply, credit) = stream_rpc_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        handle,
+        7,
+        msg::STREAM_OPEN_READ,
+        0,
+        0,
+        Vec::new(),
+        0,
+    );
+    assert!(matches!(reply, Msg::Rstream { .. }));
+    assert_eq!(credit, 1000, "quota burst ceiling installs as replacement credit");
+
+    {
+        let node = LockNode::new();
+        *policy.lock(&node) = quota_v2_with_profile(8, quota_profile(1_000_000, 0, 100, 10));
+    }
+    let (reply, credit) = stream_rpc_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        handle,
+        7,
+        msg::STREAM_CREDIT,
+        0,
+        100,
+        Vec::new(),
+        0,
+    );
+    assert!(matches!(reply, Msg::Rstream { .. }));
+    assert_eq!(credit, 0, "zero burst yields zero credit, never an implicit 4 KiB window");
+
+    {
+        let node = LockNode::new();
+        *policy.lock(&node) = quota_v2_with_profile(9, quota_profile(1_000_000, 1500, 100, 10));
+    }
+    let (reply, credit) = stream_rpc_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        handle,
+        7,
+        msg::STREAM_CREDIT,
+        0,
+        0,
+        Vec::new(),
+        0,
+    );
+    assert!(matches!(reply, Msg::Rstream { .. }));
+    assert_eq!(credit, 1500);
+    assert!(
+        server.stream_credit_wakeups() > 0,
+        "installing positive credit after zero wakes blocked senders"
+    );
+}
+
+#[test]
+fn quota_live_rate_change_rebases_debt_without_resetting_it() {
+    let table = Arc::new(port::quota_enforcer::PrincipalMeterTable::new());
+    let cap = wire::data_capacity_with_manifest(8192, wire::RREAD, false, false);
+    let policy = quota_policy_with_profile(7, quota_profile(cap as u64, cap, 100, 10));
+    let (mut server, mut client) = new_session();
+    server.set_quota_table(Arc::clone(&table));
+    server
+        .set_verified_identity(port::quota_enforcer::VerifiedIdentity::domain_member(
+            0, 1001, 1001, 7,
+        ))
+        .unwrap();
+    server.set_rbac_policy(Arc::clone(&policy));
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"hello", &vec![b'r'; 20_000]);
+    attach(&mut client, &mut server, &mut vfs);
+    assert!(matches!(
+        walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"hello"),
+        Msg::Rwalk { .. }
+    ));
+    assert!(matches!(
+        one_rpc_at(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TOPEN,
+            3,
+            &Exts::default(),
+            &Msg::Topen { fid: 2, mode: OREAD as u8 },
+            0,
+        ),
+        Msg::Ropen { .. }
+    ));
+    assert!(matches!(
+        one_rpc_at(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TREAD,
+            4,
+            &Exts::default(),
+            &Msg::Tread { fid: 2, offset: 0, count: cap },
+            0,
+        ),
+        Msg::Rread { .. }
+    ));
+    let identity = port::quota_enforcer::VerifiedIdentity::domain_member(0, 1001, 1001, 7);
+    let scales = ds::gcra::ClassFeedbackScales::nominal();
+    let old_tat = table.snapshot(&identity, &scales, 0).unwrap().byte_tat_ns;
+    {
+        let node = LockNode::new();
+        *policy.lock(&node) =
+            quota_v2_with_profile(8, quota_profile((cap / 2) as u64, cap, 100, 10));
+    }
+    let deadline = Exts { deadline: Some(100_000_000), ..Exts::default() };
+    let paced = send_request_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TREAD,
+        5,
+        &deadline,
+        &Msg::Tread { fid: 2, offset: 0, count: 100 },
+        0,
+    );
+    assert!(paced.is_empty(), "reduced rate paces the next read");
+    let new_tat = table.snapshot(&identity, &scales, 0).unwrap().byte_tat_ns;
+    assert!(new_tat > old_tat, "debt is rebased, not reset, on live rate change");
+    let flushed = one_rpc_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TFLUSH,
+        6,
+        &Exts::default(),
+        &Msg::Tflush { oldtag: 5 },
+        0,
+    );
+    assert!(matches!(flushed, Msg::Rflush));
+}
+
+#[test]
+fn quota_failed_write_rolls_back_byte_reservation() {
+    let table = Arc::new(port::quota_enforcer::PrincipalMeterTable::new());
+    let policy = quota_policy_with_profile(7, quota_profile(1_000_000, 1_000_000, 100, 10));
+    let (mut server, mut client) = new_session();
+    server.set_quota_table(Arc::clone(&table));
+    server
+        .set_verified_identity(port::quota_enforcer::VerifiedIdentity::domain_member(
+            0, 1001, 1001, 7,
+        ))
+        .unwrap();
+    server.set_rbac_policy(policy);
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"hello", b"seed");
+    attach(&mut client, &mut server, &mut vfs);
+    assert!(matches!(
+        walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"hello"),
+        Msg::Rwalk { .. }
+    ));
+    assert!(matches!(
+        one_rpc_at(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TOPEN,
+            3,
+            &Exts::default(),
+            &Msg::Topen { fid: 2, mode: ORDWR as u8 },
+            0,
+        ),
+        Msg::Ropen { .. }
+    ));
+    let identity = port::quota_enforcer::VerifiedIdentity::domain_member(0, 1001, 1001, 7);
+    let scales = ds::gcra::ClassFeedbackScales::nominal();
+    let before = table.snapshot(&identity, &scales, 0).unwrap().byte_tat_ns;
+    let reply = one_rpc_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TWRITE,
+        4,
+        &Exts::default(),
+        &Msg::Twrite { fid: 2, offset: u64::MAX, data: vec![b'x'; 100] },
+        0,
+    );
+    assert!(matches!(reply, Msg::Rerror { .. }), "overflowing write fails");
+    assert_eq!(
+        table.snapshot(&identity, &scales, 0).unwrap().byte_tat_ns,
+        before,
+        "failed dispatch rolls back the reserved byte debt"
+    );
+}
+
+#[test]
+fn quota_deferred_table_is_bounded_at_sixty_four() {
+    let table = Arc::new(port::quota_enforcer::PrincipalMeterTable::new());
+    let cap = wire::data_capacity_with_manifest(8192, wire::RREAD, false, false);
+    let policy = quota_policy_with_profile(7, quota_profile(cap as u64, cap, 100, 10));
+    let (mut server, mut client) = new_session();
+    server.set_quota_table(Arc::clone(&table));
+    server
+        .set_verified_identity(port::quota_enforcer::VerifiedIdentity::domain_member(
+            0, 1001, 1001, 7,
+        ))
+        .unwrap();
+    server.set_rbac_policy(policy);
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"hello", &vec![b'q'; 20_000]);
+    attach(&mut client, &mut server, &mut vfs);
+    assert!(matches!(
+        walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"hello"),
+        Msg::Rwalk { .. }
+    ));
+    assert!(matches!(
+        one_rpc_at(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TOPEN,
+            3,
+            &Exts::default(),
+            &Msg::Topen { fid: 2, mode: OREAD as u8 },
+            0,
+        ),
+        Msg::Ropen { .. }
+    ));
+    assert!(matches!(
+        one_rpc_at(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TREAD,
+            4,
+            &Exts::default(),
+            &Msg::Tread { fid: 2, offset: 0, count: cap },
+            0,
+        ),
+        Msg::Rread { .. }
+    ));
+    let deadline = Exts { deadline: Some(100_000_000), ..Exts::default() };
+    for index in 0..port::exportfs::MAX_DEFERRED_REQUESTS {
+        let tag = 100 + index as u16;
+        let replies = send_request_at(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TREAD,
+            tag,
+            &deadline,
+            &Msg::Tread { fid: 2, offset: 0, count: 1 },
+            0,
+        );
+        assert!(replies.is_empty(), "deferred entry {index} is queued");
+    }
+    assert_eq!(server.deferred_len(), port::exportfs::MAX_DEFERRED_REQUESTS);
+    let overflow = one_rpc_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TREAD,
+        200,
+        &deadline,
+        &Msg::Tread { fid: 2, offset: 0, count: 1 },
+        0,
+    );
+    match overflow {
+        Msg::Rerror { ename } => assert_eq!(ename, b"quota deferred table full"),
+        other => panic!("expected bounded deferred rejection, got {other:?}"),
+    }
+    assert_eq!(server.deferred_len(), port::exportfs::MAX_DEFERRED_REQUESTS);
+    server.cancel_deferred(0);
+    assert_eq!(server.deferred_len(), 0);
+}
+
+#[test]
+fn quota_deferred_stream_read_replies_once_after_due() {
+    let table = Arc::new(port::quota_enforcer::PrincipalMeterTable::new());
+    let cap = wire::data_capacity_with_manifest(8192, wire::RSTREAM, false, false)
+        .min((8 * port::chan::PAGE_LEN) as u32);
+    let policy = quota_policy_with_profile(7, quota_profile(cap as u64, cap, 100, 10));
+    let (mut server, mut client) = new_session();
+    server.set_quota_table(Arc::clone(&table));
+    server
+        .set_verified_identity(port::quota_enforcer::VerifiedIdentity::domain_member(
+            0, 1001, 1001, 7,
+        ))
+        .unwrap();
+    server.set_rbac_policy(policy);
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"hello", &vec![b'w'; 20_000]);
+    attach(&mut client, &mut server, &mut vfs);
+    assert!(matches!(
+        walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"hello"),
+        Msg::Rwalk { .. }
+    ));
+    assert!(matches!(
+        one_rpc_at(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TOPEN,
+            3,
+            &Exts::default(),
+            &Msg::Topen { fid: 2, mode: OREAD as u8 },
+            0,
+        ),
+        Msg::Ropen { .. }
+    ));
+    let handle = server.fid_handle(2).unwrap().to_wire();
+    let (reply, credit) = stream_rpc_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        handle,
+        7,
+        msg::STREAM_OPEN_READ,
+        0,
+        0,
+        Vec::new(),
+        0,
+    );
+    assert!(matches!(reply, Msg::Rstream { .. }));
+    assert_eq!(credit, cap);
+    let (first, _) = stream_rpc_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        handle,
+        7,
+        msg::STREAM_OPEN_READ | msg::STREAM_DATA,
+        0,
+        cap,
+        Vec::new(),
+        0,
+    );
+    assert!(matches!(first, Msg::Rstream { .. }));
+    let paced = server
+        .handle_packet(
+            &mut client
+                .seal_lane(
+                    crypto::lane::MeshLane::BulkPage,
+                    wire::TSTREAM,
+                    8,
+                    handle,
+                    &Exts { deadline: Some(100_000_000), ..Exts::default() },
+                    &body(&Msg::Tstream {
+                        fid_handle: handle,
+                        stream_id: 7,
+                        flags: msg::STREAM_OPEN_READ | msg::STREAM_DATA,
+                        offset: cap as u64,
+                        count: 100,
+                        data: Vec::new(),
+                    }),
+                    0,
+                )
+                .unwrap(),
+            &mut vfs,
+            0,
+            &mut MockFactotum,
+        )
+        .unwrap();
+    assert!(paced.is_empty());
+    assert_eq!(server.deferred_len(), 1);
+    let mut replies = server.poll_deferred(&mut vfs, 20).expect("stream deferred timer");
+    assert_eq!(replies.len(), 1);
+    let mut packet = replies.pop().unwrap();
+    let verified = client
+        .open_lane(
+            crypto::lane::MeshLane::BulkPage,
+            Unverified::new(&mut packet, 8192).unwrap(),
+            20,
+            true,
+        )
+        .unwrap();
+    assert!(matches!(
+        msg::decode_body(verified.header().typ, verified.body()).unwrap(),
+        Msg::Rstream { data, .. } if data.len() == 100
+    ));
+    assert_eq!(server.deferred_len(), 0);
+    assert!(server.poll_deferred(&mut vfs, 40).unwrap().is_empty());
+}
