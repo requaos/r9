@@ -1345,7 +1345,7 @@ impl<H: Handler> Server<H> {
             }
             Msg::Tcompound { num_ops, op_stream, .. } => {
                 let (num_completed, status, result_stream) =
-                    self.handle_compound(num_ops, &op_stream, handler);
+                    self.handle_compound(num_ops, &op_stream, handler, request_exts);
                 Msg::Rcompound { tag, num_completed, status, result_stream }
             }
             Msg::Tstream { .. } => {
@@ -1398,6 +1398,7 @@ impl<H: Handler> Server<H> {
         num_ops: u16,
         op_stream: &[u8],
         handler: &mut H,
+        request_exts: &Exts,
     ) -> (u16, u16, Vec<u8>) {
         if num_ops as usize > MAX_COMPOUND_OPS {
             return (0, COMPOUND_EINVAL, Vec::new());
@@ -1464,8 +1465,9 @@ impl<H: Handler> Server<H> {
         }
         let mut results = Vec::new();
         let mut completed = 0u16;
+        let inner_exts = Exts { obinary: request_exts.obinary, ..Exts::default() };
         for message in ops {
-            let (reply, _) = self.step_ext(handler, message, &Exts::default());
+            let (reply, _) = self.step_ext(handler, message, &inner_exts);
             if matches!(reply, Msg::Rerror { .. }) {
                 let status = match &reply {
                     Msg::Rerror { ename, .. } => match ename.as_slice() {
@@ -3798,6 +3800,56 @@ mod tests {
         let err = serve_with_features(&mut conn, &mut ExtSample::new(), FEAT_RAS_CALLBACKS)
             .unwrap_err();
         assert_eq!(err.to_string(), "ras callback not negotiated");
+    }
+
+    #[test]
+    fn compound_open_inherits_outer_obinary_format_and_ascii_default() {
+        let mut server = Server::<Sample>::new();
+        let mut handler = Sample::default();
+        let (reply, _) = server.handle_extended(
+            Msg::Tversion {
+                tag: NOTAG,
+                msize: 8216,
+                version: VERSION_EXTENDED.to_vec(),
+            },
+            &mut handler,
+        );
+        assert!(matches!(reply, Msg::Rversion { .. }));
+        let _ = server.handle_extended(attach(0, 1), &mut handler);
+        let mut walk = Vec::new();
+        walk.extend_from_slice(&classic(&Msg::Twalk {
+            tag: 10,
+            fid: 0,
+            newfid: FID_CURRENT,
+            wname: vec![b"ok".to_vec()],
+        }));
+        walk.extend_from_slice(&classic(&Msg::Topen {
+            tag: 11,
+            fid: FID_CURRENT,
+            mode: OREAD,
+        }));
+        let obinary = Exts { obinary: true, ..Exts::default() };
+        let (completed, status, _) = server.handle_compound(2, &walk, &mut handler, &obinary);
+        assert_eq!((completed, status), (2, COMPOUND_OK));
+        assert_eq!(server.open_format(FID_CURRENT), Some(OpenFormat::Binary));
+        server.handle_extended(Msg::Tclunk { tag: 12, fid: FID_CURRENT }, &mut handler);
+
+        let mut walk = Vec::new();
+        walk.extend_from_slice(&classic(&Msg::Twalk {
+            tag: 14,
+            fid: 0,
+            newfid: FID_CURRENT,
+            wname: vec![b"ok".to_vec()],
+        }));
+        walk.extend_from_slice(&classic(&Msg::Topen {
+            tag: 15,
+            fid: FID_CURRENT,
+            mode: OREAD,
+        }));
+        let (completed, status, _) =
+            server.handle_compound(2, &walk, &mut handler, &Exts::default());
+        assert_eq!((completed, status), (2, COMPOUND_OK));
+        assert_eq!(server.open_format(FID_CURRENT), Some(OpenFormat::Ascii));
     }
 
     #[test]
