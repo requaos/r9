@@ -155,9 +155,12 @@ Known gaps/limitations at this phase:
 - The previous `df6263a6` images predate the sysname pre-activation write,
   auxtools inclusion, and network activation. Fresh images from this tree
   must be built and the serial live acceptance runs run later; live boot
-  acceptance for the new network contract has not been run yet. The scenario
-  drivers still need to adopt the shared provisioning helpers; until then the
-  M2.2/M2.3 probes continue to fail closed on their named missing
-  prerequisites with no PASS claim.
+  acceptance for the new network/credential contract has not been run yet.
+- Per-run credentials and boot checks are provided by
+  `gates/minimega/credentials/` (`generate_bundle`, `provision_bundle_node`,
+  `run_boot_acceptance`); drivers must stage them through native `cc` and
+  must not record private feeds in evidence. The scenario drivers still need
+  to adopt this interface; until then the M2.2/M2.3 probes continue to fail
+  closed on their named missing prerequisites with no PASS claim.
 - `control.native-cc` final evidence is commit `df6263a6`; docs updates after it
   do not change code or image inputs.
