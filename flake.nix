@@ -21,6 +21,24 @@
       toolchainFor = system:
         (pkgsFor system).rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
       r9FleetLib = import ./nix/lib/eval-r9-fleet.nix { lib = nixpkgs.lib; };
+      # Minimega harness kernel/initrd inputs exclude harness/evidence/docs so
+      # runner and scenario edits never invalidate the expensive native builds.
+      minimegaBuildSource = builtins.path {
+        path = ./.;
+        name = "r9-minimega-build-source";
+        filter = path: _type:
+          let
+            rootStr = toString ./.;
+            rel = nixpkgs.lib.removePrefix (rootStr + "/") (toString path);
+            parts = nixpkgs.lib.splitString "/" rel;
+            base = builtins.head parts;
+          in
+            toString path == rootStr
+            || (base != "gates" && base != "docs" && base != ".planning"
+              && base != ".github" && base != ".claude"
+              && rel != "flake.nix" && rel != "flake.lock"
+              && !(builtins.any (part: part == "target" || part == ".git") parts));
+      };
       # `-Z build-std=core,alloc` resolves the rust sysroot graph from
       # the toolchain's rust-src component; that graph has its own
       # crates.io members (rustc-literal-escaper et al., pinned by
@@ -56,6 +74,8 @@
         , pname ? null
         , elfName ? null
         , installVirtDtbs ? false
+        , src ? ./.
+        , versionOverride ? null
         }:
         let
           isAarch64 = arch == "aarch64";
@@ -90,8 +110,8 @@
         in
         pkgs.stdenv.mkDerivation {
           pname = drvPname;
-          inherit version;
-          src = ./.;
+          version = if versionOverride != null then versionOverride else version;
+          inherit src;
           nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
           inherit cargoDeps;
           buildPhase = ''
@@ -877,12 +897,16 @@ EARLY
             pname = "r9-kernel-virt-minimega";
             elfName = "kernel-virt.elf";
             installVirtDtbs = true;
+            src = minimegaBuildSource;
+            versionOverride = "minimega";
           };
           kernel-x64-minimega = mkKernel {
             arch = "x86-64";
             config = "q35mm";
             pname = "r9-kernel-x64-minimega";
             elfName = "kernel-x64.elf";
+            src = minimegaBuildSource;
+            versionOverride = "minimega";
           };
           # LB-4 Step 7: installer medium paqfs initrds.
           initrd-install-x64 = mkInstallInitrd {
@@ -938,8 +962,8 @@ EARLY
           # and no cargo.  The kernels' own derivation shape.
           initrd-fossil-x64 = pkgs.stdenv.mkDerivation {
             pname = "r9-initrd-fossil-x64";
-            version = self.shortRev or "wip";
-            src = ./.;
+            version = "minimega";
+            src = minimegaBuildSource;
             nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
             inherit cargoDeps;
             buildPhase = ''
@@ -969,8 +993,8 @@ EARLY
           # Its aarch64 twin: the same three programs for arm64.
           initrd-fossil-a64 = pkgs.stdenv.mkDerivation {
             pname = "r9-initrd-fossil-a64";
-            version = self.shortRev or "wip";
-            src = ./.;
+            version = "minimega";
+            src = minimegaBuildSource;
             nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
             inherit cargoDeps;
             buildPhase = ''

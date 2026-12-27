@@ -119,7 +119,7 @@ def resolve_driver(entry: dict[str, Any], repo: Path | None = None) -> Path | No
         return None
     definition_path = Path(definition)
     if not definition_path.is_absolute():
-        definition_path = repo / definition_path
+        definition_path = repo / "gates" / "minimega" / definition_path
     if not definition_path.is_file():
         raise SelectionError("definition_missing", str(definition_path))
     candidate = definition_path.parent / "driver.py"
