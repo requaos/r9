@@ -65,7 +65,7 @@ fn fossil01_and_cpu_nodes_compile_declared_network_hooks() {
             "/bin/bind -a '#I' /net || echo -n",
             "/bin/ipconfig loopback /dev/null || echo -n",
             "/bin/ipconfig -6 -h fossil01 ether /net/ether0 || echo 'r9-network: ether0 ipv6 failed'",
-            "/bin/ipconfig -6 -h fossil01 ether /net/ether1 add \"10.120.0.10\" \"24\" || echo 'r9-network: ether1 configure failed'",
+            "/bin/ipconfig -6 -h fossil01 ether /net/ether1 add '10.120.0.10' '24' || echo 'r9-network: ether1 configure failed'",
         ] {
             assert!(hook.contains(needle), "fossil01 ({arch}) hook missing {needle:?}\n{hook}");
         }
@@ -74,10 +74,10 @@ fn fossil01_and_cpu_nodes_compile_declared_network_hooks() {
         assert_common("cpu01", arch, &cpu01);
         let hook = network_hook(&cpu01);
         let relay = hook
-            .find("/bin/echo add \"10.121.0.1\" \"255.255.255.0\" > /net/ipifc/$r9ifc/ctl")
+            .find("/bin/echo add '10.121.0.1' '255.255.255.0' > /net/ipifc/$r9ifc/ctl")
             .unwrap_or_else(|| panic!("cpu01 ({arch}) missing relay address\n{hook}"));
         let pair = hook
-            .find("/bin/echo add \"10.120.0.11\" \"255.255.255.0\" > /net/ipifc/$r9ifc/ctl")
+            .find("/bin/echo add '10.120.0.11' '255.255.255.0' > /net/ipifc/$r9ifc/ctl")
             .unwrap_or_else(|| panic!("cpu01 ({arch}) missing pair-share address\n{hook}"));
         assert!(relay < pair, "cpu01 ({arch}) relay address must precede pair-share\n{hook}");
         assert!(hook.contains("/bin/echo bind ether /net/ether0 > /net/ipifc/$r9ifc/ctl"));
@@ -86,9 +86,9 @@ fn fossil01_and_cpu_nodes_compile_declared_network_hooks() {
         assert_common("cpu02", arch, &cpu02);
         let hook = network_hook(&cpu02);
         for needle in [
-            "/bin/echo add \"10.121.0.2\" \"255.255.255.0\" > /net/ipifc/$r9ifc/ctl",
-            "/bin/echo add \"10.120.0.12\" \"255.255.255.0\" > /net/ipifc/$r9ifc/ctl",
-            "/bin/ipconfig -6 -h cpu02 ether /net/ether1 add \"10.122.0.2\" \"24\" || echo 'r9-network: ether1 configure failed'",
+            "/bin/echo add '10.121.0.2' '255.255.255.0' > /net/ipifc/$r9ifc/ctl",
+            "/bin/echo add '10.120.0.12' '255.255.255.0' > /net/ipifc/$r9ifc/ctl",
+            "/bin/ipconfig -6 -h cpu02 ether /net/ether1 add '10.122.0.2' '24' || echo 'r9-network: ether1 configure failed'",
         ] {
             assert!(hook.contains(needle), "cpu02 ({arch}) hook missing {needle:?}\n{hook}");
         }
@@ -97,9 +97,9 @@ fn fossil01_and_cpu_nodes_compile_declared_network_hooks() {
         assert_common("cpu03", arch, &cpu03);
         let hook = network_hook(&cpu03);
         for needle in [
-            "/bin/echo add \"10.122.0.3\" \"255.255.255.0\" > /net/ipifc/$r9ifc/ctl",
-            "/bin/echo add \"10.120.0.13\" \"255.255.255.0\" > /net/ipifc/$r9ifc/ctl",
-            "/bin/ipconfig -6 -h cpu03 ether /net/ether1 add \"10.123.0.3\" \"24\" || echo 'r9-network: ether1 configure failed'",
+            "/bin/echo add '10.122.0.3' '255.255.255.0' > /net/ipifc/$r9ifc/ctl",
+            "/bin/echo add '10.120.0.13' '255.255.255.0' > /net/ipifc/$r9ifc/ctl",
+            "/bin/ipconfig -6 -h cpu03 ether /net/ether1 add '10.123.0.3' '24' || echo 'r9-network: ether1 configure failed'",
         ] {
             assert!(hook.contains(needle), "cpu03 ({arch}) hook missing {needle:?}\n{hook}");
         }
@@ -109,7 +109,7 @@ fn fossil01_and_cpu_nodes_compile_declared_network_hooks() {
         let hook = network_hook(&cpu04);
         assert!(
             hook.contains(
-                "/bin/ipconfig -6 -h cpu04 ether /net/ether0 add \"10.123.0.4\" \"24\" || echo 'r9-network: ether0 configure failed'"
+                "/bin/ipconfig -6 -h cpu04 ether /net/ether0 add '10.123.0.4' '24' || echo 'r9-network: ether0 configure failed'"
             ),
             "cpu04 ({arch}) hook missing relay address\n{hook}"
         );
@@ -119,7 +119,7 @@ fn fossil01_and_cpu_nodes_compile_declared_network_hooks() {
         let hook = network_hook(&cpu05);
         assert!(
             hook.contains(
-                "/bin/ipconfig -6 -h cpu05 ether /net/ether0 add \"10.120.0.15\" \"24\" || echo 'r9-network: ether0 configure failed'"
+                "/bin/ipconfig -6 -h cpu05 ether /net/ether0 add '10.120.0.15' '24' || echo 'r9-network: ether0 configure failed'"
             ),
             "cpu05 ({arch}) hook missing pair-share address\n{hook}"
         );

@@ -3467,6 +3467,19 @@ fn ipv4_dotted_mask(prefix: u8) -> String {
     format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3])
 }
 
+fn rc_script_quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for ch in text.chars() {
+        if ch == '\'' {
+            out.push('\'');
+        }
+        out.push(ch);
+    }
+    out.push('\'');
+    out
+}
+
 fn parse_ipv4_cidr(entry: &str) -> Option<(String, String)> {
     let (addr, prefix) = entry.split_once('/')?;
     if !safe_rc_value(addr) || prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
@@ -3568,8 +3581,8 @@ fn network_hook(spec: &NodeSpec) -> Option<String> {
                     for (addr, mask) in &parsed {
                         lines.push(format!(
                             "    /bin/echo add {} {} > /net/ipifc/$r9ifc/ctl || echo 'r9-network: {name} configure failed'",
-                            rc_quote(addr),
-                            rc_quote(mask)
+                            rc_script_quote(addr),
+                            rc_script_quote(mask)
                         ));
                     }
                     if ipv6 {
@@ -3580,7 +3593,7 @@ fn network_hook(spec: &NodeSpec) -> Option<String> {
                     if let Some(gateway) = gateway {
                         lines.push(format!(
                             "    /bin/echo add 0.0.0.0 0.0.0.0 {} > /net/iproute || echo 'r9-network: {name} route failed'",
-                            rc_quote(gateway)
+                            rc_script_quote(gateway)
                         ));
                     }
                     lines.push("}".to_owned());
@@ -3603,12 +3616,12 @@ fn network_hook(spec: &NodeSpec) -> Option<String> {
                     command.push_str(" -6");
                 }
                 if let Some(gateway) = gateway {
-                    command.push_str(&format!(" -g {}", rc_quote(gateway)));
+                    command.push_str(&format!(" -g {}", rc_script_quote(gateway)));
                 }
-                command.push_str(&format!(" -h {host} ether {dev} add {}", rc_quote(addr)));
+                command.push_str(&format!(" -h {host} ether {dev} add {}", rc_script_quote(addr)));
                 if let Some(prefix) = prefix {
                     if !prefix.is_empty() {
-                        command.push_str(&format!(" {}", rc_quote(prefix)));
+                        command.push_str(&format!(" {}", rc_script_quote(prefix)));
                     }
                 }
                 command.push_str(&format!(" || echo 'r9-network: {name} configure failed'"));
