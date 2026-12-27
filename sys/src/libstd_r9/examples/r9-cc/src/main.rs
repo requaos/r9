@@ -78,6 +78,10 @@ impl PortReader {
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock || e.raw_os_error() == Some(5) => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
                     Err(e) => {
                         let _ = tx.send(StreamEvent::Error(e));
                         break;
@@ -208,7 +212,8 @@ fn serve_native(port_path: &str, agent: &NativeAgent<ProcessExecutor>) -> ExitCo
             thread::sleep(RECONNECT_DELAY);
             continue;
         };
-        match agent.run_connection(file, writer) {
+        let reader = PortReader::spawn(file);
+        match agent.run_connection(reader, writer) {
             Ok(()) => thread::sleep(RECONNECT_DELAY),
             Err(e) => {
                 eprintln!("r9-cc: native session error on {port_path}: {e}");
