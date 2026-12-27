@@ -700,6 +700,23 @@ fn serve_cli_accepts_remote_capability_wire_and_rejects_exported_gpu_scope() {
         let reply = receive(&mut stdout);
         if allowed {
             assert!(matches!(reply, Msg::Rattach { .. }), "remote capability attaches");
+            send(
+                &mut stdin,
+                Msg::Twalk {
+                    tag: 0,
+                    fid: 0,
+                    newfid: 1,
+                    wname: vec![b"cli-session".to_vec()],
+                },
+            );
+            match receive(&mut stdout) {
+                Msg::Rwalk { wqid, .. } => {
+                    assert_eq!(wqid.len(), 1, "the session directory walks to one qid");
+                }
+                other => panic!("remote capability creates a session: {other:?}"),
+            }
+            send(&mut stdin, Msg::Tclunk { tag: 0, fid: 1 });
+            let _ = receive(&mut stdout);
             send(&mut stdin, Msg::Tclunk { tag: 0, fid: 0 });
             let _ = receive(&mut stdout);
         } else {
