@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -628,4 +629,90 @@ fn llm_vfs_bounds_sessions_and_fences_stale_policy() {
     );
     assert_eq!(server.session_output(Some(&admin), "one"), None);
     assert!(server.session_output(Some(&newer), "one").is_some());
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+#[test]
+fn serve_cli_accepts_remote_capability_wire_and_rejects_exported_gpu_scope() {
+    let bridge = SealedTransportBridge::new(BRIDGE_KEY);
+    let remote = member_cap(&bridge, 1000, 1);
+    let gpu = bridge
+        .issue(claims(
+            2,
+            0,
+            4000,
+            4000,
+            1,
+            admin_perms(),
+            InferenceScope::ExportedGpu,
+        ))
+        .expect("exported gpu capability");
+    for (capability, allowed) in [(remote, true), (gpu, false)] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_r9-infer"))
+            .args([
+                "--serve",
+                "--demo",
+                "--bridge-key",
+                &hex_bytes(&BRIDGE_KEY),
+                "--capability",
+                &hex_bytes(&capability.to_bytes()),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn r9-infer --serve");
+        let mut stdin = child.stdin.take().expect("child stdin");
+        let mut stdout = child.stdout.take().expect("child stdout");
+        let send = |stdin: &mut std::process::ChildStdin, message: Msg| {
+            let bytes = message.to_vec().expect("request encodes");
+            stdin.write_all(&bytes).expect("write request");
+            stdin.flush().expect("flush request");
+        };
+        let receive = |stdout: &mut std::process::ChildStdout| {
+            let bytes = read_message(stdout, 64 * 1024)
+                .expect("read reply frame")
+                .expect("reply frame");
+            Msg::decode(&bytes).expect("reply decodes").0
+        };
+        send(
+            &mut stdin,
+            Msg::Tversion { tag: 0, msize: 64 * 1024, version: VERSION.to_vec() },
+        );
+        assert!(matches!(receive(&mut stdout), Msg::Rversion { .. }));
+        send(
+            &mut stdin,
+            Msg::Tattach {
+                tag: 0,
+                fid: 0,
+                afid: NOFID,
+                uname: b"root".to_vec(),
+                aname: Vec::new(),
+            },
+        );
+        let reply = receive(&mut stdout);
+        if allowed {
+            assert!(matches!(reply, Msg::Rattach { .. }), "remote capability attaches");
+            send(&mut stdin, Msg::Tclunk { tag: 0, fid: 0 });
+            let _ = receive(&mut stdout);
+        } else {
+            match reply {
+                Msg::Rerror { ename, .. } => {
+                    let text = String::from_utf8_lossy(&ename);
+                    assert!(text.contains("permission denied") && text.contains("scope"), "{text}");
+                }
+                other => panic!("exported gpu scope must fail closed, got {other:?}"),
+            }
+        }
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
