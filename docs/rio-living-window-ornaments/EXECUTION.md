@@ -50,7 +50,7 @@ O0 baseline, contracts, RED scenarios, owner approval for config amendment
                               O5 QEMU, stress, performance, docs, repeat checks
                                               |
                                               v
-                              O6 physical VOP2/V3D/Mali acceptance (venue gate)
+                              O6 authorized physical acceptance + explicit V3D scope decision (venue/scope gate)
 ```
 
 O1 configuration and core work may overlap only after the shared configuration type signatures are fixed. Otherwise configuration lands first. O2 theme agents work in parallel after the core generator/raster contract compiles. O3 waits for all four themes and the configuration amendment. O4 waits for CPU oracle parity. O5 waits for every production code path. O6 is not replaceable by host mocks or QEMU.
@@ -66,10 +66,10 @@ O1 configuration and core work may overlap only after the shared configuration t
 | O1.1 | Configuration agent | `sys/src/lib/r9-desktop-config/**` | Approved O0.3 | Typed settings, defaults, validation, resolution, optional v1 wire keys, old-fixture byte stability, round trips |
 | O1.2 | Nix agent | `nix/modules/r9/desktop-apps.nix`, `nix/modules/r9-node-options.nix` | O1.1 types fixed | Nix options, range/enum assertions, node projection, disabled defaults |
 | O1.3 | nixcfg parity agent | `sys/src/lib/r9-nixcfg/**`, `gates/nixcfg/fixtures/**`, `gates/nixcfg/parity-fixtures.nix`, `tools/nixcfg-parity/**` | O1.1 | Typed projection, JSON/emitter/catalog support, registered valid/invalid fixtures, real Nix parity, option audit, and `ornaments.enable` → `desktop.cfg` artifact mapping with an enabled positive fixture |
-| O1.4 | Core lead | `ornament/{manager,math,raster,mod}.rs` | Config types fixed | Reconciliation, dwell/maturity, deadlines, revision, deterministic seed/math, bounded backend-neutral raster quads |
-| O2.1 | Moss agent | `ornament/moss.rs`, `tests/ornament_moss.rs` | O1.4 | Moss/fungi/vines stages, sway policy, exterior safety, deterministic maturity |
-| O2.2 | Pillars agent | `ornament/pillars.rs`, `tests/ornament_pillars.rs` | O1.4 | Capitals/shafts/bases, fade modes, span placement, moving-window ledge reconciliation |
-| O2.3 | Serifs agent | `ornament/serifs.rs`, `tests/ornament_serifs.rs` | O1.4 | Construction guides, arcs, tapered cubic strokes through common rasterizer |
+| O1.4 | Core lead | `ornament/{manager,math,raster,mod}.rs` | Config types fixed | Reconciliation, dwell/maturity, deadlines, revision, deterministic seed/math, pre-allocation ResourceRequest/accounting, fixed diagnostics, unified Z-order resource admission, bounded raster quads |
+| O2.1 | Moss agent | `ornament/moss.rs`, `tests/ornament_moss.rs` | O1.4 | Moss/fungi/vines stages, checked border-array/mushroom/vine budgets, sway policy, exterior safety, deterministic maturity |
+| O2.2 | Pillars agent | `ornament/pillars.rs`, `tests/ornament_pillars.rs` | O1.4 | Capitals/shafts/bases, checked width-derived column cap, fade modes, span placement, moving-window ledge reconciliation |
+| O2.3 | Serifs agent | `ornament/serifs.rs`, `tests/ornament_serifs.rs` | O1.4 | Construction guides, arcs, capped plates/paths, tapered cubic strokes through common rasterizer |
 | O2.4 | Filigree agent | `ornament/filigree.rs`, `tests/ornament_filigree.rs` | O1.4 | Clothoid stems, counter-curls, occupancy avoidance, checked grid/point allocation ceilings, bounded growth |
 | O2.5 | CPU adapter agent | `effects.rs`, `tests/ornament_cpu.rs` | O1.4 API | Ordered quads with canonical rounded source-over oracle semantics; no new partial paint/upload/show path |
 | O2.6 | GPU adapter agent | `desktop/v3d_present.rs`, `tests/ornament_gpu.rs` | O1.4 API | Complete `Scene` quad emission after shadow and before border/body, screen clips, exact host-oracle pixels, no path primitive |
@@ -81,9 +81,9 @@ O1 configuration and core work may overlap only after the shared configuration t
 | O4.2 | GPUI adapter agent | `gpui_compositor.rs`, `tests/ornament_gpui.rs` | O3.4 | Only if a production caller requires it: explicit ornament snapshot adapter through existing Layout/Prepaint/Paint; legacy wrappers default disabled |
 | O4.3 | Integration lead | All production callers | O4.1 plus O4.2 when required | Prove V3D → Mali → software selection and fallback still render complete current ornaments once, with no private presenter |
 | O5.1 | Test agent | Ornament-specific QEMU files under `gates/`, `xtask` full-gate wiring, `flake.nix` app registration | O4 | Symmetric x86_64/aarch64 QEMU lifecycle/framebuffer scenario wired into the full gate, with every referenced flake app defined |
-| O5.2 | Stress agent | `rio/tests/ornament_sustained_load.rs` and other uniquely named ornament stress tests | O4 | Occlusion, sweep, resize, removal, config churn, fallback/recovery, oversized grids, simultaneous multi-window/global overflow, bounded diagnostics, memory and p50/p95/p99 measurements |
+| O5.2 | Stress agent | `rio/tests/ornament_sustained_load.rs` and other uniquely named ornament stress tests | O4 | Occlusion, sweep, resize, removal, config churn, fallback/recovery, oversized grids, low/zero-quad generators exceeding aggregate memory/grid/window budgets, simultaneous global overflow, bounded diagnostics, memory and p50/p95/p99 measurements |
 | O5.3 | Integration lead, optionally using a read-only documentation reviewer | `HowItWorks.md`, config docs, `VERIFICATION.md` | O5.1/O5.2 evidence | Actual behavior, defaults, limitations, evidence classes, commits and commands; no unsupported hardware claims |
-| O6.1 | Hardware operator + integration lead | Physical venue evidence | O5 | Orange Pi 5 Pro CPU/VOP2 and real-backend/fail-closed Mali gates; Raspberry Pi 4B BCM2711 V3D visual/ordering/vsync gates; never assign V3D to RK3588S |
+| O6.1 | Hardware operator + integration lead | Physical venue evidence | O5 | Orange Pi 5 Pro CPU/VOP2 and real-backend/fail-closed Mali gates; V3D remains scope-pending because Raspberry Pi is out of project scope, with no Pi run without explicit owner approval |
 
 O1.2 is limited to the existing desktop option/validation and node-projection files; it is not permission to reorganize unrelated Nix modules.
 
@@ -138,4 +138,5 @@ Stop and report instead of improvising when:
 - a new `r9-gpui` path primitive or backend-specific shader appears necessary rather than the agreed common quad representation;
 - a production display, `port/src`, or driver change appears necessary;
 - host mocks are the only evidence for a requested physical-hardware claim;
+- V3D physical work would require Raspberry Pi hardware, which `.planning/PROJECT.md` marks out of scope; keep it scope-pending unless the owner explicitly approves a venue expansion;
 - tests reveal a pre-existing full-scene defect outside the owned files. Isolate it with a regression test and route it back to the full-scene program rather than hiding it in ornament code.
