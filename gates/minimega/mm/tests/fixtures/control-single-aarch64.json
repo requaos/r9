@@ -1,0 +1,56 @@
+{
+  "schemaVersion": "minimega.rendered-plan.v1",
+  "experimentId": "control.native-cc",
+  "arch": "aarch64",
+  "topology": "single",
+  "topologyProfiles": [ "single" ],
+  "namespaceTemplate": "mm-{runId}",
+  "renderPath": "topology.mm",
+  "nodes": [
+    {
+      "name": "cpu01",
+      "role": "control",
+      "arch": "aarch64",
+      "image": "/fixture/r9-image-arm64-bootfs/root.img",
+      "kernel": "/fixture/kernel-virt-minimega/kernel-virt.elf",
+      "initrd": "/fixture/initrd-fossil-a64/boot-fossil.paq",
+      "bootString": "bootargs=fossil!#S/sdF0/data fossilbudget=64 init=/rc/bin/r9-bootstrap -t r9_config=/cfg/r9/configuration.nix",
+      "memoryMiB": 1024,
+      "vcpus": 2,
+      "disks": [
+        {
+          "pathTemplate": "disks/{runId}/cpu01/root.img",
+          "sizeMiB": 1024,
+          "writable": true,
+          "unique": true,
+          "role": "root"
+        }
+      ],
+      "networks": [],
+      "backchannel": {
+        "kind": "native-ron-gob",
+        "virtioPortName": "cc",
+        "required": true
+      }
+    }
+  ],
+  "teardown": {
+    "namespaceScopedOnly": true,
+    "globalClearAllowed": false,
+    "cleanupCommands": [ "clear namespace {namespace}" ]
+  },
+  "capabilitiesRequired": [ "kvm", "native-cc", "native-minimega" ],
+  "capabilitiesProfile": {
+    "name": "native-aarch64",
+    "capabilities": [ "kvm", "native-cc", "native-minimega" ]
+  },
+  "images": [
+    {
+      "role": "minimega-control",
+      "name": "minimega-control",
+      "arch": "aarch64",
+      "kernel": "/fixture/kernel-virt-minimega/kernel-virt.elf",
+      "initrd": "/fixture/initrd-fossil-a64/boot-fossil.paq"
+    }
+  ]
+}
