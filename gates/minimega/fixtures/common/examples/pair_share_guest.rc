@@ -1,0 +1,54 @@
+#!/bin/rc
+# pair_share_guest.rc — minimega.guest-api.v1 skeleton for perm.pair-share.
+# NOT a scenario driver: M2.2 replaces each probe_* hook with real mesh-backed
+# 9P assertions. Unimplemented probes fail with a named assertion; this file
+# never emits an unsupported PASS claim.
+
+. /tmp/miniccc/files/lib/minimega-guest-api.rc
+
+mm_init perm.pair-share
+
+# Canonical fixtures/common expectations:
+#   larry uid=1001 groups dev|pair_ab (mask 0x0005) node cpu01 home /usr/larry
+#   curly uid=1002 groups dev|pair_ab (mask 0x0005) node cpu02 read-only pair_ab
+#   moe   uid=1003 groups dev|stooges (mask 0x0003) node cpu03 excluded pair_ab
+#   eve   uid=1005 groups mask 0x0000 node cpu05 excluded pair_ab
+#   pair_ab bit=0x0004; principalOverrides local:1002 denies write/append/
+#   create/remove/wstat on /usr/moe/collab (older symmetric Curly-write absent).
+
+fn probe_pair_share_owner_rw {
+	# M2.2 must implement: larry (1001) reads/writes owner content and
+	# /usr/larry/shared_ab; curly (1002) reads paired content but cannot write.
+	/bin/false
+}
+
+fn probe_pair_share_outsiders {
+	# M2.2 must implement: moe (1003, no pair_ab bit) and eve (1005, mask 0)
+	# receive Eperm when traversing/reading /usr/larry/shared_ab.
+	/bin/false
+}
+
+fn probe_pair_share_no_leak {
+	# M2.2 must implement: unauthorized Twalk yields zero directory metadata;
+	# use mmassert_no_secret for payload checks so secrets are never echoed.
+	/bin/false
+}
+
+if(probe_pair_share_owner_rw)
+	mmpass A1 'larry owner read/write and curly read-only pair_ab verified'
+if not
+	mmfail A1 'probe-unimplemented:M2.2:pair_share_owner_rw:larry=1001:curly=1002:pair_ab=0x0004'
+
+if(probe_pair_share_outsiders)
+	mmpass A2 'moe and eve denied pair_ab traversal without leak'
+if not
+	mmfail A2 'probe-unimplemented:M2.2:pair_share_outsiders:moe=1003:eve=1005:pair_ab=0x0004'
+
+if(probe_pair_share_no_leak)
+	mmpass A3 'no unauthorized metadata leak observed'
+if not
+	mmfail A3 'probe-unimplemented:M2.2:pair_share_no_leak:metadata=withheld'
+
+mmfinish
+if(~ $mm_result FAIL)
+	exit 1

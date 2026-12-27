@@ -1,0 +1,163 @@
+#!/bin/rc
+# lib.rc — minimega.guest-api.v1 guest assertion helpers for r9 /bin/rc.
+# Stage at /tmp/miniccc/files/lib/minimega-guest-api.rc and source with:
+#   . /tmp/miniccc/files/lib/minimega-guest-api.rc
+
+mm_api_version='minimega.guest-api.v1'
+mm_result_version='minimega.guest-result.v1'
+mm_experiment='unknown'
+mm_result_dir='/tmp/minimega-guest-results'
+mm_result_path=''
+mm_result_available=0
+mm_ids=()
+mm_failed=0
+mm_finished=0
+mm_result=''
+
+fn mm_version {
+	echo $mm_api_version
+}
+
+fn mm_init {
+	# mm_init <experiment-id> [result-dir]
+	mm_experiment=unknown
+	if(! ~ $#* 0)
+		mm_experiment=$1
+	mm_result_dir=/tmp/minimega-guest-results
+	if(~ $#* 2)
+		mm_result_dir=$2
+	mm_result_path=$mm_result_dir/$mm_experiment.jsonl
+	mm_result_available=0
+	if(mkdir -p $mm_result_dir) {
+		if(echo '' > $mm_result_path)
+			mm_result_available=1
+	}
+	mm_ids=()
+	mm_failed=0
+	mm_finished=0
+	mm_result=''
+}
+
+fn mm_assert {
+	mm_id=api.invalid
+	mm_status=FAIL
+	mm_detail='missing-assertion-arguments'
+	if(! ~ $#* 0) {
+		mm_id=$1
+		mm_detail='missing-assertion-status'
+	}
+	if(! ~ $#* 1) {
+		mm_status=$2
+		mm_detail='-'
+	}
+	if(! ~ $#* 2)
+		mm_detail=$3
+	if(~ $mm_id '')
+		mm_id=api.invalid
+	if(~ $mm_detail '')
+		mm_detail='-'
+	if(! ~ $mm_status PASS FAIL) {
+		mm_detail='invalid-status-'^$mm_status
+		mm_status=FAIL
+	}
+	if(~ $mm_status FAIL)
+		mm_failed=1
+	mm_ids=($mm_ids $mm_id)
+	if(~ $mm_status PASS)
+		mm_status_json=pass
+	if not
+		mm_status_json=fail
+	# Keep marker details single-line and JSONL-safe; never echo a secret.
+	if(~ $mm_detail '*"*')
+		mm_detail='detail-redacted'
+	if(~ $mm_detail '*\\*')
+		mm_detail='detail-redacted'
+	echo MMASSERT1 $mm_id $mm_status $mm_detail
+	if(~ $mm_result_available 1) {
+		echo '{"schemaVersion":"'^$mm_result_version^'","kind":"assertion","id":"'^$mm_id^'","status":"'^$mm_status_json^'","detail":"'^$mm_detail^'"}' >> $mm_result_path
+	}
+}
+
+fn mmassert {
+	# mmassert <assertion-id> <PASS|FAIL> <detail>
+	mm_assert $1 $2 $3
+}
+
+fn mmpass {
+	# mmpass <assertion-id> <detail>
+	mm_assert $1 PASS $2
+}
+
+fn mmfail {
+	# mmfail <assertion-id> <detail>
+	mm_assert $1 FAIL $2
+}
+
+fn mmrequire_leg {
+	# mmrequire_leg <leg-name> <executable-path>
+	# Missing required capabilities fail with a named assertion; never skip.
+	if(! ~ $#* 2) {
+		mm_assert leg.invalid FAIL 'missing-required-leg-arguments'
+	}
+	if not {
+		if(test -x $2)
+			mm_assert leg.$1 PASS 'required-leg-present:'^$2
+		if not
+			mm_assert leg.$1 FAIL 'missing-required-leg:'^$1^':'^$2
+	}
+}
+
+fn mmrequire_path {
+	# mmrequire_path <leg-name> <guest-path>
+	if(! ~ $#* 2) {
+		mm_assert leg.invalid FAIL 'missing-required-leg-arguments'
+	}
+	if not {
+		if(test -e $2)
+			mm_assert leg.$1 PASS 'required-path-present:'^$2
+		if not
+			mm_assert leg.$1 FAIL 'missing-required-leg:'^$1^':'^$2
+	}
+}
+
+fn mmassert_no_secret {
+	# mmassert_no_secret <assertion-id> <observed-text> <secret>
+	# On detection the secret value is never echoed in markers or logs.
+	if(! ~ $#* 3) {
+		mm_assert api.invalid FAIL 'missing-no-secret-arguments'
+	}
+	if not {
+		if(~ $2 $3)
+			mm_assert $1 FAIL 'secret-detected-redacted'
+		if not
+			mm_assert $1 PASS 'secret-absent'
+	}
+}
+
+fn mmfinish {
+	if(~ $mm_finished 0) {
+		if(~ $#mm_ids 0) {
+			mm_failed=1
+			mm_assert api.no-assertions FAIL 'zero-assertions-recorded'
+		}
+		mm_result=FAIL
+		if(~ $mm_failed 0)
+			mm_result=PASS
+		echo MMRESULT1 $mm_result
+		if(~ $mm_result_available 1) {
+			if(~ $mm_result PASS)
+				mm_result_json=pass
+			if not
+				mm_result_json=fail
+			echo '{"schemaVersion":"'^$mm_result_version^'","kind":"result","status":"'^$mm_result_json^'"}' >> $mm_result_path
+		}
+		mm_finished=1
+	}
+}
+
+fn mm_exit {
+	mmfinish
+	if(~ $mm_result FAIL)
+		exit 1
+	exit 0
+}

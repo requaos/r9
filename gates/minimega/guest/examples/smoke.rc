@@ -1,0 +1,17 @@
+#!/bin/rc
+# smoke.rc — minimal minimega.guest-api.v1 driver using the staged helper library.
+# Stage lib.rc at /tmp/miniccc/files/lib/minimega-guest-api.rc and this script
+# under /tmp/miniccc/files/scripts/smoke.rc, then run:
+#   cc exec "/bin/rc /tmp/miniccc/files/scripts/smoke.rc"
+
+. /tmp/miniccc/files/lib/minimega-guest-api.rc
+
+mm_init smoke
+
+mmrequire_leg rc /bin/rc
+mmassert A1 PASS 'guest-api-ready'
+mmassert_no_secret A2 'public-observation' 'unused-fixture-secret'
+
+mmfinish
+if(~ $mm_result FAIL)
+	exit 1

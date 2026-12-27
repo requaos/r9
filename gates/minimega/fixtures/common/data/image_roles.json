@@ -1,0 +1,68 @@
+{
+  "schemaVersion": "minimega.fixtures.common.v1",
+  "description": "Frozen image role requirements mapped to gates/minimega/registry.nix imageRoles. Every role requires dev_vport, r9-cc, writable /tmp, and services.ccAgent.enable = \"always\".",
+  "requiredCapabilities": [ "dev_vport", "r9-cc", "writable-/tmp", "ccAgent:always" ],
+  "requiredWritablePaths": [ "/tmp" ],
+  "requiredServiceSettings": {
+    "services.ccAgent.enable": "always"
+  },
+  "roles": {
+    "minimega-control": {
+      "capabilities": [ "dev_vport", "r9-cc", "writable-/tmp", "ccAgent:always" ],
+      "services": [ "ccAgent" ],
+      "packages": [ "r9-cc", "shell-tools" ],
+      "description": "Minimal native-cc protocol interoperability guest for the control gate."
+    },
+    "minimega-da": {
+      "capabilities": [ "dev_vport", "r9-cc", "writable-/tmp", "ccAgent:always" ],
+      "services": [ "ccAgent", "fleet-da", "domctl-policy" ],
+      "packages": [ "r9-cc", "nixcfg", "r9-rebuild", "domctl" ],
+      "description": "Domain authority node with declarative policy and fleet bootstrap tooling."
+    },
+    "minimega-fossil": {
+      "capabilities": [ "dev_vport", "r9-cc", "writable-/tmp", "ccAgent:always" ],
+      "services": [ "ccAgent", "fossil", "mesh-storage" ],
+      "packages": [ "r9-cc", "fossil", "mail-store" ],
+      "description": "Fossil storage and mail/chat backing node."
+    },
+    "minimega-venti": {
+      "capabilities": [ "dev_vport", "r9-cc", "writable-/tmp", "ccAgent:always" ],
+      "services": [ "ccAgent", "venti" ],
+      "packages": [ "r9-cc", "venti" ],
+      "description": "Venti content-addressed storage node."
+    },
+    "minimega-cpu": {
+      "capabilities": [ "dev_vport", "r9-cc", "writable-/tmp", "ccAgent:always" ],
+      "services": [ "ccAgent", "mesh-services", "cpusrv", "rio" ],
+      "packages": [ "r9-cc", "cpusrv", "rio", "rbac-cli" ],
+      "description": "General compute and mesh persona node."
+    },
+    "minimega-gpu": {
+      "capabilities": [ "dev_vport", "r9-cc", "writable-/tmp", "ccAgent:always" ],
+      "services": [ "ccAgent", "venus", "inference", "rio" ],
+      "packages": [ "r9-cc", "r9-gpui", "r9-infer", "rio" ],
+      "description": "GPU/Venus-capable compute node for migration GPU and inference scenarios."
+    },
+    "minimega-term": {
+      "capabilities": [ "dev_vport", "r9-cc", "writable-/tmp", "ccAgent:always" ],
+      "services": [ "ccAgent", "rio", "gpui", "display-input" ],
+      "packages": [ "r9-cc", "rio", "r9-gpui", "chat-rs", "acme" ],
+      "description": "Terminal/desktop host with GPUI, rio, r9SL, and input forwarding support."
+    }
+  },
+  "nodeRoleMap": {
+    "da01": "minimega-da",
+    "fossil01": "minimega-fossil",
+    "venti01": "minimega-venti",
+    "venti02": "minimega-venti",
+    "venti03": "minimega-venti",
+    "cpu01": "minimega-cpu",
+    "cpu02": "minimega-cpu",
+    "cpu03": "minimega-cpu",
+    "cpu04": "minimega-cpu",
+    "cpu05": "minimega-cpu",
+    "cpu06": "minimega-cpu",
+    "term01": "minimega-term",
+    "term02": "minimega-term"
+  }
+}

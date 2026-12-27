@@ -1,0 +1,41 @@
+#!/bin/rc
+# relay_flood_guest.rc — minimega.guest-api.v1 skeleton for disc.relay-flood.
+# NOT a scenario driver: M2.3 replaces each probe_* hook with real four-node
+# relay/beacon assertions. Unimplemented probes fail with a named assertion;
+# this file never emits an unsupported PASS claim.
+
+. /tmp/miniccc/files/lib/minimega-guest-api.rc
+
+mm_init disc.relay-flood
+
+# Canonical fixtures/common expectations:
+#   relay-4 A-B-C-D chain: A=cpu01 -> B=cpu02 -> C=cpu03 -> D=cpu04
+#   emitter A=cpu01, initial hop_limit=3, decrement per relay, drop at zero
+#   duplicate suppression window=60s, duplicate drop observed at C=cpu03
+#   no forwarding loops; group ACL requires pair_ab mask 0x0004 else Eperm
+
+fn probe_relay_hop_limit {
+	# M2.3 must implement: A emits MeshBeaconV1 with hop_limit=3; B, C, and D
+	# receive the beacon and D does not forward past exhausted hop limit.
+	/bin/false
+}
+
+fn probe_relay_duplicate_loops {
+	# M2.3 must implement: duplicate nonce is dropped at C and no relay loop
+	# or storm forms across the four-node chain.
+	/bin/false
+}
+
+if(probe_relay_hop_limit)
+	mmpass A1 'four-node A-B-C-D relay honors hop limit 3'
+if not
+	mmfail A1 'probe-unimplemented:M2.3:relay_hop_limit:chain=cpu01-cpu02-cpu03-cpu04:hop_limit=3'
+
+if(probe_relay_duplicate_loops)
+	mmpass A2 'duplicate beacons suppressed and no forwarding loops form'
+if not
+	mmfail A2 'probe-unimplemented:M2.3:relay_duplicate_loops:window=60s:duplicate_drop_at=cpu03'
+
+mmfinish
+if(~ $mm_result FAIL)
+	exit 1

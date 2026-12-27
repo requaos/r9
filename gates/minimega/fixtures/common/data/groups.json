@@ -1,0 +1,69 @@
+{
+  "schemaVersion": "minimega.fixtures.common.v1",
+  "description": "Canonical 64-bit mesh group bit registry. pair_ab stays 0x0004; dynamic pair_lm is corrected to 0x0040. The retired symmetric Curly-write team variant is absent.",
+  "groups": {
+    "dev": {
+      "bit": 0,
+      "mask": "0x0001",
+      "description": "General engineering workspace and shared build artifacts."
+    },
+    "stooges": {
+      "bit": 1,
+      "mask": "0x0002",
+      "description": "Broad collaborative workspace shared by Larry, Curly, and Moe; Curly has an explicit principal write deny."
+    },
+    "pair_ab": {
+      "bit": 2,
+      "mask": "0x0004",
+      "description": "Restricted pairwise enclave shared exclusively between Larry and Curly; read-only for Curly."
+    },
+    "audit": {
+      "bit": 3,
+      "mask": "0x0008",
+      "description": "System event logs, latency metrics, and security audit manifests."
+    },
+    "archive": {
+      "bit": 4,
+      "mask": "0x0010",
+      "description": "Content-addressed archival storage arenas on Venti and federated archive scope."
+    },
+    "secops": {
+      "bit": 5,
+      "mask": "0x0020",
+      "description": "Restricted cryptographic operations and delegated authority administrative tools."
+    },
+    "pair_lm": {
+      "bit": 6,
+      "mask": "0x0040",
+      "dynamic": true,
+      "description": "Dynamically allocated Larry+Moe pair group; owner-approved bit correction from the retired 0x0004 collision with pair_ab."
+    }
+  },
+  "dynamicAllocation": {
+    "group": "pair_lm",
+    "bit": 6,
+    "mask": "0x0040",
+    "experiment": "perm.dynamic-group-pair-lm",
+    "pairAbMask": "0x0004",
+    "replacementSerials": {
+      "larry": 201,
+      "moe": 203
+    },
+    "revokesOldSerials": true,
+    "requiresServerRestart": false,
+    "grantsAccessTo": [ "larry", "moe" ],
+    "excludes": [ "curly", "eve" ]
+  },
+  "retiredVariants": [
+    {
+      "id": "symmetric-curly-team-write",
+      "present": false,
+      "reason": "Owner decision: explicit principal deny overrides inherited stooges write; only perm.team-explicit-deny is executable."
+    },
+    {
+      "id": "dynamic-pair-lm-0x0004",
+      "present": false,
+      "reason": "Collides with pair_ab; corrected to pair_lm = 0x0040 in perm.dynamic-group-pair-lm."
+    }
+  ]
+}
