@@ -1,8 +1,8 @@
 # Rio Living Window Ornaments — Verification and Evidence Ledger
 
-**Current status:** implementation in progress — O0/O1 configuration and retained core, O2 four themes and CPU/GPU adapters integrated (host H evidence); O3–O5 pending
-**Code status:** `rio/src/ornament/**` core + all four themes exist; production CPU/V3D wiring and reload/scheduler integration are landing under O3–O4
-**Physical status:** no ornament-specific QEMU or physical V3D/VOP2/Mali evidence exists
+**Current status:** implementation in progress — O0–O4 host implementation integrated (H evidence); O5 stress/QEMU/docs and O6 physical/scope gates pending
+**Code status:** `rio/src/ornament/**` core + all four themes exist; production CPU/V3D/Mali wiring, scheduler, live activation and full-frame oracles are integrated
+**Physical status:** no ornament-specific physical V3D/VOP2/Mali evidence exists; QEMU gate work is tracked under O5 (`test` evidence class Q only when actually run)
 
 This file is an execution ledger, not a claim of completion. The integration lead updates it after every integrated phase with exact commit IDs, commands, results, and limitations.
 
@@ -117,15 +117,17 @@ Measure after correctness, using a fixed synthetic scenario and a named machine/
 
 | Metric | Target protocol | Result |
 |---|---|---|
-| Ornament tick latency | p50/p95/p99 while four themes grow | Pending |
-| Raster/primitive regeneration | p50/p95/p99 per changed window | Pending |
-| Complete CPU frame | p50/p95/p99 at a named screen size | Pending |
-| Complete V3D/Mali frame | Host mock separately from physical measurement | Pending |
-| Primitive counts | Peak per window and total; overflow count | Pending |
-| Ornament resource accounting | `resource_stats` windows, allocated-capacity bytes, grid bytes, quads and shed counts must remain within every hard cap, including low-/zero-quad cases | Pending |
-| Retained memory | Manager/generators/quads plus existing frame/atlas memory; ornament totals must pass the hard caps before measurement | Pending |
-| Idle behavior | Ornament deadline count after maturity and no-op frame count | Pending |
-| Queue behavior | Scheduler pending/in-flight depth and dropped/coalesced requests | Pending |
+| Ornament tick latency | p50/p95/p99 while four themes grow | H: Darwin 27.0.0 arm64, dev profile, 1024×768 host CPU soft-surface, 1314 samples: p50 5.8 µs, p95 12.2 µs, p99 36.3 µs (log `ornament-stress-metrics.log`) |
+| Raster/primitive regeneration | p50/p95/p99 per changed window | H: pooled 871 changed-window samples: p50 6.5 µs, p95 8.5 µs, p99 10.3 µs; peak 715 quads/window (Moss 715, Pillars 30, Serifs 512, Filigree 415) |
+| Complete CPU frame | p50/p95/p99 at a named screen size | H: `FullScenePresenter`/`SoftSurface`, 1024×768, 833 frames: p50 860.8 µs, p95 980.1 µs, p99 1055.5 µs |
+| Complete V3D/Mali frame | Host mock separately from physical measurement | H mock scene/oracle tests pass (O4); timing not separately benchmarked in stress run; physical pending |
+| Primitive counts | Peak per window and total; overflow count | H: four-theme perf scenario peak 1800/window and 2596 total; sustained lifecycle peak 188/window, 290 total; 18-Pillars global overflow: 17 survivors × 960 = 16320, topmost Z shed (1 bounded `QuadLimit`), no partial sets |
+| Ornament resource accounting | `resource_stats` windows, allocated-capacity bytes, grid bytes, quads and shed counts must remain within every hard cap, including low-/zero-quad cases | H: asserted every step across stress tests; perf peak windows 4 / bytes 459004 / grid 101712 / quads 2596; lifecycle peak windows 8 / bytes 1265308 / grid 562788 / quads 290; low-quad Filigree grid pressure 5 accepted, 1893360 B grid, max 2100 quads, 1 shed; >32 windows admits exactly 32 lower-Z |
+| Retained memory | Manager/generators/quads plus existing frame/atlas memory; ornament totals must pass the hard caps before measurement | H: accounted peak 1265308 B ornament bytes (cap 8388608 B); perf scenario peak frame logical bytes 12582972; no ornament atlas |
+| Idle behavior | Ornament deadline count after maturity and no-op frame count | H: mature no-sway deadline=0, post-maturity ornament frames=0, idle probes 10 direct + 183 idle no-op frames; sway=true eligible moss periodic sample 80/80 changed; quiet/no-op ticks 470 in perf scenario |
+| Queue behavior | Scheduler pending/in-flight depth and dropped/coalesced requests | H: depth-one confirmed peak pending=1/in-flight=1; perf requested 833/coalesced 0/dropped 0/presented 833; lifecycle requested 93/coalesced 25/dropped 3; late/sway requested 1680/coalesced 1000/dropped 1 |
+
+All figures above are host H (debug/dev profile on the named host), not physical or QEMU measurements and not a universal FPS claim. Raw metrics: `target/gates/rio-living-window-ornaments/ornament-stress-metrics.log`.
 
 No universal FPS or zero-process-wakeups claim is allowed. The commitment is zero **ornament-owned** wakeups at maturity with sway disabled; configuration, managed-seat, GUI, input, and recovery timers continue independently.
 
@@ -149,8 +151,8 @@ RK3588S has no VideoCore/V3D path. `.planning/PROJECT.md` marks Raspberry Pi har
 | O1 config/core | `adfcd732`, `6a712b7d`, `1660123f`, `30d8ed33`, `2bff7b00`, `e995afe4` | Config crate tests/clippy pass; old fixtures byte-identical; Nix options/projection + nixcfg schema/fixtures; real `nix eval` parity run green (118 positive / 338 negative / 10 fleet nodes / 16 traps) and `nix flake check --no-build` green; option reference regenerated; core lib 58 pass/1 ignored, ornament_manager 17/17, ornament_raster 9/9 (worker H logs) | Complete (H); integration repeat checks recorded in §11 |
 | O2 themes/adapters | `cd835c81`, `5622f0b3`, `1da7529b`, `029d4491`, `25b50c5d`, `ba40b5b4` | Theme tests: moss 12/12, pillars 10/10, serifs 8/8, filigree 9/9; CPU adapter effects 21/21 + ornament_cpu 7/7; V3D helper lib unit tests 7/7 (software oracle opaque/translucent exact pixels, order/clip); clippy no new warnings; all theme quads verified exterior/screen-clipped | Complete (H); integration repeat checks recorded in §11 |
 | O3 lifecycle/CPU/reload | `3067ea1e` | Manager ownership/reconcile/snapshot revision/deadline multiplexing/CPU `paint_range` ordering/live activation/full-frame oracle/scheduler tests; integration run with real themes and fresh oracle equality passed 123/123 (1 ignored) across lib/full_frame/frame_phases/ornament_{integration,reload,scheduler,cpu}; log `target/gates/rio-living-window-ornaments/o3-integration.log` | Complete (H); integration repeat checks in §11 |
-| O4 hardware scene parity | TBD | V3D/Mali prepaint quad wiring, pointer-only/base-cache revision tests, production caller audit | Not started |
-| O5 QEMU/stress/docs | TBD | Symmetric QEMU scenario + full-gate wiring; sustained-load/performance/resource metrics; docs/repeat checks | Not started |
+| O4 hardware scene parity | `b148c940` | V3D/Mali `prepaint` emits ordered screen-clipped quads after shadow before border/body; snapshot ornament revision invalidates `base_scene`/pointer-only reuse; unchanged-revision pointer-only still reuses complete cached base; exact r9-gpui software-oracle pixels equal CPU canonical pixels for opaque and overlapping translucent quads; one `presenter.render` per scheduled frame; production caller audit confirms V3D→Mali→CPU only, generic GPUI/wsys/LegacyPresenter untouched, no path primitive/atlas/hitbox; rio worker lib 69 pass/1 ignored, ornament_gpu 6, full_frame 25, integration 5, reload 9, scheduler 8, cpu 7, p6 1 (H) | Complete (H); integration repeat checks in §11 |
+| O5 QEMU/stress/docs | `adaa7e1d` (stress, pending integration) + TBD gate wiring | Stress/perf/resource tests complete: 8/8 pass twice, metrics captured (see §6), resource_stats caps asserted, deterministic lower-Z global overflow after `a143f3f0` core fix; QEMU gate files/full-gate wiring in progress; docs updated; final affected checks twice pending | In progress (H stress complete; QEMU wiring/evidence pending) |
 | O6 physical acceptance | TBD | TBD | Orange Pi venue pending; V3D scope-pending |
 
 ## 9. Current planning validation
