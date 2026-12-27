@@ -1,0 +1,358 @@
+{
+  "algorithm_version": 1,
+  "note": "Security reject counts are not an input to this curve and must never change these results.",
+  "cases": [
+    {
+      "name": "cold_nominal",
+      "input": {
+        "srtt_us": 0,
+        "rttvar_us": 0,
+        "min_rtt_us": 0,
+        "rx_bps": 0,
+        "tx_bps": 0,
+        "inflight_bytes": 0,
+        "window_auth_drops": 0
+      },
+      "regime": "ColdNominal",
+      "base_fp10": [
+        1024,
+        1024,
+        1024,
+        1024
+      ],
+      "elastic_fp10": [
+        1024,
+        1024,
+        1024,
+        1024
+      ],
+      "heavy_congestion": false,
+      "anon_q8": 255
+    },
+    {
+      "name": "cold_authenticated_drop_heavy",
+      "input": {
+        "srtt_us": 0,
+        "rttvar_us": 0,
+        "min_rtt_us": 0,
+        "rx_bps": 0,
+        "tx_bps": 0,
+        "inflight_bytes": 0,
+        "window_auth_drops": 1
+      },
+      "regime": "HeavyCongestion",
+      "base_fp10": [
+        1024,
+        665,
+        256,
+        51
+      ],
+      "elastic_fp10": [
+        1024,
+        665,
+        256,
+        51
+      ],
+      "heavy_congestion": true,
+      "anon_q8": 13
+    },
+    {
+      "name": "elastic_uncongested",
+      "input": {
+        "srtt_us": 400,
+        "rttvar_us": 20,
+        "min_rtt_us": 390,
+        "rx_bps": 10000000,
+        "tx_bps": 10000000,
+        "inflight_bytes": 2048,
+        "window_auth_drops": 0
+      },
+      "regime": "ElasticHeadroom",
+      "base_fp10": [
+        1024,
+        1024,
+        1024,
+        1024
+      ],
+      "elastic_fp10": [
+        1024,
+        2048,
+        1536,
+        1024
+      ],
+      "heavy_congestion": false,
+      "anon_q8": 255
+    },
+    {
+      "name": "elastic_taper_1_20x",
+      "input": {
+        "srtt_us": 468,
+        "rttvar_us": 20,
+        "min_rtt_us": 390,
+        "rx_bps": 10000000,
+        "tx_bps": 10000000,
+        "inflight_bytes": 2048,
+        "window_auth_drops": 0
+      },
+      "regime": "ElasticHeadroom",
+      "base_fp10": [
+        1024,
+        1024,
+        1024,
+        1024
+      ],
+      "elastic_fp10": [
+        1024,
+        1541,
+        1283,
+        1024
+      ],
+      "heavy_congestion": false,
+      "anon_q8": 255
+    },
+    {
+      "name": "nominal_outside_bdp",
+      "input": {
+        "srtt_us": 400,
+        "rttvar_us": 20,
+        "min_rtt_us": 390,
+        "rx_bps": 10000000,
+        "tx_bps": 10000000,
+        "inflight_bytes": 20000,
+        "window_auth_drops": 0
+      },
+      "regime": "Nominal",
+      "base_fp10": [
+        1024,
+        1024,
+        1024,
+        1024
+      ],
+      "elastic_fp10": [
+        1024,
+        1024,
+        1024,
+        1024
+      ],
+      "heavy_congestion": false,
+      "anon_q8": 255
+    },
+    {
+      "name": "mild_queue_1_50x",
+      "input": {
+        "srtt_us": 585,
+        "rttvar_us": 20,
+        "min_rtt_us": 390,
+        "rx_bps": 10000000,
+        "tx_bps": 10000000,
+        "inflight_bytes": 2048,
+        "window_auth_drops": 0
+      },
+      "regime": "MildQueueing",
+      "base_fp10": [
+        1024,
+        1024,
+        841,
+        402
+      ],
+      "elastic_fp10": [
+        1024,
+        1024,
+        841,
+        402
+      ],
+      "heavy_congestion": false,
+      "anon_q8": 100
+    },
+    {
+      "name": "mild_jitter_0_40",
+      "input": {
+        "srtt_us": 400,
+        "rttvar_us": 160,
+        "min_rtt_us": 390,
+        "rx_bps": 10000000,
+        "tx_bps": 10000000,
+        "inflight_bytes": 2048,
+        "window_auth_drops": 0
+      },
+      "regime": "MildQueueing",
+      "base_fp10": [
+        1024,
+        1024,
+        988,
+        901
+      ],
+      "elastic_fp10": [
+        1024,
+        1024,
+        988,
+        901
+      ],
+      "heavy_congestion": false,
+      "anon_q8": 224
+    },
+    {
+      "name": "jitter_gap_0_30_no_elastic",
+      "input": {
+        "srtt_us": 400,
+        "rttvar_us": 120,
+        "min_rtt_us": 390,
+        "rx_bps": 10000000,
+        "tx_bps": 10000000,
+        "inflight_bytes": 2048,
+        "window_auth_drops": 0
+      },
+      "regime": "Nominal",
+      "base_fp10": [
+        1024,
+        1024,
+        1024,
+        1024
+      ],
+      "elastic_fp10": [
+        1024,
+        1024,
+        1024,
+        1024
+      ],
+      "heavy_congestion": false,
+      "anon_q8": 255
+    },
+    {
+      "name": "heavy_interp_1_80x",
+      "input": {
+        "srtt_us": 702,
+        "rttvar_us": 20,
+        "min_rtt_us": 390,
+        "rx_bps": 10000000,
+        "tx_bps": 10000000,
+        "inflight_bytes": 2048,
+        "window_auth_drops": 0
+      },
+      "regime": "HeavyCongestion",
+      "base_fp10": [
+        1024,
+        905,
+        598,
+        120
+      ],
+      "elastic_fp10": [
+        1024,
+        905,
+        598,
+        120
+      ],
+      "heavy_congestion": true,
+      "anon_q8": 30
+    },
+    {
+      "name": "heavy_floor_2_20x",
+      "input": {
+        "srtt_us": 858,
+        "rttvar_us": 20,
+        "min_rtt_us": 390,
+        "rx_bps": 10000000,
+        "tx_bps": 10000000,
+        "inflight_bytes": 2048,
+        "window_auth_drops": 0
+      },
+      "regime": "HeavyCongestion",
+      "base_fp10": [
+        1024,
+        665,
+        256,
+        51
+      ],
+      "elastic_fp10": [
+        1024,
+        665,
+        256,
+        51
+      ],
+      "heavy_congestion": true,
+      "anon_q8": 13
+    },
+    {
+      "name": "heavy_drop_at_idle",
+      "input": {
+        "srtt_us": 400,
+        "rttvar_us": 20,
+        "min_rtt_us": 390,
+        "rx_bps": 10000000,
+        "tx_bps": 10000000,
+        "inflight_bytes": 2048,
+        "window_auth_drops": 1
+      },
+      "regime": "HeavyCongestion",
+      "base_fp10": [
+        1024,
+        665,
+        256,
+        51
+      ],
+      "elastic_fp10": [
+        1024,
+        665,
+        256,
+        51
+      ],
+      "heavy_congestion": true,
+      "anon_q8": 13
+    },
+    {
+      "name": "floor_q_2_2_drop",
+      "input": {
+        "srtt_us": 900,
+        "rttvar_us": 20,
+        "min_rtt_us": 390,
+        "rx_bps": 10000000,
+        "tx_bps": 10000000,
+        "inflight_bytes": 2048,
+        "window_auth_drops": 1
+      },
+      "regime": "HeavyCongestion",
+      "base_fp10": [
+        1024,
+        665,
+        256,
+        51
+      ],
+      "elastic_fp10": [
+        1024,
+        665,
+        256,
+        51
+      ],
+      "heavy_congestion": true,
+      "anon_q8": 13
+    },
+    {
+      "name": "server_shaping_suppresses_elastic",
+      "input": {
+        "srtt_us": 400,
+        "rttvar_us": 20,
+        "min_rtt_us": 390,
+        "rx_bps": 10000000,
+        "tx_bps": 10000000,
+        "inflight_bytes": 2048,
+        "window_auth_drops": 0,
+        "server_shaping": true
+      },
+      "regime": "ElasticHeadroom",
+      "base_fp10": [
+        1024,
+        1024,
+        1024,
+        1024
+      ],
+      "elastic_fp10": [
+        1024,
+        2048,
+        1536,
+        1024
+      ],
+      "heavy_congestion": false,
+      "anon_q8": 255
+    }
+  ]
+}

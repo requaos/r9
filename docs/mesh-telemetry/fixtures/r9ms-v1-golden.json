@@ -1,0 +1,140 @@
+{
+  "magic": "R9MS",
+  "length": 96,
+  "fields": {
+    "conv_id": 7,
+    "peer_node_id_hex": "000102030405060708090a0b0c0d0e0f",
+    "owner_uid": 1000,
+    "auth_tier": 2,
+    "active_lanes": 7,
+    "state_flags": 16,
+    "window_ms": 960,
+    "hop_count_est": 1,
+    "feedback_scale_q8": 38,
+    "pad0": 0,
+    "rx_bps": 84210400,
+    "tx_bps": 12582912,
+    "total_rx_bytes": 8941023232,
+    "total_tx_bytes": 312094720,
+    "srtt_us": 612,
+    "rttvar_us": 44,
+    "min_rtt_us": 390,
+    "inflight_bytes": 65536,
+    "drop_count": 3,
+    "policy_seq": 42
+  },
+  "hex": "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000",
+  "line": "0 000102030405060708090a0b0c0d0e0f rx_bps=84210400 tx_bps=12582912 srtt_us=612 rttvar_us=44 min_rtt_us=390 inflight=65536 drops=3 scale_q8=38 shaping=1",
+  "identity_cases": [
+    {
+      "name": "anonymous",
+      "owner_uid": 4294967295,
+      "auth_tier": 0,
+      "valid": true
+    },
+    {
+      "name": "federated",
+      "owner_uid": 2147549184,
+      "auth_tier": 1,
+      "valid": true
+    },
+    {
+      "name": "domain_member",
+      "owner_uid": 1000,
+      "auth_tier": 2,
+      "valid": true
+    },
+    {
+      "name": "system_pool",
+      "owner_uid": 0,
+      "auth_tier": 255,
+      "valid": true
+    },
+    {
+      "name": "reserved_tier",
+      "owner_uid": 0,
+      "auth_tier": 3,
+      "valid": false
+    },
+    {
+      "name": "anon_wrong_tier",
+      "owner_uid": 4294967295,
+      "auth_tier": 2,
+      "valid": false
+    },
+    {
+      "name": "system_wrong_uid",
+      "owner_uid": 0,
+      "auth_tier": 255,
+      "valid": true
+    },
+    {
+      "name": "system_nonzero_uid",
+      "owner_uid": 1,
+      "auth_tier": 255,
+      "valid": false
+    },
+    {
+      "name": "federated_low_uid",
+      "owner_uid": 42,
+      "auth_tier": 1,
+      "valid": false
+    },
+    {
+      "name": "member_high_uid",
+      "owner_uid": 2147483648,
+      "auth_tier": 2,
+      "valid": false
+    }
+  ],
+  "malformed": [
+    {
+      "name": "short",
+      "hex": "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a0000",
+      "error": "Truncated"
+    },
+    {
+      "name": "trailing",
+      "hex": "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a00000000",
+      "error": "TrailingBytes"
+    },
+    {
+      "name": "bad_magic",
+      "hex": "52394d5407000000000102030405060708090a0b0c0d0e0fe803000002071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000",
+      "error": "BadMagic"
+    },
+    {
+      "name": "nonzero_pad",
+      "hex": "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002071000c003000001002601e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000",
+      "error": "NonZeroReservedPad"
+    },
+    {
+      "name": "reserved_edge_flag",
+      "hex": "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002072000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000",
+      "error": "ReservedFlags"
+    },
+    {
+      "name": "reserved_lane",
+      "hex": "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002081000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000",
+      "error": "ReservedLanes"
+    },
+    {
+      "name": "window_over_960",
+      "hex": "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002071000c103000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000",
+      "error": "InvalidWindow"
+    },
+    {
+      "name": "invalid_owner_tier",
+      "hex": "52394d5307000000000102030405060708090a0b0c0d0e0f0000000003071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000",
+      "error": "InvalidOwner"
+    }
+  ],
+  "pagination": {
+    "record_bytes": 96,
+    "count_le_95": "ShortBuffer",
+    "count_96_at_offset_96_after_1_row": "EOF(0)",
+    "count_192_from_2_rows": 192,
+    "unaligned_offset_1": "InvalidOffset",
+    "count_191_from_2_rows": 96
+  }
+}

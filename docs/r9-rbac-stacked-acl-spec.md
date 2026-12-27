@@ -116,6 +116,21 @@ This guarantees a strict, auditable 5-tier precedence hierarchy (highest priorit
 
 ### 3.1 Binary File Envelope Layout
 
+> **M0 amendment — versioned quota policy (`R9RBAC02`, version 2):**
+> `R9RBAC01` v1 above remains decodable unchanged. Quantitative quotas use a
+> new signed envelope with magic `R9RBAC02` and version `2`, reusing this
+> 160-byte header, signature/body domains, and Sections 0-4, then adding the
+> 32-byte `QuotaExtensionHeader` (`ext_magic = "R9QE0001"`), Section 6
+> (`QuotaProfileTable`, 24-byte records) and Section 7 (`QuotaBindingTable`,
+> 16-byte records) **before** the existing Section 5 IndexArena. Section `0x05`
+> is occupied by the IndexArena and is never reused for quotas. The exact
+> record layouts, mandatory profiles 0/1, five-tier lattice, binding kinds,
+> canonical ordering, quantity parser, and full-u64 fencing are frozen in
+> `docs/mesh-telemetry/decisions/policy.md`. `EffectivePermission` carries
+> `{ perm_mask, quota_id }` with all existing allow/guard semantics preserved;
+> the old lossy 32-bit `(perm_mask, quota_id)` replacement is not used.
+> `StatefulHandle` remains eight bytes on the wire.
+
 ```text
 +-----------------------------------------------------------------------+ 0
 |                     SignedRbacHeader (160 Bytes)                      |
@@ -512,15 +527,26 @@ In `exportfs` / `fossil01`, the server's active capability table maps `cap_token
 
 In classic UNIX and Plan 9, permission checks run only at `Topen`; a process holding an already-open file descriptor retains read/write access even after `chmod 000` or group removal. In Plan r9, RBAC demotions **MUST** fence already-open descriptors immediately:
 
+> **M0 amendment (supersedes the low-32-bit note above):** the authoritative
+> `policy_seq` is `u64` end to end. `HandlePermit`, `FidMeta`/`FidAction`,
+> leases, caches, and invalidation compare the full `u64` and never truncate
+> with `as u32`. The eight-byte wire `StatefulHandle` is unchanged; quota and
+> generation metadata remain server-side. R9MS v1's `u32 policy_seq` uses
+> checked encoding and returns an explicit overflow error above `u32::MAX`; the
+> coherent feedback record carries the full `u64`. See
+> `docs/mesh-telemetry/decisions/policy.md` §4 and
+> `docs/mesh-telemetry/decisions/telemetry.md` §4.
+
 Each 64-byte seqlock slot in `port/src/fid.rs` (`ds/src/slab.rs`) stores:
 * `scope_id: u16` (resolved during `Twalk` / `Tcreate` via `resolve_child_scope_on_walk`).
 * `open_req_perms: PermMask` (e.g., `READ` for `OREAD`, `READ | WRITE` for `ORDWR`, `APPEND` for `QTAPPEND` writes).
-* `validated_policy_seq: u32` (low 32 bits of the `policy_seq` under which `open_req_perms` was last verified).
+* `validated_policy_seq: u64` (full `policy_seq` under which `open_req_perms` was last verified; the former low-32-bit representation is superseded by the M0 amendment).
+* Server-side quota binding metadata (`quota_id` and profile binding) that never appears in the eight-byte wire `StatefulHandle`.
 
 On every `Tread`, `Twrite`, `Tstream`, `Tstat`, `Twstat`, or `Tremove` referencing a `StatefulHandle`:
-1. **Fast Path (`99.999%` of I/O):** `slot.validated_policy_seq == (active_policy_seq as u32)`. Single register comparison; zero RBAC table touches.
-2. **Policy-Advance Re-Verification Path:** If `slot.validated_policy_seq != (active_policy_seq as u32)`, the server evaluates `perm = ctx.evaluate_scope(&policy, slot.scope_id)`.
-   * If `perm.contains(slot.open_req_perms)`, the server updates `slot.validated_policy_seq = active_policy_seq as u32` and continues I/O seamlessly.
+1. **Fast Path (`99.999%` of I/O):** `slot.validated_policy_seq == active_policy_seq`. One 64-bit comparison; zero RBAC table touches.
+2. **Policy-Advance Re-Verification Path:** If `slot.validated_policy_seq != active_policy_seq`, the server evaluates `perm = ctx.evaluate_scope(&policy, slot.scope_id)` and re-binds the server-side quota profile.
+   * If `perm.contains(slot.open_req_perms)`, the server updates `slot.validated_policy_seq = active_policy_seq` and continues I/O seamlessly.
    * If `!perm.contains(slot.open_req_perms)`, the operation halts immediately and returns `Rerror("permission denied: rbac policy revoked")` without tearing down the pooled transport channel.
 
 ### 5.3 Proactive `QTLEASED` Client Page-Cache Purge (`Tlease_revoke`)

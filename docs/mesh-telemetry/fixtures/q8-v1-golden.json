@@ -1,0 +1,36 @@
+{
+  "formula": "min(255, (base_fp10_3 * 255 + 512) / 1024)",
+  "vectors": [
+    {
+      "base_fp10": 51,
+      "q8": 13
+    },
+    {
+      "base_fp10": 154,
+      "q8": 38
+    },
+    {
+      "base_fp10": 256,
+      "q8": 64
+    },
+    {
+      "base_fp10": 665,
+      "q8": 166
+    },
+    {
+      "base_fp10": 768,
+      "q8": 191
+    },
+    {
+      "base_fp10": 1024,
+      "q8": 255
+    }
+  ],
+  "semantic_valid_min": 13,
+  "semantic_valid_max": 255,
+  "structural_reserved_values": [
+    0,
+    1,
+    12
+  ]
+}

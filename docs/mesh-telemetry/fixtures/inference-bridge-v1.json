@@ -1,0 +1,57 @@
+{
+  "capability_fields": [
+    "provider_slot",
+    "principal_uid",
+    "mapped_uid",
+    "auth_tier",
+    "policy_seq",
+    "scope_id",
+    "perm_mask"
+  ],
+  "cases": [
+    {
+      "name": "anonymous_denied_model_control",
+      "owner": "anonymous",
+      "auth_tier": 0,
+      "owner_uid": 4294967295,
+      "policy_seq": 1,
+      "can_load_model": false
+    },
+    {
+      "name": "member_owns_session",
+      "owner": "domain_member",
+      "owner_uid": 1000,
+      "auth_tier": 2,
+      "policy_seq": 4294967297,
+      "can_load_model": false
+    },
+    {
+      "name": "federated_identity_preserved",
+      "owner": "federated",
+      "provider_slot": 3,
+      "owner_uid": 2147549184,
+      "auth_tier": 1,
+      "policy_seq": 4294967296,
+      "can_load_model": false
+    },
+    {
+      "name": "system_pool_no_implicit_permission",
+      "owner": "system_pool",
+      "owner_uid": 0,
+      "auth_tier": 255,
+      "policy_seq": 1,
+      "can_load_model": false
+    },
+    {
+      "name": "missing_bridge_fails_closed",
+      "bridge": null,
+      "allowed": false
+    },
+    {
+      "name": "uname_spoof_rejected",
+      "uname": "root",
+      "bridge": null,
+      "allowed": false
+    }
+  ]
+}
