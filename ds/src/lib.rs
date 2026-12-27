@@ -29,3 +29,7 @@ pub mod lz4;
 pub mod bulk;
 #[forbid(unsafe_code)]
 pub mod aead_pager;
+#[forbid(unsafe_code)]
+pub mod rate_ring;
+#[forbid(unsafe_code)]
+pub mod gcra;
