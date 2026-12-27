@@ -33,6 +33,7 @@ pub const PORT_TESTS: &[&str] = &[
     "aead_p5b_burst",
     "aead_p6a_sharding",
     "aead_p6c_forward",
+    "mesh_stats",
 ];
 
 /// The `crypto` test targets the step runs, one `--test NAME` per entry.
