@@ -420,6 +420,33 @@ jobs:
       - name: x86_64 discovery — signed beacons, /srv + /n/dom, 30s/330s lifecycle, roaming rebind, CRL prune (explicit TCG)
         run: env R9_ACCEL=tcg nix run .#boot-r9-mesh-discovery-x64
 
+  # M6.1: symmetric two-guest mesh telemetry/RBAC/meshviz gates — signed
+  # policy load, owner/auditor/denied probes, sealed live meshviz R9MS read,
+  # and live policy_seq 1->2 reload on one held session.
+  boot-r9-mesh-telemetry-a64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: aarch64 two-guest mesh telemetry/RBAC/meshviz gate (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-mesh-telemetry-a64
+
+  boot-r9-mesh-telemetry-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: x86_64 two-guest mesh telemetry/RBAC/meshviz gate (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-mesh-telemetry-x64
+
   # SCALE-01: the memory model at a large memory size.  8G is the size a
   # runner can back (the guest is a sparse file: QEMU writes only what the
   # guest writes); the audit's series up to 128 GiB is the owner's KVM host
