@@ -39,15 +39,19 @@ def _find_r9cc_pid(ctx: Any, node: str) -> int | None:
             numbers = re.findall(r"\b(\d+)\b", line)
             if numbers:
                 candidates.append((int(numbers[0]), line))
-    if not candidates:
-        # fallback: scan /proc status directly
-        scan = ctx.cc.exec(
-            node,
-            ["/bin/rc", "-c", "for(p in /proc/[0-9]*){ if(/bin/test -e $p/status) /bin/cat $p/status }"],
-            timeout=15,
-        )
-        return None if not scan.stdout_text else None
-    return candidates[0][0]
+    if candidates:
+        for pid, line in candidates:
+            if "/bin/r9-cc" in line:
+                return pid
+        return candidates[0][0]
+    listing = ctx.cc.exec(node, ["/bin/ls", "/proc"], timeout=15)
+    for token in listing.stdout_text.split():
+        if not token.isdigit():
+            continue
+        args = ctx.cc.exec(node, ["/bin/cat", f"/proc/{token}/args"], timeout=5)
+        if args.exit_code == 0 and "r9-cc" in args.stdout_text:
+            return int(token)
+    return None
 
 
 def _wait_process_gone(ctx: Any, node: str, pid: int, timeout: float = 15.0) -> bool:
@@ -64,7 +68,7 @@ def _reconnect_probe(ctx: Any, node: str) -> tuple[bool, str]:
     if pid is None:
         return False, "could not locate r9-cc guest pid via /bin/ps -a"
     before_uuid = ctx.cc.uuids.get(node)
-    script = f"#!/bin/rc\nsleep 1\necho kill > /proc/{pid}/note\n"
+    script = f"#!/bin/rc\nsleep 1\necho kill > /proc/{pid}/notepg\n"
     guest_script = ctx.cc.stage_text(node, script, "reconnect-killcc.rc", mode=0o755)
     try:
         ctx.cc.background(node, ["/bin/rc", guest_script])
@@ -216,26 +220,57 @@ def run(ctx: Any) -> None:
 
     thread = threading.Thread(target=sleeper, daemon=True)
     thread.start()
-    time.sleep(1.0)
+    sleeper_pid: int | None = None
+    seen_deadline = time.monotonic() + 10.0
+    while time.monotonic() < seen_deadline and thread.is_alive():
+        try:
+            entries = client.process_list(node)
+        except Exception:
+            entries = []
+        for entry in entries:
+            if "sleep 60" in entry.command:
+                sleeper_pid = entry.pid
+                break
+        if sleeper_pid is not None:
+            break
+        time.sleep(0.1)
+    cancel_started = time.monotonic()
     try:
         client.kill_all(node)
     except Exception:
         pass
     thread.join(timeout=30)
+    cancel_elapsed = time.monotonic() - cancel_started
+    cancel_result = None
+    if cancel_holder and not isinstance(cancel_holder[0], Exception):
+        cancel_result = cancel_holder[0]
+    sleeper_gone = True
+    if sleeper_pid is not None:
+        try:
+            sleeper_gone = not any(entry.pid == sleeper_pid for entry in client.process_list(node))
+        except Exception:
+            sleeper_gone = False
     cancel_ok = bool(
-        cancel_holder
-        and not isinstance(cancel_holder[0], Exception)
+        sleeper_pid is not None
+        and cancel_result is not None
+        and not thread.is_alive()
+        and not cancel_result.timed_out
+        and sleeper_gone
+        and cancel_elapsed < 30.0
         and (
-            cancel_holder[0].exit_code not in (0, None)
-            or cancel_holder[0].timed_out
-            or bool(cancel_holder[0].stderr)
+            cancel_result.exit_code not in (0, None)
+            or bool(cancel_result.stderr)
+            or cancel_elapsed < 15.0
         )
     )
     reconnect_ok, reconnect_detail = _reconnect_probe(ctx, node)
     leg(
         "kill-cancel",
         kill_ok and timeout_ok and cancel_ok,
-        f"kill_background={kill_ok} timeout={timeout_ok} cancel={cancel_ok}",
+        f"kill_background={kill_ok} timeout={timeout_ok} cancel={cancel_ok} "
+        f"sleeper_pid={sleeper_pid} cancel_elapsed={cancel_elapsed:.2f}s "
+        f"cancel_exit={None if cancel_result is None else cancel_result.exit_code} "
+        f"sleeper_gone={sleeper_gone}",
     )
     leg("reconnect", reconnect_ok, reconnect_detail)
     ctx.assertion(
