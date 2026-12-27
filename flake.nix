@@ -1167,6 +1167,50 @@ EARLY
           oracle = venusOracleFor pkgs;
         in
         {
+          minimega-registry = pkgs.runCommand "r9-minimega-registry-check" { } ''
+            export MINIMEGA_REGISTRY_JSON=${pkgs.writeText "minimega-registry-check.json" (builtins.toJSON (import ./gates/minimega/registry.nix))}
+            export MINIMEGA_SUITES_JSON=${pkgs.writeText "minimega-suites-check.json" (builtins.toJSON (import ./gates/minimega/suites.nix))}
+            export MINIMEGA_RETIRED_JSON=${pkgs.writeText "minimega-retired-check.json" (builtins.toJSON (import ./gates/minimega/retired.nix))}
+            export MINIMEGA_APPS_JSON=${pkgs.writeText "minimega-apps-check.json" (builtins.toJSON (builtins.attrNames (import ./gates/minimega/apps.nix {
+              inherit self system;
+              pkgs = pkgsFor system;
+              lib = nixpkgs.lib;
+            })))}
+            ${pkgs.python3}/bin/python3 ${./gates/minimega/tests/checks/check_registry.py}
+            touch $out
+          '';
+          minimega-host = pkgs.runCommand "r9-minimega-host-check" {
+            nativeBuildInputs = [ pkgs.python3 pkgs.bash pkgs.coreutils ];
+          } ''
+            mkdir -p work/gates
+            cp -r ${./gates/minimega} work/gates/minimega
+            chmod -R u+w work
+            cd work
+            export R9_MM_REPO=$PWD
+            python3 gates/minimega/tests/runner/test_runner_m1.py
+            python3 gates/minimega/tests/guest/test_guest_api.py
+            python3 gates/minimega/tests/guest/test_fixtures.py
+            touch $out
+          '';
+          minimega-protocol = pkgs.stdenv.mkDerivation {
+            pname = "r9-cc-protocol-tests";
+            version = "0";
+            src = ./sys/src/libstd_r9/examples/r9-cc;
+            nativeBuildInputs = [ toolchain ];
+            dontConfigure = true;
+            buildPhase = ''
+              runHook preBuild
+              export HOME="$TMPDIR"
+              export CARGO_HOME="$TMPDIR/cargo-home"
+              cargo test --offline
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              touch "$out"
+              runHook postInstall
+            '';
+          };
           # T7: the host's own Venus decoders and reply encoders exercise
           # r9-venus's whole stream and GFX-05's batches (19 and 4 tests).
           venus-oracle = pkgs.stdenv.mkDerivation {
