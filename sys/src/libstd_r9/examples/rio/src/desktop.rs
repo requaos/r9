@@ -4272,6 +4272,7 @@ mod v3d_present;
 pub use v3d_present::{
     MaliDiagnostics, MaliState, V3dDesktopDiagnostics, V3dDiagnostics, V3dState,
 };
+pub use v3d_present::ornament_scene_quads;
 
 pub fn serve_session(selection: Selection, detached: bool) -> io::Result<()> {
     serve(selection, Some(session_view::Seat::open(detached)?))
