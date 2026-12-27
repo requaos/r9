@@ -1,6 +1,6 @@
 # Mesh Telemetry, RBAC, R9MS, and Meshviz
 
-**Status:** M0 contracts frozen; host-tested primitives, M3.1 route telemetry, M3.2/M3.4 identity/quota administration, M4.1 deferred export enforcement, M4.2 live R9MS/feedback mesh namespace, compound probe/relay transport, M4.3 sealed probe/live collector and authenticated inference principal-capability bridge, M5.1 interactive production meshviz/quiescence, M5.2 route scoring, M5.3 scoped inference VFS controls, M5.4 meshviz packaging, and M5.5 named host gate registration landed; symmetric QEMU/device evidence, stress/performance measurements, and physical gates pending. See [VERIFICATION.md](VERIFICATION.md).
+**Status:** M0–M5 host program landed; M6.1 aarch64 two-node QEMU telemetry/RBAC/meshviz gate passed twice (owner/auditor/denied personas, live R9MS probe, signed policy seq 1→2 reload on one held sealed session); live relay deadline deduction, live factotum identity/signed stats-policy wiring, M6.2 host stress/performance measurements, meshviz QEMU probe/window modes, and image/desktop registration landed. Symmetric x86_64 QEMU execution needs an x86_64-linux venue; full QEMU shaping/security-flood/quiescence/desktop-display evidence and M7 physical/scope gates remain pending. See [VERIFICATION.md](VERIFICATION.md).
 
 This folder contains one coordinated program for lock-free mesh telemetry, RBAC feedback/congestion control, the R9MS record and four-class inspector, and native `meshviz`.
 

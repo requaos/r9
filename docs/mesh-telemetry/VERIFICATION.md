@@ -1,8 +1,8 @@
 # Mesh Telemetry, RBAC, R9MS, and Meshviz — Verification Ledger
 
-**Current status:** M0 contracts frozen; merged host work includes M1/M2 primitives, M3.1 authenticated route telemetry, M3.2/M3.4 identity/quota administration, M4.1 deferred export enforcement, M4.2 live R9MS/feedback mesh namespace service, M4.3 sealed compound probe/live collector transport and authenticated inference principal-capability bridge, M5.1 interactive production meshviz shell/quiescence/lifecycle, M5.2 anti-flap route scoring and rebind integration, M5.3 scoped inference VFS capability enforcement, M5.4 meshviz packaging/desktop registration, and M5.5 named host gate registration on `main`. Symmetric QEMU/device evidence, stress/performance measurements, and physical/scope gates remain pending.
-**Code status:** host-tested rate ring, shared feedback/coherent cache/GCRA, R9RBAC02 quota policy/lattice/u64 fencing, strict R9CS/R9MS/R9CF codecs, fixed-capacity quota meter core, domctl quota compiler/CST/explain, exportfs verified identity/quota metadata plus bounded quota admission/deferred pacing/flush/credit/rebase, live `#m` `/net/mesh` R9MS/feedback service with RBAC filtering, stable snapshots, volatile OBIN/text reads and shaping state, devmnt compound OBIN/soft-mount/deadline probe, r9-9p extended compound client/server volatility, authenticated route/session telemetry, relay deadline deduction, sealed `9P2000.aead` probe framing (`SOFT_MOUNT`/`EXT_DEADLINE`/`EXT_OBINARY`), volatile compound probe client, active-close live collector transport with cancellation accounting, authenticated inference principal-capability bridge, interactive meshviz `R9Window`/frame-pipeline/quiescence/lifecycle shell with live probe factory, route scoring with explicit priority/isolation and rebind actions, capability-bound scoped inference VFS, meshviz catalog/desktop packaging, and named host gate registration exist; see §9 for exact commits and scope boundaries.
-**Physical status:** no program-specific QEMU, fleet, network-hardware, or display-hardware evidence exists
+**Current status:** M0–M5 host program landed; M6.1 aarch64 two-node QEMU telemetry/RBAC gate passed twice (owner/auditor/denied personas plus live signed-policy sequence 1→2 reload on one held sealed session); M6.2 host stress/performance measurements landed; live relay deadline deduction, live factotum identity/signed stats-policy wiring, meshviz QEMU probe/window modes, and image/desktop meshviz registration landed. Symmetric x86_64 QEMU execution needs an x86_64-linux venue; full QEMU shaping/security-flood/quiescence/desktop-display evidence and M7 physical/scope gates remain pending.
+**Code status:** host-tested rate ring, shared feedback/coherent cache/GCRA, R9RBAC02 quota policy/lattice/u64 fencing, strict R9CS/R9MS/R9CF codecs, heap-backed fixed-capacity quota meter core, domctl quota compiler/CST/explain, exportfs verified identity/quota metadata plus bounded quota admission/deferred pacing/flush/credit/rebase, live `#m` `/net/mesh` R9MS/feedback service with RBAC filtering, stable snapshots, volatile OBIN/text reads and shaping state, devmnt compound OBIN/soft-mount/deadline probe, r9-9p extended compound client/server volatility, authenticated route/session telemetry, live relay deadline deduction/expiry, sealed `9P2000.aead` probe framing (`SOFT_MOUNT`/`EXT_DEADLINE`/`EXT_OBINARY`), volatile compound probe client, active-close live collector transport with cancellation accounting, authenticated inference principal-capability bridge, interactive meshviz `R9Window`/frame-pipeline/quiescence/lifecycle shell with live probe factory, route scoring with explicit priority/isolation and rebind actions, capability-bound scoped inference VFS, meshviz catalog/desktop packaging, image/desktop registration, and named host/QEMU gate registration exist; see §9–§10 for exact commits and scope boundaries.
+**Physical status:** no program-specific fleet, network-hardware, or display-hardware evidence exists. QEMU a64 evidence is recorded in §10; x86_64 QEMU execution requires an x86_64-linux host/CI venue and is not claimed from aarch64-darwin.
 
 This is an execution ledger, not a completion claim. Record exact commits, commands, results, measurements, and limitations after every integrated phase.
 
@@ -25,19 +25,19 @@ Never promote H, D, Q, or F evidence to P. Mali remains fail-closed without a re
 | **G0 baseline/contracts** | Current OBIN, RBAC, mesh/QID, transport, full-scene and active-worktree maps; owner-approved policy/coherent-record direction; RED vertical slices | H + recorded baseline | Contracts/baseline landed (`fdf21c01`); formal owner sign-off in final stop report |
 | **G1 rate ring** | Exact 960 ms math; warm-up; independent RX/TX active fallback; idle/backward time; paused-writer ABA; rotation stress; exact inflight retirement; recent authenticated drops; minimum-RTT epoch; fixed size/alignment/memory | H + targeted Miri-scale interleavings | H pass (9 tests; `61e41eab`, `d3813853`); Miri-scale interleavings pending |
 | **G2 wire ABI** | 64/96 golden vectors; typed flag conversion; Q8 nearest values; system `0xFF`/real anonymous identity; checked policy seq; every truncation; bad magic/pad/flags/enum; exact table length; text parity and resumable reads | H + D golden vectors | H+D pass (port `mesh_stats` 8 tests; meshviz wire 12 tests; `df019aa3`, `2a0ad085`) |
-| **G3 compound transport** | Compound OBIN remains binary; ASCII control; trailing-clunk volatility; soft-mount/deadline bytes; relay deduction/expiry; real clocks; actual wire-byte accounting; existing OBIN regressions | H + D | Partial: kernel ExportSession compound OBIN/volatility and r9-9p server inheritance landed (`625958ad`, `e229932c`); devmnt compound probe read with outer OBIN, `SOFT_MOUNT`, relative `EXT_DEADLINE`, trailing-clunk volatility, and plain frame byte counts landed (`0b6ec605`, `c6b8987c`); r9-9p extended client compound OBIN/volatility/ASCII and server volatile reply propagation landed (`0da2ec3d`); relay deadline deduction/expiry helper and userland parity landed (`ad35182b`); production monotonic clocks landed (`3f7b6cb4`); sealed probe client/live collector and authenticated inference bridge landed host (`5af95dce`, `be76fd4e`); live multi-hop relay wiring pending |
-| **G4 RBAC/config/admin** | R9RBAC01 compatibility; versioned quota vectors; malformed sections; five-tier lattice; provider/anon ceilings; deterministic interning/signing; canonical nixcfg parity; lossless domctl CST/explain; full-u64 live fencing across `u32::MAX` and `2^32` without stale-generation acceptance | H + real `nix eval` parity | Partial/landed host: R9RBAC02 codec/lattice/u64 fencing + canonical `mesh.rbac` schema and 120-positive/338-negative real Nix parity green (`f28a6404`, `a3979ca1`); domctl quota compiler/CST/explain landed (`d8607de4`); port FidMeta/FidAction full-u64 migration landed (`2567c5b7`); owner sign-off on format still pending |
+| **G3 compound transport** | Compound OBIN remains binary; ASCII control; trailing-clunk volatility; soft-mount/deadline bytes; relay deduction/expiry; real clocks; actual wire-byte accounting; existing OBIN regressions | H + D | Partial: kernel ExportSession compound OBIN/volatility and r9-9p server inheritance landed (`625958ad`, `e229932c`); devmnt compound probe read with outer OBIN, `SOFT_MOUNT`, relative `EXT_DEADLINE`, trailing-clunk volatility, and plain frame byte counts landed (`0b6ec605`, `c6b8987c`); r9-9p extended client compound OBIN/volatility/ASCII and server volatile reply propagation landed (`0da2ec3d`); relay deadline deduction/expiry helper and userland parity landed (`ad35182b`); production monotonic clocks landed (`3f7b6cb4`); sealed probe client/live collector and authenticated inference bridge landed host (`5af95dce`, `be76fd4e`); live relay deadline deduction/expiry wired through `ExportVfs::set_request_deadline`/`UpstreamExportClient` and tested (`cef2ad89`); a64 QEMU sealed probe `--probe-once` verified 1 R9MS/96-byte row over a held real session (`ba555e44`, `1616a6f3`); x64 venue pending |
+| **G4 RBAC/config/admin** | R9RBAC01 compatibility; versioned quota vectors; malformed sections; five-tier lattice; provider/anon ceilings; deterministic interning/signing; canonical nixcfg parity; lossless domctl CST/explain; full-u64 live fencing across `u32::MAX` and `2^32` without stale-generation acceptance | H + real `nix eval` parity | Partial/landed host: R9RBAC02 codec/lattice/u64 fencing + canonical `mesh.rbac` schema and 120-positive/338-negative real Nix parity green (`f28a6404`, `a3979ca1`); domctl quota compiler/CST/explain landed (`d8607de4`); port FidMeta/FidAction full-u64 migration landed (`2567c5b7`); canonical single-role quota join fix and regression (`83bc9a1d`); live signed v2 policy load/swap over `#m/ctl` (`6b1a961b`) exercised in a64 QEMU gate seq 1→2 (`1616a6f3`); owner sign-off on format still pending |
 | **G5 feedback/GCRA** | Independent model; oversize/zero/unlimited; cold authenticated drop; Q/J/BDP boundaries including jitter gap; wide ratios; coherent two-tick publication; stale-writer rejection; cancellation/debt rebase; Q8 quantization without exact-inverse claims | H | H core pass (`465abd80`, `d3813853`; GCRA 8 tests); separate independent u128 model file pending |
-| **G6 identity/enforcement** | Verified provider identity; eight-byte wire handle unchanged; full-u64 FidMeta/FidAction/lease/cache generations; stable debt; anonymous parent ceiling; byte/IOPS/FID rollback; short reads; early admission; deferred exact-once pace/flush/teardown; control progress; replacement credit agreement; zero-credit wakeup | H + D | Partial/landed host: bounded quota core (7 tests; `20ead83e`); exportfs verified identity, quota metadata, bounded admission, deferred exact-once pacing/flush/deadline, short-read/rollback reconciliation, replacement stream credit with zero-credit wakeup, and live debt rebase landed (`5f848a99`, `148851f8`); full-u64 FidMeta/FidAction (`2567c5b7`); route telemetry (`fc666b64`); live mesh/QEMU persona gates pending |
-| **G7 R9MS namespace** | Nonconflicting QIDs; owner/auditor/deny/provider/anon/system rows; no unauthorized directory leak; one policy generation per snapshot; volatile unpadded fresh reads; stable aligned pagination; current shaping; slot exhaustion | H + D; Q at M6 | Partial/landed host: `#m` `/net/mesh/{stats,feedback,<conv>/stats,<conv>/feedback}` service landed with QIDs 5/6, RBAC owner/auditor/deny/provider/anon/system filtering, 64-row/64-snapshot bounds, stable authorized snapshot generations, exact 96/192-byte binary reads, short-buffer/unaligned errors, fresh volatile reads, text parity, current-window shaping (including meter throttle with Q8=255), synthetic volatile `/net/mesh` RootVfs exposure (4 namespace tests + mesh lib test), and sealed probe/live collector integration host tests (`5af95dce`, `be76fd4e`); QEMU gate pending |
-| **G8 collector** | First-probe and resume budgets; actual-byte debt; single flight; strict >80-record pagination; multi-link/drop history; per-target denial; dynamic add/remove; queued invalidation plus active in-flight close with retransmission/timer suppression; zero telemetry emissions after cancellation acknowledgement within 250 ms; no resume burst; bounded channels/history/state | H + D/Q | Partial/landed host: fixture collector/wire tests (21 tests; `2a0ad085`), live sealed transport probe/cancellation/budget reconciliation tests (10 probe tests; `5af95dce`, `be76fd4e`), and interactive app quiescence cancellation/suppression/lifecycle tests (`0f564efb`); QEMU/quiescence venue evidence pending |
-| **G9 meshviz/inspector** | Coverage sprite clips/order/pixels/atlas lifetime; shaping/degraded transitions; four base/elastic values; Member metadata immunity; regime/policy/Q8/provenance; empty graph chrome; stale-node removal; deterministic scene oracle; idle skip; one draw/present | H + D/mock backends; Q at M6 | Partial/landed host: fixture shell/oracle/view/layout/coverage/atlas accessor tests plus interactive `R9Platform`/`R9Window::draw_frame`, text prepaint, hitboxes, quiescence and collector lifecycle tests pass (62 meshviz tests incl. app 4; r9-gpui window_atlas 2; `918cd862`, `365de519`, `2a0ad085`, `0f564efb`); QEMU/live-window venue evidence pending |
+| **G6 identity/enforcement** | Verified provider identity; eight-byte wire handle unchanged; full-u64 FidMeta/FidAction/lease/cache generations; stable debt; anonymous parent ceiling; byte/IOPS/FID rollback; short reads; early admission; deferred exact-once pace/flush/teardown; control progress; replacement credit agreement; zero-credit wakeup | H + D | Partial/landed host: bounded quota core (7 tests; `20ead83e`); exportfs verified identity, quota metadata, bounded admission, deferred exact-once pacing/flush/deadline, short-read/rollback reconciliation, replacement stream credit with zero-credit wakeup, and live debt rebase landed (`5f848a99`, `148851f8`); full-u64 FidMeta/FidAction (`2567c5b7`); route telemetry (`fc666b64`); live factotum extended-done capability identity, per-session signed stats policy sync and signed policy-seq loader (`6b1a961b`); heap-backed meter table and boxed session stack (`cc91a767`); a64 QEMU owner/auditor/deny identities and live policy-seq reload on one held session passed twice (§10); throttled three-persona shaping/authenticated-drop QEMU and x64 venue pending |
+| **G7 R9MS namespace** | Nonconflicting QIDs; owner/auditor/deny/provider/anon/system rows; no unauthorized directory leak; one policy generation per snapshot; volatile unpadded fresh reads; stable aligned pagination; current shaping; slot exhaustion | H + D; Q at M6 | Partial/landed host: `#m` `/net/mesh/{stats,feedback,<conv>/stats,<conv>/feedback}` service landed with QIDs 5/6, RBAC owner/auditor/deny/provider/anon/system filtering, 64-row/64-snapshot bounds, stable authorized snapshot generations, exact 96/192-byte binary reads, short-buffer/unaligned errors, fresh volatile reads, text parity, current-window shaping (including meter throttle with Q8=255), synthetic volatile `/net/mesh` RootVfs exposure (4 namespace tests + mesh lib test), and sealed probe/live collector integration host tests (`5af95dce`, `be76fd4e`); a64 QEMU live probe passed twice with owner/auditor authorized rows, denied persona, and policy_seq 2 after live reload (`ba555e44`, `1616a6f3`); QEMU shaping/security-filter expansion and x64 venue pending |
+| **G8 collector** | First-probe and resume budgets; actual-byte debt; single flight; strict >80-record pagination; multi-link/drop history; per-target denial; dynamic add/remove; queued invalidation plus active in-flight close with retransmission/timer suppression; zero telemetry emissions after cancellation acknowledgement within 250 ms; no resume burst; bounded channels/history/state | H + D/Q | Partial/landed host: fixture collector/wire tests (21 tests; `2a0ad085`), live sealed transport probe/cancellation/budget reconciliation tests (10 probe tests; `5af95dce`, `be76fd4e`), and interactive app quiescence cancellation/suppression/lifecycle tests (`0f564efb`); M6.2 bounded collector/peer/malformed flood stress and timing run (`414facea`, 4 tests; §10); QEMU/quiescence venue evidence pending |
+| **G9 meshviz/inspector** | Coverage sprite clips/order/pixels/atlas lifetime; shaping/degraded transitions; four base/elastic values; Member metadata immunity; regime/policy/Q8/provenance; empty graph chrome; stale-node removal; deterministic scene oracle; idle skip; one draw/present | H + D/mock backends; Q at M6 | Partial/landed host: fixture shell/oracle/view/layout/coverage/atlas accessor tests plus interactive `R9Platform`/`R9Window::draw_frame`, text prepaint, hitboxes, quiescence and collector lifecycle tests pass (62 meshviz tests incl. app 4; r9-gpui window_atlas 2; `918cd862`, `365de519`, `2a0ad085`, `0f564efb`); M6.2 bounded layout/atlas pressure and complete-scene stress timing run (`414facea`, 4 tests); meshviz image/desktop registration and `--window-once`/`--probe-once` QEMU modes wired (`684712bb`, `ba555e44`, `1616a6f3`); desktop QEMU execution pending (§10) |
 | **G10 routing** | Cold priors; inflight/jitter; recent-drop recovery; degraded/shaping translation; anti-flap; real rebind; explicit union priority/checkpoint isolation preserved | H + D/Q | Partial/landed host: `discover` route scoring (17 lib + 3 main tests: cold prior, headroom, flags, drop decay, hysteresis/dwell, priority/isolation, real `Action::Rebind`/`Project`) and `port::union::score_connection_cost_us` (9 `union_test` tests) pass (`4f5ec162`); QEMU/real-rebind venue evidence pending |
 | **G11 scoped inference** | Authenticated principal-capability bridge from sealed transport; unauthenticated `uname` cannot select identity; anonymous cannot load/reset/enumerate foreign sessions; bounded sessions/prompt/output/tokens/admission; remote `/mnt/llm` and exported GPU scopes; local GPUI/display unchanged; synthetic fixtures only | H + D/Q where applicable | Partial/landed host: guardrail tests (6), VFS capability binding/fail-closed/isolation/limits/stale-policy tests (4), full `r9-infer` manifest (68 tests), compact 40-byte M4.3 bridge wire conformance, and `--serve` bridge+capability gating pass (`a6afc2da`, `5af95dce`, `be76fd4e`, `eddffe7a`); exported-GPU/QEMU venue evidence pending |
-| **G12 symmetric integration** | Two-node telemetry and filtering; three-persona shaping at `Q >= 2.2` or authenticated drop; live re-quota without reconnect/reissue; security-flood isolation; collector budget/quiescence; meshviz full scene | Q on x86_64 and aarch64 | Not started (QEMU gates pending) |
-| **G13 sustained load** | Ring/cache/meter/slot/atlas/collector pressure; malformed floods; reset/fallback/recovery; bounded memory/queues; network overhead; p50/p95/p99 timings; repeat checks | H + Q; F when authorized | Partial host boundedness/concurrency tests only; network/perf percentiles and QEMU pressure pending |
+| **G12 symmetric integration** | Two-node telemetry and filtering; three-persona shaping at `Q >= 2.2` or authenticated drop; live re-quota without reconnect/reissue; security-flood isolation; collector budget/quiescence; meshviz full scene | Q on x86_64 and aarch64 | Partial Q: aarch64 two-guest HVF gate passed twice (owner/auditor/denied personas, authorized live R9MS 96-byte row, denied probe, signed policy seq 1→2 reload on one held sealed session; `ba555e44`, `1616a6f3`; §10). x64 flake app registered but needs x86_64-linux venue. QEMU throttled shaping at Q≥2.2/authenticated drop, security-flood isolation, quiescence, and desktop window execution remain pending; host tests cover those semantics. |
+| **G13 sustained load** | Ring/cache/meter/slot/atlas/collector pressure; malformed floods; reset/fallback/recovery; bounded memory/queues; network overhead; p50/p95/p99 timings; repeat checks | H + Q; F when authorized | Partial H: `port` stress 4 tests and meshviz stress 4 tests pass (`414facea`); recorded host p50/p95/p99 and collector byte budgets in §10; no QEMU/fleet pressure or network-overhead percentile budget yet |
 | **G14 physical** | Authorized network/SMP; Orange Pi CPU/VOP2; real/fail-closed Mali; scope-gated V3D; optional second-board/fleet/Venus evidence | P for named authorized venues | Pending venue/scope |
-| **G15 hygiene** | All named tests registered; affected checks twice; native builds; docs/evidence accurate; zero unsafe additions; worktrees/logs bounded and pruned | H/P as applicable | Partial/landed host: port mesh/telemetry, compound, RBAC and union suites plus meshviz/r9-infer suites registered in `test-9p`/`test-user` (`59bd32c8`); named `mesh-telemetry-host` flake app/gate script registered (`520639dc`); meshviz/discover/r9-infer `xtask std` builds verified for x86_64 and aarch64 (`0f564efb`, `71ed5c00`); affected host set rerun; QEMU full-gate apps, native gate runs and worktree pruning pending |
+| **G15 hygiene** | All named tests registered; affected checks twice; native builds; docs/evidence accurate; zero unsafe additions; worktrees/logs bounded and pruned | H/P as applicable | Partial/landed host: port mesh/telemetry, compound, RBAC and union suites plus meshviz/r9-infer suites registered in `test-9p`/`test-user` (`59bd32c8`); named `mesh-telemetry-host` flake app/gate script registered (`520639dc`); meshviz/discover/r9-infer `xtask std` builds verified for x86_64 and aarch64 (`0f564efb`, `71ed5c00`); affected host set rerun; a64 QEMU telemetry gate flake app + two passing runs (§10); x64 QEMU app registered (`ba555e44`); full-gate native x64/desktop venue execution and final repeat sweep pending |
 
 ## 3. Mandatory negative and adversarial tests
 
@@ -113,6 +113,9 @@ Named telemetry/RBAC/meshviz gate commands:
   cargo test --manifest-path sys/src/libstd_r9/examples/r9-infer/Cargo.toml
   cargo xtask std --arch x86-64 --program meshviz
   cargo xtask std --arch aarch64 --program meshviz
+  nix run .#boot-r9-mesh-telemetry-a64
+  nix run .#boot-r9-mesh-telemetry-x64   # x86_64-linux venue
+  nix run .#boot-r9-desktop-a64          # includes A2-MESHVIZ/A2-MESHVIZ-WINDOW checks
 Optional minimega/fleet command: pending owner-approved venue
 Physical commands and board identities: pending M7.1
 ```
@@ -188,7 +191,11 @@ RK3588S has no VideoCore/V3D path. Raspberry Pi is out of scope without explicit
 | M5.4 meshviz packaging/desktop/build wiring | `71ed5c00` | `r9-nixcfg`: 239 tests (pkgs 16); Nix/Rust catalog mirror updated for `meshviz`, desktop package set, `app.meshviz`; parity run 120/338/10/16 green; `cargo xtask std` meshviz/discover/r9-infer built for x86_64 and aarch64 | Host packaging/build wiring landed; image/desktop QEMU registration pending |
 | M5.5 named gate registration | `520639dc` | `nix run .#mesh-telemetry-host` flake app/gate script registered; `cargo test -p xtask --lib test9p` 10 and `testuser` 11 passed; full affected host set rerun twice | Host legs/named host gate registered; symmetric QEMU/full-gate apps pending M6 |
 | M5.5 gate registration hygiene | `59bd32c8`, `520639dc` | `cargo test -p xtask --lib test9p`: 10 passed; 33 default/scalar legs (66 specs) including `mesh_route_telemetry`, `local_ext_test`, `exportfs_rbac_reclaim`, `mesh_stats`, `quota_enforcer`; `testuser` 11 passed; named host gate script/flake app registered | Partial: host test legs and named host gate registered; symmetric QEMU/full-gate apps pending M6 |
-| M2/M3/M4/M5/M6/M7 remainder | — | — | Pending: live R9MS mesh service, export enforcement/pacing/credit, sealed probe/live collector, production meshviz, route scoring, inference transport/vfs bridge, native/full-gate registration, symmetric QEMU, stress/perf, physical/scope gates |
+| M6.0 live wiring and QEMU registration | `6b1a961b`, `cef2ad89`, `684712bb` | Live factotum extended-done identity/capability and signed `#m/ctl rbac[-hex]` stats policy loader (mesh tests 13); live relay deadline deduction/expiry wiring (`aead_p6c_forward` 9, `forward::tests` 1); meshviz `--window-once`/`--probe-once`/`--node`, image manifests (bootfs 173 members, x64 chain 86), desktop x64/a64 registration checks | Landed; QEMU gate wiring in `ba555e44` |
+| M6.1 a64 two-node telemetry/RBAC/meshviz gate | `cc91a767`, `32e5e361`, `21b36036`, `ba555e44`, `1616a6f3` | `nix run .#boot-r9-mesh-telemetry-a64` kernel/image build; two passing guest runs via gate script with kernel store package (`target/gates/mesh-telemetry-a64-direct{,-2}`): owner `records=1 bytes=96 policy_seq=1`, auditor authorized row, denied `denied=1`, then same held B1 sealed session probes again after A loads signed `policy_seq=2` quota-policy revision (`policy_seq=2 iteration=2`); kernel stack fix (heap meter table/boxed session), volatile mode-0 replies, named-reply cap-token handle fix, canonical role-quota join fix | aarch64 HVF pass twice; x86_64 app registered but needs x86_64-linux venue; QEMU shaping/security-flood/quiescence/desktop execution pending |
+| M6.2 stress/performance and host measurements | `414facea` | `cargo test -p port --test mesh_telemetry_stress -- --nocapture` 4 passed (host timings below); `cargo test --manifest-path .../meshviz/Cargo.toml --test stress -- --nocapture` 4 passed; `r9-rbac` lib 13 + membership 7 + quota 7, `r9term-proto` 40 + enrollment 9, port targeted suites green | Landed host measurements; QEMU/fleet load and final repeat sweep pending |
+| M6.3 docs/evidence | this ledger update | Commands, commits, QEMU captures, stress percentiles, and limitations recorded in §10; HowItWorks/UNSAFE-AUDIT updated | Pending final integrated repeat/desktop venue result |
+| M2/M3/M4/M5/M6/M7 remainder | — | — | Pending: QEMU shaping/security/quiescence/desktop/x64 venue, final repeat sweep, M7 physical/scope gates |
 
 ## 8. Current planning validation
 
@@ -278,4 +285,119 @@ Scope and limitations:
 - Worktree state: three execution worktrees were created within budget (integration, kernel, meshviz); kernel and meshviz commits are reachable from the integration branch and the completed worker worktrees were pruned after their merged branches remained intact. Branches are retained pending owner acceptance.
 - M4.3 adds `r9term-proto::mux` `EXT_DEADLINE` parsing/encoding and caller-set `SOFT_MOUNT` flags, standalone `meshviz::probe` sealed `9P2000.aead` client/live transport (bounded 64 in-flight ops, worker per op, active close cancellation with pre-ack/framing byte accounting, teardown bytes logged separately, zero emissions after acknowledgement), and an authenticated inference principal-capability bridge using the frozen domain/keyed-BLAKE3 canonical layout. Host tests drive a real Unix socketpair sealed server and blocked-read cancellation; no live QEMU or multi-hop relay wiring was exercised.
 - M5.1–M5.5 add the interactive `R9Platform`/`R9Window` meshviz shell with `FramePipeline` layout/prepaint/hitboxes/shared-atlas text, one `draw_frame` per scheduled frame, `/dev/winid`+`/dev/wctl`+`vdesk`/`vdeskmap` quiescence (fail-closed), live probe factory wiring, route scoring with decayed drops/hysteresis and `Action::Rebind`, capability-bound `/mnt/llm` VFS controls, meshviz catalog/desktop registration, and the `mesh-telemetry-host` named flake gate. Host evidence covers `r9-gpui` 171/1 ignored, meshviz 62, discover 20, r9-infer 68 (guardrail 6, vfs 4), r9-nixcfg 239, parity 120/338/10/16 green, port union/route/namespace suites, xtask test9p/testuser registration tests, and native `xtask std` builds for meshviz/discover/r9-infer on x86_64 and aarch64. No symmetric QEMU boot, live two-node telemetry, three-persona shaping, live re-quota, or physical evidence was run; those remain M6/M7 gates.
-- Pending work remains: live relay deadline wiring, live stats policy/session wiring, M6 symmetric x86_64/aarch64 two-node telemetry/RBAC/meshviz QEMU gates, stress/performance measurements and repeat verification, HowItWorks/UNSAFE-AUDIT updates, and M7 authorized physical evidence. Physical/scope gates remain pending; Mali remains fail-closed and Raspberry Pi/V3D remains scope-pending.
+- At the time of this 2026-12-26 slice, pending work remained: live relay deadline wiring, live stats policy/session wiring, M6 symmetric x86_64/aarch64 two-node telemetry/RBAC/meshviz QEMU gates, stress/performance measurements and repeat verification, HowItWorks/UNSAFE-AUDIT updates, and M7 authorized physical evidence. §10 records the M6 follow-up evidence (live wiring, a64 QEMU gate, host stress measurements and repeats); x64 QEMU/remaining QEMU scenarios and M7 physical/scope gates remain pending. Mali remains fail-closed and Raspberry Pi/V3D remains scope-pending.
+
+## 10. M6 integrated evidence (2026-12-27)
+
+### M6.1 aarch64 two-node QEMU gate (Q)
+
+Command family (aarch64-darwin host, QEMU 11.1.2, HVF):
+
+```text
+nix run .#boot-r9-mesh-telemetry-a64
+# after the kernel store package was built, the same gate script was run twice:
+R9_KERNEL_PKG=/nix/store/wihdkdc5cl23dvqfwrvjim9b06ly65f7-r9-kernel-virt-wip \
+R9_ROOT="$PWD" R9_GATE_OUT="$PWD/target/gates/mesh-telemetry-a64-direct" \
+  bash nix/gates/mesh-telemetry-a64.sh
+R9_KERNEL_PKG=/nix/store/wihdkdc5cl23dvqfwrvjim9b06ly65f7-r9-kernel-virt-wip \
+R9_ROOT="$PWD" R9_GATE_OUT="$PWD/target/gates/mesh-telemetry-a64-direct2" \
+  bash nix/gates/mesh-telemetry-a64.sh
+```
+
+Result: **2/2 PASS**. Captures are retained under
+`target/gates/mesh-telemetry-a64-direct/node-{a,b}.{log,out}` and
+`target/gates/mesh-telemetry-a64-direct2/node-{a,b}.{log,out}` (ignored build
+output). The bootfs image was 173 members with `meshviz` staged; the signed
+R9RBAC02 policy files were compiled from `gates/mesh/rbac-telemetry.nix`
+(seq 1, telemetry quota profile) and `gates/mesh/rbac-telemetry-v2.nix`
+(seq 2, quota revision) with the same domain/trust key.
+
+Observed guest assertions on both runs:
+
+- Owner persona `local:1001` (telemetry role): `meshviz --probe-once --live
+  '169.254.9.1!564' --domain mesh --node ...` printed
+  `meshviz: probe-once endpoint=169.254.9.1!564 records=1 bytes=96 shaping=0
+  policy_seq=1 iteration=1 request_wire=275 response_wire=427` and
+  `meshviz: probe-close bytes=0`.
+- Auditor persona `local:1002` (`DELEGATE`): authorized probe returned a live
+  R9MS row (`records=1 bytes=96 policy_seq=1`) and closed cleanly.
+- Denied persona `local:1003` (guardrail-deny role): `--expect-denied` printed
+  `meshviz: probe-once endpoint=169.254.9.1!564 denied=1 close_bytes=0`.
+- Live signed-policy reload: B1 opened one held sealed session, probed under
+  `policy_seq=1`, A then loaded the seq-2 signed policy with
+  `rbac-hex /tmp/policy2.hex ...` (`REQUOTA-OK`), B released the held
+  connection, and the same connection probed again and printed
+  `records=1 bytes=96 shaping=0 policy_seq=2 iteration=2 request_wire=183
+  response_wire=282` before `probe-close bytes=0`. No reconnect or fid
+  reissue occurred between iterations.
+- A captured four `mesh: incoming call accepted` events and no panic/UART-loss
+  patterns; the host gate verifies both A and B exit status and captures.
+
+Evidence limits: this proves real aarch64 QEMU sealed transport, live
+factotum-derived identity, RBAC allow/deny filtering, and signed policy-seq
+reload on a held session; it does **not** prove Q≥2.2 throttled shaping,
+authenticated-drop floor behavior, security-flood isolation under load,
+collector quiescence cancellation, x86_64 QEMU execution, or physical display.
+Those remain distinct gates and host tests cover their semantics (`meshviz`
+collector/app, `port` stress/lattice suites). The x86_64 gate app is registered
+as `boot-r9-mesh-telemetry-x64` under `x86_64-linux`; the current host is
+`aarch64-darwin`, so it was not executed here.
+
+Additional M6 fixes validated by host regressions and the gate:
+
+- `cc91a767`: heap-backed `PrincipalMeterTable` and boxed `ExportSession`
+  remove 65,600-byte live kernel stack frames; volatile replies now report
+  `granted_mode=0`/no lease (`aead_p5a_lease` 6 passed).
+- `83bc9a1d`: canonical quota role-join accumulator/unlimited absorbing fix
+  (`r9-rbac` quota 7 passed) so a single quota-bearing role resolves to its
+  declared profile id.
+- `32e5e361`: named reply `Rattach/Rwalk/Ropen/Rcreate/Rcompound` may carry
+  `EXT_CAP_TOKEN` with a stateful handle; non-named frames still reject it
+  (`r9term-proto` 40 + enrollment 9 passed).
+- `21b36036`, `1616a6f3`: meshviz `--node`, `--expect-denied`, `--repeat`,
+  `--wait-file`, `shaping=`/`policy_seq=` probe output and gate release fix.
+
+### M6.2 host stress/performance measurements (H)
+
+Named commands and results (single host run; timings are measured on this
+aarch64-darwin host, not universal TCG guarantees):
+
+```text
+cargo test -p port --test mesh_telemetry_stress -- --nocapture
+  4 passed
+  codec_r9ms_roundtrip n=4000 p50=83ns p95=125ns p99=208ns max=11083ns
+  rate_ring_snapshot n=4000 p50=83ns p95=125ns p99=125ns max=209ns
+cargo test --manifest-path sys/src/libstd_r9/examples/meshviz/Cargo.toml --test stress -- --nocapture
+  4 passed
+  collector_step_8rows n=1800 p50=1208ns p95=2542ns p99=5000ns max=58750ns
+  collector_wire snapshots=600 actual_bytes=830400 reserved_bytes=9585600
+    per_snapshot=1384 worst_reservation=7988
+  scene_build_12nodes_24edges n=200 p50=4009083ns p95=4260917ns
+    p99=5108459ns max=5184667ns
+```
+
+Additional M6 host suites: `cargo test -p port --test
+exportfs_rbac_reclaim --test mesh_stats_namespace --test quota_enforcer
+--test aead_p5a_lease` -> 23 + 4 + 7 + 6 passed;
+`cargo test --manifest-path sys/src/lib/r9-rbac/Cargo.toml` -> 13 + 7 + 7
+passed; `cargo test --manifest-path
+tools/r9term/crates/r9term-proto/Cargo.toml` -> 40 + 9 passed; `meshviz`
+manifest -> 66 tests total per manifest run after the new flags (app 4, wire
+12, collector 9, probe 10, coverage_atlas 2, coverage_oracle 7, layout 7,
+view 11, stress 4).
+
+Stress tests cover bounded ring/cache/meter/slot/atlas/collector pressure,
+malformed input floods, reset/fallback/recovery, and bounded queues/state;
+they do not replace QEMU/fleet sustained load, network-overhead percentile
+budgets, or physical measurements. Those remain G13/M7 limits.
+
+Final affected host repeat (rounds 1 and 2, identical pass results; logs under
+`target/gates/mesh-telemetry-m6-repeat/round{1,2}.log`):
+`cargo test -p port --test mesh_telemetry_stress --test exportfs_rbac_reclaim
+--test mesh_stats_namespace --test quota_enforcer --test aead_p5a_lease
+--test aead_p6c_forward --test aead_semantics --test aead_exportfs --test
+mesh_stats` -> 4 + 23 + 4 + 7 + 6 + 9 + 15 + 6 + 8 passed;
+`cargo test --manifest-path sys/src/lib/r9-rbac/Cargo.toml` -> 13 + 7 + 7;
+`cargo test --manifest-path tools/r9term/crates/r9term-proto/Cargo.toml`
+-> 40 + 9; meshviz manifest -> 66; `cargo test -p xtask --lib test9p` -> 10;
+`testuser` -> 11; `cargo xtask std --arch x86-64 --program meshviz` built.

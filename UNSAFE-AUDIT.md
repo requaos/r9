@@ -2544,3 +2544,16 @@ physical gates are recorded in `docs/rio-gpui-full-scene/VERIFICATION.md`.
 ## Mesh telemetry / RBAC quotas / meshviz delta (2026-12-26)
 
 The mesh-telemetry M0–M3/M5 host slice adds **zero** new `unsafe` blocks, `unsafe fn`, `impl` blocks, extern blocks, or raw transmutations. New modules `ds/src/rate_ring.rs`, `ds/src/gcra.rs`, `port/src/mesh_stats.rs`, `port/src/quota_enforcer.rs`, `sys/src/lib/r9-rbac/src/quota.rs`, and the meshviz/r9-infer additions carry `#![forbid(unsafe_code)]` (or inherit the crate/module forbid), using only safe atomics, slices, and explicit little-endian byte codecs. The `port/src/exportfs.rs` change is safe code only (compound format propagation, volatility capture, and `SimpleVfs` test format recording); `fossil/src/rbac.rs` and `r9-rbac` full-u64 policy sequence changes are safe code only. Live mesh service, export pacing enforcement, sealed probe transport, production meshviz presentation, QEMU, and physical display/network gates are not implemented in this slice and carry no safety claims.
+
+
+## Mesh telemetry/RBAC M6 update (2026-12-27)
+
+The M6 live wiring and QEMU gate add **zero** new unsafe blocks, functions,
+impls, extern blocks, traits, attributes or function-pointer types. All touched
+code (`port/src/{exportfs,quota_enforcer,forward,mesh}.rs`,
+`sys/src/lib/r9-rbac/src/quota.rs`, `r9term-proto/src/mux.rs`,
+`meshviz/src/main.rs`, and the gate scripts/fixtures) remains safe Rust under
+the existing crate/module `#![forbid(unsafe_code)]` boundaries, with explicit
+little-endian codecs and safe atomics/slices only. QEMU evidence is recorded
+in `docs/mesh-telemetry/VERIFICATION.md` §10; it proves aarch64 HVF guest
+integration only, not physical hardware or display correctness.

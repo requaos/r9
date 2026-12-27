@@ -2174,3 +2174,31 @@ and physical acceptance pending. Decisions are frozen under
   9P envelope changes, model downloads, or physical claims were introduced.
   Mali stays fail-closed, RK3588S has no V3D path, Raspberry Pi/V3D remains
   scope-pending, and no physical/QEMU completion is claimed.
+
+
+## Mesh telemetry/RBAC M6 update (2026-12-27)
+
+The mesh-telemetry program now runs the live sealed mesh path end to end on
+aarch64 QEMU. `port/src/mesh.rs` parses the extended factotum `done` tail into
+verified capability identities, installs signed R9RBAC02 policies through
+`#m/ctl rbac`/`rbac-hex` with a monotonic sequence floor, and keeps a
+heap-backed `PrincipalMeterTable` shared per exporter process. `ExportSession`
+keeps its transport on the heap so the 44 KiB kernel stack survives the live
+mesh path; volatile stats replies report class `0x80` with zero lease mode and
+no page/bulk conversion. `port/src/forward.rs` deducts residence time from a
+forwarded relative `EXT_DEADLINE` and drops expired requests before upstream
+exchange. `r9-rbac` keeps canonical quota profiles across role joins.
+
+The aarch64 two-guest gate (`nix/gates/mesh-telemetry-a64.sh`,
+`R9_GATE_OUT` captures under `target/gates/`) boots two HVF guests on a QEMU
+stream link: A loads signed RBAC policy seq 1 and exports, B proves owner and
+auditor `meshviz --probe-once` R9MS reads, denies the guardrail persona, then
+holds one sealed session open while A loads signed policy seq 2 with a quota
+revision and probes again on the same connection (`policy_seq=2`). The same
+flake app shape is registered for x86_64-linux; that venue and the remaining
+QEMU shaping/security-flood/quiescence/desktop-display gates are still pending.
+See `docs/mesh-telemetry/VERIFICATION.md` §10 for exact commits, commands,
+captures, host stress p50/p95/p99 measurements, and limits. The desktop
+`meshviz` `--summary`/`--window-once` checks are wired into the desktop a64
+gate (`A2-MESHVIZ`/`A2-MESHVIZ-WINDOW`). No new unsafe sites were added;
+physical/fleet claims remain separate and pending.
