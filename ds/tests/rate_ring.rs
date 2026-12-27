@@ -99,3 +99,80 @@ fn min_rtt_epoch_resets_without_assuming_min_le_srtt() {
     let snap = ring.snapshot(t2 + BUCKET_WIDTH_MS);
     assert_eq!(snap.min_rtt_us, 500);
 }
+
+#[test]
+fn independent_rx_tx_fallback_and_inflight_accounting() {
+    let ring = RateAccumulatorRing::new();
+    // Only active TX in tick 3, snapshot within the same tick.
+    ring.record_tx(192, 16_000, true);
+    let snap = ring.snapshot(207); // elapsed = 16 ms (min clamp)
+    assert_eq!(snap.rx_bytes_per_sec, 0);
+    assert_eq!(snap.tx_bytes_per_sec, 1_000_000);
+    assert_eq!(snap.inflight_bytes, 16_000);
+    assert_eq!(snap.window_ms, 16);
+
+    // Completed RX on tick 5 and active-only TX on tick 6 use independent
+    // denominators: completed RX over 64 ms, TX over active elapsed ms.
+    let mixed_ring = RateAccumulatorRing::new();
+    mixed_ring.record_rx(5 * 64, 64_000);
+    mixed_ring.record_tx(6 * 64 + 7, 3_000, false); // elapsed = 8 -> clamped 16 ms
+    let mixed = mixed_ring.snapshot(6 * 64 + 7);
+    assert_eq!(mixed.rx_bytes_per_sec, 1_000_000);
+    assert_eq!(mixed.tx_bytes_per_sec, 3_000 * 1_000 / 16);
+
+    // Retransmission wire bytes count but inflight does not double.
+    ring.record_tx(6 * 64 + 7, 16_000, true);
+    ring.record_tx(6 * 64 + 7, 16_000, false);
+    assert_eq!(ring.snapshot(6 * 64 + 7).inflight_bytes, 32_000);
+    ring.retire_inflight(20_000);
+    assert_eq!(ring.snapshot(6 * 64 + 7).inflight_bytes, 12_000);
+    ring.retire_inflight(u64::MAX as usize);
+    assert_eq!(ring.snapshot(6 * 64 + 7).inflight_bytes, 0);
+}
+
+#[test]
+fn drop_window_is_exactly_960ms_and_flags_roundtrip() {
+    let ring = RateAccumulatorRing::new();
+    ring.record_auth_drop(0);
+    assert_eq!(ring.snapshot(14 * 64).recent_auth_drops, 1);
+    assert_eq!(ring.snapshot(15 * 64).recent_auth_drops, 0);
+    assert_eq!(ring.snapshot(15 * 64).auth_drops_total, 1);
+    ring.set_flags(0x10);
+    ring.set_flags(0x40);
+    assert_eq!(ring.flags(), 0x50);
+    ring.clear_flags(0x10);
+    assert_eq!(ring.snapshot(960).flags, 0x40);
+    assert_eq!(ring.snapshot(0).window_ms, 0);
+}
+
+#[test]
+fn concurrent_writers_stay_bounded_and_conserved() {
+    use std::sync::Arc;
+    let ring = Arc::new(RateAccumulatorRing::new());
+    let mut handles = Vec::new();
+    for thread in 0..4u64 {
+        let ring = Arc::clone(&ring);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..500u64 {
+                let now = (thread * 16 + i % 17) * 64;
+                ring.record_rx(now, 100);
+                ring.record_tx(now, 50, i % 3 == 0);
+                if i % 5 == 0 {
+                    ring.record_rtt_us(now, 300 + thread as u32);
+                }
+                if i % 7 == 0 {
+                    ring.record_auth_drop(now);
+                }
+                let _ = ring.snapshot(now + 64);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let snap = ring.snapshot(40 * 64);
+    assert_eq!(snap.total_rx_bytes, 4 * 500 * 100);
+    assert_eq!(snap.total_tx_bytes, 4 * 500 * 50);
+    assert_eq!(snap.auth_drops_total, 4 * ((500 + 6) / 7));
+    assert!(snap.inflight_bytes > 0);
+}

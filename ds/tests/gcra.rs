@@ -164,3 +164,166 @@ fn cached_feedback_publishes_coherent_generations_and_rejects_stale() {
     assert_eq!(nested.base_fp10, [1024; 4]);
     assert!(cell.published_generation() > generation);
 }
+
+#[test]
+fn reconstruction_provenance_and_conservative_anchor() {
+    use ds::gcra::{
+        ReconstructionProvenance, R9msReconstructionInputs, coherent_scales_match,
+        reconstruct_r9ms_v1,
+    };
+    let cold_shaped = R9msReconstructionInputs {
+        srtt_us: 0,
+        rttvar_us: 0,
+        min_rtt_us: 0,
+        rx_bps: 0,
+        tx_bps: 0,
+        inflight_bytes: 0,
+        drop_count: 0,
+        prev_drop_count: None,
+        state_flags: 0x0010,
+        wire_feedback_scale_q8: 13,
+        stale: false,
+    };
+    let cold = reconstruct_r9ms_v1(&cold_shaped);
+    assert_eq!(cold.provenance, ReconstructionProvenance::ColdAnchored);
+    assert_eq!(cold.regime, CongestionRegime::HeavyCongestion);
+    assert_eq!(cold.base_fp10, [1024, 665, 256, 51]);
+    assert_eq!(cold.member_metadata_fp10, 1024);
+
+    let mut cold_nominal = R9msReconstructionInputs {
+        state_flags: 0,
+        wire_feedback_scale_q8: 255,
+        ..cold_shaped
+    };
+    cold_nominal.srtt_us = 0;
+    let cold_ok = reconstruct_r9ms_v1(&cold_nominal);
+    assert_eq!(cold_ok.provenance, ReconstructionProvenance::ColdAnchored);
+    assert_eq!(cold_ok.base_fp10, [1024; 4]);
+    assert!(!cold_ok.server_shaping_active);
+
+    let known = R9msReconstructionInputs {
+        srtt_us: 950,
+        rttvar_us: 20,
+        min_rtt_us: 390,
+        rx_bps: 10_000_000,
+        tx_bps: 10_000_000,
+        inflight_bytes: 2048,
+        drop_count: 5,
+        prev_drop_count: Some(4),
+        state_flags: 0,
+        wire_feedback_scale_q8: 13,
+        stale: false,
+    };
+    let known_result = reconstruct_r9ms_v1(&known);
+    assert_eq!(known_result.provenance, ReconstructionProvenance::ConservativeAnchor);
+    assert_eq!(known_result.regime, CongestionRegime::HeavyCongestion);
+    assert_eq!(known_result.base_fp10, [1024, 665, 256, 51]);
+
+    let unknown = reconstruct_r9ms_v1(&R9msReconstructionInputs {
+        srtt_us: 400,
+        rttvar_us: 20,
+        min_rtt_us: 390,
+        drop_count: 0,
+        prev_drop_count: None,
+        state_flags: 0,
+        wire_feedback_scale_q8: 255,
+        ..known
+    });
+    assert_eq!(unknown.provenance, ReconstructionProvenance::UnknownDrops);
+    assert_eq!(unknown.base_fp10, [1024; 4]);
+
+    let stale = reconstruct_r9ms_v1(&R9msReconstructionInputs { stale: true, ..known });
+    assert_eq!(stale.provenance, ReconstructionProvenance::Stale);
+
+    // Stricter server Q8 anchor selects a conservative canonical floor.
+    let anchor_stricter = reconstruct_r9ms_v1(&R9msReconstructionInputs {
+        srtt_us: 400,
+        rttvar_us: 20,
+        min_rtt_us: 390,
+        prev_drop_count: Some(0),
+        state_flags: 0x0010,
+        wire_feedback_scale_q8: 13,
+        ..known
+    });
+    assert_eq!(anchor_stricter.provenance, ReconstructionProvenance::ConservativeAnchor);
+    assert_eq!(anchor_stricter.regime, CongestionRegime::HeavyCongestion);
+    assert_eq!(anchor_stricter.base_fp10[3], 51);
+
+    // Coherent record helper verifies exact shared-function equality only.
+    let s = compute_feedback_scales(&snap(950, 390, 20, 2048), 1);
+    assert!(coherent_scales_match(
+        950,
+        390,
+        20,
+        10_000_000,
+        10_000_000,
+        2048,
+        1,
+        s.base_fp10,
+        s.elastic_fp10,
+    ));
+    let mut wrong = s.base_fp10;
+    wrong[3] = 52;
+    assert!(!coherent_scales_match(
+        950,
+        390,
+        20,
+        10_000_000,
+        10_000_000,
+        2048,
+        1,
+        wrong,
+        s.elastic_fp10,
+    ));
+}
+
+#[test]
+fn gcra_debt_rebase_edges_and_overflow() {
+    let meter = GcraMeter::new();
+    let (_, token) = meter.reserve(0, 1_000_000, 1_000_000, 1_000_000, 1_000_000_000);
+    token.expect("token").commit();
+    assert_eq!(meter.peek_tat_ns(), 1_000_000_000);
+    // Zero rate transitions do not forgive or multiply debt.
+    meter.rebase_debt(0, 0, 2_000_000);
+    assert_eq!(meter.peek_tat_ns(), 1_000_000_000);
+    // Switching to unlimited clamps elapsed debt to now.
+    meter.rebase_debt(0, 1_000_000, u64::MAX);
+    assert_eq!(meter.peek_tat_ns(), 0);
+    // Oversized/overflowing math saturates and throttles without panic.
+    let huge = GcraMeter::new();
+    assert!(matches!(
+        huge.charge(u64::MAX, u64::MAX, 1, u64::MAX, u64::MAX),
+        RateDecision::Throttle { .. }
+    ));
+    assert!(matches!(
+        huge.charge(0, 1, 1, 0, 0),
+        RateDecision::Throttle { .. }
+    ));
+}
+
+#[test]
+fn cached_feedback_tick_zero_and_baseline_delta() {
+    let cell = CachedFeedbackCell::new();
+    assert_eq!(cell.published_tick(), None);
+    let first = cell.load_or_refresh(0, |_| {
+        let mut s = snap(400, 390, 20, 2048);
+        s.auth_drops_total = 2;
+        s
+    });
+    assert_eq!(cell.published_tick(), Some(0));
+    assert_eq!(first.regime, CongestionRegime::HeavyCongestion);
+    let generation = cell.published_generation();
+    // Same tick does not republish.
+    let same = cell.load_or_refresh(63, |_| snap(400, 390, 20, 2048));
+    assert_eq!(same.base_fp10, first.base_fp10);
+    assert_eq!(cell.published_generation(), generation);
+    // Next tick with no new drops and healthy metrics clears heavy state.
+    let next = cell.load_or_refresh(64, |_| {
+        let mut s = snap(400, 390, 20, 2048);
+        s.auth_drops_total = 2;
+        s
+    });
+    assert_eq!(next.regime, CongestionRegime::ElasticHeadroom);
+    assert_eq!(cell.diagnostic_scavenger_scale_q8(), 255);
+    assert!(cell.published_generation() > generation);
+}
