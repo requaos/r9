@@ -7,10 +7,15 @@
 //! [`CcDaemon`] the request dispatcher.
 
 #![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)]
 
 pub mod fs_stage;
+pub mod native;
 pub mod proto;
+pub mod ron;
+pub mod ron_gob;
 pub mod runner;
+pub mod sha256;
 
 use std::fs;
 use std::io::{self, BufRead, Write};
