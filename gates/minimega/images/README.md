@@ -153,8 +153,10 @@ Known gaps/limitations at this phase:
   has no x86_64 venue (`venue_missing:x86_64-native`); host configuration
   evaluation covers both architectures.
 - The previous `df6263a6` images predate the sysname pre-activation write,
-  auxtools inclusion, and network activation. Fresh images from this tree
-  must be built and the serial live acceptance runs run later; live boot
+  auxtools inclusion, and network activation. Fresh aarch64 images for
+  `fossil01` and `cpu01`..`cpu05` built from this tree are recorded in
+  [`BUILD-DIGESTS.md`](BUILD-DIGESTS.md); the other seven aarch64 role images
+  and all x86_64 images still need rebuilding before use. Live boot
   acceptance for the new network/credential contract has not been run yet.
 - Per-run credentials and boot checks are provided by
   `gates/minimega/credentials/` (`generate_bundle`, `provision_bundle_node`,
