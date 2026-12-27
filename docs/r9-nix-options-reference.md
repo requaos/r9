@@ -2,7 +2,7 @@
 
 Generated mechanically from `OPTION_ROOT` in `sys/src/lib/r9-nixcfg/src/schema/` and the option declarations in `nix/modules/r9-node-options.nix` and `nix/modules/r9/*.nix`.
 
-Total leaf options: **457** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
+Total leaf options: **463** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
 
 | Domain | Leaf options |
 | :--- | ---: |
@@ -12,7 +12,7 @@ Total leaf options: **457** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `environment` | 4 |
 | `networking` | 8 |
 | `time` | 3 |
-| `mesh` | 22 |
+| `mesh` | 28 |
 | `security` | 10 |
 | `services` | 191 |
 | `programs` | 141 |
@@ -139,7 +139,7 @@ Total leaf options: **457** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `time.ntp.servers` | list of str | [  ] | — | Projected into canonical spec and generation digest. |
 | `time.timeZone` | str | "UTC" | [E_INVALID_TIMEZONE] | Written to svc/timezone. |
 
-## mesh (22)
+## mesh (28)
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
@@ -165,6 +165,12 @@ Total leaf options: **457** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `mesh.join.requestedGroups` | list of str | [  ] | — | Projected into canonical spec and generation digest. |
 | `mesh.join.rootCaPub` | null or str | null | [E_INVALID_ED25519_PUB_HEX] | Package-index signature key fallback. |
 | `mesh.join.tokenFile` | null or str | null | [E_MISSING_TOKEN_FILE] | Projected into canonical spec and generation digest. |
+| `mesh.rbac.federation` | attrs | { } | — | Projected into canonical spec and generation digest. |
+| `mesh.rbac.policySeq` | int | 0 | — | Projected into canonical spec and generation digest. |
+| `mesh.rbac.principalOverrides` | attrs | { } | — | Projected into canonical spec and generation digest. |
+| `mesh.rbac.quotaProfiles` | attrs | { } | — | Projected into canonical spec and generation digest. |
+| `mesh.rbac.roles` | attrs | { } | — | Projected into canonical spec and generation digest. |
+| `mesh.rbac.scopes` | attrs | { } | — | Projected into canonical spec and generation digest. |
 
 ## security (10)
 

@@ -67,6 +67,7 @@ let
     "valid-desktop-ornaments-enabled.nix"
     "valid-desktop-ornaments-bounds.nix"
     "valid-desktop-ornaments-dormant.nix"
+    "valid-mesh-rbac-quotas.nix"
   ];
 
   negative = {

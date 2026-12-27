@@ -137,6 +137,39 @@ in
           description = "Optional meshscale= boot token value.";
         };
       };
+
+      rbac = {
+        policySeq = mkOption {
+          type = types.ints.u32;
+          default = 0;
+          description = "Canonical mesh.rbac quota policy sequence (R9RBAC02 full u64 on wire; config is u32-bounded here).";
+        };
+        quotaProfiles = mkOption {
+          type = types.attrs;
+          default = { };
+          description = "Named reusable QuotaProfile attribute sets.";
+        };
+        roles = mkOption {
+          type = types.attrs;
+          default = { };
+          description = "Role quota bindings alongside role permission/scope fields.";
+        };
+        scopes = mkOption {
+          type = types.attrs;
+          default = { };
+          description = "Path-scoped guardrail and role quota bindings.";
+        };
+        federation = mkOption {
+          type = types.attrs;
+          default = { };
+          description = "Federated provider hard ceilings keyed by provider name.";
+        };
+        principalOverrides = mkOption {
+          type = types.attrs;
+          default = { };
+          description = "Direct principal quota overrides.";
+        };
+      };
     };
 
     security = {

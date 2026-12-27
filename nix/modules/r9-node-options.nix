@@ -455,6 +455,14 @@ in
                   softUnionMounts = config.mesh.discover.softUnionMounts;
                   meshScale = config.mesh.discover.meshScale;
                 };
+                rbac = {
+                  policySeq = config.mesh.rbac.policySeq;
+                  quotaProfiles = config.mesh.rbac.quotaProfiles;
+                  roles = config.mesh.rbac.roles;
+                  scopes = config.mesh.rbac.scopes;
+                  federation = config.mesh.rbac.federation;
+                  principalOverrides = config.mesh.rbac.principalOverrides;
+                };
               };
 
               security = {

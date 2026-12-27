@@ -564,6 +564,38 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
         out.push_str("  };\n\n");
     }
 
+    let rbac_nonempty = |value: &NixValue| match value {
+        NixValue::Attrs(map) => !map.is_empty(),
+        _ => true,
+    };
+    if spec.rbac.policy_seq != 0
+        || rbac_nonempty(&spec.rbac.quota_profiles)
+        || rbac_nonempty(&spec.rbac.roles)
+        || rbac_nonempty(&spec.rbac.scopes)
+        || rbac_nonempty(&spec.rbac.federation)
+        || rbac_nonempty(&spec.rbac.principal_overrides)
+    {
+        out.push_str("  mesh.rbac = {\n");
+        if spec.rbac.policy_seq != 0 {
+            out.push_str(&format!("    policySeq = {};\n", spec.rbac.policy_seq));
+        }
+        for (key, value) in [
+            ("quotaProfiles", &spec.rbac.quota_profiles),
+            ("roles", &spec.rbac.roles),
+            ("scopes", &spec.rbac.scopes),
+            ("federation", &spec.rbac.federation),
+            ("principalOverrides", &spec.rbac.principal_overrides),
+        ] {
+            if rbac_nonempty(value) {
+                out.push_str(&format!(
+                    "    {key} = {};\n",
+                    format_nix_value(value, 2)
+                ));
+            }
+        }
+        out.push_str("  };\n\n");
+    }
+
     let factotum_custom = spec.security.factotum.vault_path.is_some()
         || spec.security.factotum.vault_version.as_str() != "v2"
         || !spec.security.factotum.noise_ik_v2_enable

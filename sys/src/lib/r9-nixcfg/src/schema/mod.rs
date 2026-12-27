@@ -53,6 +53,7 @@ pub use self::security_mesh::{
     EnrollmentMethod, FactotumSpec, FactotumVaultVersion, IdentityServicesSpec, JoinSpec,
     MigrationMode, MigrationSpec, RbacSpec, RoadsSpec, SecuritySpec,
 };
+pub use crate::rbac_quota::{RbacQuotaSpec, extract_mesh_rbac};
 
 use self::boot_storage::{
     BOOT, FOSSIL, VENTI, default_boot_root_method_for, default_loader_firmware,
@@ -195,7 +196,21 @@ const SYSTEM: OptionNode = group(&[
     ("autoUpgrade", SYSTEM_AUTO_UPGRADE),
 ]);
 
-const MESH: OptionNode = group(&[("authority", AUTHORITY), ("join", JOIN), ("discover", DISCOVER)]);
+const MESH_RBAC: OptionNode = group(&[
+    ("policySeq", leaf(LeafType::Int, DefaultRule::Int(0))),
+    ("quotaProfiles", leaf(LeafType::Attrs, DefaultRule::EmptyAttrs)),
+    ("roles", leaf(LeafType::Attrs, DefaultRule::EmptyAttrs)),
+    ("scopes", leaf(LeafType::Attrs, DefaultRule::EmptyAttrs)),
+    ("federation", leaf(LeafType::Attrs, DefaultRule::EmptyAttrs)),
+    ("principalOverrides", leaf(LeafType::Attrs, DefaultRule::EmptyAttrs)),
+]);
+
+const MESH: OptionNode = group(&[
+    ("authority", AUTHORITY),
+    ("join", JOIN),
+    ("discover", DISCOVER),
+    ("rbac", MESH_RBAC),
+]);
 
 pub const OPTION_ROOT: OptionNode = group(&[
     ("system", SYSTEM),
@@ -836,6 +851,7 @@ pub struct NodeSpec {
     pub authority: AuthoritySpec,
     pub join: JoinSpec,
     pub discover: DiscoverSpec,
+    pub rbac: RbacQuotaSpec,
     pub security: SecuritySpec,
     pub programs: ProgramsSpec,
     pub users: UsersSpec,
@@ -1021,6 +1037,7 @@ impl NodeSpec {
                 .unwrap_or_default();
 
         let discover = extract_discover(root)?;
+        let rbac = extract_mesh_rbac(&mesh)?;
 
         let nvram_map = get_submap(&boot, "nvram")?;
         let nvram_partition = opt_path_or_str(&nvram_map, "boot.nvram.partition", "partition")?
@@ -1791,6 +1808,7 @@ impl NodeSpec {
                 requested_groups,
             },
             discover,
+            rbac,
             security,
             programs: ProgramsSpec { git, toolchain, rc, starship, gfx05 },
             users: UsersSpec { principals, users },
@@ -2121,10 +2139,19 @@ impl NodeSpec {
             ("softUnionMounts", self.discover.soft_union_mounts.to_string()),
             ("unhealthyAfterSec", self.discover.unhealthy_after_sec.to_string()),
         ]);
+        let rbac_json = json_object(vec![
+            ("federation", json_value(&self.rbac.federation)),
+            ("policySeq", self.rbac.policy_seq.to_string()),
+            ("principalOverrides", json_value(&self.rbac.principal_overrides)),
+            ("quotaProfiles", json_value(&self.rbac.quota_profiles)),
+            ("roles", json_value(&self.rbac.roles)),
+            ("scopes", json_value(&self.rbac.scopes)),
+        ]);
         let mesh_json = json_object(vec![
             ("authority", authority_json.clone()),
             ("discover", discover_json),
             ("join", join_json.clone()),
+            ("rbac", rbac_json),
         ]);
 
         let activation_scripts_json = format!(

@@ -16,6 +16,7 @@ pub mod imports;
 pub mod merge;
 pub mod parser;
 pub mod pkgs;
+pub mod rbac_quota;
 pub mod schema;
 pub mod value;
 
@@ -32,6 +33,7 @@ pub use imports::{
 };
 pub use merge::ModuleFixpoint;
 pub use parser::{parse_nix_source, span_of_offset};
+pub use rbac_quota::{RbacQuotaSpec, extract_mesh_rbac};
 pub use schema::{
     Arch, AudioRole, AuthorityMode, AuthoritySpec, BootInitrdSpec, CpuRole, DesktopRole, DmzRoles,
     EnrollmentMethod, EnvironmentSpec, FossilRole, GpuRole, HardwareSpec, InitrdProfile, JoinSpec,
