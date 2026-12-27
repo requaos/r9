@@ -426,7 +426,7 @@ fn run_window_once() -> Result<(), String> {
 }
 
 fn wait_for_probe_file(path: &str) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(600);
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
     while !std::path::Path::new(path).exists() {
         if std::time::Instant::now() >= deadline {
             return Err(format!("probe wait file {path} never appeared"));

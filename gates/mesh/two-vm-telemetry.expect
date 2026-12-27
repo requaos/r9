@@ -164,7 +164,7 @@ if {$extra_personas} {
     stage B probe-live1 {meshviz: probe-once endpoint=[^\r\n]*records=[1-9][0-9]* bytes=[^\r\n]* policy_seq=1 iteration=1}
     exec touch $env(R9_B_FIRST)
     wait_file $env(R9_A_REQUOTED)
-    send "touch /tmp/requota; echo REL-OK\r"
+    send "echo rel > /tmp/requota; echo REL-OK\r"
     stage B requota-release {\nREL-OK\r}
     stage B probe-live2 {meshviz: probe-once endpoint=[^\r\n]*policy_seq=2 iteration=2}
     stage B probe-live-close {meshviz: probe-close bytes=}
