@@ -307,6 +307,17 @@ class CcClient:
                     os.unlink(tmp)
         return f"{base}/cmd-{command_id}.json"
 
+    def _delete_command(self, command_id: int) -> None:
+        try:
+            self.venue.minimega_cmd(
+                ["cc", "delete", "command", str(command_id)],
+                namespace=self.namespace,
+                timeout=30,
+                check=False,
+            )
+        except Exception:  # noqa: BLE001 - best-effort active-command cleanup
+            pass
+
     def _collect_foreground(
         self,
         node: str,
@@ -339,6 +350,7 @@ class CcClient:
                 result.stderr = b"cc runner timed out waiting for control response\n"
                 result.exit_code = -1
                 result.evidence = self._save_response(node, command_id, result)
+                self._delete_command(command_id)
                 self._log(f"{node} cmd={command_id} timeout argv={argv[:2]}")
                 return result
             self.cancel_node(node)
@@ -349,6 +361,7 @@ class CcClient:
                 result.stderr = b"cc runner timed out waiting for response after cancel\n"
                 result.exit_code = -1
                 result.evidence = self._save_response(node, command_id, result)
+                self._delete_command(command_id)
                 self._log(f"{node} cmd={command_id} cancelled argv={argv[:2]}")
                 return result
         out = self._read_remote(f"{result.response_dir}/stdout")
@@ -366,6 +379,7 @@ class CcClient:
         if result.exit_code is not None and result.exit_code == -1 and b"timed out after" in result.stderr:
             result.timed_out = True
         result.evidence = self._save_response(node, command_id, result)
+        self._delete_command(command_id)
         self._log(f"{node} cmd={command_id} exit={result.exit_code} argv={argv[:2]}")
         return result
 
@@ -453,6 +467,7 @@ class CcClient:
                 },
             )
             handle.evidence = f"cc-responses/{node}/cmd-{command_id}.json"
+        self._delete_command(command_id)
         self._log(f"{node} background cmd={command_id} pid={handle.pid} argv={argv[:2]}")
         return handle
 
