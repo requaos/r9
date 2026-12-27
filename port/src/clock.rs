@@ -30,6 +30,21 @@ pub fn now_ms() -> u64 {
     crate::smp::ticks()
 }
 
+/// Checked conversion from milliseconds to nanoseconds.
+pub const fn ms_to_ns_checked(ms: u64) -> Option<u64> {
+    ms.checked_mul(1_000_000)
+}
+
+/// Checked conversion from nanoseconds to whole milliseconds (floor).
+pub const fn ns_to_ms_floor(ns: u64) -> u64 {
+    ns / 1_000_000
+}
+
+/// Current monotonic time in nanoseconds, or `None` on overflow.
+pub fn now_ns_checked() -> Option<u64> {
+    ms_to_ns_checked(now_ms())
+}
+
 /// Clamp a configured ACK delay to the spec range `1..=10` ms.
 pub const fn clamp_ack_delay_ms(ms: u64) -> u64 {
     if ms < ACK_DELAY_MIN_MS {
@@ -118,5 +133,9 @@ mod tests {
         assert_eq!(timer.elapsed(500), 0);
         assert_eq!(timer.elapsed(510), 10);
         assert_eq!(MonotonicTimer::default().elapsed(0), 0);
+        assert_eq!(ms_to_ns_checked(1), Some(1_000_000));
+        assert_eq!(ms_to_ns_checked(u64::MAX), None);
+        assert_eq!(ns_to_ms_floor(1_999_999), 1);
+        assert_eq!(ns_to_ms_floor(u64::MAX), u64::MAX / 1_000_000);
     }
 }

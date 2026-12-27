@@ -68,8 +68,8 @@ pub use certified::{CertifiedExport, ExportAuthority};
 pub(crate) static BOOT_STAGE: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
 
-fn zero_now() -> u64 {
-    0
+fn production_now() -> u64 {
+    crate::clock::now_ms()
 }
 
 /// A shared, hot-swappable `R9RBAC01` policy.  The session re-reads the
@@ -976,7 +976,7 @@ impl ServerBootstrapDriver {
                         generation: 0,
                         lease: None,
                         client_id: 0,
-                        lease_now: zero_now,
+                        lease_now: production_now,
                         rbac: None,
                         principal_uid: ANON_UID,
                         certified: None,

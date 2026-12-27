@@ -62,8 +62,13 @@ use crate::Result;
 /// default, equal to the epoch the fixture's canonical handshake uses).
 const MSIZE: u32 = 8192;
 
-/// The loopback's wall clock reading: the gate-only server never re-keys and
-/// no deadline is armed, so a constant zero is the fixture's fake clock.
+/// Production monotonic time for loopback timers and rekey/deadline logic.
+fn now() -> u64 {
+    crate::clock::now_ms()
+}
+
+/// Deterministic zero clock used by the loopback unit-test fixtures.
+#[cfg(test)]
 const NOW: u64 = 0;
 
 /// The synthetic mount root's qid path.
@@ -706,7 +711,7 @@ impl LoopServer {
                 MeshLane::Control
             };
             let verified = session
-                .receive_lane(&mut packet, NOW, lane)
+                .receive_lane(&mut packet, now(), lane)
                 .map_err(|_| "aeadloop: server receive failed")?;
             let header = *verified.header();
             let lease_fence = if header.ext_mask != 0 {
@@ -981,7 +986,7 @@ impl LoopServer {
         let packet = {
             let session = self.session.as_mut().ok_or("aeadloop: no server session")?;
             session
-                .seal_lane(lane, typ, tag, handle, &exts, &body, NOW)
+                .seal_lane(lane, typ, tag, handle, &exts, &body, now())
                 .map_err(|_| "aeadloop: server seal failed")?
         };
         self.link.push(false, &packet);
@@ -1010,7 +1015,7 @@ impl LoopServer {
         let packet = {
             let session = self.session.as_mut().ok_or("aeadloop: no server session")?;
             session
-                .seal_lane(MeshLane::BulkPage, wire::RSTREAM, tag, [0u8; 8], &exts, &body, NOW)
+                .seal_lane(MeshLane::BulkPage, wire::RSTREAM, tag, [0u8; 8], &exts, &body, now())
                 .map_err(|_| "aeadloop: server stream seal failed")?
         };
         self.link.push(false, &packet);
@@ -1046,7 +1051,7 @@ impl LoopServer {
                 MeshLane::Control
             };
             session
-                .seal_lane(lane, typ, tag, handle, &exts, &body, NOW)
+                .seal_lane(lane, typ, tag, handle, &exts, &body, now())
                 .map_err(|_| "aeadloop: server seal failed")?
         };
         self.link.push(false, &packet);
@@ -1513,7 +1518,7 @@ impl ClientSealed {
             &mut extended[..]
         };
         read_exact_deadline(io, &mut control[chan::HEADER_LEN..], timeout)?;
-        let (lane, header, body_len) = rx.with(|s| s.reply_header(control, NOW))
+        let (lane, header, body_len) = rx.with(|s| s.reply_header(control, now()))
             .map_err(|_| "aeadloop: bad sealed reply header")?;
         let tag = header.tag;
         let pending = self.pending_page(tag);
@@ -1554,7 +1559,7 @@ impl ClientSealed {
                     let data = &mut frame[..len];
                     readv_exact(io, &mut [&mut count, data, &mut trailer], timeout)?;
                     rx.with(|session| {
-                        let page = session.open_page(control, count, data, &trailer, NOW)
+                        let page = session.open_page(control, count, data, &trailer, now())
                             .map_err(|_| "aeadloop: bad sealed page")?;
                         claimed = Some(self.claim_page(read));
                         if claimed == Some(false) || page.generation != read.generation {
@@ -1589,12 +1594,12 @@ impl ClientSealed {
             let packet = wire::Unverified::new(&mut packet, session.msize())?;
             let features = session.features();
             let verified = if features & FEAT_SACK_NACK != 0 && lane == MeshLane::BulkPage {
-                match session.open_lane_lossy_detailed(lane, packet, NOW, !stage) {
+                match session.open_lane_lossy_detailed(lane, packet, now(), !stage) {
                     Ok(verified) => verified,
                     Err(_) => return Ok(None),
                 }
             } else {
-                session.open_lane(lane, packet, NOW, !stage)
+                session.open_lane(lane, packet, now(), !stage)
                     .map_err(|_| "aeadloop: client receive failed")?
             };
             if session.sparse_bulk_enabled() && matches!(header.typ, wire::RSTREAM | wire::RERROR) {
@@ -1992,7 +1997,7 @@ impl RekeyPump for ClientSealed {
         };
         let mut exchange = FactotumExchange::new(&mut **rpc, Role::Client);
         let mut packets = session
-            .rekey_step(&mut exchange, None, NOW)
+            .rekey_step(&mut exchange, None, now())
             .map_err(|_| "aeadloop: re-key start refused")?;
         loop {
             for packet in &packets {
@@ -2011,11 +2016,11 @@ impl RekeyPump for ClientSealed {
                 crate::pager_bridge::DEFAULT_MOUNT_ID,
                 &mut exchange,
                 RekeyIncoming { tag, message: &message },
-                NOW,
+                now(),
             )
             .map_err(|_| "aeadloop: re-key step refused")?;
             let mut extra = session
-                .rekey_step(&mut exchange, None, NOW)
+                .rekey_step(&mut exchange, None, now())
                 .map_err(|_| "aeadloop: re-key marker refused")?;
             packets.append(&mut extra);
         }
@@ -2186,20 +2191,20 @@ impl MntIo for SealedWriteIo {
                     let key = AffinityKey::for_frame(typ, tag, &wire_body);
                     let retained = session.retained_seqs();
                     let route_id = table
-                        .prepare_send(key, &retained, NOW)
+                        .prepare_send(key, &retained, now())
                         .map_err(|_| "aeadloop: stream has an unacknowledged frame")?;
                     let inner = session
-                        .try_seal_lane(lane, typ, tag, handle, &exts, &wire_body, NOW)
+                        .try_seal_lane(lane, typ, tag, handle, &exts, &wire_body, now())
                         .map_err(|_| "aeadloop: client seal failed")?;
                     let header = inner_header(&inner).ok_or("aeadloop: short sealed frame")?;
-                    table.record_sealed(key, header.seq, route_id, NOW);
+                    table.record_sealed(key, header.seq, route_id, now());
                     table
                         .wrap(route_id, lane, session.generation() as u16, &inner)
                         .ok_or("aeadloop: route wrap failed")?
                 } else {
                     let route_id = table.primary_route().ok_or("aeadloop: no primary route")?;
                     let inner = session
-                        .seal_lane(lane, typ, tag, handle, &exts, &wire_body, NOW)
+                        .seal_lane(lane, typ, tag, handle, &exts, &wire_body, now())
                         .map_err(|_| "aeadloop: client seal failed")?;
                     table
                         .wrap(route_id, lane, session.generation() as u16, &inner)
@@ -2207,7 +2212,7 @@ impl MntIo for SealedWriteIo {
                 }
             } else {
                 session
-                    .seal_lane(lane, typ, tag, handle, &exts, &wire_body, NOW)
+                    .seal_lane(lane, typ, tag, handle, &exts, &wire_body, now())
                     .map_err(|_| "aeadloop: client seal failed")?
             }
         };
@@ -2317,7 +2322,7 @@ impl SealedReadIo {
             };
             let rx = ReplySession::Reader(&self.sealed.session);
             if let Reply::Plain(frame) = self.sealed.read_reply(&mut rewound, rx, timeout_ms)? {
-                self.sealed.note_inbound(src, NOW);
+                self.sealed.note_inbound(src, now());
                 self.sealed.plain.lock(&LockNode::new()).extend(frame);
             }
             return Ok(());
@@ -3795,7 +3800,7 @@ mod tests {
                 [0; 8],
                 &crate::chan::tlv::Exts::default(),
                 &encoded_body(&Msg::Rerror { ename: b"boom".to_vec() }).unwrap(),
-                NOW,
+                now(),
             )
             .expect("server seals frame");
         let last = forged.len() - 1;
