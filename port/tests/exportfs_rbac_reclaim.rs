@@ -481,6 +481,39 @@ fn rbac_unauthorized_and_anonymous_principals_get_permission_denied() {
 }
 
 #[test]
+fn rbac_full_u64_policy_sequence_does_not_alias_across_2_pow_32() {
+    for (old_seq, new_seq) in [(0u64, 1u64 << 32), (1u64, (1u64 << 32) + 1)] {
+        let (mut server, mut client) = new_session();
+        let policy = policy_handle(rbac_policy(old_seq, false));
+        server.set_rbac_policy(Arc::clone(&policy));
+        server.set_principal_uid(1001);
+        let mut vfs = SimpleVfs::new();
+        vfs.add_file(b"hello", b"hello");
+        attach(&mut client, &mut server, &mut vfs);
+        assert!(matches!(
+            walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"hello"),
+            Msg::Rwalk { .. }
+        ));
+        assert!(matches!(
+            open(&mut client, &mut server, &mut vfs, 3, 2, OREAD as u8),
+            Msg::Ropen { .. }
+        ));
+        {
+            let node = LockNode::new();
+            *policy.lock(&node) = rbac_policy(new_seq, true);
+        }
+        assert_permission_denied(one_rpc(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TREAD,
+            4,
+            &Msg::Tread { fid: 2, offset: 0, count: 8 },
+        ));
+    }
+}
+
+#[test]
 fn rbac_federated_principal_is_read_only() {
     let (mut server, mut client) = new_session();
     server.set_rbac_policy(policy_handle(rbac_policy(7, false)));

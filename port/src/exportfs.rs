@@ -85,7 +85,7 @@ struct FidMeta {
     path: Vec<u8>,
     scope_id: u16,
     open_req_perms: PermMask,
-    validated_policy_seq: u32,
+    validated_policy_seq: u64,
     validated_perms: PermMask,
     opened: bool,
     principal_uid: u32,
@@ -113,21 +113,21 @@ enum FidAction {
         path: Vec<u8>,
         scope_id: u16,
         open_req_perms: PermMask,
-        seq: u32,
+        seq: u64,
         perms: PermMask,
         principal_uid: u32,
     },
-    Open { fid: u32, perms: PermMask, seq: u32, validated: PermMask },
+    Open { fid: u32, perms: PermMask, seq: u64, validated: PermMask },
     Create {
         fid: u32,
         path: Vec<u8>,
         scope_id: u16,
         open_req_perms: PermMask,
-        seq: u32,
+        seq: u64,
         validated: PermMask,
         principal_uid: u32,
     },
-    Touch { fid: u32, seq: u32, validated: PermMask },
+    Touch { fid: u32, seq: u64, validated: PermMask },
     Remove { fid: u32 },
 }
 
@@ -1505,13 +1505,13 @@ impl ExportSession {
         &self,
         base: &FidMeta,
         required: PermMask,
-    ) -> core::result::Result<(u32, PermMask), &'static str> {
+    ) -> core::result::Result<(u64, PermMask), &'static str> {
         let Some(handle) = &self.rbac else {
             return Ok((base.validated_policy_seq, base.validated_perms));
         };
         let node = LockNode::new();
         let policy = handle.lock(&node);
-        let seq = policy.header.policy_seq as u32;
+        let seq = policy.header.policy_seq;
         if base.opened && base.validated_policy_seq == seq && !base.validated_perms.is_empty() {
             return if base.validated_perms.contains(required) {
                 Ok((seq, base.validated_perms))
@@ -1552,7 +1552,7 @@ impl ExportSession {
                 if let Some(handle) = &self.rbac {
                     let node = LockNode::new();
                     let policy = handle.lock(&node);
-                    seq = policy.header.policy_seq as u32;
+                    seq = policy.header.policy_seq;
                     let ctx = resolve_principal_ctx(&policy, base.principal_uid)
                         .ok_or("permission denied")?;
                     let index = PolicyScopeIndex::new(&policy);
