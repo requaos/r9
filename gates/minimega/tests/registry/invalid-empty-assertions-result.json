@@ -1,0 +1,78 @@
+{
+  "schemaVersion": "minimega.result.v1",
+  "experimentId": "perm.pair-share",
+  "attemptId": "attempt-01",
+  "arch": "aarch64",
+  "venue": {
+    "name": "lima-aarch64-01",
+    "kind": "lima",
+    "nativeArch": "aarch64",
+    "capabilities": [
+      "native-minimega",
+      "native-cc",
+      "kvm"
+    ]
+  },
+  "startedAt": "2026-12-27T10:00:00Z",
+  "finishedAt": "2026-12-27T10:01:00Z",
+  "status": "green",
+  "functional": {
+    "evidenceClass": "M",
+    "passed": true,
+    "assertions": []
+  },
+  "requiredLegs": [
+    {
+      "name": "native-cc-handshake",
+      "status": "pass",
+      "detail": "Native RON/gob handshake ready on both guests."
+    },
+    {
+      "name": "topology-launch",
+      "status": "pass",
+      "detail": "Five required nodes launched in an owned namespace."
+    }
+  ],
+  "benchmarks": [
+    {
+      "metric": "measurement-placeholder",
+      "unit": "ms",
+      "target": "<= 15",
+      "measured": null,
+      "venueBudgetApproved": false,
+      "status": "not-run"
+    }
+  ],
+  "artifacts": [
+    "cc-responses/",
+    "guest-results/",
+    "result.json"
+  ],
+  "limitations": [
+    "No venue performance budget was approved; timing is not a functional assertion."
+  ],
+  "commit": {
+    "r9Commit": "0123456789abcdef",
+    "minimegaCommit": "3284a63ba8f1486c46a88be06f8abb3fc7d15d53",
+    "dirty": false
+  },
+  "namespace": {
+    "name": "mm-perm-pair-share-attempt-01",
+    "isolated": true,
+    "globalClearUsed": false
+  },
+  "disks": [
+    {
+      "node": "fossil01",
+      "path": "target/minimega/runs/attempt-01/disks/fossil01-root.qcow2",
+      "writable": true,
+      "owned": true
+    },
+    {
+      "node": "cpu01",
+      "path": "target/minimega/runs/attempt-01/disks/cpu01-root.qcow2",
+      "writable": true,
+      "owned": true
+    }
+  ]
+}

@@ -1,0 +1,393 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "minimega.registry.v1",
+  "version": "minimega.registry.v1",
+  "title": "Minimega experiment registry",
+  "description": "Versioned structural contract for registry.nix after nix eval --json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "nativeCcCommit",
+    "canonicalNodes",
+    "compatibility12Profile",
+    "contracts",
+    "topologyProfiles",
+    "capabilityVocabulary",
+    "imageRoles",
+    "experiments"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "minimega.registry.v1"
+    },
+    "nativeCcCommit": {
+      "const": "3284a63ba8f1486c46a88be06f8abb3fc7d15d53"
+    },
+    "canonicalNodes": {
+      "type": "array",
+      "minItems": 13,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "compatibility12Profile": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "contracts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [ "result", "runnerCli", "renderedPlan", "registry" ],
+      "properties": {
+        "result": {
+          "type": "string",
+          "minLength": 1
+        },
+        "runnerCli": {
+          "type": "string",
+          "minLength": 1
+        },
+        "renderedPlan": {
+          "type": "string",
+          "minLength": 1
+        },
+        "registry": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "topologyProfiles": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "capabilityVocabulary": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "imageRoles": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [ "capabilities", "services", "packages", "description" ],
+        "properties": {
+          "capabilities": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "packages": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "experiments": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "appName",
+          "title",
+          "suites",
+          "sources",
+          "assertions",
+          "requiredArtifacts",
+          "architectures",
+          "capabilities",
+          "requiredNodes",
+          "topology",
+          "topologyProfiles",
+          "images",
+          "fixtures",
+          "dependencies",
+          "timeoutSec",
+          "cleanup",
+          "repeatPolicy",
+          "benchmarks",
+          "implementation",
+          "definition"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[a-z0-9]+(\\.[a-z0-9][a-z0-9-]*)+$"
+          },
+          "appName": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)+$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "suites": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "sources": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [ "external", "path" ],
+                  "properties": {
+                    "external": {
+                      "type": "string",
+                      "pattern": "^minimega@[0-9a-f]{40}$"
+                    },
+                    "path": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [ "path" ],
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "lines": {
+                      "type": "string",
+                      "pattern": "^[0-9]+(-[0-9]+)?$"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "assertions": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [ "id", "text" ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          },
+          "requiredArtifacts": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9._+@-]+(?:/[A-Za-z0-9._+@-]+)*/?$"
+            }
+          },
+          "architectures": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [ "aarch64", "x86_64" ]
+            }
+          },
+          "capabilities": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "requiredNodes": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "topology": {
+            "enum": [ "single", "mesh-13", "mesh-12", "relay-4" ]
+          },
+          "topologyProfiles": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [ "single", "mesh-13", "mesh-12", "relay-4" ]
+            }
+          },
+          "profiles": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [ "single", "mesh-13", "mesh-12", "relay-4" ]
+            }
+          },
+          "images": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "fixtures": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "dependencies": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "timeoutSec": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "cleanup": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [ "strategy", "globalClearAllowed", "removeOwnedDisks" ],
+            "properties": {
+              "strategy": {
+                "const": "owned-namespace"
+              },
+              "globalClearAllowed": {
+                "const": false
+              },
+              "removeOwnedDisks": {
+                "const": true
+              }
+            }
+          },
+          "repeatPolicy": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [ "requiredAttempts", "freshAttemptNamespace" ],
+            "properties": {
+              "requiredAttempts": {
+                "const": 2
+              },
+              "freshAttemptNamespace": {
+                "const": true
+              }
+            }
+          },
+          "benchmarks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [ "metric", "unit", "target", "source", "blocking" ],
+              "properties": {
+                "metric": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "unit": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "target": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "source": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "blocking": {
+                  "const": false
+                }
+              }
+            }
+          },
+          "implementation": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [ "status", "blocker" ],
+            "properties": {
+              "status": {
+                "enum": [ "defined", "runnable", "green", "blocked" ]
+              },
+              "blocker": {
+                "type": [ "string", "null" ]
+              }
+            }
+          },
+          "definition": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^experiments/[A-Za-z0-9._/-]+/experiment\\.nix$"
+          }
+        }
+      }
+    }
+  }
+}

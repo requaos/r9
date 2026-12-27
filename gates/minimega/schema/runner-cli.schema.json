@@ -1,0 +1,194 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "minimega.runner-cli.v1",
+  "version": "minimega.runner-cli.v1",
+  "title": "Normalized minimega runner invocation",
+  "description": "Frozen invocation contract consumed by apps and the host runner. Selectors are mutually exclusive; run, suite, and plan commands require a nonempty selection.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "command",
+    "selector",
+    "arch",
+    "attempts",
+    "dryRun",
+    "plan",
+    "outputFormat"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "minimega.runner-cli.v1"
+    },
+    "command": {
+      "enum": [ "run", "plan", "doctor", "list", "suite" ]
+    },
+    "experimentId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9]+(\\.[a-z0-9][a-z0-9-]*)+$"
+    },
+    "suiteId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9]+(?:[.-][a-z0-9-]+)*$"
+    },
+    "selector": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(all|[a-z0-9]+(?:[.-][a-z0-9-]+)*)$"
+    },
+    "arch": {
+      "enum": [ "aarch64", "x86_64" ]
+    },
+    "attempts": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2
+    },
+    "dryRun": {
+      "type": "boolean"
+    },
+    "plan": {
+      "type": "boolean"
+    },
+    "twoX": {
+      "type": "boolean",
+      "description": "True when invoked through a -2x wrapper; requires attempts exactly 2."
+    },
+    "venue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [ "kind" ],
+      "properties": {
+        "kind": {
+          "enum": [ "auto", "lima", "ssh", "local" ]
+        },
+        "target": {
+          "type": "string"
+        },
+        "minimega": {
+          "type": "string"
+        },
+        "workroot": {
+          "type": "string"
+        }
+      }
+    },
+    "runDir": {
+      "type": "string",
+      "minLength": 1
+    },
+    "outputFormat": {
+      "enum": [ "json", "tsv" ]
+    }
+  },
+  "oneOf": [
+    {
+      "required": [ "experimentId" ],
+      "not": {
+        "required": [ "suiteId" ]
+      }
+    },
+    {
+      "required": [ "suiteId" ],
+      "not": {
+        "required": [ "experimentId" ]
+      }
+    },
+    {
+      "not": {
+        "anyOf": [
+          {
+            "required": [ "experimentId" ]
+          },
+          {
+            "required": [ "suiteId" ]
+          }
+        ]
+      }
+    }
+  ],
+  "allOf": [
+    {
+      "if": {
+        "required": [ "command" ],
+        "properties": {
+          "command": {
+            "const": "run"
+          }
+        }
+      },
+      "then": {
+        "required": [ "experimentId" ]
+      }
+    },
+    {
+      "if": {
+        "required": [ "command" ],
+        "properties": {
+          "command": {
+            "const": "suite"
+          }
+        }
+      },
+      "then": {
+        "required": [ "suiteId" ]
+      }
+    },
+    {
+      "if": {
+        "required": [ "command" ],
+        "properties": {
+          "command": {
+            "const": "plan"
+          }
+        }
+      },
+      "then": {
+        "anyOf": [
+          {
+            "required": [ "experimentId" ]
+          },
+          {
+            "required": [ "suiteId" ]
+          }
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": [ "twoX" ],
+        "properties": {
+          "twoX": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "attempts": {
+            "const": 2
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [ "twoX" ],
+        "properties": {
+          "twoX": {
+            "const": false
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "attempts": {
+            "const": 1
+          }
+        }
+      }
+    }
+  ]
+}
