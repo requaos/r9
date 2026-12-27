@@ -98,6 +98,45 @@ impl FidState {
     }
 }
 
+/// The peer a sealed 9P2000.aead connection proved through factotum.
+///
+/// The attach name is checked against this grant, and every fid's RBAC
+/// principal comes from the authenticated UID rather than the wire name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthenticatedPeer {
+    pub principal_uid: u32,
+    pub groups_mask: u64,
+    pub leaf_serial: u32,
+    pub uname: String,
+    pub cert_flags: u8,
+}
+
+impl AuthenticatedPeer {
+    /// The RBAC principal this grant stands for.
+    pub fn principal(&self) -> RbacCaller {
+        if self.principal_uid >= FEDERATED_UID_HIGH_BIT {
+            RbacCaller::federated(self.principal_uid, 0)
+        } else {
+            RbacCaller::native(self.principal_uid)
+        }
+    }
+}
+
+fn authenticated_principal(uname: &[u8], peer: &AuthenticatedPeer) -> Result<RbacCaller> {
+    if peer.cert_flags & crypto::cert::CertFlags::USER == 0 {
+        return Err("permission denied".to_string());
+    }
+    if uname.is_empty() {
+        return Err("permission denied".to_string());
+    }
+    let text = std::str::from_utf8(uname).map_err(|_| "permission denied".to_string())?;
+    let named = !peer.uname.is_empty() && text == peer.uname;
+    if !named && principal_for(uname) != peer.principal() {
+        return Err("permission denied".to_string());
+    }
+    Ok(peer.principal())
+}
+
 /// The daemon's counters for one connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -123,6 +162,7 @@ pub struct FossilHandler<D: BlockDevice, S: TphtStore<WORDS>> {
     ctl: Vec<u8>,
     ctl_output: Vec<u8>,
     connection: Option<RbacCaller>,
+    authenticated: Option<AuthenticatedPeer>,
     trust_key: Option<[u8; 32]>,
     stats: Stats,
     pending_clones: Vec<(Vec<u8>, Vec<u8>)>,
@@ -143,10 +183,22 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
             ctl,
             ctl_output: b"snap [name]\ngc\nrbac-reload <path>\nstats\n".to_vec(),
             connection: None,
+            authenticated: None,
             trust_key,
             stats: Stats::default(),
             pending_clones: Vec::new(),
         }
+    }
+
+    /// Bind the authenticated MeshCert grant this connection speaks for.
+    pub fn with_authenticated_peer(mut self, peer: AuthenticatedPeer) -> Self {
+        self.authenticated = Some(peer);
+        self
+    }
+
+    /// The authenticated peer grant, when this handler is bound to one.
+    pub fn authenticated_peer(&self) -> Option<&AuthenticatedPeer> {
+        self.authenticated.as_ref()
     }
 
     /// The filesystem, for a caller's report or test.
@@ -780,7 +832,16 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
     }
 
     fn attach(&mut self, fid: &mut Fid<FidState>, uname: &[u8], aname: &[u8]) -> Result<Qid> {
-        let principal = principal_for(uname);
+        let principal = match &self.authenticated {
+            Some(peer) => match authenticated_principal(uname, peer) {
+                Ok(principal) => principal,
+                Err(error) => {
+                    self.stats.denied += 1;
+                    return Err(error);
+                }
+            },
+            None => principal_for(uname),
+        };
         if let Some(existing) = self.connection
             && existing != principal
         {

@@ -1171,3 +1171,146 @@ fn fossilsrv_ctl_stats_reports_disk_index_mode() {
     assert!(disk_output.contains("replay=0"), "{disk_output}");
     assert!(!disk_output.contains("index=mem"), "{disk_output}");
 }
+
+/// A root-walk policy for every native persona, so attach binding is tested
+/// independently of each path's ACLs.
+fn pair_tables() -> PolicyTables {
+    let all = PermMask::ALL_V1;
+    let read = PermMask::WALK.union(PermMask::READ).union(PermMask::STAT);
+    PolicyTables {
+        domain_hash: hash_auth_domain("lab.r9"),
+        anon_perm_ceiling: read,
+        providers: vec![ProviderRecord {
+            provider_slot: 0,
+            enabled: true,
+            crl_fail_closed: true,
+            provider_domain_hash: hash_auth_domain("lab.r9"),
+            allowed_groups64_ceiling: u64::MAX,
+            allowed_perm_ceiling: PermMask::ALL_V1,
+            default_roles: Vec::new(),
+            max_crl_staleness_sec: 300,
+        }],
+        claim_maps: Vec::new(),
+        scopes: vec![ScopeRecord {
+            scope_id: 0,
+            parent_scope_id: 0,
+            canon_path: "/".to_string(),
+            path_hash64: 0x201,
+            scope_mode: ScopeMode::ExplicitAcl,
+            stateless_epoch: 1,
+            flags: 0,
+        }],
+        scope_role_rules: vec![ScopeRuleEntry {
+            scope_id: 0,
+            role_id: 1,
+            allow: all,
+            guard_deny: PermMask::EMPTY,
+        }],
+        principals: [1001u32, 1002, 1003, 1005]
+            .into_iter()
+            .map(|uid| PrincipalRecord {
+                provider_slot: 0,
+                flags: 0,
+                principal_uid: uid,
+                mapped_local_uid: uid,
+                projected_groups64: 0,
+                active_roles: vec![1],
+                overrides: Vec::new(),
+            })
+            .collect(),
+    }
+}
+
+fn pair_policy() -> DecodedPolicy {
+    let tables = pair_tables();
+    let seed = [0x43u8; 32];
+    let key = DalekEd25519.pubkey_from_seed(&seed);
+    let bytes = encode_signed_policy(
+        &DalekEd25519,
+        &seed,
+        &tables,
+        &SigningParams {
+            issuer_kid: 1,
+            flags: 0,
+            policy_seq: 1,
+            issued_epoch: 1,
+            min_valid_epoch: 1,
+        },
+    )
+    .expect("encodes");
+    decode_and_verify(&DalekEd25519, &bytes, &tables.domain_hash, 1, |_| Some(key))
+        .expect("verifies")
+}
+
+fn authenticated_handler(uid: u32, groups: u64, uname: &str, flags: u8) -> TestHandler {
+    use fossilsrv::handler::AuthenticatedPeer;
+    let mut fs = Fs::format(SparseDevice::new(64 * MIB), options()).expect("formats");
+    fs.mkdir(b"usr").unwrap();
+    fs.attach_rbac_enforcer(RbacEnforcer::new(pair_policy()));
+    let handler = FossilHandler::new(fs, options(), DEFAULT_CTL.to_vec(), None);
+    handler.with_authenticated_peer(AuthenticatedPeer {
+        principal_uid: uid,
+        groups_mask: groups,
+        leaf_serial: 100 + uid,
+        uname: uname.to_string(),
+        cert_flags: flags,
+    })
+}
+
+#[test]
+fn authenticated_peer_binds_cert_uid_and_groups_and_denies_cross_persona_attach() {
+    use crypto::cert::CertFlags;
+
+    let mut moe =
+        authenticated_handler(1003, 0x03, "1003", CertFlags::NODE | CertFlags::USER);
+    assert_eq!(moe.authenticated_peer().expect("bound").groups_mask, 0x03);
+    let (outcome, replies) = talk(
+        &mut moe,
+        &[
+            version(NOTAG),
+            attach(1, 0, b"native:1001"),
+            attach(2, 1, b"native:1002"),
+            attach(3, 2, b"native:1003"),
+        ],
+    );
+    outcome.expect("clean");
+    assert!(matches!(replies[1], Msg::Rerror { .. }), "Moe claiming Larry: {:?}", replies[1]);
+    assert!(matches!(replies[2], Msg::Rerror { .. }), "Moe claiming Curly: {:?}", replies[2]);
+    assert!(matches!(replies[3], Msg::Rattach { .. }), "Moe's own uid: {:?}", replies[3]);
+
+    let mut eve =
+        authenticated_handler(1005, 0x00, "1005", CertFlags::NODE | CertFlags::USER);
+    let (outcome, replies) = talk(
+        &mut eve,
+        &[
+            version(NOTAG),
+            attach(1, 0, b"native:1001"),
+            attach(2, 1, b"native:1002"),
+            attach(3, 2, b"native:1005"),
+        ],
+    );
+    outcome.expect("clean");
+    assert!(matches!(replies[1], Msg::Rerror { .. }), "Eve claiming Larry: {:?}", replies[1]);
+    assert!(matches!(replies[2], Msg::Rerror { .. }), "Eve claiming Curly: {:?}", replies[2]);
+    assert!(matches!(replies[3], Msg::Rattach { .. }), "Eve's own uid: {:?}", replies[3]);
+
+    let mut larry =
+        authenticated_handler(1001, 0x05, "1001", CertFlags::NODE | CertFlags::USER);
+    let (outcome, replies) = talk(
+        &mut larry,
+        &[
+            version(NOTAG),
+            attach(1, 0, b"native:1001"),
+            attach(2, 1, b"native:1003"),
+        ],
+    );
+    outcome.expect("clean");
+    assert!(matches!(replies[1], Msg::Rattach { .. }), "{:?}", replies[1]);
+    assert!(matches!(replies[2], Msg::Rerror { .. }), "Larry claiming Moe: {:?}", replies[2]);
+
+    let mut node_only =
+        authenticated_handler(1001, 0x05, "1001", CertFlags::NODE);
+    let (outcome, replies) = talk(&mut node_only, &[version(NOTAG), attach(1, 0, b"native:1001")]);
+    outcome.expect("clean");
+    assert!(matches!(replies[1], Msg::Rerror { .. }), "node-only cert: {:?}", replies[1]);
+}

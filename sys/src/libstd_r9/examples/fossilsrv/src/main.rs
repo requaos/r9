@@ -1,9 +1,9 @@
 //! `fossilsrv` — serve a Fossil filesystem over 9P2000.
 //!
 //! ```text
-//! fossilsrv --dev <path> (--listen <addr> | --stdio | --post-srv <name>)
+//! fossilsrv --dev <path> (--aead-listen <addr> --domain <dom> --aname <name> | --stdio | --post-srv <name>)
 //!           [--index <path>] [--rbac <policy>] [--rbac-key <hex|path>] [--ctl <path>]
-//!           [--format] [--stats] [--budget <MiB>]
+//!           [--expected-peer <32hex>]... [--format] [--stats] [--budget <MiB>]
 //! ```
 //!
 //! `--dev` is a regular file on the host or `#S`'s data file on r9.
@@ -24,10 +24,12 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
+use std::sync::Arc;
 
 use fossil::fs::FsOptions;
 use fossil::rbac::RbacEnforcer;
 
+use fossilsrv::aead::{self, AeadConfig};
 use fossilsrv::handler::{DEFAULT_CTL, FossilHandler, Stats};
 use fossilsrv::policy;
 use fossilsrv::{FileFs, filedev::FileBlockDev};
@@ -40,9 +42,9 @@ const DEFAULT_CACHE: usize = 4 * 1024 * 1024;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: fossilsrv --dev <path> (--listen <host:port> | --stdio | --post-srv <name>)\n\
+        "usage: fossilsrv --dev <path> (--aead-listen <host:port> --domain <dom> --aname <name> | --stdio | --post-srv <name>)\n\
          \x20           [--index <path>] [--rbac <policy>] [--rbac-key <hex|path>] [--ctl <path>]\n\
-         \x20           [--format] [--stats] [--budget <MiB>]"
+         \x20           [--expected-peer <32hex>]... [--factotum-ctl <path>] [--format] [--stats] [--budget <MiB>]"
     );
     std::process::exit(2);
 }
@@ -60,6 +62,11 @@ fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
     let mut dev_path = None;
     let mut index_path = None;
     let mut listen = None;
+    let mut aead_listen = None;
+    let mut domain = None;
+    let mut aname = None;
+    let mut expected_peers = Vec::new();
+    let mut factotum_ctl = None;
     let mut stdio = false;
     let mut post_srv = None;
     let mut rbac = None;
@@ -82,6 +89,29 @@ fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
             "--listen" => {
                 index += 1;
                 listen = Some(args.get(index).ok_or("--listen needs an address")?.clone());
+            }
+            "--aead-listen" => {
+                index += 1;
+                aead_listen =
+                    Some(args.get(index).ok_or("--aead-listen needs an address")?.clone());
+            }
+            "--domain" => {
+                index += 1;
+                domain = Some(args.get(index).ok_or("--domain needs a domain")?.clone());
+            }
+            "--aname" => {
+                index += 1;
+                aname = Some(args.get(index).ok_or("--aname needs a service name")?.clone());
+            }
+            "--expected-peer" => {
+                index += 1;
+                let value = args.get(index).ok_or("--expected-peer needs a node id")?;
+                expected_peers.push(meshsession::parse_node_id_hex(value)?);
+            }
+            "--factotum-ctl" => {
+                index += 1;
+                factotum_ctl =
+                    Some(args.get(index).ok_or("--factotum-ctl needs a path")?.clone());
             }
             "--stdio" => stdio = true,
             "--post-srv" => {
@@ -126,9 +156,28 @@ fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
     if ctl.is_empty() || ctl == b"/" {
         return Err("--ctl must name a file, not the root".to_string());
     }
-    let transports = (stdio as usize) + (listen.is_some() as usize) + (post_srv.is_some() as usize);
+    if listen.is_some() {
+        return Err(
+            "cleartext --listen is disabled: use --aead-listen --domain <dom> --aname <name>"
+                .to_string(),
+        );
+    }
+    if aead_listen.is_some() {
+        if domain.is_none() {
+            return Err("--aead-listen requires --domain".to_string());
+        }
+        if aname.is_none() {
+            return Err("--aead-listen requires --aname".to_string());
+        }
+        if expected_peers.len() > 255 {
+            return Err("too many --expected-peer entries".to_string());
+        }
+    }
+    let transports = (stdio as usize) + (aead_listen.is_some() as usize) + (post_srv.is_some() as usize);
     if transports != 1 {
-        return Err("name exactly one of --listen, --stdio and --post-srv".to_string());
+        return Err(
+            "name exactly one of --aead-listen, --stdio and --post-srv".to_string(),
+        );
     }
     // As lib9p's postmountsrv: the caller starts the server, which opens
     // the device and posts, and returns once the posting is there.
@@ -205,14 +254,58 @@ fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let addr = listen.ok_or("missing --listen")?;
+    let addr = aead_listen.ok_or("missing --aead-listen")?;
+    let domain = domain.ok_or("--aead-listen requires --domain")?;
+    let aname = aname.ok_or("--aead-listen requires --aname")?;
+    let ctl_path = factotum_ctl
+        .unwrap_or_else(|| meshsession::FACTOTUM_RPC.replace("/rpc", "/ctl"));
+    let crl = Arc::new(
+        meshsession::LiveCrl::for_domain(&domain, &ctl_path)
+            .map_err(|error| format!("CRL for {domain}: {error}"))?,
+    );
+    crl.admit_new().map_err(|error| format!("CRL for {domain}: {error}"))?;
+    let config = AeadConfig {
+        domain: domain.clone(),
+        aname: aname.clone(),
+        max_msize: aead::DEFAULT_MSIZE,
+        expected_peers,
+        crl: Some(Arc::clone(&crl)),
+    };
     let listener = TcpListener::bind(&addr).map_err(|error| format!("bind {addr}: {error}"))?;
-    eprintln!("fossilsrv: serving 9P on {addr}");
+    eprintln!(
+        "fossilsrv: serving authenticated 9P2000.aead on {addr} domain {domain} aname {aname}"
+    );
     for incoming in listener.incoming() {
         match incoming {
             Ok(mut conn) => {
-                let (back, outcome) = converse(fs, options, ctl.clone(), rbac_key, &mut conn);
-                fs = match back {
+                let read_half = match conn.try_clone() {
+                    Ok(half) => half,
+                    Err(error) => {
+                        eprintln!("fossilsrv: connection clone: {error}");
+                        continue;
+                    }
+                };
+                let rpc = match meshsession::FileRpc::open(meshsession::FACTOTUM_RPC) {
+                    Ok(rpc) => rpc,
+                    Err(error) => {
+                        eprintln!("fossilsrv: factotum: {error}");
+                        continue;
+                    }
+                };
+                let session = match aead::accept_session(&mut conn, rpc, &config) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        eprintln!("fossilsrv: connection refused: {error}");
+                        continue;
+                    }
+                };
+                let peer = aead::authenticated_peer(&session);
+                let mut handler =
+                    FossilHandler::new(fs, options, ctl.clone(), rbac_key).with_authenticated_peer(peer);
+                let outcome =
+                    aead::serve_sealed(session, read_half, conn, &mut handler, config.crl.clone());
+                let stats = handler.stats();
+                fs = match handler.into_fs() {
                     Some(fs) => fs,
                     None => {
                         eprintln!("fossilsrv: the filesystem was lost by a failed GC reopen");
@@ -220,7 +313,7 @@ fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
                     }
                 };
                 match outcome {
-                    Ok(stats) => report_stats(show_stats, stats),
+                    Ok(()) => report_stats(show_stats, stats),
                     Err(error) => eprintln!("fossilsrv: connection: {error}"),
                 }
             }
@@ -290,6 +383,22 @@ mod tests {
         assert!(run(None, &args(&["--dev", "/tmp/nope", "--stdio", "--post-srv", "x"])).is_err());
         assert!(run(None, &args(&["--dev", "/tmp/nope", "--stdio", "--budget", "15"])).is_err());
         assert!(run(None, &args(&["--dev", "/tmp/nope", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn cleartext_listen_is_refused_and_aead_listen_requires_its_contract() {
+        let plain = run(None, &args(&["--dev", "/tmp/nope", "--listen", "127.0.0.1:5640"]));
+        assert!(plain.unwrap_err().contains("cleartext --listen is disabled"));
+        let missing = run(None, &args(&["--dev", "/tmp/nope", "--aead-listen", "127.0.0.1:5640"]));
+        assert!(missing.unwrap_err().contains("--domain"));
+        let bad_peer = run(
+            None,
+            &args(&[
+                "--dev", "/tmp/nope", "--aead-listen", "127.0.0.1:5640",
+                "--domain", "lab.r9", "--aname", "fossil", "--expected-peer", "nothex",
+            ]),
+        );
+        assert!(bad_peer.unwrap_err().contains("32 hex"));
     }
 
     #[test]
