@@ -51,6 +51,8 @@ pub const FEAT_SACK_NACK: u32 = 1 << 1;
 pub const TACK: u8 = 142;
 /// `Rack`: a standalone BulkPage transport acknowledgement reply.
 pub const RACK: u8 = 143;
+/// `EXT_DEADLINE`: an 8-byte relative nanosecond budget.
+pub const EXT_DEADLINE: u16 = 1 << 0;
 /// `EXT_CAP_TOKEN`: the per-session reverse-attach capability.
 pub const EXT_CAP_TOKEN: u16 = 1 << 1;
 /// `EXT_QID_VOLATILITY`: class, lease generation and granted mode.
@@ -62,13 +64,16 @@ pub const EXT_OBINARY: u16 = 1 << 4;
 /// `EXT_SACK_NACK`: the advisory standalone BulkPage ACK/NACK record.
 pub const EXT_SACK_NACK: u16 = 1 << 8;
 /// Every extension bit this mux knows.
-pub const EXT_KNOWN: u16 = EXT_CAP_TOKEN
+pub const EXT_KNOWN: u16 = EXT_DEADLINE
+    | EXT_CAP_TOKEN
     | EXT_QID_VOLATILITY
     | EXT_STREAM_PRIO
     | EXT_OBINARY
     | EXT_BULK_LAYOUT
     | EXT_SACK_NACK;
 pub const EXT_BULK_LAYOUT: u16 = 1 << 6;
+/// The `EXT_DEADLINE` value length.
+pub const LEN_DEADLINE: usize = 8;
 /// The `EXT_SACK_NACK` value length.
 pub const LEN_SACK_NACK: usize = 24;
 /// The padded 32-byte `EXT_SACK_NACK` TLV record length.
@@ -200,6 +205,8 @@ impl SackNack {
 /// The extension values a packet carries.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Extensions<'a> {
+    /// Relative nanosecond deadline budget.
+    pub deadline: Option<u64>,
     /// The reverse-attach capability token.
     pub cap_token: Option<&'a [u8; CAP_TOKEN_LEN]>,
     /// Class, little-endian lease generation and granted mode.
@@ -219,6 +226,9 @@ impl Extensions<'_> {
     /// The `ExtMask` bits these values set.
     pub fn mask(&self) -> u16 {
         let mut mask = 0;
+        if self.deadline.is_some() {
+            mask |= EXT_DEADLINE;
+        }
         if self.cap_token.is_some() {
             mask |= EXT_CAP_TOKEN;
         }
@@ -466,6 +476,20 @@ fn parse_extensions(mask: u16, area: &[u8]) -> Result<Extensions<'_>, MuxError> 
             return Err(MuxError::BadExtension);
         }
         match bit {
+            EXT_DEADLINE => {
+                if len != LEN_DEADLINE {
+                    return Err(MuxError::BadExtension);
+                }
+                let value = u64::from_le_bytes(
+                    area[value_start..value_end]
+                        .try_into()
+                        .map_err(|_| MuxError::BadExtension)?,
+                );
+                if value == 0 {
+                    return Err(MuxError::BadExtension);
+                }
+                extensions.deadline = Some(value);
+            }
             EXT_CAP_TOKEN => {
                 if len != CAP_TOKEN_LEN {
                     return Err(MuxError::BadExtension);
@@ -867,10 +891,46 @@ impl SealedAeadMux {
         if ext_mask & EXT_BULK_LAYOUT != 0 {
             return Err(MuxError::BadExtension);
         }
-        self.seal_inner(lane, typ, tag, fid_handle, ext_mask, tlv, body, out, None)
+        self.seal_inner(lane, typ, tag, fid_handle, ext_mask, tlv, body, out, None, 0)
     }
 
-    /// Use only for an agreed single-principal stream. Supplying scratch opts in to
+    /// Seal one message with extra authenticated framing flags (currently the
+    /// caller-set `SOFT_MOUNT` hint). The transport still computes payload and
+    /// page-alignment flags itself and validates the final byte.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_with_flags(
+        &mut self,
+        lane: MeshLane,
+        typ: u8,
+        tag: u16,
+        fid_handle: [u8; 8],
+        extra_flags: u8,
+        ext_mask: u16,
+        tlv: &[u8],
+        body: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, MuxError> {
+        if ext_mask & EXT_BULK_LAYOUT != 0 {
+            return Err(MuxError::BadExtension);
+        }
+        if extra_flags & !FrameFlags::SOFT_MOUNT != 0 {
+            return Err(MuxError::BadFlags);
+        }
+        self.seal_inner(
+            lane,
+            typ,
+            tag,
+            fid_handle,
+            ext_mask,
+            tlv,
+            body,
+            out,
+            None,
+            extra_flags,
+        )
+    }
+
+    /// Use only for an agreed single-principalcipal stream. Supplying scratch opts in to
     /// compression and disclosure of per-page compressibility; never use it for secrets.
     #[allow(clippy::too_many_arguments)]
     pub fn seal_bulk(
@@ -930,6 +990,7 @@ impl SealedAeadMux {
             &compact,
             out,
             Some(layout),
+            0,
         )
     }
 
@@ -945,6 +1006,7 @@ impl SealedAeadMux {
         body: &[u8],
         out: &mut [u8],
         layout: Option<Layout>,
+        extra_flags: u8,
     ) -> Result<usize, MuxError> {
         if self.closed {
             return Err(MuxError::Closed);
@@ -1007,6 +1069,11 @@ impl SealedAeadMux {
         if page_aligned {
             flags |= FrameFlags::PAGE_ALIGNED;
         }
+        flags |= extra_flags;
+        FrameFlags::validate(flags).map_err(|_| {
+            self.fail();
+            MuxError::BadFlags
+        })?;
         let header =
             FrameHeader { size: size as u32, typ, tag, flags, fid_handle, seq, ext_mask, ext_len };
         let mut encoded = [0u8; HEADER_LEN];
