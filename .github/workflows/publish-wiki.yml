@@ -1,0 +1,61 @@
+name: publish-wiki
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'docs/**'
+      - 'tools/publish-wiki.py'
+      - 'tools/check-docs-links.py'
+      - 'tools/check-mermaid.py'
+      - '.github/workflows/publish-wiki.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-wiki
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate documentation
+        run: |
+          python3 tools/check-docs-links.py
+          npm install -g @mermaid-js/mermaid-cli@12.2.0
+          python3 tools/check-mermaid.py
+
+      - name: Clone GitHub Wiki
+        run: |
+          if ! git clone "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.wiki.git" wiki-publish; then
+            echo "GitHub Wiki is not initialized. Open https://github.com/${{ github.repository }}/wiki and create the first page, then rerun this workflow."
+            exit 1
+          fi
+
+      - name: Render wiki
+        run: python3 tools/publish-wiki.py --destination wiki-publish --repository "${{ github.repository }}" --sha "${{ github.sha }}"
+
+      - name: Publish changes
+        run: |
+          cd wiki-publish
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet && git diff --cached --quiet; then
+            echo "No wiki changes to publish"
+            exit 0
+          fi
+          git add --all
+          if git diff --cached --quiet; then
+            echo "No wiki changes to publish"
+            exit 0
+          fi
+          git commit -m "docs: publish wiki from ${{ github.sha }}"
+          git push origin HEAD

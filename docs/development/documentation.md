@@ -95,3 +95,27 @@ Before publishing changes:
 - run generated-option freshness tests when schema or option documentation changes;
 - execute rc and command examples where practical;
 - review status claims against the current commit and active work not yet merged.
+
+## GitHub Wiki publication
+
+The repository's `docs/` tree is canonical. The GitHub **Wiki** tab is a one-way rendered mirror, not a second editing surface. `.github/workflows/publish-wiki.yml` publishes on every `main` push that changes `docs/` or the publisher, and on manual dispatch.
+
+`tools/publish-wiki.py` performs the publication transform:
+
+- `docs/README.md` becomes `Home.md`.
+- Other canonical pages receive collision-free path-derived names.
+- `_Sidebar.md` and `_Footer.md` are regenerated.
+- Wiki-internal links become extensionless page links with anchors preserved.
+- Links to source code, historical plans, and other repository files become commit-pinned GitHub `blob` or `tree` URLs.
+- Images under `docs/img/` are copied into the wiki and referenced through its raw-content URL.
+- Historical planning documents are linked as evidence rather than published as current wiki pages.
+
+The workflow validates links and all Mermaid diagrams before cloning `r9.wiki.git`, renders the wiki, and pushes only when the rendered content changed. It uses the built-in `GITHUB_TOKEN` with `contents: write`; no separate PAT is required for this repository's wiki. Publication is serialized and uses ordinary commits, not force pushes.
+
+**Operational requirements and boundaries:**
+
+1. Initialize the wiki once through the GitHub web UI before the first workflow run. GitHub does not provision the `.wiki.git` remote until the first page exists.
+2. Treat the wiki as read-only. Each publication replaces the rendered mirror, so manual Wiki-tab edits are overwritten on the next run. Make changes in `docs/` instead.
+3. GitHub Wiki supports Mermaid, but timeline click behavior and page links should be smoke-tested after the first publication.
+4. The source documentation checks run before publication; a broken link or diagram blocks the update.
+5. Active work in other branches is published only after it reaches `main`, which keeps unmerged minimega and hardware work distinct from current documentation.
