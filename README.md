@@ -8,7 +8,7 @@
 
 r9 is a bootable, network-oriented operating system with an SMP kernel, a native Rust userland, and the authenticated `9P2000.aead` protocol. It runs on QEMU and on Raspberry Pi 4B hardware. Plan 9's per-process namespaces, file-oriented devices, `rfork`, and 9P protocol remain central; Rust programs can also use the [native standard-library port](sys/src/libstd_r9/README.md) and run as static ELF64 binaries.
 
-Harvey is retired and archived read-only. Its remaining bootstrap inventory is carried in this checkout and documented in [sys/bootstrap/README.md](sys/bootstrap/README.md). **r9 is not self-hosting yet.** The current toolchain and image builds run from this repository on `aarch64-darwin`, `aarch64-linux`, and `x86_64-linux`.
+Harvey is retired and archived read-only. Its remaining bootstrap inventory is carried in this checkout and documented in [sys/bootstrap/README.md](sys/bootstrap/README.md). **Native self-hosting is proven on aarch64**, including r9 rebuilding itself and Stage-1/Stage-2 `rustc` reproducibility; some symmetric x86_64 live gates remain venue-pending. See the [documentation wiki](docs/README.md) and [self-hosting status](docs/development/self-hosting.md) for the current evidence boundary.
 
 ## Boot in QEMU
 
