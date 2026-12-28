@@ -6,12 +6,14 @@ on:
       - 'docs/**'
       - 'tools/check-docs-links.py'
       - 'tools/check-mermaid.py'
+      - 'tools/mermaid-puppeteer-config.json'
       - '.github/workflows/docs.yml'
   pull_request:
     paths:
       - 'docs/**'
       - 'tools/check-docs-links.py'
       - 'tools/check-mermaid.py'
+      - 'tools/mermaid-puppeteer-config.json'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 

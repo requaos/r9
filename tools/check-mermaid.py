@@ -39,7 +39,11 @@ def main():
             rendered = work / f"diagram-{index:03d}.svg"
             source.write_text(block, encoding="utf-8")
             result = subprocess.run(
-                ["npx", "--yes", "@mermaid-js/mermaid-cli@12.2.0", "-i", str(source), "-o", str(rendered)],
+                [
+                    "npx", "--yes", "@mermaid-js/mermaid-cli@12.2.0",
+                    "-p", "tools/mermaid-puppeteer-config.json",
+                    "-i", str(source), "-o", str(rendered),
+                ],
                 cwd=ROOT,
                 capture_output=True,
                 text=True,
