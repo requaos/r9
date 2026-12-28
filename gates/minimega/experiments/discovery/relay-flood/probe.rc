@@ -136,7 +136,7 @@ if(/bin/test -e /env)
 if(! /bin/test -s $feed_path)
 	fail_both 'feed-contract-failed:missing-file' 'feed-contract-failed:missing-file'
 peer_contract=`{/bin/awk '$1=="key" && $2=="proto=mesh_peer" { hn=0; hr=0; hs=0; hc=0; hp=0; for(i=1;i<=NF;i++){ v=$i; if(v ~ /^node=/) hn=1; if(v ~ /^rs=/) hr=1; if(v ~ /^sign=/) hs=1; if(v ~ /^cert=/) hc=1; if(v ~ /^!psk=/) hp=1 } if(hn && hr && hs && hc && hp) n++ } END { print n+0 }' $feed_path}
-domain_psk=`{/bin/awk -v dom=$dom '$1=="key" && $2=="proto=mesh_peer" { hd=0; hn=0; hp=0; for(i=1;i<=NF;i++){ v=$i; if(v=="dom=" dom) hd=1; if(v ~ /^node=/) hn=1; if(v ~ /^!psk=/) hp=1 } if(hd && !hn && hp) n++ } END { print n+0 }' $feed_path}
+domain_psk=`{/bin/awk -v 'dom='^\$dom '$1=="key" && $2=="proto=mesh_peer" { hd=0; hn=0; hp=0; for(i=1;i<=NF;i++){ v=$i; if(v=="dom=" dom) hd=1; if(v ~ /^node=/) hn=1; if(v ~ /^!psk=/) hp=1 } if(hd && !hn && hp) n++ } END { print n+0 }' $feed_path}
 ca_line=`{/bin/awk '$1=="key" && $2=="proto=mesh_ca" { n++ } END { print n+0 }' $feed_path}
 id_line=`{/bin/awk '$1=="key" && $2=="proto=mesh_id" { hc=0; for(i=1;i<=NF;i++) if($i ~ /^cert=/) hc=1; if(hc) n++ } END { print n+0 }' $feed_path}
 if(~ $peer_contract 0)
@@ -164,7 +164,7 @@ if(! ~ $role A) {
 		fail_both 'factotum-feed-rejected:peer-a' 'factotum-feed-rejected:peer-a'
 }
 
-cert=`{/bin/awk -v dom=$dom '$1=="key" && $2=="proto=mesh_id" { hd=0; for(i=1;i<=NF;i++) if($i=="dom=" dom) hd=1; if(hd){ for(i=1;i<=NF;i++) if($i ~ /^cert=/){ v=$i; sub(/^cert=/,"",v); print v; exit } } }' /mnt/factotum/ctl}
+cert=`{/bin/awk -v 'dom='^\$dom '$1=="key" && $2=="proto=mesh_id" { hd=0; for(i=1;i<=NF;i++) if($i=="dom=" dom) hd=1; if(hd){ for(i=1;i<=NF;i++) if($i ~ /^cert=/){ v=$i; sub(/^cert=/,"",v); print v; exit } } }' /mnt/factotum/ctl}
 if(~ $cert '')
 	fail_both 'certified-mesh-id-missing:'^$node 'certified-mesh-id-missing:'^$node
 cert_len=`{/bin/echo $cert | /bin/awk '{ print length($0) }'}
@@ -195,8 +195,8 @@ if(~ $role A) {
 		}
 	}
 	/bin/sleep $run_sec
-	startup_n=`{/bin/awk -v a=$node_id -v dom=$dom -v h=$hop_limit -v s=$serial 'index($0, "beacon: node=") { hn=0; hd=0; hh=0; hs=0; for(i=1;i<=NF;i++){ if($i=="node=" a) hn=1; if($i=="dom=" dom) hd=1; if($i=="hop_limit=" h) hh=1; if($i=="serial=" s) hs=1 } if(hn && hd && hh && hs) n++ } END { print n+0 }' $work/beacon.log}
-	emitted_n=`{/bin/awk -v h=$hop_limit -v s=$serial 'index($0, "beacon: emitted nonce=") { hs=0; ss=0; for(i=1;i<=NF;i++){ if($i=="hop_limit=" h) hs=1; if($i=="serial=" s) ss=1 } if(hs && ss) n++ } END { print n+0 }' $work/beacon.log}
+	startup_n=`{/bin/awk -v 'a='^\$node_id -v 'dom='^\$dom -v 'h='^\$hop_limit -v 's='^\$serial 'index($0, "beacon: node=") { hn=0; hd=0; hh=0; hs=0; for(i=1;i<=NF;i++){ if($i=="node=" a) hn=1; if($i=="dom=" dom) hd=1; if($i=="hop_limit=" h) hh=1; if($i=="serial=" s) hs=1 } if(hn && hd && hh && hs) n++ } END { print n+0 }' $work/beacon.log}
+	emitted_n=`{/bin/awk -v 'h='^\$hop_limit -v 's='^\$serial 'index($0, "beacon: emitted nonce=") { hs=0; ss=0; for(i=1;i<=NF;i++){ if($i=="hop_limit=" h) hs=1; if($i=="serial=" s) ss=1 } if(hs && ss) n++ } END { print n+0 }' $work/beacon.log}
 	nonce_ok=`{/bin/awk 'index($0, "beacon: emitted nonce=") { for(i=1;i<=NF;i++) if($i ~ /^nonce=/){ v=$i; sub(/^nonce=/,"",v); if(seen[v]++) dup=1; n++ } } END { if(n>0 && !dup) print "ok"; else print "bad" }' $work/beacon.log}
 	export_ok=0
 	if(/bin/test -e /proc/$export_pid/status)
@@ -245,21 +245,21 @@ if(! ~ $ready 1)
 /bin/sleep $run_sec
 
 joined=`{/bin/awk 'index($0, "discover: joined 239.9.9.9 on ") { n++ } END { print n+0 }' $work/discover.log}
-joined0=`{/bin/awk -v ip=$ip0 'index($0, "discover: joined 239.9.9.9 on " ip) { n++ } END { print n+0 }' $work/discover.log}
+joined0=`{/bin/awk -v 'ip='^\$ip0 'index($0, "discover: joined 239.9.9.9 on " ip) { n++ } END { print n+0 }' $work/discover.log}
 joined1=1
 if(~ $links 2)
-	joined1=`{/bin/awk -v ip=$ip1 'index($0, "discover: joined 239.9.9.9 on " ip) { n++ } END { print n+0 }' $work/discover.log}
+	joined1=`{/bin/awk -v 'ip='^\$ip1 'index($0, "discover: joined 239.9.9.9 on " ip) { n++ } END { print n+0 }' $work/discover.log}
 
-relay_ok=`{/bin/awk -v a=$a_node -v hop=$expected_hop -v body=$hop_limit '$1=="discover:" && $2=="relay" { for(i=1;i<=NF;i++){ split($i,kv,"="); f[kv[1]]=kv[2] } if(f["node"]==a && f["src"]==a && f["dst"]=="ffffffffffffffffffffffffffffffff" && f["lane"]=="0" && f["hop_left"]==hop && f["bytes"]=="248" && f["body_hop"]==body) n++ } END { print n+0 }' $work/discover.log}
-bad_relay=`{/bin/awk -v a=$a_node -v hop=$expected_hop -v body=$hop_limit '$1=="discover:" && $2=="relay" { for(i=1;i<=NF;i++){ split($i,kv,"="); f[kv[1]]=kv[2] } if(f["src"]==a && !(f["node"]==a && f["dst"]=="ffffffffffffffffffffffffffffffff" && f["lane"]=="0" && f["hop_left"]==hop && f["bytes"]=="248" && f["body_hop"]==body)) bad++ } END { print bad+0 }' $work/discover.log}
+relay_ok=`{/bin/awk -v 'a='^\$a_node -v 'hop='^\$expected_hop -v 'body='^\$hop_limit '$1=="discover:" && $2=="relay" { for(i=1;i<=NF;i++){ split($i,kv,"="); f[kv[1]]=kv[2] } if(f["node"]==a && f["src"]==a && f["dst"]=="ffffffffffffffffffffffffffffffff" && f["lane"]=="0" && f["hop_left"]==hop && f["bytes"]=="248" && f["body_hop"]==body) n++ } END { print n+0 }' $work/discover.log}
+bad_relay=`{/bin/awk -v 'a='^\$a_node -v 'hop='^\$expected_hop -v 'body='^\$hop_limit '$1=="discover:" && $2=="relay" { for(i=1;i<=NF;i++){ split($i,kv,"="); f[kv[1]]=kv[2] } if(f["src"]==a && !(f["node"]==a && f["dst"]=="ffffffffffffffffffffffffffffffff" && f["lane"]=="0" && f["hop_left"]==hop && f["bytes"]=="248" && f["body_hop"]==body)) bad++ } END { print bad+0 }' $work/discover.log}
 nonce_ok=`{/bin/awk '$1=="discover:" && $2=="relay" { for(i=1;i<=NF;i++) if($i ~ /^nonce=/){ v=$i; sub(/^nonce=/,"",v); if(seen[v]++) dup=1; n++ } } END { if(n>0 && !dup) print "ok"; else print "bad" }' $work/discover.log}
 relay_total=`{/bin/awk '$1=="discover:" && $2=="relay" { n++ } END { print n+0 }' $work/discover.log}
-dup_n=`{/bin/awk -v a=$a_node '$1=="discover:" && $2=="drop" && $3=="reason=duplicate" { has=0; for(i=1;i<=NF;i++) if($i=="peer=" a) has=1; if(has) n++ } END { print n+0 }' $work/discover.log}
+dup_n=`{/bin/awk -v 'a='^\$a_node '$1=="discover:" && $2=="drop" && $3=="reason=duplicate" { has=0; for(i=1;i<=NF;i++) if($i=="peer=" a) has=1; if(has) n++ } END { print n+0 }' $work/discover.log}
 dup_any=`{/bin/awk '$1=="discover:" && $2=="drop" && $3=="reason=duplicate" { n++ } END { print n+0 }' $work/discover.log}
 hopdrop_n=`{/bin/awk '$1=="discover:" && $2=="drop" && $3=="reason=hop_limit" { n++ } END { print n+0 }' $work/discover.log}
-beacon_n=`{/bin/awk -v a=$a_node -v ser=$a_serial 'index($0, "discover: beacon node=") { hn=0; hc=0; hi=0; he=0; hser=0; for(i=1;i<=NF;i++){ if($i=="node=" a) hn=1; if($i=="class=gpu") hc=1; if($i=="instance=compute") hi=1; if($i ~ /^endpoint=.*!564$/) he=1; if($i=="serial=" ser) hser=1 } if(hn && hc && hi && he && hser) n++ } END { print n+0 }' $work/discover.log}
-srv_n=`{/bin/awk -v a=$a_node 'index($0, "discover: srv " a "_gpu_compute fd=") { n++ } END { print n+0 }' $work/discover.log}
-reg_n=`{/bin/awk -v a=$a_node -v dom=$dom 'index($0, "discover: healthy node=" a " srv=" a "_gpu_compute project=/n/dom/" dom "/services/gpu/compute/" a) { n++ } END { print n+0 }' $work/discover.log}`
+beacon_n=`{/bin/awk -v 'a='^\$a_node -v 'ser='^\$a_serial 'index($0, "discover: beacon node=") { hn=0; hc=0; hi=0; he=0; hser=0; for(i=1;i<=NF;i++){ if($i=="node=" a) hn=1; if($i=="class=gpu") hc=1; if($i=="instance=compute") hi=1; if($i ~ /^endpoint=.*!564$/) he=1; if($i=="serial=" ser) hser=1 } if(hn && hc && hi && he && hser) n++ } END { print n+0 }' $work/discover.log}
+srv_n=`{/bin/awk -v 'a='^\$a_node 'index($0, "discover: srv " a "_gpu_compute fd=") { n++ } END { print n+0 }' $work/discover.log}
+reg_n=`{/bin/awk -v 'a='^\$a_node -v 'dom='^\$dom 'index($0, "discover: healthy node=" a " srv=" a "_gpu_compute project=/n/dom/" dom "/services/gpu/compute/" a) { n++ } END { print n+0 }' $work/discover.log}`
 dial_fail_n=`{/bin/awk 'index($0, "discover: dial ") && index($0, " failed:") { n++ } END { print n+0 }' $work/discover.log}`
 
 if(~ $joined0 0)
