@@ -1057,6 +1057,7 @@ if(! /bin/mkdir -p $work) {{
 cmd=$work/ready.cmd
 /bin/echo 'version' > $cmd
 /bin/echo 'attach native:1001' >> $cmd
+/bin/echo 'walk usr larry' >> $cmd
 /bin/echo 'stat' >> $cmd
 /bin/echo 'clunk' >> $cmd
 /bin/echo 'quit' >> $cmd
@@ -1601,7 +1602,7 @@ def _run(ctx: Any, expected_ids: list[str]) -> None:
                         and "error:" not in output
                         and "9P2000.aead msize" in output
                         and "attached fid" in output
-                        and "stat /" in output
+                        and "stat " in output
                         and "clunked" in output
                     ):
                         ready = True
