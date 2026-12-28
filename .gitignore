@@ -8,3 +8,6 @@ sys/src/libstd_r9/examples/*/target/
 
 # The tools/r9term workspace build directory.
 tools/r9term/target/
+
+# Canonical export fixture host builds.
+gates/mesh/canonical-export-rexec-fixtures/target/
