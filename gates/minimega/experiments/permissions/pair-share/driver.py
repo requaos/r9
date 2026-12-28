@@ -650,10 +650,10 @@ if(/bin/test -x /bin/domctl){{
     if(/bin/test -e {policy_guest_path}){{
         /bin/rm -f $seed $raw $pub $pbin
         gen_ok=0
-        if(/bin/domctl gen-node out=$seed > $work/gen-node.log >[2=1])
+        if(/bin/domctl gen-node 'out='^$seed > $work/gen-node.log >[2=1])
             gen_ok=1
         if(~ $gen_ok 1){{
-            if(/bin/domctl sign-pub priv_file=$seed > $raw >[2=1]){{
+            if(/bin/domctl sign-pub 'priv_file='^$seed > $raw >[2=1]){{
                 /bin/sed -n 's/^sign=//p' $raw > $pub
             }}
             if(/bin/test -s $pub){{
