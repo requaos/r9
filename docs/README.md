@@ -4,7 +4,7 @@
 
 r9 is a bootable, network-oriented operating system with an SMP kernel, a native Rust userland, and the authenticated `9P2000.aead` protocol. Plan 9's per-process namespaces, file-oriented devices, `rfork`, and 9P remain central; native Rust programs use `libstd_r9` and run as static ELF64 binaries.
 
-Harvey is retired and archived read-only. Its remaining bootstrap inventory is carried in this checkout. **Native self-hosting has been demonstrated on aarch64:** r9 has rebuilt its own kernel and userland, booted the result to rio, and reproduced Stage-1/Stage-2 `rustc` artifacts. Some symmetric x86_64 live gates remain venue-pending; see [Self-hosting plan and status](development/self-hosting.md) for the evidence boundary.
+Harvey is retired and archived read-only. Its remaining bootstrap inventory is carried in this checkout. **Native self-hosting has been demonstrated on aarch64:** r9 has rebuilt its own kernel and userland, booted the result to rio, and shown that Stage-1 and Stage-2 `rustc` produce identical `rhello` binaries. Some symmetric x86_64 live gates remain venue-pending; see [Self-hosting plan and status](development/self-hosting.md) for the evidence boundary.
 
 > **Documentation status:** Canonical current documentation is being consolidated here from the historical design and execution corpus. Each page identifies implementation and verification boundaries.
 > **Baseline:** `5e2d25a57f0a45b2946e61298e87039cd68fdf5c`.

@@ -9,7 +9,7 @@ r9's broad architecture is implemented, but completion is not uniform across req
 
 - The Rust kernel boots on aarch64 and x86_64, with SMP, per-CPU scheduling, demand loading, reclaim, swap, large pages, and architecture-specific verification.
 - `libstd_r9` supports native Rust `std` programs as static ELF64 binaries. Track P replaced the Harvey userland inventory and the in-repo Harvey cutover is complete.
-- Native self-hosting is proven on aarch64: native `rustc`, `rust-lld`, Clang/LLVM, r9 rebuilding its own kernel and userland, booting the result to rio, and Stage-1/Stage-2 `rustc` reproducibility. See [Self-hosting](../development/self-hosting.md).
+- Native self-hosting is proven on aarch64: native `rustc`, `rust-lld`, Clang/LLVM, r9 rebuilding its own kernel and userland, booting the result to rio, and Stage-1 and Stage-2 `rustc` producing identical `rhello` binaries. See [Self-hosting](../development/self-hosting.md).
 - The mesh stack includes authenticated 9P2000.aead sessions, discovery, enrollment, domain administration, leases, unions, export/mount paths, RBAC/quota, Roads components, and telemetry. Evidence varies by subsystem and venue.
 - Fossil and Venti provide persistent storage, including the disk-backed Venti index and persistent Fossil root boot. PAQFS remains the early-boot archive.
 - Native rio/GPUI, desktop configuration, r9term, modern rc/Starship, and host-tested ornament/telemetry implementations exist.
