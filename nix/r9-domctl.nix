@@ -1,16 +1,17 @@
-# nix/r9-domctl.nix — host domctl binary for mesh domain generation.
+# Host mesh provisioning binary (domctl by default, or meshsetup).
 {
   pkgs,
   lib,
   toolchain,
   root ? ./..,
   version ? "0",
+  program ? "domctl",
 }:
 
 let
-  domctlSrc = builtins.path {
+  hostToolSrc = builtins.path {
     path = root;
-    name = "r9-domctl-source";
+    name = "r9-${program}-source";
     filter = path: _type:
       if toString path == toString root then true
       else
@@ -25,30 +26,30 @@ let
           || builtins.any (c: c == "target" || c == ".git") parts);
   };
   cargoDeps = pkgs.rustPlatform.importCargoLock {
-    lockFile = root + "/sys/src/libstd_r9/examples/domctl/Cargo.lock";
+    lockFile = root + "/sys/src/libstd_r9/examples/${program}/Cargo.lock";
   };
 in
 pkgs.stdenv.mkDerivation {
-  pname = "r9-domctl";
+  pname = "r9-${program}";
   inherit version;
-  src = domctlSrc;
+  src = hostToolSrc;
 
   nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
-  cargoRoot = "sys/src/libstd_r9/examples/domctl";
+  cargoRoot = "sys/src/libstd_r9/examples/${program}";
   inherit cargoDeps;
 
   buildPhase = ''
     runHook preBuild
     cargo build --release --locked \
-      --manifest-path sys/src/libstd_r9/examples/domctl/Cargo.toml
+      --manifest-path sys/src/libstd_r9/examples/${program}/Cargo.toml
     runHook postBuild
   '';
 
   installPhase = ''
     runHook preInstall
     mkdir -p "$out/bin"
-    install -m0755 sys/src/libstd_r9/examples/domctl/target/release/domctl \
-      "$out/bin/domctl"
+    install -m0755 sys/src/libstd_r9/examples/${program}/target/release/${program} \
+      "$out/bin/${program}"
     runHook postInstall
   '';
 }

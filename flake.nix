@@ -1069,6 +1069,12 @@ EARLY
             lib = nixpkgs.lib;
             root = ./.;
           };
+          meshsetup = import ./nix/r9-domctl.nix {
+            inherit pkgs toolchain;
+            lib = nixpkgs.lib;
+            root = ./.;
+            program = "meshsetup";
+          };
           r9term = r9term;
           "r9term-${system}" = r9term;
           venus-oracle = venusOracleFor pkgs;

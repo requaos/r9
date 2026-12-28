@@ -534,7 +534,7 @@ let
 
       normalizeExtraFile = value:
         if lib.isPath value then
-          { content = builtins.readFile value; size = null; mode = "0644"; }
+          { source = value; content = ""; size = null; mode = "0644"; }
         else if builtins.isString value then
           { content = toString value; size = null; mode = "0644"; }
         else
@@ -544,6 +544,7 @@ let
         extraFiles = lib.mapAttrsToList (dest: value:
           let f = normalizeExtraFile value; in {
             path = dest;
+            source = f.source or null;
             inherit (f) content size mode;
           }) extraFiles;
         publishes = map (g: {
@@ -864,26 +865,37 @@ for group in data["publishes"]:
                 table[parts[1]] = parts[3]
     scores[group["alias"]] = table
 token = re.compile(r"@(ROOT_CA_PUB|OBJTYPE|ARCH|SCORE:([A-Za-z0-9._-]+):([A-Za-z0-9._-]+))@")
+binary_token = re.compile(token.pattern.encode("ascii"))
 def substitute(match):
-    name = match.group(1)
+    groups = tuple(group.decode("ascii") if isinstance(group, bytes) else group
+                   for group in match.groups())
+    name = groups[0]
     if name == "ROOT_CA_PUB":
-        return pub
-    if name == "OBJTYPE":
-        return objtype
-    if name == "ARCH":
-        return arch
-    alias, pkg = match.group(2), match.group(3)
-    if alias not in scores or pkg not in scores[alias]:
-        raise SystemExit(f"r9Image: extra file token {match.group(0)}: no score")
-    return scores[alias][pkg]
+        replacement = pub
+    elif name == "OBJTYPE":
+        replacement = objtype
+    elif name == "ARCH":
+        replacement = arch
+    else:
+        alias, pkg = groups[1], groups[2]
+        if alias not in scores or pkg not in scores[alias]:
+            raise SystemExit(f"r9Image: extra file token {match.group(0)}: no score")
+        replacement = scores[alias][pkg]
+    return replacement.encode("ascii") if isinstance(match.group(0), bytes) else replacement
 for item in data["extraFiles"]:
     rel = item["path"]
     if rel.startswith("/") or ".." in rel.split("/"):
         raise SystemExit(f"r9Image: bad extra file path {rel}")
     dest = os.path.join(stage, rel)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    with open(dest, "w") as out:
-        out.write(token.sub(substitute, item["content"]))
+    if item.get("source") is not None:
+        with open(item["source"], "rb") as src:
+            content = src.read()
+        with open(dest, "wb") as out:
+            out.write(binary_token.sub(substitute, content))
+    else:
+        with open(dest, "w") as out:
+            out.write(token.sub(substitute, item["content"]))
     if item.get("size") is not None:
         os.truncate(dest, int(item["size"]))
     os.chmod(dest, int(item.get("mode", "0644"), 8))
@@ -1259,6 +1271,30 @@ PY
       touch $out
     '';
 
+  mkExtraFilesPin = { arch, kernelProfile }:
+    let
+      args = {
+        configuration = singleConfig;
+        inherit arch kernelProfile;
+        extraFiles = {
+          "cfg/r9/join.r9join" = root + "/gates/nix/r9pkgs-switch/join.r9join";
+        };
+      };
+      parts = mkParts args;
+      ai = parts.ai;
+    in
+    pkgs.runCommand "r9-image-pin-extra-files-${ai.nixArch}" {
+      nativeBuildInputs = [ pkgs.bash pkgs.coreutils pkgs.gnutar pkgs.diffutils ];
+    } ''
+      set -euo pipefail
+      mkdir stage
+      ${pkgs.gnutar}/bin/tar -xpf ${parts.stage}/stage.tar -C stage
+      cmp stage/cfg/r9/join.r9join \
+        ${root + "/gates/nix/r9pkgs-switch/join.r9join"}
+      test "$(${pkgs.coreutils}/bin/stat -c '%a' stage/cfg/r9/join.r9join)" = 644
+      touch $out
+    '';
+
   mkBootstrapPin = { arch, kernelProfile }:
     let
       args = {
@@ -1299,6 +1335,8 @@ in
       mkSinglePackagePin { arch = "x86_64"; kernelProfile = "q35"; };
     bootstrapAarch64 =
       mkBootstrapPin { arch = "aarch64"; kernelProfile = "virt"; };
+    extraFilesAarch64 =
+      mkExtraFilesPin { arch = "aarch64"; kernelProfile = "virt"; };
     installerFullAarch64 =
       mkInstallerPin { arch = "aarch64"; kernelProfile = "virt"; mode = "full"; };
     installerTinyX86_64 =
