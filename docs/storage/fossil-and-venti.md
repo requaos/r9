@@ -216,7 +216,57 @@ flowchart LR
 
 The cache bound excludes map and queue overhead. Snapshot-table compression follows the codec boundary in §2.2. See [`fossil/src/snapshot.rs`](../../fossil/src/snapshot.rs) and [`fossil/src/cache.rs`](../../fossil/src/cache.rs).
 
-### 4.3 RBAC and live policy reload
+### 4.3 Retention policy
+
+Fossil retention has two distinct stages: **choose which snapshot rows survive**, then **collect blocks no longer reachable from the surviving roots**. Deleting a snapshot row does not itself delete payload bytes, and running GC does not choose a snapshot policy.
+
+#### Snapshot-row retention
+
+Every `Fs::commit` appends the live root to the snapshot table and immediately applies `Retention::default()`, currently `Retention { sons: 7, fathers: 4 }`. This is the Grandfather–Father–Son policy:
+
+- **Son:** retain the newest row in each of the last seven daily buckets.
+- **Father:** retain the newest row in each of the last four weekly buckets.
+- **Latest:** always retain the row just committed, even if its timestamp moved backwards.
+
+Daily buckets are `epoch / 86,400`; weekly buckets are `epoch / 604,800`. The windows end at the **maximum epoch recorded in the table**, not at the host's wall clock. Within a bucket, the winner is the greatest `(epoch, name)` pair. One row can satisfy a daily bucket, a weekly bucket, and the latest-row rule, so the default keeps at most twelve rows but can keep fewer. `Retention::new` allows library callers to choose other bucket counts; the current `Fs::commit` path always uses the default rather than a `fossilsrv` CLI option.
+
+The table itself is capped at 1,456 rows. `lookup(name)` searches newest first, and `/snap/<name>` exposes the newest retained row with that exact name. Snapshot views are read-only.
+
+```mermaid
+flowchart TD
+    A["Append live root to R9SNAP1"] --> B["Select newest row in last 7 daily buckets"]
+    A --> C["Select newest row in last 4 weekly buckets"]
+    A --> D["Always keep newly committed row"]
+    B --> E["Deduplicate surviving rows"]
+    C --> E
+    D --> E
+    E --> F["Encode replacement Meta table and advance aux_root"]
+    F --> G["GC roots: live root + new table + retained snapshot roots"]
+    G --> H{"Complete valid mark?"}
+    H -->|"no"| I["Stop: no tag clear or TRIM"]
+    H -->|"yes"| J["Purge only unreferenced tags/index entries; TRIM if supported"]
+```
+
+The commit writes one replacement `Meta` table, updates `aux_root`, and flushes. The old table block then becomes unreferenced unless another root names it. A dropped snapshot's file tree becomes a collection candidate only when the live tree, retained snapshots, or other shared references no longer reach it.
+
+#### GC roots and deletion semantics
+
+`Fs::surviving_roots()` returns the live root, the current snapshot-table block, and every retained snapshot root, deduplicated with the live root first. A corrupt or unreadable table is an error: GC must never infer that a missing snapshot root is safe to delete. The mark walks all directory records and pointer trees. `MarkIncomplete` stops before consolidation, tag removal, or TRIM.
+
+When the mark succeeds, Venti computes `presence \ referenced` per arena. Purging clears tags and index entries; payload bytes are not overwritten. Contiguous runs are issued as TRIM only when the device supports them, and unsupported calls are reported. Shared subtrees remain whenever any surviving root reaches them.
+
+Snapshot retention is not a scheduled backup service. Rows are added only by an explicit `snap`/`commit`, and collection happens only through the explicit `gc` control command or library call. Keep independent backups for disaster recovery, verify the snapshot table before GC, and do not treat a local snapshot as authority-side revocation or as a remote replica.
+
+#### What retention does not include
+
+- **`r9-rebuild` generations are separate.** Its default retention is ten generations, keeping the newest requested set plus protected generations and `gen-0000`. Pruning deletes old generation directories; it does not run Fossil GC or alter `R9SNAP1` rows.
+- **`gc-roots.scores` is not a Fossil GC-root input.** Generation realization records package scores there, but `fossilsrv` currently roots GC only in the live and retained Fossil roots described above. A score-named package directory does not create an additional retention guarantee.
+- **A remote `ventisrv` has no implicit Fossil snapshot policy.** It serves independent CAS clients. Any retention, generation, or backup policy above that service must be implemented by its callers.
+- **PAQFS has no retention policy.** It is an immutable boot archive; replacing or retaining boot images is a build/release decision, not filesystem snapshotting.
+
+See [`fossil/src/snapshot.rs`](../../fossil/src/snapshot.rs) for the exact bucket algorithm, [`Fs::commit` and `surviving_roots`](../../fossil/src/fs.rs) for table replacement and root selection, and [Packages and installation](../configuration/packages-and-installation.md) for generation retention and package realization.
+
+### 4.4 RBAC and live policy reload
 
 RBAC is optional. Without an attached policy, ordinary path operations remain unrestricted. With one, every distinct scope along a path must grant `WALK`, and the target's longest matching scope must grant the requested mask after role inheritance, guardrail denies, user overrides, and provider ceilings.
 
@@ -242,7 +292,7 @@ sequenceDiagram
 
 `fossilsrv` accepts a policy only after Ed25519 verification using `--rbac-key` or `<policy>.pub`. Bare decimal and `native:<uid>` attach names select native principals; `federated:<mapped>:<claims>` selects a mapped federated principal; other names fail to anonymous rather than spoofing a UID. See [`fossil/src/rbac.rs`](../../fossil/src/rbac.rs) and [`fossilsrv/src/policy.rs`](../../sys/src/libstd_r9/examples/fossilsrv/src/policy.rs).
 
-### 4.4 Mark-and-sweep GC
+### 4.5 Mark-and-sweep GC
 
 GC roots are the live root, the snapshot-table block, and every retained snapshot root. Fossil walks directory records and all pointer/data trees. Venti compares per-arena presence with referenced sets, clears unreferenced tags and index entries, then issues TRIM for contiguous runs when the device supports it.
 
@@ -373,7 +423,7 @@ The relevant realizer form is:
 r9-rebuild install [--config <path>] [--root <dir>] [--generations <n>] [--yes] [--arch <arch>]
 ```
 
-On r9, `try_clone_package_bins` uses the control commands above; on a host, realization writes the bytes. Duplicate destinations with different scores fail closed. Source-tree archives are parsed and their blob hash is checked before realization. `gc-roots.scores` records the resolved package scores, but `fossilsrv` does not read that file as an extra GC-root input; its GC roots remain the live and retained Fossil roots described in §4.4. The score-named package directory is not evidence of a separate `ventisrv` connection. See [`xtask/src/pkgstore.rs`](../../xtask/src/pkgstore.rs), [`r9-pkgstore/src/lib.rs`](../../sys/src/lib/r9-pkgstore/src/lib.rs), and [`r9-rebuild/src/generation.rs`](../../sys/src/libstd_r9/examples/r9-rebuild/src/generation.rs).
+On r9, `try_clone_package_bins` uses the control commands above; on a host, realization writes the bytes. Duplicate destinations with different scores fail closed. Source-tree archives are parsed and their blob hash is checked before realization. `gc-roots.scores` records the resolved package scores, but `fossilsrv` does not read that file as an extra GC-root input; its GC roots remain the live and retained Fossil roots described in §4.5. The score-named package directory is not evidence of a separate `ventisrv` connection. See [`xtask/src/pkgstore.rs`](../../xtask/src/pkgstore.rs), [`r9-pkgstore/src/lib.rs`](../../sys/src/lib/r9-pkgstore/src/lib.rs), and [`r9-rebuild/src/generation.rs`](../../sys/src/libstd_r9/examples/r9-rebuild/src/generation.rs).
 
 ## 8. Evidence and remaining gates
 

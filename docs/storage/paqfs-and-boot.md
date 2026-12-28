@@ -260,7 +260,18 @@ flowchart TD
 
 The two-boot Fossil gates check disk-index mode, first-boot `replay=0`, a small nonzero tail on boot 2, bit-exact burst and tail files, and a successful subsequent write. Package-switch gates separately exercise realization and rollback. These are standalone QEMU results, not minimega or physical evidence. See [`gates/nix/fossil-root-a64.nix`](../../gates/nix/fossil-root-a64.nix), [`gates/nix/fossil-root-x64.nix`](../../gates/nix/fossil-root-x64.nix), and [`gates/nix/fossil-root-uefi-x64.nix`](../../gates/nix/fossil-root-uefi-x64.nix).
 
-## 8. Evidence and pending gates
+## 8. Retention and image history
+
+PAQFS itself has **no retention policy**: it is an immutable archive, not a snapshotting filesystem. Replacing a boot image does not create a snapshot row or preserve an earlier PAQFS image. Image retention and rollback belong to the generation and release processes.
+
+A persistent Fossil root has two independent retention mechanisms:
+
+- `Fs::commit` applies the default seven-daily/four-weekly/latest snapshot policy and advances `aux_root`. GC then retains only blocks reachable from the live root, current table, and retained snapshot roots. See [Fossil and Venti: Retention policy](fossil-and-venti.md#retention-policy).
+- `r9-rebuild` retains its newest configured generations plus protected generations and `gen-0000`. Pruning an old generation directory does not run Fossil GC, and `gc-roots.scores` is not an additional `fossilsrv` GC-root source.
+
+The boot menu has a much narrower recovery mechanism: rewriting `plan9.ini` preserves the previous complete menu as `plan9.old`. This is one menu backup, not a snapshot of the root filesystem or a second bootable generation. Factory reset is not a retention operation; after erasure, the old installation is not a rollback target and `gen-0000` is the supported recovery path.
+
+## 9. Evidence and pending gates
 
 | Area | Implementation | Host evidence | QEMU evidence | minimega | Physical | Remaining work |
 |---|---|---|---|---|---|---|
