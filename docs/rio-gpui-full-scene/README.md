@@ -1,6 +1,6 @@
 # rio + GPUI Full-Scene Rendering Implementation Guide
 
-**Status:** implementation-ready guide; execution not started
+**Status:** P0–P6 integrated; physical hardware gates pending
 **Date:** 2026-12-24
 **Execution prompt:** [HANDOFF.md](HANDOFF.md)
 **Workstream matrix:** [EXECUTION.md](EXECUTION.md)

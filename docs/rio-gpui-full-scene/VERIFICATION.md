@@ -1,8 +1,8 @@
 # rio + GPUI full-scene verification log
 
-All implementation and physical rows begin pending. Host mocks and synthetic
-fixtures do not satisfy physical acceptance rows. Record exact commits, commands,
-hardware configuration, memory/frame-time measurements, and limitations for every result.
+Physical acceptance rows begin pending. Host mocks and synthetic fixtures do not
+satisfy physical acceptance rows. Record exact commits, commands, hardware
+configuration, memory/frame-time measurements, and limitations for every result.
 
 ## Acceptance matrix
 
