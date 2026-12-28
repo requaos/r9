@@ -187,7 +187,7 @@ const SYSTEM_AUTO_UPGRADE: OptionNode = group(&[
 
 const SYSTEM: OptionNode = group(&[
     ("stateVersion", leaf(LeafType::Str, DefaultRule::None)),
-    ("arch", leaf(LeafType::Enum(&["x86_64", "amd64", "aarch64", "arm64"]), DefaultRule::Arch)),
+    ("arch", leaf(LeafType::Enum(&["x86_64", "amd64", "aarch64", "arm64", "riscv64"]), DefaultRule::Arch)),
     ("rootfsScore", leaf(LeafType::NullOrStr, DefaultRule::Null)),
     ("pkgIndex", leaf(LeafType::NullOrStr, DefaultRule::Null)),
     ("pkgIndexPubkey", leaf(LeafType::NullOrStr, DefaultRule::Null)),

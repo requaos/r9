@@ -24,7 +24,7 @@ Total leaf options: **463** (Nix declared == Rust `OPTION_ROOT` == projected int
 | :--- | :--- | :--- | :--- | :--- |
 | `system.activationContinueOnError` | list of str | [  ] | [E_HOOK_REFERENCE] | hooks.manifest continue column: a failing hook that does not stop the activation. |
 | `system.activationScripts` | attrs of str | { } | [E_HOOK_NAME] | Written to hooks/system.activationScripts/<name>, run by boot-activate in name order. |
-| `system.arch` | enum ("x86_64" \| "amd64" \| "aarch64" \| "arm64") | arch (x86_64 or aarch64) | [E_INVALID_ARCH] | Selects amd64/arm64 package tree, manifest arch= and bootfile. |
+| `system.arch` | enum ("x86_64" \| "amd64" \| "aarch64" \| "arm64" \| "riscv64") | arch (x86_64, aarch64, or riscv64) | [E_INVALID_ARCH] | Selects amd64/arm64 package tree, manifest arch= and bootfile. |
 | `system.autoUpgrade.allowReboot` | bool | false | — | Projected into canonical spec and generation digest. |
 | `system.autoUpgrade.enable` | bool | false | — | Emits r9-cfg-agent daemon watching /n/dom/<domain>/nodes/<sysname>.nix. |
 | `system.pkgIndex` | null or str | null | — | Signed R9PKG01 index consumed by generation package resolution. |

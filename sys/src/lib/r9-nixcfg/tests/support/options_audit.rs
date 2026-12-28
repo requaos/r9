@@ -308,7 +308,7 @@ pub fn format_default(default: DefaultRule) -> String {
             "{ wheel = 0; compute = 1; storage = 2; gpu = 3; members = 4; }".to_owned()
         }
         DefaultRule::SharedMountsDefault => "{ r9host = \"/usr\"; }".to_owned(),
-        DefaultRule::Arch => "arch (x86_64 or aarch64)".to_owned(),
+        DefaultRule::Arch => "arch (x86_64, aarch64, or riscv64)".to_owned(),
         DefaultRule::HardwarePlatform => "aarch64 ? \"virt\" : \"q35\"".to_owned(),
         DefaultRule::AuthoritySigningKid => "\"company-seed\" ? 2 : 1".to_owned(),
         DefaultRule::UnlockPolicy => {

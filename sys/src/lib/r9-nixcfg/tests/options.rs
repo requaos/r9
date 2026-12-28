@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use r9_nixcfg::schema::LeafType;
 use r9_nixcfg::{MemoryLoader, StdFsLoader, evaluate_node_config};
 
 #[path = "support/options_audit.rs"]
@@ -116,6 +117,18 @@ fn rust_and_nix_option_sets_are_identical() {
     assert_eq!(rust_paths.len(), nix_paths.len());
     assert!(rust_paths.len() >= 257, "expected all declared leaves, got {}", rust_paths.len());
     println!("verified {} declared leaf options (Nix == Rust)", rust_paths.len());
+}
+
+#[test]
+fn system_arch_metadata_matches_supported_architectures() {
+    let arch = rust_leaf_options()
+        .into_iter()
+        .find(|leaf| leaf.path == "system.arch")
+        .expect("system.arch option");
+    let LeafType::Enum(values) = arch.leaf_type else {
+        panic!("system.arch must be an enum");
+    };
+    assert_eq!(values, &["x86_64", "amd64", "aarch64", "arm64", "riscv64"]);
 }
 
 #[test]
