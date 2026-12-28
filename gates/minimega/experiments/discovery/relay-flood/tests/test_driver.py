@@ -631,6 +631,8 @@ class RelayFloodDriverTests(unittest.TestCase):
         self.assertNotIn("mmrequire_leg", source)
         for blocker in ("missing-required-leg", "probe-unimplemented"):
             self.assertNotIn(blocker, source)
+        self.assertNotIn("^\\$", source)
+        self.assertIn("'dom='^$dom", source)
         for token in (
             "/bin/beacon",
             "/bin/discover",
