@@ -102,7 +102,11 @@ impl PortReader {
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock || e.raw_os_error() == Some(5) => {
+                    Err(e)
+                        if e.kind() == ErrorKind::WouldBlock
+                            || matches!(e.raw_os_error(), Some(4) | Some(5))
+                            || e.to_string().contains("would block") =>
+                    {
                         thread::sleep(Duration::from_millis(1));
                         continue;
                     }
