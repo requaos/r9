@@ -3,14 +3,6 @@
 let
   baseModule = ../modules/r9-node-options.nix;
 
-  defaultGroupRegistry = {
-    wheel = 0;
-    compute = 1;
-    storage = 2;
-    gpu = 3;
-    members = 4;
-  };
-
   # Evaluate one Plan r9 node module and expose its canonical projection.
   evalR9Node =
     { module
@@ -52,13 +44,6 @@ let
         (spec: spec.authority.enable && spec.authority.mode != "subordinate-enroll")
         nodeList;
 
-      authorityGroupRegistry =
-        if primaryAuthorities != [ ]
-        then (builtins.head primaryAuthorities).authority.groups
-        else defaultGroupRegistry;
-
-      knownGroupNames = builtins.attrNames authorityGroupRegistry;
-
       findDuplicates = values:
         let
           counts = builtins.foldl'
@@ -99,19 +84,6 @@ let
           (spec: spec.join.enable && spec.join.rootCaPub != null && spec.join.rootCaPub != expectedCaPub)
           nodeList;
 
-      unknownGroupRefs = lib.concatMap
-        (spec:
-          let
-            referenced =
-              spec.join.requestedGroups
-              ++ spec.services.cpu.requiredGroups
-              ++ spec.services.gpu.requiredGroups
-              ++ spec.authority.attenuatedGroups;
-            bad = builtins.filter (group: !(builtins.elem group knownGroupNames)) referenced;
-          in
-          map (group: "${spec.sysname}:${group}") bad)
-        nodeList;
-
       anyVentiInFleet = builtins.any (spec: spec.services.venti.enable) nodeList;
       orphanFossilNodes =
         if anyVentiInFleet then [ ]
@@ -134,8 +106,6 @@ let
           "[E_FLEET_CA_PIN_MISMATCH] primary authorities disagree on rootCaPub: ${lib.concatMapStringsSep ", " nameOf authorityPinMismatches}"
         ++ lib.optional (joinPinMismatches != [ ])
           "[E_FLEET_CA_PIN_MISMATCH] joining node rootCaPub disagrees with authority '${expectedCaPub}': ${lib.concatMapStringsSep ", " nameOf joinPinMismatches}"
-        ++ lib.optional (unknownGroupRefs != [ ])
-          "[E_FLEET_UNKNOWN_GROUP] undefined group(s) not in authority registry: ${lib.concatStringsSep ", " unknownGroupRefs}"
         ++ lib.optional (orphanFossilNodes != [ ])
           "[E_FLEET_NO_VENTI_PROVIDER] fossil node(s) request ventiTarget=\"discover\" but 0 fleet nodes enable services.venti: ${lib.concatMapStringsSep ", " nameOf orphanFossilNodes}";
 

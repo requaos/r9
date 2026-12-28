@@ -4,9 +4,10 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
+use crypto::identity::Uid;
 use r9_9p::{Msg, NOFID, ORDWR, OREAD, OWRITE, Qid, Stat, VERSION, read_message, stat_check};
 use r9_infer::guardrail::{
-    InferenceLimits, InferenceScope, PrincipalCapability, SealedPrincipalClaims,
+    AuthTier, InferenceLimits, InferenceScope, PrincipalCapability, SealedPrincipalClaims,
     SealedTransportBridge,
 };
 use r9_infer::vfs::{DEFAULT_MAX_TOKENS, LlmServer};
@@ -211,25 +212,46 @@ impl Client {
     }
 }
 
+fn uid(value: u64) -> Uid {
+    Uid::new(value).unwrap()
+}
+
 fn claims(
-    auth_tier: u8,
+    auth_tier: AuthTier,
     provider_slot: u16,
-    principal_uid: u32,
-    mapped_local_uid: u32,
+    principal_uid: Option<Uid>,
+    mapped_uid: Option<Uid>,
     policy_seq: u64,
     perms: PermMask,
     scope: InferenceScope,
 ) -> SealedPrincipalClaims {
     SealedPrincipalClaims {
         provider_slot,
-        principal_uid,
-        mapped_local_uid,
         auth_tier,
+        principal_uid,
+        mapped_uid,
         policy_seq,
         scope_id: 7,
         perm_mask: perms.0,
         scope,
     }
+}
+
+fn member_claims(
+    uid_value: u64,
+    policy_seq: u64,
+    perms: PermMask,
+    scope: InferenceScope,
+) -> SealedPrincipalClaims {
+    claims(
+        AuthTier::DomainMember,
+        0,
+        Some(uid(uid_value)),
+        Some(uid(uid_value)),
+        policy_seq,
+        perms,
+        scope,
+    )
 }
 
 fn admin_perms() -> PermMask {
@@ -239,27 +261,19 @@ fn admin_perms() -> PermMask {
         .union(PermMask::DELEGATE)
 }
 
-fn member_cap(bridge: &SealedTransportBridge, uid: u32, policy_seq: u64) -> PrincipalCapability {
+fn member_cap(bridge: &SealedTransportBridge, uid_value: u64, policy_seq: u64) -> PrincipalCapability {
     bridge
-        .issue(claims(
-            2,
-            0,
-            uid,
-            uid,
-            policy_seq,
-            admin_perms(),
-            InferenceScope::RemoteLlm,
-        ))
+        .issue(member_claims(uid_value, policy_seq, admin_perms(), InferenceScope::RemoteLlm))
         .expect("valid member capability")
 }
 
 fn anon_cap(bridge: &SealedTransportBridge) -> PrincipalCapability {
     bridge
         .issue(claims(
+            AuthTier::Anonymous,
             0,
-            0,
-            r9_rbac::ANON_UID,
-            r9_rbac::ANON_UID,
+            None,
+            None,
             1,
             PermMask::READ.union(PermMask::STREAM),
             InferenceScope::RemoteLlm,
@@ -507,15 +521,7 @@ fn llm_vfs_fails_closed_without_bridge_or_verified_capability() {
     // ExportedGpu capability is outside the remote /mnt/llm scope.
     let bridge = SealedTransportBridge::new(BRIDGE_KEY);
     let gpu = bridge
-        .issue(claims(
-            2,
-            0,
-            1000,
-            1000,
-            1,
-            admin_perms(),
-            InferenceScope::ExportedGpu,
-        ))
+        .issue(member_claims(1000, 1, admin_perms(), InferenceScope::ExportedGpu))
         .unwrap();
     let mut server = LlmServer::demo()
         .unwrap()
@@ -644,15 +650,7 @@ fn serve_cli_accepts_remote_capability_wire_and_rejects_exported_gpu_scope() {
     let bridge = SealedTransportBridge::new(BRIDGE_KEY);
     let remote = member_cap(&bridge, 1000, 1);
     let gpu = bridge
-        .issue(claims(
-            2,
-            0,
-            4000,
-            4000,
-            1,
-            admin_perms(),
-            InferenceScope::ExportedGpu,
-        ))
+        .issue(member_claims(4000, 1, admin_perms(), InferenceScope::ExportedGpu))
         .expect("exported gpu capability");
     for (capability, allowed) in [(remote, true), (gpu, false)] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_r9-infer"))
@@ -741,7 +739,7 @@ fn serve_cli_fails_closed_without_an_authentic_capability() {
     let remote = member_cap(&bridge, 1000, 1);
     let key = hex_bytes(&BRIDGE_KEY);
     let mut tampered = remote.to_bytes();
-    tampered[39] ^= 0x80;
+    tampered[47] ^= 0x80;
     let wrong_key = hex_bytes(&[0x11; 32]);
     for (args, expected) in [
         (

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crypto::identity::Uid;
 use ds::gcra::{
     CongestionRegime, ReconstructionProvenance, compute_feedback_scales_with, encode_anon_q8,
 };
@@ -12,7 +13,8 @@ use meshviz::wire::{
     reconstruct_inspector_r9ms, validate_r9ms_v1_semantics, CoherentExpectation,
     CoherentFeedbackRecord, CoherentFlags, ConnFlags, EdgeFlags, MeshEdgeStatWire, OwnerKind,
     PaginationCursor, RecordFormat, SnapshotToken, WireError, MAX_RECORDS_PER_READ,
-    MAX_RESPONSE_BYTES,
+    MAX_RESPONSE_BYTES, OWNER_KIND_ANONYMOUS, OWNER_KIND_DOMAIN_MEMBER, OWNER_KIND_FEDERATED,
+    SYSTEM_OWNER_TIER,
 };
 
 fn hex_bytes(text: &str) -> Vec<u8> {
@@ -31,11 +33,14 @@ fn hex_bytes(text: &str) -> Vec<u8> {
     out
 }
 
-const R9MS_HEX: &str = "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000";
+const R9MS_HEX: &str = "52394d5307000000000102030405060708090a0b0c0d0e0f02e803000000000000071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a00000000000000";
 
 const R9MS_LINE: &str = "7 000102030405060708090a0b0c0d0e0f owner_uid=1000 auth_tier=2 lanes=0x07 flags=0x0010 window_ms=960 hop_count=1 rx_bps=84210400 tx_bps=12582912 total_rx=8941023232 total_tx=312094720 srtt_us=612 rttvar_us=44 min_rtt_us=390 inflight=65536 drops=3 policy_seq=42 scale_q8=38 shaping=1";
 
-const R9CF_HEX: &str = "5239434630303031010001000300000007000000c0030000000102030405060708090a0b0c0d0e0fe8030000020700000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300";
+const R9CF_HEX: &str = "5239434630303031010001000300000007000000c0030000000102030405060708090a0b0c0d0e0f02e803000000000000070000000000000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300";
+
+const OLD_R9MS_96_HEX: &str = "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000";
+const OLD_R9CF_144_HEX: &str = "5239434630303031010001000300000007000000c0030000000102030405060708090a0b0c0d0e0fe8030000020700000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300";
 
 const R9CS_HEX: &str = "5239435330303031c00300000700000000a00f000000000000d007000000000000000f0000000000008007000000000090010000320000007c01000000000000";
 
@@ -44,14 +49,17 @@ const R9CS_TEXT: &str = "version 1\nwindow_ms 960\nflags 0x00000007\nrx_bps 1024
 #[test]
 fn r9ms_golden_decodes_reencodes_and_matches_text_parity() {
     let bytes = hex_bytes(R9MS_HEX);
-    assert_eq!(bytes.len(), 96);
+    assert_eq!(bytes.len(), 104);
     let row = decode_r9ms(&bytes).expect("golden R9MS");
     assert_eq!(row.conv_id, 7);
     assert_eq!(
         row.peer_node_id,
         [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     );
-    assert_eq!(row.owner, OwnerKind::DomainMember { uid: 1000 });
+    assert_eq!(
+        row.owner,
+        OwnerKind::DomainMemberUid { uid: Uid::new(1000).unwrap() }
+    );
     assert_eq!(row.active_lanes, 7);
     assert_eq!(row.state_flags, EdgeFlags::RBAC_SHAPING);
     assert_eq!(row.window_ms, 960);
@@ -75,42 +83,51 @@ fn r9ms_golden_decodes_reencodes_and_matches_text_parity() {
 #[test]
 fn r9ms_owner_identity_cases_are_strict() {
     let cases = [
-        ("anonymous", 0xFFFF_FFFFu32, 0u8, true),
-        ("federated", 0x8000_0200, 1, true),
-        ("domain_member", 1000, 2, true),
-        ("system_pool", 0, 0xFF, true),
-        ("reserved_tier", 0, 3, false),
-        ("anon_wrong_tier", 0xFFFF_FFFF, 2, false),
-        ("system_nonzero_uid", 1, 0xFF, false),
-        ("federated_low_uid", 42, 1, false),
-        ("member_high_uid", 0x8000_0000, 2, false),
-        ("federated_anon_uid", 0xFFFF_FFFF, 1, false),
+        ("anonymous", OWNER_KIND_ANONYMOUS, 0u64, true),
+        ("federated", OWNER_KIND_FEDERATED, 0x8000_0200, true),
+        ("domain_member", OWNER_KIND_DOMAIN_MEMBER, 1000, true),
+        ("system_pool", SYSTEM_OWNER_TIER, 0, true),
+        ("reserved_kind", 3, 0, false),
+        ("anon_nonzero_uid", OWNER_KIND_ANONYMOUS, 1, false),
+        ("anon_old_sentinel_uid", OWNER_KIND_ANONYMOUS, 0xFFFF_FFFF, false),
+        ("system_nonzero_uid", SYSTEM_OWNER_TIER, 1, false),
+        ("federated_zero_uid", OWNER_KIND_FEDERATED, 0, false),
+        ("member_zero_uid", OWNER_KIND_DOMAIN_MEMBER, 0, false),
+        ("federated_high_uid", OWNER_KIND_FEDERATED, (1u64 << 63) + 1, true),
+        ("member_high_uid", OWNER_KIND_DOMAIN_MEMBER, 1u64 << 63, true),
+        ("federated_max_uid", OWNER_KIND_FEDERATED, u64::MAX, true),
     ];
-    for (name, uid, tier, valid) in cases {
-        let result = OwnerKind::from_wire(uid, tier);
+    for (name, kind, uid, valid) in cases {
+        let result = OwnerKind::from_wire(kind, uid);
         assert_eq!(result.is_ok(), valid, "owner identity case {name}");
         if let Ok(owner) = result {
-            assert_eq!(owner.to_wire(), (uid, tier), "roundtrip {name}");
+            assert_eq!(owner.to_wire(), (kind, uid), "roundtrip {name}");
         }
     }
     assert_eq!(
         OwnerKind::SystemPool.to_wire(),
-        (0, 0xFF),
-        "system sentinel never aliases anonymous"
+        (SYSTEM_OWNER_TIER, 0),
+        "system pool kind with UID 0 never aliases anonymous"
     );
+    assert_eq!(OwnerKind::Anonymous.to_wire(), (OWNER_KIND_ANONYMOUS, 0));
 }
 
 #[test]
 fn r9ms_malformed_vectors_match_golden_errors() {
     let cases = [
-        ("short", "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a0000", WireError::Truncated),
-        ("trailing", "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a00000000", WireError::TrailingBytes),
-        ("bad_magic", "52394d5407000000000102030405060708090a0b0c0d0e0fe803000002071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000", WireError::BadMagic),
-        ("nonzero_pad", "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002071000c003000001002601e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000", WireError::NonZeroReservedPad),
-        ("reserved_edge_flag", "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002072000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000", WireError::ReservedFlags),
-        ("reserved_lane", "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002081000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000", WireError::ReservedLanes),
-        ("window_over_960", "52394d5307000000000102030405060708090a0b0c0d0e0fe803000002071000c103000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000", WireError::InvalidWindow),
-        ("invalid_owner_tier", "52394d5307000000000102030405060708090a0b0c0d0e0f0000000003071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000", WireError::InvalidOwner),
+        ("short", "52394d5307000000000102030405060708090a0b0c0d0e0f02e803000000000000071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a000000000000", WireError::Truncated),
+        ("trailing", "52394d5307000000000102030405060708090a0b0c0d0e0f02e803000000000000071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a0000000000000000", WireError::TrailingBytes),
+        ("bad_magic", "52394d5407000000000102030405060708090a0b0c0d0e0f02e803000000000000071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a00000000000000", WireError::BadMagic),
+        ("nonzero_pad_byte43", "52394d5307000000000102030405060708090a0b0c0d0e0f02e803000000000000071000c003000001002601e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a00000000000000", WireError::NonZeroReservedPad),
+        ("nonzero_pad_tail", "52394d5307000000000102030405060708090a0b0c0d0e0f02e803000000000000071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a00000000000001", WireError::NonZeroReservedPad),
+        ("reserved_edge_flag", "52394d5307000000000102030405060708090a0b0c0d0e0f02e803000000000000073000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a00000000000000", WireError::ReservedFlags),
+        ("reserved_lane", "52394d5307000000000102030405060708090a0b0c0d0e0f02e803000000000000081000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a00000000000000", WireError::ReservedLanes),
+        ("window_over_960", "52394d5307000000000102030405060708090a0b0c0d0e0f02e803000000000000071000c103000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a00000000000000", WireError::InvalidWindow),
+        ("invalid_owner_kind", "52394d5307000000000102030405060708090a0b0c0d0e0f030000000000000000071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a00000000000000", WireError::InvalidOwner),
+        ("anon_old_sentinel_uid", "52394d5307000000000102030405060708090a0b0c0d0e0f00ffffffff00000000071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a00000000000000", WireError::InvalidOwner),
+        ("system_nonzero_uid", "52394d5307000000000102030405060708090a0b0c0d0e0fff0100000000000000071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a00000000000000", WireError::InvalidOwner),
+        ("federated_zero_uid", "52394d5307000000000102030405060708090a0b0c0d0e0f010000000000000000071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a00000000000000", WireError::InvalidOwner),
+        ("member_zero_uid", "52394d5307000000000102030405060708090a0b0c0d0e0f020000000000000000071000c003000001002600e0f20405000000000000c000000000000030ed140200000000309a1200000000640200002c0000008601000000000100030000002a00000000000000", WireError::InvalidOwner),
     ];
     for (name, hex, expected) in cases {
         assert_eq!(decode_r9ms(&hex_bytes(hex)), Err(expected), "malformed {name}");
@@ -118,16 +135,34 @@ fn r9ms_malformed_vectors_match_golden_errors() {
 }
 
 #[test]
+fn old_narrow_layouts_and_sentinels_are_rejected() {
+    let old_r9ms = hex_bytes(OLD_R9MS_96_HEX);
+    let old_r9cf = hex_bytes(OLD_R9CF_144_HEX);
+    assert_eq!(decode_r9ms(&old_r9ms), Err(WireError::Truncated));
+    assert_eq!(CoherentFeedbackRecord::decode(&old_r9cf), Err(WireError::Truncated));
+    // Padding an old narrow record to the new width does not make it valid.
+    let mut padded_old_r9ms = old_r9ms.clone();
+    padded_old_r9ms.extend_from_slice(&[0u8; 8]);
+    assert_eq!(decode_r9ms(&padded_old_r9ms), Err(WireError::NonZeroReservedPad));
+    let mut padded_old_r9cf = old_r9cf.clone();
+    padded_old_r9cf.extend_from_slice(&[0u8; 8]);
+    assert!(CoherentFeedbackRecord::decode(&padded_old_r9cf).is_err());
+}
+
+#[test]
 fn r9cf_golden_decodes_reencodes_and_malformed_vectors_match() {
     let bytes = hex_bytes(R9CF_HEX);
-    assert_eq!(bytes.len(), 144);
+    assert_eq!(bytes.len(), 152);
     let record = CoherentFeedbackRecord::decode(&bytes).expect("golden R9CF");
     assert_eq!(record.version, 1);
     assert_eq!(record.algorithm_version, 1);
     assert_eq!(record.flags, CoherentFlags::HEAVY_CONGESTION | CoherentFlags::SHAPING_ACTIVE);
     assert_eq!(record.conv_id, 7);
     assert_eq!(record.window_ms, 960);
-    assert_eq!(record.owner, OwnerKind::DomainMember { uid: 1000 });
+    assert_eq!(
+        record.owner,
+        OwnerKind::DomainMemberUid { uid: Uid::new(1000).unwrap() }
+    );
     assert_eq!(record.active_lanes, 7);
     assert_eq!(record.policy_seq, 4_294_967_297);
     assert_eq!(record.feedback_tick, 1000);
@@ -147,14 +182,17 @@ fn r9cf_golden_decodes_reencodes_and_malformed_vectors_match() {
     assert_eq!(record.encode().expect("encode").as_slice(), bytes.as_slice());
 
     let malformed = [
-        ("short", concat!("5239434630303031010001000300000007000000c0030000000102030405060708090a0b0c0d0e0fe8030000020700000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c0000008601000000000100020000000100000003000000000000001100000000000000000400040003330000040004000333"), WireError::Truncated),
-        ("trailing", concat!("5239434630303031010001000300000007000000c0030000000102030405060708090a0b0c0d0e0fe8030000020700000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c00000086010000000001000200000001000000030000000000000011000000000000000004000400033300000400040003330000"), WireError::TrailingBytes),
-        ("bad_magic", concat!("5239434630303032010001000300000007000000c0030000000102030405060708090a0b0c0d0e0fe8030000020700000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300"), WireError::BadMagic),
-        ("bad_version", concat!("5239434630303031020001000300000007000000c0030000000102030405060708090a0b0c0d0e0fe8030000020700000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300"), WireError::UnsupportedVersion),
-        ("bad_algorithm", concat!("5239434630303031010002000300000007000000c0030000000102030405060708090a0b0c0d0e0fe8030000020700000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300"), WireError::UnsupportedAlgorithm),
-        ("reserved_flag", concat!("5239434630303031010001000400000007000000c0030000000102030405060708090a0b0c0d0e0fe8030000020700000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300"), WireError::ReservedFlags),
-        ("nonzero_reserved0", concat!("5239434630303031010001000300010007000000c0030000000102030405060708090a0b0c0d0e0fe8030000020700000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300"), WireError::NonZeroReserved),
-        ("window_inverted", concat!("5239434630303031010001000300000007000000c0030000000102030405060708090a0b0c0d0e0fe8030000020700000100000001000000e80300000000000009000000000000008813000000000000a00f000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300"), WireError::InvalidWindow),
+        ("short", "5239434630303031010001000300000007000000c0030000000102030405060708090a0b0c0d0e0f02e803000000000000070000000000000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c0000008601000000000100020000000100000003000000000000001100000000000000000400040003330000040004000333", WireError::Truncated),
+        ("trailing", "5239434630303031010001000300000007000000c0030000000102030405060708090a0b0c0d0e0f02e803000000000000070000000000000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c00000086010000000001000200000001000000030000000000000011000000000000000004000400033300000400040003330000", WireError::TrailingBytes),
+        ("bad_magic", "5239434630303032010001000300000007000000c0030000000102030405060708090a0b0c0d0e0f02e803000000000000070000000000000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300", WireError::BadMagic),
+        ("bad_version", "5239434630303031020001000300000007000000c0030000000102030405060708090a0b0c0d0e0f02e803000000000000070000000000000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300", WireError::UnsupportedVersion),
+        ("bad_algorithm", "5239434630303031010002000300000007000000c0030000000102030405060708090a0b0c0d0e0f02e803000000000000070000000000000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300", WireError::UnsupportedAlgorithm),
+        ("reserved_flag", "5239434630303031010001000400000007000000c0030000000102030405060708090a0b0c0d0e0f02e803000000000000070000000000000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300", WireError::ReservedFlags),
+        ("nonzero_reserved0", "5239434630303031010001000300010007000000c0030000000102030405060708090a0b0c0d0e0f02e803000000000000070000000000000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300", WireError::NonZeroReserved),
+        ("nonzero_reserved50", "5239434630303031010001000300000007000000c0030000000102030405060708090a0b0c0d0e0f02e803000000000000070100000000000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300", WireError::NonZeroReserved),
+        ("window_inverted", "5239434630303031010001000300000007000000c0030000000102030405060708090a0b0c0d0e0f02e803000000000000070000000000000100000001000000e80300000000000009000000000000008813000000000000a00f000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300", WireError::InvalidWindow),
+        ("invalid_owner_kind", "5239434630303031010001000300000007000000c0030000000102030405060708090a0b0c0d0e0f030000000000000000070000000000000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300", WireError::InvalidOwner),
+        ("anon_old_sentinel_uid", "5239434630303031010001000300000007000000c0030000000102030405060708090a0b0c0d0e0f00ffffffff00000000070000000000000100000001000000e803000000000000090000000000000040f600000000000000fa000000000000640200002c000000860100000000010002000000010000000300000000000000110000000000000000040004000333000004000400033300", WireError::InvalidOwner),
     ];
     for (name, hex, expected) in malformed {
         assert_eq!(
@@ -431,7 +469,7 @@ fn consistent_coherent_record() -> (CoherentFeedbackRecord, CoherentExpectation)
         conv_id: 7,
         window_ms: 960,
         peer_node_id: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-        owner: OwnerKind::DomainMember { uid: 1000 },
+        owner: OwnerKind::DomainMemberUid { uid: Uid::new(1000).unwrap() },
         active_lanes: 7,
         policy_seq: 4_294_967_297,
         feedback_tick: 1000,
@@ -567,7 +605,7 @@ fn sample_r9ms(conv_id: u32, peer_tag: u8, drop_count: u32) -> MeshEdgeStatWire 
     MeshEdgeStatWire {
         conv_id,
         peer_node_id: [peer_tag; 16],
-        owner: OwnerKind::DomainMember { uid: 1000 },
+        owner: OwnerKind::DomainMemberUid { uid: Uid::new(1000).unwrap() },
         active_lanes: 0x07,
         state_flags: EdgeFlags(0),
         window_ms: 960,
@@ -589,64 +627,64 @@ fn sample_r9ms(conv_id: u32, peer_tag: u8, drop_count: u32) -> MeshEdgeStatWire 
 #[test]
 fn pagination_is_whole_record_bounded_and_distinguishes_short_buffer_from_eof() {
     assert_eq!(MAX_RECORDS_PER_READ, 512);
-    assert_eq!(MAX_RESPONSE_BYTES, 73_728);
-    assert_eq!(RecordFormat::R9ms.record_len(), 96);
-    assert_eq!(RecordFormat::R9cf.record_len(), 144);
+    assert_eq!(MAX_RESPONSE_BYTES, 77_824);
+    assert_eq!(RecordFormat::R9ms.record_len(), 104);
+    assert_eq!(RecordFormat::R9cf.record_len(), 152);
 
     // Fixture pagination cases.
     assert_eq!(
-        page_record_range(RecordFormat::R9ms, 2, 0, 95),
+        page_record_range(RecordFormat::R9ms, 2, 0, 103),
         Err(WireError::ShortBuffer)
     );
     assert_eq!(
-        page_record_range(RecordFormat::R9ms, 2, 1, 96),
+        page_record_range(RecordFormat::R9ms, 2, 1, 104),
         Err(WireError::InvalidOffset)
     );
-    assert_eq!(page_record_range(RecordFormat::R9ms, 2, 0, 192), Ok(0..2));
-    assert_eq!(page_record_range(RecordFormat::R9ms, 2, 0, 191), Ok(0..1));
-    assert_eq!(page_record_range(RecordFormat::R9ms, 1, 96, 96), Ok(1..1));
-    assert_eq!(page_record_range(RecordFormat::R9ms, 0, 0, 96), Ok(0..0));
+    assert_eq!(page_record_range(RecordFormat::R9ms, 2, 0, 208), Ok(0..2));
+    assert_eq!(page_record_range(RecordFormat::R9ms, 2, 0, 207), Ok(0..1));
+    assert_eq!(page_record_range(RecordFormat::R9ms, 1, 104, 104), Ok(1..1));
+    assert_eq!(page_record_range(RecordFormat::R9ms, 0, 0, 104), Ok(0..0));
     assert_eq!(
-        page_record_range(RecordFormat::R9ms, 1000, 0, 512 * 96),
+        page_record_range(RecordFormat::R9ms, 1000, 0, 512 * 104),
         Ok(0..512)
     );
     assert_eq!(
-        page_record_range(RecordFormat::R9ms, 1000, 0, 999 * 96),
+        page_record_range(RecordFormat::R9ms, 1000, 0, 999 * 104),
         Ok(0..512)
     );
     assert_eq!(
-        page_record_range(RecordFormat::R9cf, 2, 0, 143),
+        page_record_range(RecordFormat::R9cf, 2, 0, 151),
         Err(WireError::ShortBuffer)
     );
     assert_eq!(
-        page_record_range(RecordFormat::R9cf, 2, 1, 144),
+        page_record_range(RecordFormat::R9cf, 2, 1, 152),
         Err(WireError::InvalidOffset)
     );
-    assert_eq!(page_record_range(RecordFormat::R9cf, 2, 0, 288), Ok(0..2));
-    assert_eq!(page_record_range(RecordFormat::R9cf, 1, 144, 144), Ok(1..1));
+    assert_eq!(page_record_range(RecordFormat::R9cf, 2, 0, 304), Ok(0..2));
+    assert_eq!(page_record_range(RecordFormat::R9cf, 1, 152, 152), Ok(1..1));
 
     // >80-record table encodes and decodes as complete pages.
     let rows: Vec<MeshEdgeStatWire> = (0..90)
         .map(|idx| sample_r9ms(idx, (idx % 251) as u8, idx))
         .collect();
     let table = encode_r9ms_page(&rows).expect("encode table");
-    assert_eq!(table.len(), 90 * 96);
+    assert_eq!(table.len(), 90 * 104);
     assert_eq!(decode_r9ms_page(&table).expect("decode table"), rows);
-    let page = &table[0..80 * 96];
+    let page = &table[0..80 * 104];
     let decoded_page = decode_r9ms_page(page).expect("decode 80-row page");
     assert_eq!(decoded_page.len(), 80);
-    let remaining = &table[80 * 96..];
+    let remaining = &table[80 * 104..];
     assert_eq!(decode_r9ms_page(remaining).expect("decode tail").len(), 10);
     assert!(decode_r9ms_page(&[]).expect("true EOF").is_empty());
 
     // Sub-record buffer and split record are short buffers, never EOF.
-    assert_eq!(decode_r9ms_page(&table[..95]), Err(WireError::ShortBuffer));
-    assert_eq!(decode_r9ms_page(&table[..97]), Err(WireError::ShortBuffer));
+    assert_eq!(decode_r9ms_page(&table[..103]), Err(WireError::ShortBuffer));
+    assert_eq!(decode_r9ms_page(&table[..105]), Err(WireError::ShortBuffer));
     assert_eq!(decode_r9ms_page(&table[..table.len() - 1]), Err(WireError::ShortBuffer));
     // Oversized response and too many records are rejected.
     let oversized = vec![0u8; MAX_RESPONSE_BYTES + 1];
     assert_eq!(decode_r9ms_page(&oversized), Err(WireError::ResponseTooLarge));
-    let too_many = vec![0u8; 513 * 96];
+    let too_many = vec![0u8; 513 * 104];
     assert_eq!(decode_r9ms_page(&too_many), Err(WireError::ResponseTooLarge));
     assert_eq!(
         encode_r9ms_page(&vec![rows[0].clone(); 513]),
@@ -656,7 +694,7 @@ fn pagination_is_whole_record_bounded_and_distinguishes_short_buffer_from_eof() 
     r9cf.peer_node_id = [7; 16];
     let cf_bytes = r9cf.encode().unwrap();
     assert_eq!(decode_r9cf_page(&cf_bytes).unwrap(), vec![r9cf.clone()]);
-    assert_eq!(decode_r9cf_page(&cf_bytes[..143]), Err(WireError::ShortBuffer));
+    assert_eq!(decode_r9cf_page(&cf_bytes[..151]), Err(WireError::ShortBuffer));
     assert!(decode_r9cf_page(&[]).unwrap().is_empty());
     assert_eq!(
         encode_r9cf_page(&vec![r9cf; 513]),
@@ -669,33 +707,33 @@ fn pagination_cursor_is_strict_aligned_and_generation_checked() {
     let token = SnapshotToken::new(7, 11);
     let mut cursor = PaginationCursor::new(RecordFormat::R9ms);
     let count = cursor.next_count(80);
-    assert_eq!(count, 80 * 96);
+    assert_eq!(count, 80 * 104);
     assert_eq!(
-        cursor.advance(0, token, 80 * 96, 80),
+        cursor.advance(0, token, 80 * 104, 80),
         Ok(80)
     );
-    assert_eq!(cursor.offset(), 80 * 96);
+    assert_eq!(cursor.offset(), 80 * 104);
     assert_eq!(cursor.records_collected(), 80);
     assert!(!cursor.is_finished());
     // Stale generation on offset > 0 resets and reports StaleSnapshot.
     let newer = SnapshotToken::new(8, 12);
     assert_eq!(
-        cursor.advance(80 * 96, newer, 10 * 96, 80),
+        cursor.advance(80 * 104, newer, 10 * 104, 80),
         Err(WireError::StaleSnapshot)
     );
     assert_eq!(cursor.offset(), 0, "stale snapshot resets to offset 0");
     assert_eq!(cursor.token(), None);
     assert_eq!(cursor.records_collected(), 0);
     // Restart at offset 0 with the new generation and finish cleanly.
-    assert_eq!(cursor.advance(0, newer, 80 * 96, 80), Ok(80));
-    assert_eq!(cursor.advance(80 * 96, newer, 10 * 96, 80), Ok(10));
-    assert_eq!(cursor.offset(), 90 * 96);
-    assert_eq!(cursor.advance(90 * 96, newer, 0, 80), Ok(0));
+    assert_eq!(cursor.advance(0, newer, 80 * 104, 80), Ok(80));
+    assert_eq!(cursor.advance(80 * 104, newer, 10 * 104, 80), Ok(10));
+    assert_eq!(cursor.offset(), 90 * 104);
+    assert_eq!(cursor.advance(90 * 104, newer, 0, 80), Ok(0));
     assert!(cursor.is_finished());
     assert_eq!(cursor.records_collected(), 90);
     // Unaligned offset and short page are rejected.
     let mut cursor = PaginationCursor::new(RecordFormat::R9ms);
-    assert_eq!(cursor.advance(1, token, 96, 80), Err(WireError::InvalidOffset));
-    assert_eq!(cursor.advance(0, token, 95, 80), Err(WireError::ShortBuffer));
-    assert_eq!(cursor.advance(0, token, 2 * 96, 80), Ok(2));
+    assert_eq!(cursor.advance(1, token, 104, 80), Err(WireError::InvalidOffset));
+    assert_eq!(cursor.advance(0, token, 103, 80), Err(WireError::ShortBuffer));
+    assert_eq!(cursor.advance(0, token, 2 * 104, 80), Ok(2));
 }

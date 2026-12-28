@@ -248,7 +248,7 @@ Roaring sets track physical-page pools, slab allocation state, leaseholder sets,
 
 - **Lease coherence and union mounts.** Inline reader sets spill to Roaring sets; revocation fences unresponsive clients without dropping the pooled connection. Union lookup caches routes and handles degraded peers.
 - **Live migration.** Process state, dirty pages, and sealed frames move between nodes with architecture-specific recovery paths.
-- **Identity and federation.** MeshCerts, `domctl`, RBAC policies, and Roads federation provide authenticated peers and scoped permissions.
+- **Identity and federation.** Canonical `R9CRED` credentials, `domctl`, unified full-width RBAC policies, and Roads federation provide authenticated peers and scoped permissions.
 - **Declarative systems.** `r9-nixcfg`, `r9-rebuild`, `r9pkgs`, and the installer describe generations, services, packages, and desktop layouts.
 - **Desktop and terminal.** Native `rio`, V3D/VirtIO graphics, and `r9term` provide local and remote interactive environments.
 

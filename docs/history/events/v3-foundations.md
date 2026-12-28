@@ -17,7 +17,7 @@ The milestone comprised 78 plans and 180 tasks across the cross-build harness, d
 - Committed the threat model and a single `port::rfork` definition with generated header drift checks.
 - Added HKDF-SHA256, ChaCha20, keyed BLAKE3, key hierarchy, TPHT, Roaring and inline `ClientSet`, with RFC vectors, independent Python KATs and Miri.
 - Built the initial 28-byte-header AEAD wire, per-connection/direction keys, in-band rekey, page ciphertext bodies, extension TLVs and stateless capabilities, and the first FidHandle/FidEntry implementation.
-- Closed 3 critical and 9 warning review findings, then re-ran host suites and owner stops. At `0dd1037`, KVM, native TCG, and full q35 gates passed; `main` was published at `bb68d98`.
+- Closed 3 critical and 9 warning review findings, then re-ran host suites and the recorded owner reviews. At `0dd1037`, KVM, native TCG, and full q35 gates passed; `main` was published at `bb68d98`.
 - Preserved plain 9P2000 behavior and the boot-to-rio invariant throughout.
 
 The milestone audit scored 38/38 requirements, 4/4 phases, 10/10 integration links and 4/4 flows, with `tech_debt` rather than “no issues.” It explicitly says no production module constructed the AEAD Session/FidTable at that point and no live authenticated two-machine connection was in scope.
@@ -26,14 +26,14 @@ The milestone audit scored 38/38 requirements, 4/4 phases, 10/10 integration lin
 
 | Evidence class | What was established | Limit |
 |---|---|---|
-| Host | 14 wire legs with scalar twins, crypto KATs, Miri, UAT 112/112 on the wire phase and 3/3 on design/crypto | `test-9p` and xtask's own tests were still manual-only outside CI at close. |
+| Host | 14 wire legs with scalar twins, crypto KATs, Miri, user acceptance tests 112/112 on the wire-transport phase and 3/3 on design/crypto | `test-9p` and xtask's own tests were still manual-only outside CI at close. |
 | QEMU x86_64 | q35 KVM, TCG and full gates at `0dd1037` | The boot selected plain 9P, not the new AEAD engine. |
 | QEMU aarch64 | Quick-pass evidence | Full HVF remained a later obligation. |
 | Minimega | None | No live two-machine AEAD proof. |
 | Physical | None | No hardware transport or DMA validation. |
-| Integration | One manifest flip/flip-back and r9-owned gates | Later Track P and retirement changed the supply model again. |
+| Integration | One manifest flip/flip-back and r9-owned gates | Later native userland and kernel-device work, and then the Harvey retirement, changed the supply model again. |
 
-A fixed-output ISO rebuild initially relied on a cached path. The second owner stop forced `--rebuild`, which reproduced the same hash. The audit retracted the stronger claim that the gap fixes had moved linked kernel bytes: host tests proved the fixes, while the booted kernel did not select AEAD. The TPHT home-hit measurement also used fixture-sized banks rather than the production default, and the first FidShard used zero banks; these were recorded, not hidden.
+A fixed-output ISO rebuild initially relied on a cached path. The second owner review forced `--rebuild`, which reproduced the same hash. The audit retracted the stronger claim that the gap fixes had moved linked kernel bytes: host tests proved the fixes, while the booted kernel did not select AEAD. The TPHT home-hit measurement also used fixture-sized banks rather than the production default, and the first FidShard used zero banks; these were recorded, not hidden.
 
 ## Deferrals and superseding decisions
 
@@ -57,5 +57,5 @@ A fixed-output ISO rebuild initially relied on a cached path. The second owner s
 - [Harness verification](../../../.planning/milestones/v3.0-phases/01-stage-p0-cross-build-harness/01-VERIFICATION.md)
 - [Crypto/data-structure verification](../../../.planning/milestones/v3.0-phases/03-guide-phase-1-crypto-and-ds-foundations/03-VERIFICATION.md)
 - [AEAD verification](../../../.planning/milestones/v3.0-phases/04-guide-phase-2-9p2000-aead-transport-and-fidtable/04-VERIFICATION.md)
-- [Second owner-stop execution summary](../../../.planning/milestones/v3.0-phases/04-guide-phase-2-9p2000-aead-transport-and-fidtable/04-25-SUMMARY.md)
+- [Second owner-review rebuild and verification summary](../../../.planning/milestones/v3.0-phases/04-guide-phase-2-9p2000-aead-transport-and-fidtable/04-25-SUMMARY.md)
 - [Retrospective](../../../.planning/RETROSPECTIVE.md)

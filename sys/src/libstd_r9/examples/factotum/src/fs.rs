@@ -102,11 +102,11 @@ impl<E: Env> FactotumFs<E> {
         self
     }
 
-    pub fn with_noise_v2(self) -> Self
+    pub fn with_noise(self) -> Self
     where
-        E: crate::proto::noise_ik_v2::Provider,
+        E: crate::proto::noise_ik::Provider,
     {
-        self.with_segment_start(crate::proto::noise_ik_v2::start)
+        self.with_segment_start(crate::proto::noise_ik::start)
     }
 
     pub fn env(&self) -> &E {
@@ -147,7 +147,7 @@ impl<E: Env> FactotumFs<E> {
     /// Open a key vault and load its keys (`factotum -v`).
     pub fn unlock_vault(&mut self, path: &str, passphrase: &[u8]) -> Result<usize, String> {
         let mut ctx = self.ctx();
-        crate::vault::unlock(&mut ctx, path, passphrase, None).map(|r| r.keys)
+        crate::meshkey::unlock_profile(&mut ctx, path, passphrase, None).map(|r| r.keys)
     }
 
     fn fill_stat(&self, name: &str, qtype: u8, path: u64, mode: u32) -> Stat {
@@ -568,26 +568,37 @@ mod tests {
     }
 
     #[test]
-    fn segmented_opt_in_and_invalid_result_fail_before_any_reply_part() {
+    fn rejects_start2_and_old_profile_verbs() {
+        let mut fs = FactotumFs::new(FactotumConfig::new("test"), TestEnv::new());
+        let mut fid = rpc_fid(&mut fs, 3);
+        assert!(fs.write(&mut fid, 0, b"start2 proto=noise_ik role=server profile=test").is_err());
+
+        let mut fid = rpc_fid(&mut fs, 4);
+        fs.write(&mut fid, 0, b"start proto=noise_ik role=server dom=lab.r9").unwrap();
+        assert!(fs.read(&mut fid, 0, &mut [0; 64]).is_err());
+
+        let mut fid = rpc_fid(&mut fs, 5);
+        fs.write(&mut fid, 0, b"start proto=noise_ik role=client profile=import").unwrap();
+        assert!(fs.read(&mut fid, 0, &mut [0; 64]).is_err());
+    }
+
+    #[test]
+    fn canonical_segmented_rpc_fails_before_any_reply_part_on_invalid_result() {
         use crate::rpc::segments::{Body, Kind};
         use crate::rpc::{Protocol, SegmentRole, local_segments};
 
         let mut fs = FactotumFs::new(FactotumConfig::new("test"), TestEnv::new());
-        let mut fid = rpc_fid(&mut fs, 3);
-        fs.write(&mut fid, 0, b"start2 proto=noise_ik role=server test").unwrap();
-        assert!(fs.read(&mut fid, 0, &mut [0; 64]).is_err());
-        assert!(fs.write(&mut fid, 0, b"start proto=noise_ik").is_err());
-
         let mut ctx = fs.ctx();
-        let rpc = local_segments(&mut ctx, "test".into(), |_, _, role, _| {
-            assert!(role == SegmentRole::Server);
+        let rpc = local_segments(&mut ctx, "test".into(), |_, _, role, params| {
+            assert_eq!(role, SegmentRole::Server);
+            assert_eq!(params, "profile=test");
             Ok(Protocol::Server(Box::new(|msg1| {
                 assert_eq!(msg1, &[9; 8001]);
                 Ok((vec![7; 240], vec![0; 107]))
             })))
         });
         let msg1 = Body::new(Kind::Msg1, vec![9; 8001]).unwrap();
-        assert!(rpc.server("test", &msg1).is_err());
+        assert!(rpc.server("profile=test", &msg1).is_err());
     }
 
     fn run_9p(fs: &mut FactotumFs<TestEnv>, reqs: &[Msg]) -> Vec<Msg> {

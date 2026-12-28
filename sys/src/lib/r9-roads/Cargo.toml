@@ -11,4 +11,5 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 crypto = { path = "../../../../crypto" }
+ds = { path = "../../../../ds" }
 r9-rbac = { path = "../r9-rbac" }

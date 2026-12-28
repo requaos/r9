@@ -8,7 +8,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crypto::identity::login::{ParsedLogin, SessionId};
+use crypto::identity::{
+    BundledCertificate, CertificateFields, CertificateRef, Domain, IssuerId, KeyId,
+    ParsedCredential, Serial, Subject, Uid,
+};
+use crypto::key::{DalekEd25519, Ed25519Signer};
 use crypto::mac::blake3_hash;
+use ds::idset64::IdSet64;
 use port::migration_wire::{
     DIRTY_FLAG_FROZEN_FINAL, DirtyDomain, DirtyMapHeader, DirtySegmentDesc, GpuStateHeader,
     MigArch, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, ProcSnapHeader, RECLAIM_STATUS_COMMITTED,
@@ -54,11 +61,36 @@ pub struct SimProcess {
     pub vm: Option<VmPayload>,
     pub mutate_rounds: BTreeSet<u16>,
     pub hot_pages: Vec<u64>,
+    pub identity: Vec<u8>,
     pub freeze_count: u64,
     pub thaw_count: u64,
     pub revokes: u64,
     pub generation: u32,
     venti_blobs: BTreeMap<[u8; 32], Vec<u8>>,
+}
+
+fn sim_login_block(pid: u32) -> Vec<u8> {
+    let domain = Domain([0xab; 16]);
+    let uid = Uid::new(9007199254740993).unwrap();
+    let fields = CertificateFields {
+        reference: CertificateRef {
+            domain,
+            issuer_id: IssuerId::new([4; 16]).unwrap(),
+            serial: Serial::new(4294967298).unwrap(),
+        },
+        subject: Subject::User(uid),
+        issuer_kid: KeyId::new(1).unwrap(),
+        valid_from: 1,
+        expires: 12,
+        static_x25519_pub: [11; 32],
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[55; 32]),
+    };
+    let groups = IdSet64::from_sorted_unique(&[0, 63, 64, 4294967297]).unwrap();
+    let leaf = BundledCertificate::sign(fields, &groups, &[33; 32]).unwrap();
+    let credential = ParsedCredential::new(leaf, None).unwrap();
+    let mut sid = [0x5a; 16];
+    sid[12..16].copy_from_slice(&pid.to_le_bytes());
+    ParsedLogin::encode(&credential, SessionId(sid), domain, &groups).unwrap()
 }
 
 impl SimProcess {
@@ -155,6 +187,7 @@ impl SimProcess {
             },
         ];
 
+        let dirty: BTreeSet<u64> = ram.keys().copied().collect();
         let mut ns_blob = Vec::new();
         for (mount_slot, (spec, point)) in
             [(b"/srv/a".as_slice(), b"/a".as_slice()), (b"/srv/b", b"/b")].into_iter().enumerate()
@@ -169,7 +202,7 @@ impl SimProcess {
             .expect("sim mount entry");
         }
 
-        let dirty: BTreeSet<u64> = ram.keys().copied().collect();
+
         Self {
             pid,
             arch,
@@ -189,6 +222,7 @@ impl SimProcess {
             vm: None,
             mutate_rounds: BTreeSet::new(),
             hot_pages,
+            identity: sim_login_block(pid),
             freeze_count: 0,
             thaw_count: 0,
             revokes: 0,
@@ -203,6 +237,10 @@ impl SimProcess {
 
     pub fn set_mutation_rounds(&mut self, rounds: impl IntoIterator<Item = u16>) {
         self.mutate_rounds = rounds.into_iter().collect();
+    }
+
+    pub fn clear_identity(&mut self) {
+        self.identity.clear();
     }
 
     pub fn install_gpu(&mut self) {
@@ -368,6 +406,9 @@ impl MigSource for SimProcess {
         if !self.frozen {
             return Err(MigError::Source("snapshot requires a frozen process".into()));
         }
+        if self.identity.is_empty() {
+            return Err(MigError::Source("proc_mig: snapshot requires a login identity".into()));
+        }
         let ureg_bytes: u32 = self
             .threads
             .iter()
@@ -401,6 +442,7 @@ impl MigSource for SimProcess {
             ns_blob: self.ns_blob.clone(),
             gpu: self.gpu.clone(),
             vm: self.vm.clone(),
+            identity: self.identity.clone(),
         })
     }
 
@@ -585,6 +627,7 @@ impl MigTarget for SimTarget {
         if self.reject_snapshot {
             return Err(MigError::Target("snapshot install refused by injection".into()));
         }
+        crate::engine::encode_snapshot_raw(snapshot).map_err(MigError::Target)?;
         if snapshot.header.arch != self.arch {
             return Err(MigError::ArchMismatch { source: snapshot.header.arch, target: self.arch });
         }

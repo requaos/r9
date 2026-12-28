@@ -1,18 +1,12 @@
-//! factotum's view of a domain's revocation list under the one policy in
-//! `crypto::crl` (login step 9).
-//!
-//! A `mesh_crl dom= path=` key names a signed `revoked.roar`.  Every read is
-//! verified against the `mesh_ca` key, refused if it rolls `crl_seq` or the
-//! epoch back (`CrlFloor`; the accepted values are kept on the key as
-//! `seq=` and `epoch=`, so an admin can also pin a floor), and judged by
-//! `crypto::crl::freshness`.  A failed read keeps the last verified view.
-//! An inline `mesh_crl serials= uids= floor=` key is a local list with no
-//! signature or epoch: freshness is not enforced for it.
+//! factotum's canonical view of a domain's signed `R9CRL\0\0\0` list under
+//! the independently pinned `mesh_ca` root. A missing, stale, malformed,
+//! rolled-back or wrongly signed list is refused fail-closed.
 
 use std::collections::BTreeMap;
 
-use crypto::cert::{InlineAuthorityDir, RoaringCrl, RoaringSet};
-use crypto::crl::{CrlFloor, CrlStamp, Freshness, current_epoch, decode_crl, freshness};
+use crypto::crl::{CrlStamp, Freshness, current_epoch, freshness};
+use crypto::identity::{CrlFields, CrlState, RootPin, VerifiedCrl};
+use crypto::mac::blake3_hash;
 
 use crate::env::Env;
 use crate::proto::ProtoKind;
@@ -20,140 +14,148 @@ use crate::proto::noise_ik::find_key;
 use crate::rpc::CoreCtx;
 
 /// One domain's CRL as factotum last verified it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CrlView {
-    /// The revocations.
-    pub crl: RoaringCrl,
-    /// The signed file's stamp; `None` for an inline list or no key.
-    pub stamp: Option<CrlStamp>,
-    /// The highest `crl_seq` and epoch accepted.
-    pub floor: CrlFloor,
-    /// The verdict, for a signed CRL only.
-    pub freshness: Option<Freshness>,
-    /// Why the last read was refused, when the view is an older one.
+    /// Signed list fields.
+    pub fields: CrlFields,
+    /// BLAKE3 of the exact canonical `R9CRL\0\0\0` bytes.
+    pub digest: [u8; 32],
+    /// Trusted source publication time.
+    pub published_unix: u64,
+    /// The freshness verdict at the time of load.
+    pub freshness: Freshness,
+    /// Why the last read was refused, when an older view is retained.
     pub error: Option<String>,
 }
 
+impl Default for CrlView {
+    fn default() -> Self {
+        Self {
+            fields: CrlFields { seq: 0, min_valid_epoch: 0, current_epoch: 0 },
+            digest: [0; 32],
+            published_unix: 0,
+            freshness: Freshness::Stale(crypto::crl::Stale::NoCrl),
+            error: Some("no verified domain CRL".to_string()),
+        }
+    }
+}
+
 impl CrlView {
-    /// The epoch certificates are checked against.
+    /// The epoch certificates are checked against: the published epoch,
+    /// never below the configured `mesh_ca epoch=` floor.
     pub fn epoch(&self, configured_floor: u16) -> u16 {
-        current_epoch(self.floor.epoch, configured_floor)
+        current_epoch(self.fields.current_epoch, configured_floor)
     }
 
-    /// `Err` when a signed CRL is not fresh (owner Q5: no mesh dials or
-    /// serving).  An inline list or no key is never refused here.
+    /// `Err` when the view is not fresh or carries a read error.
     pub fn require_fresh(&self) -> Result<(), String> {
-        match self.freshness {
-            Some(f) if !f.is_fresh() => Err(match &self.error {
-                Some(e) => format!("{f} ({e})"),
-                None => f.to_string(),
-            }),
-            _ => Ok(()),
+        if let Some(e) = &self.error {
+            return Err(format!("{} ({e})", self.freshness));
         }
+        if !self.freshness.is_fresh() {
+            return Err(self.freshness.to_string());
+        }
+        Ok(())
     }
 }
 
 /// The last verified signed view per domain.
 pub type CrlViews = BTreeMap<String, CrlView>;
 
-fn u_attr<T: std::str::FromStr + Default>(v: Option<&str>) -> T {
-    v.and_then(|v| v.parse().ok()).unwrap_or_default()
-}
-
-/// Load `dom`'s CRL view.  A signed CRL that cannot be read, verified or is
-/// a rollback is an error unless an earlier view of it verified.
+/// Load `dom`'s fresh canonical CRL view. Requires canonical `mesh_ca`
+/// (`issuer=`, `kid=`, `pub=`) and a signed `mesh_crl path=` key.
 pub fn load<E: Env>(
     ctx: &mut CoreCtx<'_, E>,
     dom: &str,
     ca_pub: &[u8; 32],
 ) -> Result<CrlView, String> {
-    let Some(key) = find_key(ctx, ProtoKind::MeshCrl, dom, "") else {
-        return Ok(CrlView::default());
-    };
-    let Some(path) = key.attr.find_val("path").map(str::to_string) else {
-        return inline(&key.attr);
-    };
-    let now = ctx.env.now_unix();
-    let cached = ctx.ring.crl_views.get(dom).cloned();
-    let pinned = CrlFloor {
-        seq: u_attr(key.attr.find_val("seq")),
-        epoch: u_attr(key.attr.find_val("epoch")),
-    };
-    let mut floor = cached.as_ref().map_or(pinned, |v| v.floor);
-    floor.seq = floor.seq.max(pinned.seq);
-    floor.epoch = floor.epoch.max(pinned.epoch);
-    match read_signed(ctx, &path, dom, ca_pub, floor, now) {
-        Ok((crl, stamp, header)) => {
-            floor.raise(&header);
-            let view = CrlView {
-                crl,
-                stamp: Some(stamp),
-                floor,
-                freshness: Some(freshness(Some(&stamp), floor.epoch, now)),
-                error: None,
-            };
-            ctx.ring.set_attr(key.id, "seq", &floor.seq.to_string());
-            ctx.ring.set_attr(key.id, "epoch", &floor.epoch.to_string());
-            ctx.ring.crl_views.insert(dom.to_string(), view.clone());
-            Ok(view)
-        }
-        Err(e) => match cached {
-            Some(mut view) => {
-                view.freshness = Some(freshness(view.stamp.as_ref(), view.floor.epoch, now));
-                view.error = Some(e);
-                Ok(view)
-            }
-            None => Err(e),
-        },
-    }
+    let (_, _, view, _) = load_with_pin(ctx, dom, Some(ca_pub))?;
+    Ok(view)
 }
 
-fn read_signed<E: Env>(
+pub(crate) fn load_for<E: Env>(
     ctx: &mut CoreCtx<'_, E>,
-    path: &str,
     dom: &str,
-    ca_pub: &[u8; 32],
-    floor: CrlFloor,
-    now: u64,
-) -> Result<(RoaringCrl, CrlStamp, crypto::cert::SignedCrlHeader), String> {
-    let raw = ctx.env.read_file(path).map_err(|e| format!("CRL read failed ({path}): {e}"))?;
-    // The pinned mesh_ca key signs; its kid is not checked here (as before).
-    let kid = raw.get(6..8).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
-    let authority =
-        InlineAuthorityDir { root_kid: kid, root_ed25519_pub: *ca_pub, delegated: None };
-    let (crl, header) = decode_crl(&raw, dom, &authority, floor.epoch, floor.seq)
-        .map_err(|e| format!("CRL header verification failed ({path}): {e:?}"))?;
-    floor.admit(&header).map_err(|e| format!("{e} ({path})"))?;
-    let published = ctx.env.file_mtime(path).unwrap_or(now);
-    Ok((crl, CrlStamp::of(&header, published), header))
+) -> Result<(RootPin, u16, CrlView, CrlState), String> {
+    load_with_pin(ctx, dom, None)
 }
 
-fn inline(attr: &crate::attr::AttrList) -> Result<CrlView, String> {
-    let list = |field: &str| -> Result<Vec<u32>, String> {
-        let Some(s) = attr.find_val(field) else {
-            return Ok(Vec::new());
-        };
-        s.split(',')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(|p| p.parse::<u32>().map_err(|_| format!("invalid u32 in mesh_crl {field}={s}")))
-            .collect()
+fn load_with_pin<E: Env>(
+    ctx: &mut CoreCtx<'_, E>,
+    dom: &str,
+    expected_pub: Option<&[u8; 32]>,
+    ) -> Result<(RootPin, u16, CrlView, CrlState), String> {
+    let Some(ca) = find_key(ctx, ProtoKind::MeshCa, dom, "") else {
+        return Err(format!("no mesh_ca key for dom {dom}"));
     };
-    let serials = list("serials")?;
-    let uids = list("uids")?;
-    let min_valid_epoch = match attr.find_val("floor") {
-        Some(v) => v
-            .trim()
-            .parse::<u16>()
-            .map_err(|_| format!("invalid u16 floor in mesh_crl floor={v}"))?,
-        None => 0,
+    let (pin, ca_epoch) = crate::meshkey::root_pin_from_attrs(&ca.attr, dom)?;
+    if let Some(pubkey) = expected_pub
+        && pin.key.ed25519_pub != *pubkey
+    {
+        return Err("mesh_ca key does not match the pinned root".to_string());
+    }
+    let Some(key) = find_key(ctx, ProtoKind::MeshCrl, dom, "") else {
+        return Err(format!("no mesh_crl key for dom {dom}"));
     };
-    Ok(CrlView {
-        crl: RoaringCrl {
-            serials: RoaringSet::from_values(serials),
-            uids: RoaringSet::from_values(uids),
-            min_valid_epoch,
-        },
-        ..CrlView::default()
-    })
+    if key.attr.find_val("serials").is_some()
+        || key.attr.find_val("uids").is_some()
+        || key.attr.find_val("floor").is_some()
+    {
+        return Err("legacy inline mesh_crl list refused; a signed path= CRL is required".into());
+    }
+    let Some(path) = key.attr.find_val("path").map(str::to_string) else {
+        return Err(format!("mesh_crl for dom {dom} has no path="));
+    };
+    let raw = ctx.env.read_file(&path).map_err(|e| format!("CRL read failed ({path}): {e}"))?;
+    let now = ctx.env.now_unix();
+    let published = ctx.env.file_mtime(&path).unwrap_or(now);
+    let verified = VerifiedCrl::verify(&raw, &pin, published)
+        .map_err(|e| format!("CRL verification failed ({path}): {e:?}"))?;
+    let fields = verified.fields();
+    let digest = blake3_hash_fn(&raw);
+    let cached = ctx.ring.crl_views.get(dom).cloned();
+    if let Some(old) = &cached {
+        if fields.seq < old.fields.seq {
+            return Err(format!(
+                "CRL rollback refused ({path}): seq {} is below accepted seq {}",
+                fields.seq, old.fields.seq
+            ));
+        }
+        if fields.seq == old.fields.seq && digest != old.digest {
+            return Err(format!(
+                "CRL refused ({path}): seq {} was already accepted with another body",
+                fields.seq
+            ));
+        }
+        if fields.min_valid_epoch < old.fields.min_valid_epoch {
+            return Err(format!(
+                "CRL floor rollback refused ({path}): {} is below {}",
+                fields.min_valid_epoch, old.fields.min_valid_epoch
+            ));
+        }
+    }
+    let newest = cached
+        .as_ref()
+        .map_or(fields.current_epoch, |old| old.fields.current_epoch.max(fields.current_epoch));
+    let stamp = CrlStamp { seq: fields.seq, epoch: fields.current_epoch, published_unix: published };
+    let verdict = freshness(Some(&stamp), newest, now);
+    if !verdict.is_fresh() {
+        return Err(verdict.to_string());
+    }
+    let view = CrlView {
+        fields,
+        digest,
+        published_unix: published,
+        freshness: verdict,
+        error: None,
+    };
+    ctx.ring.crl_views.insert(dom.to_string(), view.clone());
+    ctx.ring.set_attr(key.id, "seq", &fields.seq.to_string());
+    ctx.ring.set_attr(key.id, "epoch", &fields.current_epoch.to_string());
+    let state = CrlState::restore(verified);
+    Ok((pin, ca_epoch, view, state))
+}
+
+fn blake3_hash_fn(bytes: &[u8]) -> [u8; 32] {
+    blake3_hash(bytes)
 }

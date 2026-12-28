@@ -6,7 +6,7 @@
 //! * [`cluster`] — `cpu01`/`cpu02` plus shared `fossil01` and `venti01`, with
 //!   exact wire accounting for the `Treclaim(LIVE_SWAP)` path;
 //! * [`proc_source`] / [`proc_wire`] — the multi-threaded `RFMEM` process and
-//!   its canonical `R9DIRTY1`/`R9PSNAP1` streams;
+//!   its canonical `R9DIRTY1`/`R9PSNAP\0` streams;
 //! * [`gpu`] / [`venus`] / [`gguf`] — `#G`, the `R9VENUS1` replay ring and the
 //!   `r9-infer` weight CAS;
 //! * [`microvm`] — the `#V` + r9SL microVM with VirtIO queue continuity.

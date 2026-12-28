@@ -912,7 +912,7 @@ in
       title = "MeshBeaconV1 exact encoding and malformed-bit rejection";
       suites = [ "discovery" ];
       sources = [
-        { path = "docs/r9-mesh-service-discovery.md"; lines = "693-695"; }
+        { path = "docs/r9-mesh-service-discovery.md"; lines = "106-129"; }
       ];
       assertions = [
         { id = "A1"; text = "MeshBeaconV1 encodes to exactly 208 bytes with the specified endianness, alignment, and padding."; }
@@ -941,7 +941,7 @@ in
       title = "Four-node discovery relay flood, hop limit, and duplicate suppression";
       suites = [ "discovery" ];
       sources = [
-        { path = "docs/r9-mesh-service-discovery.md"; lines = "696"; }
+        { path = "docs/r9-mesh-service-discovery.md"; lines = "186-187"; }
       ];
       assertions = [
         { id = "A1"; text = "Four-node A-B-C-D relay honors the hop limit."; }
@@ -969,7 +969,7 @@ in
       title = "Discovery service Noise ingress, certificate validation, and grant derivation";
       suites = [ "discovery" ];
       sources = [
-        { path = "docs/r9-mesh-service-discovery.md"; lines = "697"; }
+        { path = "docs/r9-mesh-service-discovery.md"; lines = "174-178"; }
       ];
       assertions = [
         { id = "A1"; text = "A discovered service completes 1-RTT Noise and validates the certificate."; }
@@ -997,7 +997,7 @@ in
       title = "Discovery group ACL Eperm rejection";
       suites = [ "discovery" ];
       sources = [
-        { path = "docs/r9-mesh-service-discovery.md"; lines = "698"; }
+        { path = "docs/r9-mesh-service-discovery.md"; lines = "133-136"; }
       ];
       assertions = [
         { id = "A1"; text = "A caller lacking required group 0x0004 receives Eperm."; }
@@ -1024,7 +1024,7 @@ in
       title = "Staged degradation after thirty seconds of silence";
       suites = [ "discovery" ];
       sources = [
-        { path = "docs/r9-mesh-service-discovery.md"; lines = "699"; }
+        { path = "docs/r9-mesh-service-discovery.md"; lines = "192-199"; }
       ];
       assertions = [
         { id = "A1"; text = "Thirty seconds of silence marks the peer unhealthy and clears the replica bit."; }
@@ -1043,7 +1043,7 @@ in
       cleanup = cleanupPolicy;
       repeatPolicy = repeatPolicy2x;
       benchmarks = [
-        { metric = "unhealthy-transition-silence"; unit = "s"; target = "30"; source = "docs/r9-mesh-service-discovery.md:699"; blocking = false; }
+        { metric = "unhealthy-transition-silence"; unit = "s"; target = "30"; source = "docs/r9-mesh-service-discovery.md:192-199"; blocking = false; }
       ];
       implementation = { status = "defined"; blocker = null; };
       definition = "experiments/discovery/staged-degrade/experiment.nix";
@@ -1054,7 +1054,7 @@ in
       title = "Genuine secondary relay recovery without re-keying";
       suites = [ "discovery" ];
       sources = [
-        { path = "docs/r9-mesh-service-discovery.md"; lines = "700"; }
+        { path = "docs/r9-mesh-service-discovery.md"; lines = "197-204"; }
       ];
       assertions = [
         { id = "A1"; text = "A genuine secondary relay restores healthy state and the replica bit without re-keying."; }
@@ -1082,7 +1082,7 @@ in
       title = "Mid-session roaring CRL revocation and discovery record pruning";
       suites = [ "discovery" ];
       sources = [
-        { path = "docs/r9-mesh-service-discovery.md"; lines = "701"; }
+        { path = "docs/r9-mesh-service-discovery.md"; lines = "204"; }
       ];
       assertions = [
         { id = "A1"; text = "Mid-session revocation hot-reloads and rejects the active capability in O(1)."; }
@@ -1923,7 +1923,7 @@ in
       suites = [ "fleet" ];
       sources = [
         { path = "docs/r9-nixcfg-rebuild-plan.md"; lines = "582-591"; }
-        { path = "docs/r9-inst-cmd-design.md"; lines = "2782"; }
+        { path = "docs/r9-inst-cmd-design.md"; lines = "157-164"; }
       ];
       assertions = [
         { id = "A1"; text = "da01 installs Scenario 1A; selected peers join via Scenario 2 and single-use tokens."; }

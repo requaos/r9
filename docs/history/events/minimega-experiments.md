@@ -1,9 +1,9 @@
-# Minimega experiments: native cc and vertical slices, still short of M2.4
+# Minimega experiments: native cc on aarch64, vertical-slice owner review not passed
 
-> **Status:** Partial and unmerged; M1 infrastructure and aarch64 native-cc are green, but x86_64 native-cc and both vertical slices are not green, and M2.4 has not passed.
+> **Status:** Partial and unmerged; experiment-harness infrastructure and aarch64 native cc are green, but x86_64 native cc and both vertical slices are not green, and the vertical-slice owner review has not passed.
 > **Planning:** 2026-12-27; execution on `feat/minimega-*` branches through 2026-12-27.
-> **Milestone boundary:** unified experiment harness M1/M2, not the 67-scenario program.
-> **Verified against:** `feat/minimega-experiments` verification ledger at `df6263a6` plus later commits through `84f9b01f`; the baseline planning package alone is not current execution evidence.
+> **Milestone boundary:** unified experiment-harness infrastructure and native-cc/vertical-slice validation, not the 67-scenario program.
+> **Verified against:** the verification ledger on `feat/minimega-experiments` at `df6263a6` plus later commits through `84f9b01f`; the baseline planning package alone is not current execution evidence.
 
 ## Driving plan and event boundary
 
@@ -19,18 +19,18 @@ The baseline at `5e2d25a5` was only a planning package. Later `feat/minimega-*` 
 - Added host runner/evidence lifecycle and frozen guest/fixture API. Registry, guest, runner, venue, CLI, mm, and Nix checks passed.
 - `control.native-cc` passed twice on aarch64 at `df6263a6`: RON handshake, foreground/background exec, kill/cancel, 350,000-byte binary transfer, executable-mode checks, response correlation, and reconnect with the same UUID.
 - x86_64 native-cc is blocked by `venue_missing:x86_64-native`; no cross-architecture claim is made.
-- Initial `perm.pair-share` and `disc.relay-flood` probes failed closed on missing guest/production legs: 9P client/mesh network/mesh identity, node sysname application, and relay hop-limit/duplicate behavior.
-- Later commits added relay shim/duplicate/multi-interface support, sysname pre-activation, auxtools/9pcon, per-run credentials/network hooks, authenticated AEAD Fossil and pair-share probes, fresh image digests, and rc/factotum robustness fixes. The registry marks the two probes runnable, not green, and M2.4 remains unpassed.
+- Initial `perm.pair-share` and `disc.relay-flood` vertical probes failed closed on missing guest/production legs: 9P client/mesh network/mesh identity, node sysname application, and relay hop-limit/duplicate behavior.
+- Later commits added relay shim/duplicate/multi-interface support, sysname pre-activation, auxtools/9pcon, per-run credentials/network hooks, authenticated AEAD Fossil and pair-share probes, fresh image digests, and rc/factotum robustness fixes. The registry marks the two probes runnable, not green, and the vertical-slice owner review has not passed.
 
-The latest verification ledger still says fresh AEAD image rebuilds and live acceptance runs are outstanding and M3–M6 are not started. That prevents the later implementation commits from being misread as a completed vertical gate.
+The latest verification ledger still says fresh AEAD image rebuilds and live acceptance runs are outstanding, and the later core and advanced scenario suites, full matrix, and closeout have not started. That prevents the later implementation commits from being misread as a completed vertical-slice gate.
 
 ## Deviations and evidence boundaries
 
 | Evidence class | What was established | Limit |
 |---|---|---|
 | Host | Registry/schema/guest/runner/venue/CLI/mm checks and r9-cc protocol tests | Host tests do not establish native minimega interoperability by themselves. |
-| Native cc (C) | Two fresh aarch64 control runs at `df6263a6` with all A1–A5 legs | x86_64 is blocked by missing native venue. |
-| Minimega functional (M) | Diagnostic pair-share/relay probes execute and fail closed on named prerequisites | Neither vertical probe is M-GREEN; M2.4 and all later suites remain open. |
+| Native minimega cc | Two fresh aarch64 control runs at `df6263a6` with every required control leg passing | x86_64 is blocked by missing native venue. |
+| Minimega functional | Diagnostic `perm.pair-share`/`disc.relay-flood` probes execute and fail closed on named prerequisites | Neither vertical probe has a green functional verdict; the vertical-slice owner review and all later suites remain open. |
 | Benchmark | None claimed | No performance or FPS result is promoted into a functional gate. |
 | Physical | None | No physical cluster or second architecture venue. |
 | Integration | `feat/minimega-experiments` and related branches through `84f9b01f` | Work is unmerged; baseline docs still describe planning only and must be read alongside the branch ledger. |
@@ -39,9 +39,9 @@ The probes used a temporary registry override for diagnostics while the tracked 
 
 ## Deferrals and superseding decisions
 
-- Restore an x86_64-native venue and finish the named production prerequisites for pair-share and relay-flood before the M2.4 owner gate. Broad M3–M6 scenario conversion has not started.
+- Restore an x86_64-native venue and finish the named production prerequisites for `perm.pair-share` and `disc.relay-flood` before the vertical-slice owner review. Broad conversion of the later core and advanced scenario suites, full matrix, and closeout has not started.
 - Fresh AEAD image rebuilds and two consecutive live runs for each vertical slice remain required. Later implementation commits do not substitute for those runs.
-- M8-C1…C8, GPUI, fleet, VM, inference, and telemetry scenarios remain pending, including mandatory C7, both C2 targets, actual C3 rollback, and both C1 PCAP checks.
+- All eight migration scenarios remain pending, including mandatory running-microVM migration, both negative-security cases, actual paused rollback under revocation, and both packet-capture checks for live swap. GPUI, fleet, VM, inference, and telemetry scenarios also remain pending.
 - The old symmetric team-write variant is retired; group leadership uses signed RBAC mutation, `pair_lm = 0x0040`, and `pair_ab = 0x0004`.
 - Native RON/gob is required for minimega compatibility; private r9-cc NDJSON/MMCC remains standalone-QEMU-only.
 
@@ -54,7 +54,7 @@ The probes used a temporary registry override for diagnostics while the tracked 
 
 ## Original records
 
-- [Baseline planning package](../../minimega-experiments/README.md)
+- [Baseline harness planning package](../../minimega-experiments/README.md)
 - [Canonical experiment catalog](../../minimega-experiments/EXPERIMENTS.md)
 - [Execution matrix](../../minimega-experiments/EXECUTION.md)
 - [Current verification ledger on `feat/minimega-experiments`](https://github.com/requaos/r9/blob/feat/minimega-experiments/docs/minimega-experiments/VERIFICATION.md)

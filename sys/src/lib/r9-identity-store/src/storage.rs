@@ -2,10 +2,23 @@ use super::{Digest, Error, PolicyLimits, Result, pair_limit, users_len};
 use crypto::identity::{CRL_HEADER_LEN, crl_total_len, directory};
 use crypto::mac::Blake3;
 use std::fs::{self, File, TryLockError};
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+#[cfg(not(target_os = "r9"))]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+#[cfg(target_os = "r9")]
+use std::os::r9::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(not(target_os = "r9"))]
+fn file_identity(meta: &fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(target_os = "r9")]
+fn file_identity(meta: &fs::Metadata) -> (u64, u64) {
+    (u64::from(meta.dev()), meta.qid().path)
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Stream {
@@ -14,22 +27,24 @@ pub(super) struct Stream {
     magic: &'static [u8; 8],
 }
 
-pub(super) const PAIR: Stream = Stream { name: "pair", floor: "pair.floor", magic: b"R9PAIR01" };
-pub(super) const CRL: Stream = Stream { name: "crl", floor: "crl.floor", magic: b"R9LIST01" };
+pub(super) const PAIR: Stream = Stream { name: "pair", floor: "pair.floor", magic: b"R9PAIR\0\0" };
+pub(super) const CRL: Stream = Stream { name: "crl", floor: "crl.floor", magic: b"R9LIST\0\0" };
 pub(super) const WITNESS: Stream =
-    Stream { name: "receipt", floor: "receipt.floor", magic: b"R9WIT001" };
+    Stream { name: "receipt", floor: "receipt.floor", magic: b"R9WIT\0\0\0" };
 const HEADER: usize = 48;
 const TRAILER: usize = 32;
 
 impl Stream {
-    fn preflight(self, file: &File, size: usize, limits: Option<PolicyLimits>) -> Result<()> {
+    fn preflight(self, file: &mut File, size: usize, limits: Option<PolicyLimits>) -> Result<()> {
         if self == WITNESS {
             if size != super::RECEIPT_LEN {
                 return Err(Error::Corrupt);
             }
         } else if self == CRL {
             let mut header = [0; CRL_HEADER_LEN];
-            file.read_exact_at(&mut header, HEADER as u64)?;
+            file.seek(SeekFrom::Start(HEADER as u64))?;
+            file.read_exact(&mut header)?;
+            file.seek(SeekFrom::Start(HEADER as u64))?;
             if crl_total_len(&header)? != size {
                 return Err(Error::Corrupt);
             }
@@ -39,7 +54,9 @@ impl Stream {
                 return Err(Error::Limit);
             }
             let mut signature = [0; directory::HEADER_LEN];
-            file.read_exact_at(&mut signature, HEADER as u64)?;
+            file.seek(SeekFrom::Start(HEADER as u64))?;
+            file.read_exact(&mut signature)?;
+            file.seek(SeekFrom::Start(HEADER as u64))?;
             let users = users_len(&signature);
             if users > directory::MAX_BODY {
                 return Err(Error::Limit);
@@ -92,7 +109,7 @@ impl Directory {
         let fence = |_: &std::io::Error| self.fenced.store(true, Ordering::Release);
         let held = self.lock.metadata().inspect_err(fence)?;
         let found = self.path.symlink_metadata().inspect_err(fence)?;
-        if found.mode() & 0o077 != 0 || (held.dev(), held.ino()) != (found.dev(), found.ino()) {
+        if found.mode() & 0o077 != 0 || file_identity(&held) != file_identity(&found) {
             self.fenced.store(true, Ordering::Release);
             return Err(Error::Fenced);
         }
@@ -150,7 +167,7 @@ impl Directory {
             return Err(Error::Corrupt);
         }
         let published_unix = u64::from_le_bytes(header[40..48].try_into().unwrap());
-        stream.preflight(&f, size, limits)?;
+        stream.preflight(&mut f, size, limits)?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size).map_err(|_| Error::Limit)?;
         bytes.resize(size, 0);

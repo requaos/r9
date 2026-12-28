@@ -5,10 +5,12 @@ kernel workspace) that exercises the landed permission stack end to end:
 `fossilsrv` over `r9-9p`, `venti`, `r9-rbac`, `r9-roads`, `roadssrv`,
 `domctl`, `upas`, `chat-rs`, and `port::lease`.
 
-The harness runs entirely in process. Authorities are real `domctl`-signed
-`R9RBAC01` policies and real `roadssrv` FROST 2-of-3 ceremonies; 9P requests
-are encoded and decoded through the shared wire codec before a handler sees
-them. No kernel image, vde switch, or external service is required.
+The harness runs entirely in process. Authorities are real canonical
+`R9RBAC\0\0` policy images signed over a verified `R9US` serving directory and
+real `roadssrv` FROST 2-of-3 ceremonies; credentials are canonical
+`R9MC`/`R9CRED\0\0`, CRLs are canonical `R9CRL\0\0\0`, and 9P requests are
+encoded and decoded through the shared wire codec before a handler sees them.
+No kernel image, vde switch, or external service is required.
 
 ## Suites
 
@@ -16,14 +18,15 @@ them. No kernel image, vde switch, or external service is required.
 | --- | --- | --- |
 | `PERM-01` | `tests/suite1_sharing.rs` | Pairwise enclave, `stooges` team read/write, outsider refusal, explicit principal deny, real `/adm/ctl` `rbac-reload` promotion/demotion on an attached fid. |
 | `PERM-02` | `tests/suite2_leases.rs` | Three-reader `QTLEASED` cohort, `Tlease_revoke` to `sharers \ {writer}`, dirty flush + `Rlease_ack`, coherent reread, 5 s `LEASE_ACK_TIMEOUT` fencing of one tenant only (`TEST_POOLED_FENCE`), stale/forged capability refusal. |
-| `PERM-03` | `tests/suite3_federation.rs` | `partner.r9` flat leaf into `lab.r9`, high-partition mapped UID, unregistered guest attenuation, FROST-signed `revoked.roar` denial on ingress and on an active capability. |
-| `PERM-05` | `tests/suite5_mail_chat.rs` | `fossilsrv` storage ACL on `/mail/box/curly/mbox`, native `upas::MailFs` RBAC on `/mail/fs/mbox`, live `upas` policy demotion on an open body fid, private `chat-rs` room ACLs, `ANON_UID` denial, public room visibility, and live chat member demotion. |
+| `PERM-03` | `tests/suite3_federation.rs` | `partner.r9` flat canonical leaf into `lab.r9`, explicit full-width mapped UID and projected group/claim, absent-row and Tier-0 attenuation, FROST-signed canonical `revoked.roar` denial on ingress and on an active capability. |
+| `PERM-05` | `tests/suite5_mail_chat.rs` | `fossilsrv` storage ACL on `/mail/box/curly/mbox`, native `upas::MailFs` RBAC on `/mail/fs/mbox`, live `upas` policy demotion on an open body fid, private `chat-rs` room ACLs, anonymous denial, public room visibility, and live chat member demotion. |
 
 Suite 4 is intentionally absent: Phase 6 covers `RFNOLEGACY` / `DIST-16` and
 the retired `RFCKEY` path is not tested here. Suite 6 (delegated authority
 lifecycle) is also outside phase 13.
 
-There are 14 host tests: 3 + 3 + 3 + 5.
+There are 17 host tests: 3 + 3 + 3 + 5 canonical suites plus 3 old-format
+rejection gates in `tests/canonical_rejections.rs`.
 
 ## Run
 
@@ -42,17 +45,21 @@ added to the root workspace and no file outside this directory is changed.
 
 `src/fixture.rs` provides:
 
-- `DomainAuthority`: `lab.r9`, `kid=1`, domctl-issued CA, initial CRL, and
-  native leaf certificates for `larry`, `curly`, `moe`, `bob`, `eve`, and
-  `dan` (UIDs 1001, 1002, 1003, 1004, 1005, 1006).
+- `DomainAuthority`: `lab.r9`, `kid=1`, a signed `R9US` serving directory,
+  canonical initial `R9CRL\0\0\0`, and native `R9MC`/`R9CRED\0\0`
+  credentials for `larry`, `curly`, `moe`, `bob`, `eve`, and `dan` (full-width
+  UIDs 1001, 1002, 1003, 1004, 1005, 1006). Directory labels include full-width
+  user/group IDs and are verified before every compile/sign/decode.
 - `PartnerAuthority`: `partner.r9`, `kid=7`, a real RFC 9591 FROST 2-of-3
-  dealer, flat `R9-ROADS-01` leaf issuance, and FROST-signed CRLs.
+  dealer, flat canonical `R9MC` credential issuance, and FROST-signed canonical
+  `R9CRL\0\0\0` CRLs with deterministic peer keys and nonces.
 - `compile_lab_policy` / `lab_policy_bytes` / `compile_federated_policy`:
-  Nix `mesh.rbac.*` sources compiled by `domctl::rbac_compile`, signed through
-  `domctl::rbac_wire`, and re-verified before use.
+  Nix `mesh.rbac.*` sources compiled against the verified directory by
+  `domctl::rbac_compile`, signed with canonical `encode_signed_policy`, and
+  re-verified with `decode_and_verify` before use.
 - `FossilImage`: a serialized Venti/Fossil image. Each principal opens a 9P
-  session over a copy, and `persist` writes changes back for the next
-  connection.
+  session over a copy (or `open_fs` for an explicit verified federated
+  `RbacCaller`), and `persist` writes changes back for the next connection.
 - `P9Session`: a type-generic 9P client that encodes every `Msg`, decodes it,
   calls `r9_9p::Server::handle`, and decodes the reply.
 - `LeaseLab`, `ClientCache`, `LeaseCapability`: the `port::lease` table, hub,
@@ -64,21 +71,21 @@ added to the root workspace and no file outside this directory is changed.
 - `ChatServer`: the real `chat-rs` server with the `lobby` and `pair_ab`
   rooms.
 
-### Note on federated UID derivation
+### Note on explicit federated identity
 
-Two landed derivations are visible in the stack:
-
-- `r9-roads::verify_federated_cert` derives its ingress UID from the
-  **provider** domain hash.
-- `domctl`'s policy compiler derives each principal row's `mapped_local_uid`
-  from the **local** domain hash.
-
-Both values stay in the federated partition (`>= 0x8000_0000`) and neither
-can collide with a native UID. The file server indexes a federated caller on
-the signed policy row, so the harness passes `policy_mapped_uid`/`ingress_uname`
-to `fossilsrv` and keeps the `r9-roads` value as an independent invariant.
-Do not "fix" one derivation by changing the other without a signed policy and
-wire-compatibility decision.
+There is no hash-derived federated UID, high-bit partition, numeric anonymous
+sentinel, or transient guest principal. The signed policy's explicit
+`PrincipalTable` row binds `(provider_slot, origin uid)` to a full-width
+`mapped_uid`, projected group allowlist, and folded roles/overrides; the
+directory block binds every mapped UID and GID label. Foreign credentials carry
+full-width origin `IdSet64` grants that are projected by signed
+`ProjectionTable` rows and activate `groupClaims` only from the effective
+serving group set, bounded by the provider ceiling. A verified identity absent
+from `PrincipalTable` is denied; Tier-0 exposure comes only from explicit
+anonymous or explicitly configured guest principals. The harness passes an
+explicit `RbacCaller` (provider slot, origin UID, granted groups) to the raw
+fossil filesystem for federation checks; `fossilsrv`'s 9P attach names remain
+unverified native-only.
 
 ## Mapping to the 12-node minimega cluster
 
@@ -109,9 +116,10 @@ above. Once Wave 3 lands, the same fixtures map one-for-one onto the cluster:
 
 1. Boot `cluster_topology.mm`; wait for `da01` to publish the domain CA,
    `fossil01`'s `/n/dom/lab.r9`, and `venti01..03` arenas.
-2. Copy the signed policy bytes (`lab_policy_bytes`) to
-   `/n/dom/lab.r9/rbac.policy`; write `rbac-reload /n/dom/lab.r9/rbac.policy`
-   to `/adm/ctl` on `fossil01`.
+2. Copy the signed policy bytes (`lab_policy_bytes`) and the authority's
+   `directory_body`/`directory_signature` to `/n/dom/lab.r9/rbac.policy`,
+   `/n/dom/lab.r9/users`, and `/n/dom/lab.r9/users.sig`; write
+   `rbac-reload /n/dom/lab.r9/rbac.policy` to `/adm/ctl` on `fossil01`.
 3. Run the Suite 1 assertions from `cpu01`/`cpu02`/`cpu03` and the outsider
    probes from `cpu05`.
 4. Run Suite 2 from `cpu01..03` against `fossil01`; drop `Tlease_revoke` on

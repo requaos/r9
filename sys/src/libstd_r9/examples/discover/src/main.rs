@@ -1,8 +1,9 @@
 //! `discover` — the mesh discovery listener and `/srv` + `/n/dom`
-//! projector (`docs/r9-mesh-service-discovery.md` §8).
+//! projector.
 //!
 //! The pure core lives in `lib.rs`; this shell owns the `#I` UDP
-//! conversations, factotum's RPC files and `/dev/mnt/ctl`.
+//! conversations, canonical segmented Noise dials through factotum, the
+//! live CRL refresh, and `/dev/mnt/ctl`.
 
 #![forbid(unsafe_code)]
 
@@ -12,14 +13,20 @@ use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Sender};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use beacon::{certified_identity_from_ctl, hex16};
-use discover::{
-    encode_relay_datagram, parse_linkgen, parse_selftab, parse_selftab_all, status_path, Action,
-    Auth, Discovery, Endpoint, PeerKey, Policy, Verifier, DISCOVERY_PORT,
+use crypto::identity::{
+    AuthorityKey, CrlState, Domain, IssuerId, KeyId, ParsedCredential, RootPin, VerifiedCrl,
 };
+use crypto::mac::blake3_hash;
+use discover::{
+    extract_udp_frame, hex16, parse_linkgen, parse_selftab, status_path, Action, Auth, Discovery,
+    Endpoint, LocalIdentity, PeerKey, Policy, Verifier, DISCOVERY_PORT, FACTOTUM_RPC_READ_LEN,
+    UDP_RECV_BUF_LEN,
+};
+use meshsession::segmented::{Exchange, Kind};
 use r9_9p::{read_message, write_message, Msg, NOTAG};
 
 const RPC: &str = "/mnt/factotum/rpc";
@@ -35,16 +42,26 @@ fn main() {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Args {
     dom: String,
     mount_id: u32,
-    groups: u64,
     port: u16,
     rpc: String,
+    profile: String,
+    unhealthy_after_sec: Option<u64>,
+    dead_after_sec: Option<u64>,
 }
 
-fn arg<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).map(String::as_str)
+fn usage() {
+    eprintln!(
+        "usage: discover [-d domain] [-m mount_id] [-p port] [-f factotum_rpc]\n\
+         \x20                [-P profile] [--unhealthy-after seconds] [--dead-after seconds]"
+    );
+}
+
+fn next_arg<'a>(raw: &'a [String], i: usize, flag: &str) -> Result<&'a str, String> {
+    raw.get(i + 1).map(String::as_str).ok_or_else(|| format!("{flag}: missing value"))
 }
 
 fn parse_number(text: &str) -> Result<u64, String> {
@@ -54,53 +71,466 @@ fn parse_number(text: &str) -> Result<u64, String> {
     }
 }
 
-fn parse_args(raw: &[String]) -> Result<Args, String> {
-    let dom = arg(raw, "-d").unwrap_or("mesh").to_string();
-    if dom.is_empty()
-        || dom == "."
-        || dom == ".."
-        || dom.bytes().any(|b| {
+fn valid_domain(dom: &str) -> bool {
+    !dom.is_empty()
+        && dom != "."
+        && dom != ".."
+        && !dom.bytes().any(|b| {
             b.is_ascii_whitespace() || b.is_ascii_control() || matches!(b, b'/' | b'\'' | b'"')
         })
-    {
+}
+
+fn valid_profile(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+fn parse_args(raw: &[String]) -> Result<Args, String> {
+    let mut dom = "mesh".to_string();
+    let mut mount_id = 1u32;
+    let mut port = DISCOVERY_PORT;
+    let mut rpc = RPC.to_string();
+    let mut profile = "discover".to_string();
+    let mut unhealthy_after_sec = None;
+    let mut dead_after_sec = None;
+    let mut i = 0;
+    while i < raw.len() {
+        let flag = raw[i].as_str();
+        match flag {
+            "-d" => {
+                let value = next_arg(raw, i, flag)?;
+                if !valid_domain(value) {
+                    return Err(format!("-d {value:?}: invalid domain"));
+                }
+                dom = value.to_string();
+                i += 2;
+            }
+            "-m" => {
+                let value = parse_number(next_arg(raw, i, flag)?)?;
+                mount_id = u32::try_from(value)
+                    .map_err(|_| format!("-m {value}: mount_id out of range"))?;
+                i += 2;
+            }
+            "-p" => {
+                let value = parse_number(next_arg(raw, i, flag)?)?;
+                port = u16::try_from(value).map_err(|_| format!("-p {value}: port out of range"))?;
+                i += 2;
+            }
+            "-f" => {
+                rpc = next_arg(raw, i, flag)?.to_string();
+                i += 2;
+            }
+            "-P" | "--profile" => {
+                let value = next_arg(raw, i, flag)?;
+                if !valid_profile(value) {
+                    return Err(format!("{flag} {value:?}: invalid profile"));
+                }
+                profile = value.to_string();
+                i += 2;
+            }
+            "--unhealthy-after" => {
+                let value = next_arg(raw, i, flag)?;
+                let secs = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("{flag} {value}: not seconds"))?;
+                if secs == 0 {
+                    return Err(format!("{flag}: must be nonzero"));
+                }
+                unhealthy_after_sec = Some(secs);
+                i += 2;
+            }
+            "--dead-after" => {
+                let value = next_arg(raw, i, flag)?;
+                let secs = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("{flag} {value}: not seconds"))?;
+                if secs == 0 {
+                    return Err(format!("{flag}: must be nonzero"));
+                }
+                dead_after_sec = Some(secs);
+                i += 2;
+            }
+            _ if flag.starts_with("--unhealthy-after=") => {
+                let value = &flag["--unhealthy-after=".len()..];
+                let secs = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("{flag}: not seconds"))?;
+                if secs == 0 {
+                    return Err(format!("{flag}: must be nonzero"));
+                }
+                unhealthy_after_sec = Some(secs);
+                i += 1;
+            }
+            _ if flag.starts_with("--dead-after=") => {
+                let value = &flag["--dead-after=".len()..];
+                let secs = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("{flag}: not seconds"))?;
+                if secs == 0 {
+                    return Err(format!("{flag}: must be nonzero"));
+                }
+                dead_after_sec = Some(secs);
+                i += 1;
+            }
+            _ if flag.starts_with("--profile=") => {
+                let value = &flag["--profile=".len()..];
+                if !valid_profile(value) {
+                    return Err(format!("--profile {value:?}: invalid profile"));
+                }
+                profile = value.to_string();
+                i += 1;
+            }
+            "-g" | "-s" | "--serial-mask" | "--group-mask" | "--groups-mask" | "--req_group"
+            | "--req-group" | "--groups" => {
+                return Err(format!(
+                    "{flag}: removed; discover derives node/domain/groups from the verified credential"
+                ));
+            }
+            "-?" | "--help" => {
+                usage();
+                return Err("help requested".to_string());
+            }
+            _ => return Err(format!("{flag}: unknown option")),
+        }
+    }
+    if !valid_domain(&dom) {
         return Err(format!("-d {dom:?}: invalid domain"));
     }
-    let mount_raw = arg(raw, "-m").map(parse_number).transpose()?.unwrap_or(1);
-    let mount_id =
-        u32::try_from(mount_raw).map_err(|_| format!("-m {mount_raw}: mount_id out of range"))?;
-    let port_raw = arg(raw, "-p")
-        .map(parse_number)
-        .transpose()?
-        .unwrap_or(u64::from(DISCOVERY_PORT));
-    let port = u16::try_from(port_raw).map_err(|_| format!("-p {port_raw}: port out of range"))?;
-    Ok(Args {
-        dom,
-        mount_id,
-        groups: arg(raw, "-g").map(parse_number).transpose()?.unwrap_or(0),
-        port,
-        rpc: arg(raw, "-f").unwrap_or(RPC).to_string(),
+    if let (Some(unhealthy), Some(dead)) = (unhealthy_after_sec, dead_after_sec)
+        && dead <= unhealthy
+    {
+        return Err("--dead-after must be greater than --unhealthy-after".to_string());
+    }
+    Ok(Args { dom, mount_id, port, rpc, profile, unhealthy_after_sec, dead_after_sec })
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1)
+}
+
+fn now_unix() -> u64 {
+    now_ms() / 1000
+}
+
+fn read_ctl(path: &str) -> String {
+    match File::open(path).and_then(beacon::read_ctl_rows) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("discover: {path}: {e}");
+            String::new()
+        }
+    }
+}
+
+fn read_linkgen() -> u64 {
+    IFSTATS
+        .iter()
+        .find_map(|path| fs::read_to_string(path).ok())
+        .as_deref()
+        .and_then(parse_linkgen)
+        .unwrap_or(0)
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2)
+        || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn hex32(text: &str) -> Option<[u8; 32]> {
+    let bytes = unhex(text)?;
+    (bytes.len() == 32).then(|| bytes.try_into().ok()).flatten()
+}
+
+fn attr_field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    line.split_whitespace().find_map(|w| w.strip_prefix(name)?.strip_prefix('='))
+}
+
+fn root_pin_from_ctl(ctl: &str, dom: &str) -> Option<(RootPin, u16)> {
+    ctl.lines().find_map(|line| {
+        if attr_field(line, "proto") != Some("mesh_ca") || attr_field(line, "dom") != Some(dom) {
+            return None;
+        }
+        let issuer: IssuerId = attr_field(line, "issuer")?.parse().ok()?;
+        let kid: KeyId = attr_field(line, "kid")?.parse().ok()?;
+        let ed25519_pub = hex32(attr_field(line, "pub")?)?;
+        if ed25519_pub == [0; 32] {
+            return None;
+        }
+        let epoch = attr_field(line, "epoch").and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
+        Some((
+            RootPin {
+                domain: Domain::from_name(dom),
+                key: AuthorityKey { issuer_id: issuer, kid, ed25519_pub },
+            },
+            epoch,
+        ))
     })
+}
+
+fn crl_path_from_ctl(ctl: &str, dom: &str) -> Option<String> {
+    ctl.lines().find_map(|line| {
+        if attr_field(line, "proto") != Some("mesh_crl") || attr_field(line, "dom") != Some(dom) {
+            return None;
+        }
+        attr_field(line, "path").map(str::to_string)
+    })
+}
+
+fn credential_matches_domain(bytes: &[u8], domain: Domain) -> bool {
+    ParsedCredential::from_bytes(bytes)
+        .ok()
+        .is_some_and(|credential| credential.leaf().fields.reference.domain == domain)
+}
+
+/// Resolve the local canonical credential from factotum ctl (full `cred=`
+/// hex) or the digest-named runtime peer companion (`/n/dom/<dom>/peers`).
+fn load_local_credential(dom: &str, ctl: &str) -> Option<Vec<u8>> {
+    let domain = Domain::from_name(dom);
+    let want_dom = format!("dom={dom}");
+    let mut digest = None;
+    let mut full_credential: Option<(bool, Vec<u8>)> = None;
+    for line in ctl.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if !fields.contains(&"proto=mesh_id")
+            || !fields.contains(&want_dom.as_str())
+            || fields.iter().any(|f| f.starts_with("disabled="))
+        {
+            continue;
+        }
+        let Some(cred) = fields.iter().find_map(|f| f.strip_prefix("cred=")) else {
+            continue;
+        };
+        if let Some(bytes) = unhex(cred)
+            && bytes.starts_with(b"R9CRED\0\0")
+            && credential_matches_domain(&bytes, domain)
+        {
+            let server = fields.contains(&"role=server");
+            if full_credential.as_ref().is_none_or(|(existing, _)| !*existing && server) {
+                full_credential = Some((server, bytes));
+            }
+            continue;
+        }
+        if cred.len() == 64 && cred.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            digest = Some(cred.to_string());
+        }
+    }
+    if let Some((_, bytes)) = full_credential {
+        return Some(bytes);
+    }
+    let digest = digest?;
+    let peers = format!("/n/dom/{dom}/peers");
+    for entry in fs::read_dir(peers).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("cred") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else { continue };
+        let actual: String = blake3_hash(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        if actual == digest && credential_matches_domain(&bytes, domain) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn published_unix(path: &str, fallback: u64) -> u64 {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(fallback)
+}
+
+struct CrlWatch {
+    path: String,
+    pin: RootPin,
+    last_digest: [u8; 32],
+    last_published: u64,
+}
+
+impl CrlWatch {
+    fn refresh(
+        &mut self,
+        discovery: &mut Discovery,
+        now_unix: u64,
+    ) -> Result<Option<Vec<Action>>, String> {
+        let raw = fs::read(&self.path).map_err(|e| format!("{}: {e}", self.path))?;
+        let published = published_unix(&self.path, now_unix);
+        let digest = blake3_hash(&raw);
+        if digest == self.last_digest && published == self.last_published {
+            return Ok(None);
+        }
+        let actions = discovery.reload_crl_bytes(&raw, &self.pin, published, now_unix)?;
+        self.last_digest = digest;
+        self.last_published = published;
+        Ok(Some(actions))
+    }
+}
+
+fn with_overrides(
+    mut policy: Policy,
+    unhealthy_after_sec: Option<u64>,
+    dead_after_sec: Option<u64>,
+) -> Policy {
+    if let Some(secs) = unhealthy_after_sec {
+        policy.unhealthy_ms = secs.saturating_mul(1000);
+    }
+    if let Some(secs) = dead_after_sec {
+        policy.dead_ms = secs.saturating_mul(1000);
+    }
+    policy
+}
+
+fn load_local_policy(
+    dom: &str,
+    ctl: &str,
+    meshscale: u32,
+    unhealthy_after_sec: Option<u64>,
+    dead_after_sec: Option<u64>,
+) -> (Policy, Option<CrlWatch>) {
+    let now = now_unix();
+    let Some((pin, epoch_floor)) = root_pin_from_ctl(ctl, dom) else {
+        eprintln!("discover: no canonical mesh_ca pin for dom {dom}; local groups empty");
+        return (
+            with_overrides(
+                Policy::without_credential(dom, meshscale),
+                unhealthy_after_sec,
+                dead_after_sec,
+            ),
+            None,
+        );
+    };
+    let path = crl_path_from_ctl(ctl, dom).unwrap_or_else(|| format!("/n/dom/{dom}/revoked.roar"));
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(e) => {
+            eprintln!("discover: {path}: {e}; local groups empty, CRL refresh disabled");
+            return (
+                with_overrides(
+                    Policy::without_credential(dom, meshscale),
+                    unhealthy_after_sec,
+                    dead_after_sec,
+                ),
+                None,
+            );
+        }
+    };
+    let published = published_unix(&path, now);
+    let state = match VerifiedCrl::verify(&raw, &pin, published) {
+        Ok(verified) => CrlState::restore(verified),
+        Err(e) => {
+            eprintln!("discover: {path}: CRL refused: {e:?}; local groups empty");
+            return (
+                with_overrides(
+                    Policy::without_credential(dom, meshscale),
+                    unhealthy_after_sec,
+                    dead_after_sec,
+                ),
+                None,
+            );
+        }
+    };
+    let watch = CrlWatch {
+        path,
+        pin,
+        last_digest: [0; 32],
+        last_published: 0,
+    };
+    let identity = match load_local_credential(dom, ctl) {
+        Some(bytes) => LocalIdentity::verify(&bytes, &pin, &state, epoch_floor, now),
+        None => Err("no canonical local credential in ctl or /n/dom peers".to_string()),
+    };
+    let policy = match identity {
+        Ok(identity) => Policy::from_identity(dom, &identity, meshscale),
+        Err(e) => {
+            eprintln!("discover: local credential unavailable: {e}; local groups empty");
+            Policy::without_credential(dom, meshscale)
+        }
+    };
+    (
+        with_overrides(policy, unhealthy_after_sec, dead_after_sec),
+        Some(watch),
+    )
+}
+
+fn sync_peer_credentials(discovery: &mut Discovery, dom: &str, ctl: &str) {
+    let domain = Domain::from_name(dom);
+    for line in ctl.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let peer = fields.contains(&"proto=mesh_peer") || fields.contains(&"proto=mesh_id");
+        if !peer
+            || !fields.contains(&format!("dom={dom}").as_str())
+            || fields.iter().any(|f| f.starts_with("disabled="))
+        {
+            continue;
+        }
+        if let Some(raw) = fields.iter().find_map(|f| f.strip_prefix("cred=")).and_then(unhex)
+            && raw.starts_with(b"R9CRED\0\0")
+            && credential_matches_domain(&raw, domain)
+        {
+            let _ = discovery.insert_credential(&raw);
+        }
+    }
+    let peers = format!("/n/dom/{dom}/peers");
+    if let Ok(entries) = fs::read_dir(peers) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("cred") {
+                continue;
+            }
+            if let Ok(raw) = fs::read(&path)
+                && credential_matches_domain(&raw, domain)
+            {
+                let _ = discovery.insert_credential(&raw);
+            }
+        }
+    }
 }
 
 fn run() -> Result<(), String> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.iter().any(|a| a == "-?" || a == "--help") {
+        usage();
+        return Ok(());
+    }
     let args = parse_args(&raw)?;
     let meshscale = beacon::parse_meshscale(fs::read_to_string("/env/meshscale").ok().as_deref());
     let ctl = read_ctl(CTL);
-    let (local_node, local_serial) = certified_identity_from_ctl(&args.dom, &ctl)
-        .ok_or_else(|| format!("no certified mesh_id for dom {} in {CTL}", args.dom))?;
-    let policy = Policy::new(&args.dom, local_node, args.groups, meshscale);
+    let (policy, crl_watch) = load_local_policy(
+        &args.dom,
+        &ctl,
+        meshscale,
+        args.unhealthy_after_sec,
+        args.dead_after_sec,
+    );
+    let local_node = policy.local_node;
+    let group_count = policy.local_groups.len();
     let mut discovery = Discovery::new(policy);
     discovery.set_mount_id(args.mount_id);
+    sync_peer_credentials(&mut discovery, &args.dom, &ctl);
     println!(
-        "discover: node={} dom={} serial={} groups=0x{:x} meshscale={} unhealthy={}ms dead={}ms",
+        "discover: node={} dom={} groups={} meshscale={} unhealthy={}ms dead={}ms profile={}",
         hex16(&local_node),
         args.dom,
-        local_serial,
-        args.groups,
+        group_count,
         meshscale,
         discovery.policy().unhealthy_ms,
-        discovery.policy().dead_ms
+        discovery.policy().dead_ms,
+        args.profile,
     );
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -108,56 +538,22 @@ fn run() -> Result<(), String> {
     let mut shell = Shell {
         discovery,
         verifier: FactotumVerifier { rpc: args.rpc.clone(), dom: args.dom.clone() },
+        profile: args.profile.clone(),
         channels: BTreeMap::new(),
         grants: BTreeMap::new(),
     };
+    let mut crl_watch = crl_watch;
     let mut next_eval = 0u64;
+    let mut last_crl_check = 0u64;
     let mut last_linkgen = read_linkgen();
     loop {
         while let Ok(frame) = rx.try_recv() {
             let now = now_ms();
-            let before = shell.discovery.relay_counters();
+            sync_peer_credentials(&mut shell.discovery, &args.dom, &read_ctl(CTL));
             let actions = {
                 let Shell { discovery, verifier, .. } = &mut shell;
                 discovery.on_datagram(&frame, now, verifier)
             };
-            let after = shell.discovery.relay_counters();
-            let drop_peer = shell.discovery.last_drop_peer();
-            let peer_text = drop_peer
-                .map(|(node, nonce)| format!(" peer={} nonce={nonce}", hex16(&node)))
-                .unwrap_or_default();
-            if after.duplicate > before.duplicate {
-                println!(
-                    "discover: drop reason=duplicate node={}{} count={}",
-                    hex16(&local_node),
-                    peer_text,
-                    after.duplicate
-                );
-            }
-            if after.hop_limit > before.hop_limit {
-                println!(
-                    "discover: drop reason=hop_limit node={}{} count={}",
-                    hex16(&local_node),
-                    peer_text,
-                    after.hop_limit
-                );
-            }
-            if after.malformed_shim > before.malformed_shim {
-                println!(
-                    "discover: drop reason=malformed_shim node={}{} count={}",
-                    hex16(&local_node),
-                    peer_text,
-                    after.malformed_shim
-                );
-            }
-            if after.replay > before.replay {
-                println!(
-                    "discover: drop reason=replay node={}{} count={}",
-                    hex16(&local_node),
-                    peer_text,
-                    after.replay
-                );
-            }
             shell.apply(actions, now);
         }
         let now = now_ms();
@@ -165,6 +561,21 @@ fn run() -> Result<(), String> {
             let actions = shell.discovery.evaluate(now);
             shell.apply(actions, now);
             next_eval = now.saturating_add(100);
+        }
+        if now.saturating_sub(last_crl_check) >= 1_000 {
+            last_crl_check = now;
+            if let Some(watch) = &mut crl_watch {
+                let actions = match watch.refresh(&mut shell.discovery, now / 1000) {
+                    Ok(actions) => actions,
+                    Err(e) => {
+                        eprintln!("discover: crl refresh: {e}");
+                        None
+                    }
+                };
+                if let Some(actions) = actions {
+                    shell.apply(actions, now);
+                }
+            }
         }
         let linkgen = read_linkgen();
         if linkgen != last_linkgen {
@@ -188,51 +599,20 @@ fn run() -> Result<(), String> {
     }
 }
 
-fn read_ctl(path: &str) -> String {
-    match fs::File::open(path).and_then(beacon::read_ctl_rows) {
-        Ok(text) => text,
-        Err(e) => {
-            eprintln!("discover: {path}: {e}");
-            String::new()
-        }
-    }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(1)
-}
-
-fn read_linkgen() -> u64 {
-    IFSTATS
-        .iter()
-        .find_map(|path| fs::read_to_string(path).ok())
-        .as_deref()
-        .and_then(parse_linkgen)
-        .unwrap_or(0)
-}
-
 struct FactotumVerifier {
     rpc: String,
     dom: String,
 }
 
 impl Verifier for FactotumVerifier {
-    fn verify(&mut self, frame: &[u8; 208]) -> Auth {
+    fn verify(&mut self, frame: &[u8]) -> Auth {
         let Ok(mut rpc) = OpenOptions::new().read(true).write(true).open(&self.rpc) else {
             return Auth::Bad;
         };
-        let node = match beacon::MeshBeaconV1::decode_wire(frame) {
-            Ok(b) => hex16(&b.node_id),
-            Err(_) => return Auth::Bad,
-        };
-        let start = format!("start proto=mesh_beacon_verify dom={} node={node}", self.dom);
-        if rpc.write_all(start.as_bytes()).is_err() {
+        if rpc.write_all(beacon::rpc_start_verify(&self.dom).as_bytes()).is_err() {
             return Auth::Bad;
         }
-        let mut buf = [0u8; discover::FACTOTUM_RPC_READ_LEN];
+        let mut buf = [0u8; FACTOTUM_RPC_READ_LEN];
         let n = match rpc.read(&mut buf) {
             Ok(n) => n,
             Err(_) => return Auth::Bad,
@@ -240,9 +620,7 @@ impl Verifier for FactotumVerifier {
         if !discover::rpc_reply_ok(&buf[..n]) {
             return Auth::Bad;
         }
-        let mut line = Vec::with_capacity(6 + frame.len());
-        line.extend_from_slice(b"write ");
-        line.extend_from_slice(frame);
+        let line = beacon::rpc_write_line(frame);
         if rpc.write_all(&line).is_err() {
             return Auth::Bad;
         }
@@ -267,6 +645,7 @@ impl Verifier for FactotumVerifier {
 struct Shell {
     discovery: Discovery,
     verifier: FactotumVerifier,
+    profile: String,
     channels: BTreeMap<PeerKey, File>,
     grants: BTreeMap<PeerKey, [u8; 32]>,
 }
@@ -284,16 +663,34 @@ impl Shell {
     fn apply(&mut self, actions: Vec<Action>, now: u64) {
         for action in actions {
             match action {
-                Action::Dial { key, srv_name, project_path, endpoint, cert_serial } => {
+                Action::Dial {
+                    key,
+                    srv_name,
+                    project_path,
+                    endpoint,
+                    leaf,
+                    parent,
+                    credential_digest,
+                } => {
                     println!(
-                        "discover: beacon node={} class={} instance={} endpoint={} serial={cert_serial}",
+                        "discover: beacon node={} class={} instance={} endpoint={} issuer={} serial={} cred={}",
                         hex16(&key.node_id),
                         key.class,
                         key.instance,
-                        endpoint.dial_text().unwrap_or_default()
+                        endpoint.dial_text().unwrap_or_default(),
+                        hex16(leaf.issuer_id.as_bytes()),
+                        leaf.serial.get(),
+                        discover::hex_bytes(&credential_digest),
                     );
-                    match dial_authenticate(&self.verifier.rpc, &self.verifier.dom, &key, &endpoint)
-                    {
+                    if let Some(parent) = parent {
+                        println!(
+                            "discover: parent node={} issuer={} serial={}",
+                            hex16(&key.node_id),
+                            hex16(parent.issuer_id.as_bytes()),
+                            parent.serial.get(),
+                        );
+                    }
+                    match dial_authenticate(&self.verifier.rpc, &self.profile, &key, &endpoint) {
                         Ok((file, cap_grant)) => {
                             let fd = file.as_raw_fd();
                             match post_srv(&srv_name, fd) {
@@ -392,38 +789,12 @@ impl Shell {
                         endpoint.dial_text().unwrap_or_default()
                     );
                 }
-                Action::Relay {
-                    wire,
-                    src_node,
-                    dst_node,
-                    path_epoch,
-                    lane,
-                    hop_left,
-                } => {
-                    let datagram = encode_relay_datagram(
-                        src_node,
-                        dst_node,
-                        path_epoch,
-                        lane,
-                        hop_left,
-                        &wire,
-                    );
-                    let (origin, nonce) = match beacon::MeshBeaconV1::decode_wire(&wire) {
-                        Ok(b) => (hex16(&b.node_id), b.nonce),
-                        Err(_) => ("bad".to_string(), 0),
-                    };
-                    println!(
-                        "discover: relay node={} nonce={} src={} dst={} lane={} hop_left={} bytes={} body_hop={}",
-                        origin,
-                        nonce,
-                        hex16(&src_node),
-                        hex16(&dst_node),
-                        lane,
-                        hop_left,
-                        datagram.len(),
-                        wire[94]
-                    );
-                    relay(&datagram);
+                Action::Relay { wire, hop_left } => {
+                    println!("discover: relay hop_left={hop_left}");
+                    relay(&wire);
+                }
+                Action::RelayOverlay { datagram, hop_left, .. } => {
+                    println!("discover: relay overlay hop_left={hop_left} bytes={}", datagram.len());
                 }
                 Action::CloseChannel { node_id } => {
                     let before = self.channels.len();
@@ -449,13 +820,13 @@ impl Shell {
 
 fn dial_authenticate(
     rpc: &str,
-    dom: &str,
+    profile: &str,
     key: &PeerKey,
     endpoint: &Endpoint,
 ) -> Result<(File, [u8; 32]), String> {
     let mut data = open_tcp(endpoint)?;
-    let cap = noise_client(rpc, dom, &hex16(&key.node_id), &mut data)?;
-    Ok((data, cap))
+    let token = canonical_noise_dial(rpc, profile, &key.node_id, &mut data)?;
+    Ok((data, token))
 }
 
 fn open_tcp(endpoint: &Endpoint) -> Result<File, String> {
@@ -513,18 +884,18 @@ fn decode_reply(reply: &[u8]) -> Result<Msg, String> {
     Err(format!("9p decode: {} bytes {:02x?}", reply.len(), &reply[..reply.len().min(16)]))
 }
 
-fn noise_client(rpc_path: &str, dom: &str, node_hex: &str, data: &mut File) -> Result<[u8; 32], String> {
-    let mut rpc = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(rpc_path)
-        .map_err(|e| format!("{rpc_path}: {e}"))?;
+fn canonical_noise_dial(
+    rpc_path: &str,
+    profile: &str,
+    expected_node: &[u8; 16],
+    data: &mut File,
+) -> Result<[u8; 32], String> {
     let rversion = nine_rpc(
         data,
         Msg::Tversion { tag: NOTAG, msize: MSIZE, version: VERSION_AEAD.to_vec() },
         "version",
     )?;
-    let Msg::Rversion { version, .. } = rversion else {
+    let Msg::Rversion { msize, version, .. } = rversion else {
         return Err(format!("noise: the version reply is not an Rversion: {rversion:?}"));
     };
     if version != VERSION_AEAD {
@@ -538,61 +909,30 @@ fn noise_client(rpc_path: &str, dom: &str, node_hex: &str, data: &mut File) -> R
     if !matches!(rauth, Msg::Rauth { .. }) {
         return Err(format!("noise: the auth reply is not an Rauth: {rauth:?}"));
     }
-    let start = format!("start proto=noise_ik role=client dom={dom} node={node_hex}");
-    rpc.write_all(start.as_bytes()).map_err(|e| format!("noise start: {e}"))?;
-    let ok = read_reply(&mut rpc, 16)?;
-    if ok != b"ok" {
-        return Err(format!("noise start: {}", String::from_utf8_lossy(&ok)));
+    let rpc_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(rpc_path)
+        .map_err(|e| format!("{rpc_path}: {e}"))?;
+    let rpc = meshsession::line_rpc(meshsession::FileRpc::new(rpc_file), 4096)?;
+    let params = meshsession::segmented::terminal::profile(profile)?;
+    let (pending, msg1) = rpc.client(&params)?;
+    let stop = AtomicBool::new(false);
+    let mut transcript = crypto::mac::Blake3::new();
+    let msg2 = Exchange::new(data, Instant::now() + Duration::from_secs(60), &stop)
+        .auth_client(AFID, msize, &mut transcript, &msg1)?;
+    let done = pending.finish(&msg2)?;
+    done.expect(Kind::ClientDone).map_err(str::to_string)?;
+    if done.len() != crypto::noise_ik::CLIENT_DONE_LEN {
+        return Err(format!("noise: ClientDone is {} bytes", done.len()));
     }
-    rpc.write_all(b"read").map_err(|e| format!("noise read cmd: {e}"))?;
-    let msg = read_reply(&mut rpc, 3 + 6 + 296)?;
-    if !msg.starts_with(b"ok write ") || msg.len() != 3 + 6 + 296 {
-        return Err(format!("noise: Message 1 was not written: {}", String::from_utf8_lossy(&msg)));
+    let mut token = [0u8; 32];
+    token.copy_from_slice(&done[32..64]);
+    let peer: [u8; 16] = done[64..80].try_into().expect("16 bytes");
+    if token == [0u8; 32] || done[..32] == [0; 32] || peer != *expected_node {
+        return Err("noise: protected client result does not bind the expected peer".to_string());
     }
-    let rwrite = nine_rpc(
-        data,
-        Msg::Twrite { tag: 2, fid: AFID, offset: 0, data: msg[9..].to_vec() },
-        "msg1",
-    )?;
-    if !matches!(rwrite, Msg::Rwrite { .. }) {
-        return Err(format!("noise: Message 1 was not accepted: {rwrite:?}"));
-    }
-    let rread =
-        nine_rpc(data, Msg::Tread { tag: 3, fid: AFID, offset: 0, count: 65536 }, "msg2")?;
-    let Msg::Rread { data: msg2, .. } = rread else {
-        return Err(format!("noise: the exchange reply is not an Rread: {rread:?}"));
-    };
-    if msg2.len() != 112 {
-        return Err(format!("noise: Message 2 is {} bytes, want 112", msg2.len()));
-    }
-    let mut line = Vec::with_capacity(6 + msg2.len());
-    line.extend_from_slice(b"write ");
-    line.extend_from_slice(&msg2);
-    rpc.write_all(&line).map_err(|e| format!("noise write: {e}"))?;
-    let ok = read_reply(&mut rpc, 16)?;
-    if ok != b"ok" {
-        return Err(format!("noise: Message 2 was refused: {}", String::from_utf8_lossy(&ok)));
-    }
-    rpc.write_all(b"read").map_err(|e| format!("noise read cmd: {e}"))?;
-    let mut done = read_reply(&mut rpc, 3 + 5 + 80)?;
-    if !done.starts_with(b"ok done ") || done.len() != 3 + 5 + 80 {
-        let msg = format!("noise: done was refused: {}", String::from_utf8_lossy(&done));
-        done.fill(0);
-        core::hint::black_box(&done);
-        return Err(msg);
-    }
-    let mut cap = [0u8; 32];
-    cap.copy_from_slice(&done[8 + 32..8 + 64]);
-    done.fill(0);
-    core::hint::black_box(&done);
-    Ok(cap)
-}
-
-fn read_reply(file: &mut File, want: usize) -> Result<Vec<u8>, String> {
-    let mut buf = vec![0u8; want.max(256)];
-    let n = file.read(&mut buf).map_err(|e| format!("rpc read: {e}"))?;
-    buf.truncate(n);
-    Ok(buf)
+    Ok(token)
 }
 
 fn post_srv(name: &str, fd: i32) -> Result<(), String> {
@@ -624,25 +964,19 @@ fn write_mnt_ctl(text: &str) -> Result<(), String> {
 
 fn open_listeners(port: u16, tx: &Sender<Vec<u8>>) -> Result<(), String> {
     let selftab = fs::read_to_string(SELFTAB).unwrap_or_default();
-    let ips = parse_selftab_all(&selftab);
+    let (v4, v6) = parse_selftab(&selftab);
     let mut opened = 0usize;
-    for ip in ips {
-        let group = if ip.is_ipv6() { "ff02::9:9" } else { "239.9.9.9" };
-        if let Ok(listener) = open_listener(Some(ip), port, group, Some(ip)) {
-            spawn_reader(listener, tx.clone());
-            opened += 1;
-        }
+    if let Some(ip) = v4
+        && let Ok(listener) = open_listener(Some(ip), port, "239.9.9.9", Some(ip))
+    {
+        spawn_reader(listener, tx.clone());
+        opened += 1;
     }
-    if opened == 0 {
-        let (v4, v6) = parse_selftab(&selftab);
-        for (ip, group) in [(v4, "239.9.9.9"), (v6, "ff02::9:9")] {
-            if let Some(ip) = ip
-                && let Ok(listener) = open_listener(Some(ip), port, group, Some(ip))
-            {
-                spawn_reader(listener, tx.clone());
-                opened += 1;
-            }
-        }
+    if let Some(ip) = v6
+        && let Ok(listener) = open_listener(Some(ip), port, "ff02::9:9", Some(ip))
+    {
+        spawn_reader(listener, tx.clone());
+        opened += 1;
     }
     if opened == 0
         && let Ok(listener) = open_listener(None, port, "239.9.9.9", None)
@@ -653,59 +987,6 @@ fn open_listeners(port: u16, tx: &Sender<Vec<u8>>) -> Result<(), String> {
     if opened == 0 {
         return Err("no discovery listener opened".to_string());
     }
-    Ok(())
-}
-
-fn iface_index_from_status(ip: IpAddr, status: &str) -> Option<usize> {
-    let mut lines = status.lines();
-    let device = lines
-        .next()
-        .and_then(|line| line.strip_prefix("device "))
-        .and_then(|line| line.split_whitespace().next())?;
-    let device_index = device.strip_prefix("ether")?.parse::<usize>().ok()?;
-    let want = ip.to_string();
-    lines
-        .any(|line| line.split_whitespace().next() == Some(want.as_str()))
-        .then_some(device_index)
-}
-
-fn local_iface_index(ip: IpAddr) -> Option<usize> {
-    for index in 0..8 {
-        let Ok(status) = fs::read_to_string(format!("/net/ipifc/{index}/status")) else {
-            continue;
-        };
-        if let Some(device_index) = iface_index_from_status(ip, &status) {
-            return Some(device_index);
-        }
-    }
-    None
-}
-
-fn write_iproute(line: &str) {
-    if let Ok(mut route) = OpenOptions::new().write(true).open("/net/iproute") {
-        let _ = route.write_all(line.as_bytes());
-    }
-}
-
-fn join_multicast(ctl: &mut File, ifc: IpAddr, group: &str) -> Result<(), String> {
-    // devip's addmulti joins the multicast group on the route-selected
-    // interface.  Scope a temporary group route/priority to the listener's
-    // own NIC so multi-interface guests join every VLAN, not just ether0.
-    let scoped = group
-        .parse::<std::net::Ipv4Addr>()
-        .ok()
-        .and_then(|_| local_iface_index(ifc).map(|index| (group, index)));
-    if let Some((group_ip, index)) = scoped {
-        write_iproute(&format!("add {group_ip} 255.255.255.255 {group_ip} ether{index}\n"));
-        write_iproute(&format!("prefer ether{index}\n"));
-    }
-    let line = format!("addmulti {ifc} {group}\n");
-    let result = ctl.write_all(line.as_bytes()).map_err(|e| format!("addmulti {group}: {e}"));
-    if scoped.is_some() {
-        write_iproute("prefer\n");
-    }
-    result?;
-    println!("discover: joined {group} on {ifc}");
     Ok(())
 }
 
@@ -725,17 +1006,19 @@ fn open_listener(
     let id = id.trim();
     let ctl_path = format!("/net/udp/{id}/ctl");
     let mut ctl = OpenOptions::new().write(true).open(&ctl_path).map_err(|e| format!("{ctl_path}: {e}"))?;
-    ctl.write_all(b"headers\n").map_err(|e| format!("headers: {e}"))?;
     let announce = match local {
         Some(IpAddr::V6(ip)) => format!("announce [{ip}]!{port}\n"),
         Some(ip) => format!("announce {ip}!{port}\n"),
         None => format!("announce {port}\n"),
     };
     ctl.write_all(announce.as_bytes()).map_err(|e| format!("announce: {e}"))?;
-    if let Some(ifc) = ifc
-        && let Err(e) = join_multicast(&mut ctl, ifc, group)
-    {
-        eprintln!("discover: addmulti {group}: {e}");
+    ctl.write_all(b"headers\n").map_err(|e| format!("headers: {e}"))?;
+    if let Some(ifc) = ifc {
+        let line = format!("addmulti {ifc} {group}\n");
+        match ctl.write_all(line.as_bytes()) {
+            Ok(()) => println!("discover: joined {group} on {ifc}"),
+            Err(e) => eprintln!("discover: addmulti {group}: {e}"),
+        }
     }
     drop(ctl);
     OpenOptions::new()
@@ -744,23 +1027,9 @@ fn open_listener(
         .map_err(|e| format!("/net/udp/{id}/data: {e}"))
 }
 
-const UDP_HEADER_LEN: usize = 52;
-const RAW_BEACON_LEN: usize = 208;
-const SHIMMED_BEACON_LEN: usize = 248;
-
-/// Strip the 40-byte UDP pseudo-header plus the 12-byte protocol header read
-/// in `headers` mode. Accept both the raw 208-byte beacon and the 248-byte
-/// `RouteShim || MeshBeaconV1` relayed datagram.
-fn extract_udp_frame(packet: &[u8]) -> Option<&[u8]> {
-    let payload = packet.get(UDP_HEADER_LEN..)?;
-    matches!(payload.len(), RAW_BEACON_LEN | SHIMMED_BEACON_LEN).then_some(payload)
-}
-
-const UDP_READ_BUF_LEN: usize = 2048;
-
 fn spawn_reader(mut data: File, tx: Sender<Vec<u8>>) {
     std::thread::spawn(move || {
-        let mut buf = [0u8; UDP_READ_BUF_LEN];
+        let mut buf = [0u8; UDP_RECV_BUF_LEN];
         loop {
             match data.read(&mut buf) {
                 Ok(n) => {
@@ -776,8 +1045,7 @@ fn spawn_reader(mut data: File, tx: Sender<Vec<u8>>) {
     });
 }
 
-
-fn open_udp_sender(target: &str, local: Option<IpAddr>) -> Result<File, String> {
+fn open_udp_sender(target: &str) -> Result<File, String> {
     let mut clone = OpenOptions::new()
         .read(true)
         .write(true)
@@ -789,11 +1057,7 @@ fn open_udp_sender(target: &str, local: Option<IpAddr>) -> Result<File, String> 
     let ctl_path = format!("/net/udp/{id}/ctl");
     let mut ctl =
         OpenOptions::new().write(true).open(&ctl_path).map_err(|e| format!("{ctl_path}: {e}"))?;
-    let connect = match local {
-        Some(ip) => format!("connect {target} {ip}!0\n"),
-        None => format!("connect {target}\n"),
-    };
-    ctl.write_all(connect.as_bytes())
+    ctl.write_all(format!("connect {target}\n").as_bytes())
         .map_err(|e| format!("connect {target}: {e}"))?;
     let _ = ctl.write_all(b"ttl 2\n");
     drop(ctl);
@@ -803,19 +1067,10 @@ fn open_udp_sender(target: &str, local: Option<IpAddr>) -> Result<File, String> 
         .map_err(|e| format!("/net/udp/{id}/data: {e}"))
 }
 
-fn relay(datagram: &[u8]) {
-    let selftab = fs::read_to_string(SELFTAB).unwrap_or_default();
-    let locals = parse_selftab_all(&selftab);
-    let locals: Vec<Option<IpAddr>> = if locals.is_empty() {
-        vec![None]
-    } else {
-        locals.into_iter().map(Some).collect()
-    };
-    for local in locals {
-        for target in ["239.9.9.9!9999", "ff02::9:9!9999", "ff05::9:9!9999"] {
-            if let Ok(mut sender) = open_udp_sender(target, local) {
-                let _ = sender.write_all(datagram);
-            }
+fn relay(wire: &[u8]) {
+    for target in ["ff02::9:9!9999", "239.9.9.9!9999", "ff05::9:9!9999"] {
+        if let Ok(mut sender) = open_udp_sender(target) {
+            let _ = sender.write_all(wire);
         }
     }
 }
@@ -889,7 +1144,6 @@ mod tests {
             decode_reply(&frame),
             Ok(Msg::Rversion { tag: NOTAG, msize: MSIZE, version: VERSION_AEAD.to_vec() })
         );
-
         let feature = Msg::RversionFeature {
             tag: NOTAG,
             msize: MSIZE,
@@ -906,25 +1160,6 @@ mod tests {
     }
 
     #[test]
-    fn udp_reader_preserves_raw_and_shimmed_datagrams() {
-        let mut raw = vec![0u8; 52];
-        raw.extend_from_slice(&[0xAA; 208]);
-        assert_eq!(extract_udp_frame(&raw), Some(&raw[52..]));
-
-        let mut shimmed = vec![0u8; 52];
-        shimmed.extend_from_slice(&[0xBB; 40]);
-        shimmed.extend_from_slice(&[0xCC; 208]);
-        assert_eq!(extract_udp_frame(&shimmed), Some(&shimmed[52..]));
-
-        let mut short = vec![0u8; 52];
-        short.extend_from_slice(&[0u8; 207]);
-        assert_eq!(extract_udp_frame(&short), None);
-        let mut long = vec![0u8; 52];
-        long.extend_from_slice(&[0u8; 249]);
-        assert_eq!(extract_udp_frame(&long), None);
-    }
-
-    #[test]
     fn decode_reply_requires_exact_rread_data() {
         let reply = Msg::Rread { tag: 3, data: vec![0; 112] };
         let mut frame = reply.to_vec().unwrap();
@@ -933,40 +1168,67 @@ mod tests {
         assert!(decode_reply(&frame).is_err());
         frame[..4].copy_from_slice(&(7 + 4 + 4096u32).to_le_bytes());
         assert!(decode_reply(&frame).is_err());
-
-        // Oversized count = u32::MAX must return Err, never overflow 11 + count.
         let mut overflow = Vec::new();
         overflow.extend_from_slice(&11u32.to_le_bytes());
         overflow.push(117);
         overflow.extend_from_slice(&3u16.to_le_bytes());
         overflow.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_reply(&overflow).is_err());
-
-        // CLI rejects path traversal / whitespace in domain and out-of-range ports.
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert!(parse_args(&s(&["-d", "../evil"])).is_err());
-        assert!(parse_args(&s(&["-d", "lab role=admin"])).is_err());
-        assert!(parse_args(&s(&["-p", "70000"])).is_err());
     }
 
     #[test]
-    fn ipifc_status_maps_each_local_address_to_its_ether_device() {
-        let status0 = "device ether0 maxtu 1514 sendra 0 recvra 0\n\
-\t10.121.0.2                          255.255.255.0   10.121.0.2\n";
-        let status1 = "device ether1 maxtu 1514 sendra 0 recvra 0\n\
-\t10.122.0.2                          255.255.255.0   10.122.0.2\n\
-\tfe80::5054:ff:fe09:2                64              fe80::1\n";
-        let ip0: IpAddr = "10.121.0.2".parse().unwrap();
-        let ip1: IpAddr = "10.122.0.2".parse().unwrap();
-        let ip6: IpAddr = "fe80::5054:ff:fe09:2".parse().unwrap();
-        assert_eq!(iface_index_from_status(ip0, status0), Some(0));
-        assert_eq!(iface_index_from_status(ip1, status0), None);
-        assert_eq!(iface_index_from_status(ip1, status1), Some(1));
-        assert_eq!(iface_index_from_status(ip6, status1), Some(1));
-        assert_eq!(iface_index_from_status(ip0, ""), None);
+    fn cli_rejects_masks_narrow_serials_and_old_options() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for bad in [
+            s(&["-d", "../evil"]),
+            s(&["-d", "lab role=admin"]),
+            s(&["-p", "70000"]),
+            s(&["-g", "0x4"]),
+            s(&["-s", "101"]),
+            s(&["--serial-mask", "4"]),
+            s(&["--group-mask", "4"]),
+            s(&["--groups-mask", "4"]),
+            s(&["--req_group", "4"]),
+            s(&["--groups", "4"]),
+            s(&["--unhealthy-after", "0"]),
+            s(&["--unhealthy-after", "30", "--dead-after", "30"]),
+            s(&["--profile", "../x"]),
+            s(&["--unknown"]),
+        ] {
+            assert!(parse_args(&bad).is_err(), "must reject {bad:?}");
+        }
+        let args = parse_args(&s(&[
+            "-d", "lab.r9", "-m", "2", "-p", "9998", "-P", "discover",
+            "--unhealthy-after", "30", "--dead-after", "330",
+        ]))
+        .unwrap();
+        assert_eq!(args.dom, "lab.r9");
+        assert_eq!(args.mount_id, 2);
+        assert_eq!(args.port, 9998);
+        assert_eq!(args.profile, "discover");
+        assert_eq!(args.unhealthy_after_sec, Some(30));
+        assert_eq!(args.dead_after_sec, Some(330));
+        let eq = parse_args(&s(&[
+            "--profile=client", "--unhealthy-after=10", "--dead-after=20",
+        ]))
+        .unwrap();
+        assert_eq!(eq.profile, "client");
+        assert_eq!((eq.unhealthy_after_sec, eq.dead_after_sec), (Some(10), Some(20)));
+    }
+
+    #[test]
+    fn ctl_pin_and_credential_helpers_use_canonical_records_only() {
+        let ctl = "key proto=mesh_ca dom=lab.r9 kid=1 epoch=2 pub=4242424242424242424242424242424242424242424242424242424242424242 issuer=44444444444444444444444444444444\nkey proto=mesh_crl dom=lab.r9 path=/n/dom/lab.r9/revoked.roar\n";
+        let (pin, epoch) = root_pin_from_ctl(ctl, "lab.r9").unwrap();
+        assert_eq!(epoch, 2);
+        assert_eq!(pin.key.issuer_id.as_bytes(), &[0x44; 16]);
+        assert_eq!(pin.key.ed25519_pub, [0x42; 32]);
         assert_eq!(
-            iface_index_from_status(ip0, "device  maxtu 0 sendra 0\n\n"),
-            None
+            crl_path_from_ctl(ctl, "lab.r9").as_deref(),
+            Some("/n/dom/lab.r9/revoked.roar")
         );
+        assert!(root_pin_from_ctl("key proto=mesh_ca dom=lab.r9 pub=00 issuer=44444444444444444444444444444444 kid=1\n", "lab.r9").is_none());
+        let old = "key proto=mesh_id dom=lab.r9 cert=abab !priv?\n";
+        assert_eq!(load_local_credential("lab.r9", old), None);
     }
 }

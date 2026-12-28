@@ -3,7 +3,7 @@
 > **Status:** Partial; host implementation and selected x86_64 live appearance evidence exist, while symmetric ornament QEMU and physical display gates remain open.
 > **Planning and execution:** 2026-12-23 to 2026-12-26.
 > **Milestone boundary:** full-scene production pipeline, appearance configuration, and living ornament host program.
-> **Verified against:** full-scene P0–P6 ledger, appearance execution record, and ornament verification ledger through `66c7b7db`/`a9f4f8b8`.
+> **Verified against:** the full-scene verification ledger, appearance execution record, and ornament verification ledger through `66c7b7db`/`a9f4f8b8`.
 
 ## Driving plan and event boundary
 
@@ -25,20 +25,20 @@ The ornament stress record includes 1,314 tick samples (p50 5.8 µs, p95 12.2 µ
 | Evidence class | What was established | Limit |
 |---|---|---|
 | Host | Full-scene/oracle pixels, geometry, lifecycle, scheduler, resource bounds, stress and native cross-builds | Host mocks do not prove physical display, vsync, tearing, or hardware performance. |
-| QEMU x86_64 | Three live appearance passes on KVM; full-scene host/oracle evidence and gate registration | Ornament G10 QEMU was wired but not run; no symmetric ornament capture is claimed. |
+| QEMU x86_64 | Three live appearance passes on KVM; full-scene host/oracle evidence and gate registration | The symmetric-ornament QEMU gate was wired but not run; no symmetric ornament capture is claimed. |
 | QEMU aarch64 | Native builds and selected full-scene QEMU evidence | No living-ornament live gate run in the macOS venue. |
 | Minimega | None | No fleet display scenario. |
 | Physical | None | Orange Pi VOP2, Mali, V3D, HDMI, release and physical pixel gates remain pending/scope-pending. |
-| Integration | Full-scene P0–P6, appearance commits, ornament `66c7b7db`, gate wiring `a9f4f8b8` | O5 is host-complete only; O6 physical acceptance is not started. |
+| Integration | Full-scene pipeline, appearance commits, ornament `66c7b7db`, gate wiring `a9f4f8b8` | The ornament host implementation is complete only; physical display acceptance has not started. |
 
 The appearance live evidence used the software presenter because V3D was unavailable. It also used `ram-ephemeral` NVRAM to avoid a pre-existing `/dev/sdC0` failure and host-prebuilt generations to avoid the devmnt contention panic. Those are explicit venue deviations, not silent changes to the appearance contract.
 
 ## Deferrals and superseding decisions
 
-- Ornament G10 symmetric QEMU, full shaping/display scenarios, and all physical gates remain open. `boot-r9-ornaments-{x64,a64}` being registered is not evidence of execution.
+- The symmetric-ornament QEMU gate, full shaping/display scenarios, and all physical gates remain open. `boot-r9-ornaments-{x64,a64}` being registered is not evidence of execution.
 - Production Mali remains unpublished/fail-closed. Raspberry Pi V3D is scope-pending and requires explicit owner approval; RK3588S has no V3D path.
 - AFBC, backend-specific shader shortcuts, private presenters, damage-only uploads, and ornament hitboxes were not introduced. Full-scene presentation remains the contract.
-- The original ornament execution document said “proposed; no implementation”; the later verification ledger supersedes it for host implementation while retaining Q/P pending status.
+- The original ornament execution document said “proposed; no implementation”; the later verification ledger supersedes it for host implementation while retaining the QEMU and physical status as pending.
 
 ## Current documentation
 

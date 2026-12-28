@@ -16,6 +16,7 @@ use crypto::identity::{
     BundledCertificate, CertificateFields, CertificateRef, Domain, IssuerId, KeyId, ParsedCredential, Serial,
     Subject, Uid,
 };
+use crypto::key::{DalekEd25519, Ed25519Signer};
 use ds::idset64::IdSet64;
 use port::dat::{OREAD, OWRITE};
 use port::devproc::{self, MIGCLONE_OPEN_BASE};
@@ -24,7 +25,7 @@ use port::migration_wire::{
     DIRTY_FLAG_CLEARED_ON_READ, DIRTY_FLAG_FROZEN_FINAL, DIRTY_FLAG_HAS_SHARED_SEG, DirtyDomain,
     DirtyMapHeader, DirtySegmentDesc, FD_KIND_LOCAL_DEV, FD_KIND_STATEFUL, FD_KIND_STATELESS,
     MAX_SNAP_BYTES, MigArch, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, PROC_SEC_RFCKEY, PROC_SEC_RFNOLEGACY,
-    PSNAP_WIRE_V3, ProcSnapHeader, RoaringContainerHdr, RoaringContainerKind, SEG_FLAG_EXEC, SEG_FLAG_READ,
+    ProcSnapHeader, RoaringContainerHdr, RoaringContainerKind, SEG_FLAG_EXEC, SEG_FLAG_READ,
     SEG_FLAG_SHARED, SEG_FLAG_VENTI_BACKED, SEG_FLAG_WRITE, SnapFdPayload, SnapFdRecord,
     validate_dirty_segment_set,
 };
@@ -32,7 +33,7 @@ use port::principal;
 use port::proc_mig::{
     AeadStageRecord, ESNAPTOOBIG, MIG_NOT_SUPPORTED, MigSegmentsLayout, NON_MIGRATABLE,
     NS_FLAG_KNOWN_MASK, NsMountEntry, ProcDirtyData, ProcMigHooks, ProcSnapData, ProcSnapThread,
-    SNAP_NOT_FROZEN, encode_identified, encode_proc_dirty, encode_proc_snap,
+    SNAP_NOT_FROZEN, decode_proc_snap, encode_proc_dirty, encode_proc_snap,
 };
 
 const PID: u64 = 7;
@@ -55,7 +56,7 @@ struct MockProc {
     shootdowns: u32,
 }
 
-type RestoreRecord = (u64, ProcSnapData, Option<principal::Principal>, Option<Vec<u8>>);
+type RestoreRecord = (u64, ProcSnapData, principal::Principal, Vec<u8>);
 
 struct MockState {
     procs: BTreeMap<u64, MockProc>,
@@ -229,14 +230,14 @@ impl ProcMigHooks for MockHooks {
         &self,
         pid: u64,
         snap: &ProcSnapData,
-        principal: Option<principal::Principal>,
-        login_bytes: Option<&[u8]>,
+        principal: principal::Principal,
+        login_bytes: &[u8],
     ) -> port::Result<()> {
         let mut st = self.state.lock().unwrap();
         if !st.procs.contains_key(&pid) {
             return Err("mock: no such process");
         }
-        st.restores.push((pid, snap.clone(), principal, login_bytes.map(|b| b.to_vec())));
+        st.restores.push((pid, snap.clone(), principal, login_bytes.to_vec()));
         Ok(())
     }
 
@@ -551,6 +552,9 @@ fn proc_mig_ctl_dirty_snap_surface() {
     assert_eq!(mock_proc(PID).2, 2, "each clear ran its own shootdown");
 
     // -- snap refuses a running process (Ebusy shape) before any record.
+    let snap_block = test_login_block_with_sid([7; 16]);
+    let snap_principal = ParsedLogin::decode(&snap_block).unwrap().login;
+    principal::bind_migrated(PID, &snap_block).unwrap();
     let mut snap = open_pid_file(PID, b"snap", OREAD);
     assert_eq!(read_snapshot(&mut snap), Err(SNAP_NOT_FROZEN));
 
@@ -567,6 +571,9 @@ fn proc_mig_ctl_dirty_snap_surface() {
     assert_eq!(hdr.thread_count, 2);
     assert_eq!(hdr.fd_count, 3);
     assert_eq!(hdr.ns_mount_count, 1);
+    assert_eq!(hdr.total_len(snap_block.len() as u32), blob.len() as u64);
+    assert_eq!(&blob[blob.len() - snap_block.len()..], snap_block.as_slice());
+    assert_eq!(port::proc_mig::snapshot_principal(&blob), Ok(snap_principal));
 
     let mut off = ProcSnapHeader::LEN;
     let t0 = ProcSnapThread::decode(&blob[off..]).expect("thread 0");
@@ -600,7 +607,7 @@ fn proc_mig_ctl_dirty_snap_surface() {
         }
     );
     assert_eq!(mount.wire_len(), hdr.ns_blob_bytes as usize);
-    assert_eq!(ns_start + hdr.ns_blob_bytes as usize, blob.len());
+    assert_eq!(ns_start + hdr.ns_blob_bytes as usize + snap_block.len(), blob.len());
 
     // -- A frozen dirty pass is final and labelled so.
     let mut dirty = open_pid_file(PID, b"dirty", OREAD);
@@ -709,7 +716,7 @@ fn proc_mig_ctl_dirty_snap_surface() {
         assert!(st.installed_layouts.contains(&(PID_ROUTE, layout)));
     }
 
-    // -- snap write: v2 and v3 restore dispatch, single-write bound.
+    // -- snap write: canonical identity restore dispatch, single-write bound.
     let snap_data = ProcSnapData {
         arch: MigArch::X86_64,
         pid: 4242,
@@ -725,32 +732,35 @@ fn proc_mig_ctl_dirty_snap_surface() {
         }],
         ext: None,
     };
-    let snap_bytes = encode_proc_snap(&snap_data).unwrap();
-    let mut snap_w = open_pid_file(PID_ROUTE, b"snap", OWRITE);
-    assert_eq!(
-        devproc::write(&mut snap_w, &snap_bytes).expect("restore v2 snap"),
-        snap_bytes.len() as u64
-    );
-    assert!(devproc::write(&mut snap_w, &snap_bytes[..snap_bytes.len() - 1]).is_err());
-    let big = vec![0u8; MAX_SNAP_BYTES as usize + 1];
-    assert_eq!(devproc::write(&mut snap_w, &big), Err(ESNAPTOOBIG));
-
     let block = test_login_block();
     let principal = ParsedLogin::decode(&block).unwrap().login;
-    principal::bind_migrated(9001, &block).unwrap();
-    let v3 = encode_identified(&snap_data, PSNAP_WIRE_V3, Some(principal)).unwrap();
-    let mut snap_w3 = open_pid_file(PID_ROUTE, b"snap", OWRITE);
-    assert_eq!(devproc::write(&mut snap_w3, &v3).expect("restore v3 snap"), v3.len() as u64);
-    principal::exit(9001);
+    let snap_bytes = encode_proc_snap(&snap_data, &block).unwrap();
+    let hdr = ProcSnapHeader::decode(&snap_bytes[..ProcSnapHeader::LEN]).unwrap();
+    let data_len = hdr.data_len() as usize;
+    let mut snap_w = open_pid_file(PID_ROUTE, b"snap", OWRITE);
+    let mut old = snap_bytes.clone();
+    old[..8].copy_from_slice(b"R9PSNAP1");
+    old[8..10].copy_from_slice(&3u16.to_le_bytes());
+    assert!(devproc::write(&mut snap_w, &old).is_err(), "old R9PSNAP1 rejected");
+    let mut anonymous = snap_bytes.clone();
+    anonymous[44..48].copy_from_slice(&0u32.to_le_bytes());
+    assert!(devproc::write(&mut snap_w, &anonymous).is_err(), "anonymous snapshot rejected");
+    let mut old_login = snap_bytes.clone();
+    old_login[data_len..data_len + 8].copy_from_slice(b"R9LOGIN3");
+    assert!(devproc::write(&mut snap_w, &old_login).is_err(), "old R9LOGIN3 rejected");
+    assert!(devproc::write(&mut snap_w, &snap_bytes[..snap_bytes.len() - 1]).is_err());
+    assert_eq!(
+        devproc::write(&mut snap_w, &snap_bytes).expect("restore canonical snap"),
+        snap_bytes.len() as u64
+    );
+    let big = vec![0u8; MAX_SNAP_BYTES as usize + 1];
+    assert_eq!(devproc::write(&mut snap_w, &big), Err(ESNAPTOOBIG));
     {
         let st = MOCK.state.lock().unwrap();
-        let v2 = st.restores.iter().find(|r| r.0 == PID_ROUTE && r.2.is_none()).expect("v2 restore");
-        assert_eq!(v2.1, snap_data);
-        assert_eq!(v2.3, None);
-        let v3r = st.restores.iter().find(|r| r.0 == PID_ROUTE && r.2.is_some()).expect("v3 restore");
-        assert_eq!(v3r.1, snap_data);
-        assert_eq!(v3r.2, Some(principal));
-        assert_eq!(v3r.3.as_deref(), Some(block.as_slice()));
+        let restore = st.restores.iter().find(|r| r.0 == PID_ROUTE).expect("restore");
+        assert_eq!(restore.1, snap_data);
+        assert_eq!(restore.2, principal);
+        assert_eq!(restore.3, block);
     }
 
     // -- ctl commit/reap verbs.
@@ -763,6 +773,7 @@ fn proc_mig_ctl_dirty_snap_surface() {
         assert!(st.commits.contains(&PID_ROUTE));
         assert!(st.reaps.contains(&PID_ROUTE));
     }
+    principal::exit(PID);
 }
 
 fn classify(fd: &SnapFdRecord) -> u8 {
@@ -924,7 +935,12 @@ fn proc_snap_encoder_fail_closed() {
         ns_mounts: Vec::new(),
         ext: None,
     };
-    let blob = encode_proc_snap(&frozen).expect("a frozen snapshot encodes");
+    let login = test_login_block();
+    assert_eq!(encode_proc_snap(&frozen, &[]), Err("proc_mig: invalid login block length"));
+    let mut old_login = login.clone();
+    old_login[..8].copy_from_slice(b"R9LOGIN3");
+    assert_eq!(encode_proc_snap(&frozen, &old_login), Err("proc_mig: invalid login block"));
+    let blob = encode_proc_snap(&frozen, &login).expect("a frozen snapshot encodes");
     let hdr = ProcSnapHeader::decode(&blob[..ProcSnapHeader::LEN]).unwrap();
     assert_eq!(hdr.proc_sec_flags, PROC_SEC_RFNOLEGACY);
     assert_eq!(hdr.thread_count, 1);
@@ -932,21 +948,21 @@ fn proc_snap_encoder_fail_closed() {
 
     let mut running = frozen.clone();
     running.frozen = false;
-    assert_eq!(encode_proc_snap(&running), Err(SNAP_NOT_FROZEN));
+    assert_eq!(encode_proc_snap(&running, &login), Err(SNAP_NOT_FROZEN));
 
     let mut private = frozen.clone();
     private.sec_flags = PROC_SEC_PRIVATE;
-    assert_eq!(encode_proc_snap(&private), Err(NON_MIGRATABLE));
+    assert_eq!(encode_proc_snap(&private, &login), Err(NON_MIGRATABLE));
     private.sec_flags = PROC_SEC_PRIVATE | PROC_SEC_NOSWAP | PROC_SEC_RFCKEY;
-    assert_eq!(encode_proc_snap(&private), Err(NON_MIGRATABLE));
+    assert_eq!(encode_proc_snap(&private, &login), Err(NON_MIGRATABLE));
 
     let mut dup_fd = frozen.clone();
     dup_fd.fds.push(snap_fd_local());
-    assert_eq!(encode_proc_snap(&dup_fd), Err("proc_mig: duplicate snapshot fd"));
+    assert_eq!(encode_proc_snap(&dup_fd, &login), Err("proc_mig: duplicate snapshot fd"));
 
     let mut dup_thread = frozen.clone();
     dup_thread.threads.push(ProcSnapThread { slot: 0, regs: Vec::new(), stack: Vec::new() });
-    assert_eq!(encode_proc_snap(&dup_thread), Err("proc_mig: duplicate snapshot thread slot"));
+    assert_eq!(encode_proc_snap(&dup_thread, &login), Err("proc_mig: duplicate snapshot thread slot"));
 
     let mut bad_mount = frozen.clone();
     bad_mount.ns_mounts.push(NsMountEntry {
@@ -955,7 +971,7 @@ fn proc_snap_encoder_fail_closed() {
         spec: b"x".to_vec(),
         mount_point: b"y".to_vec(),
     });
-    assert_eq!(encode_proc_snap(&bad_mount), Err("proc_mig: unknown mount-namespace flags"));
+    assert_eq!(encode_proc_snap(&bad_mount, &login), Err("proc_mig: unknown mount-namespace flags"));
 
     let mut good_mount = frozen.clone();
     good_mount.ns_mounts.push(NsMountEntry {
@@ -964,10 +980,10 @@ fn proc_snap_encoder_fail_closed() {
         spec: b"x".to_vec(),
         mount_point: b"y".to_vec(),
     });
-    assert!(encode_proc_snap(&good_mount).is_ok());
+    assert!(encode_proc_snap(&good_mount, &login).is_ok());
 }
 
-fn test_login_block() -> Vec<u8> {
+fn test_login_block_with_sid(sid: [u8; 16]) -> Vec<u8> {
     let domain = Domain([0xab; 16]);
     let uid = Uid::new(9007199254740993).unwrap();
     let fields = CertificateFields {
@@ -981,11 +997,20 @@ fn test_login_block() -> Vec<u8> {
         valid_from: 1,
         expires: 12,
         static_x25519_pub: [11; 32],
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[55; 32]),
     };
     let groups = IdSet64::from_sorted_unique(&[0, 63, 64, 4294967297]).unwrap();
     let leaf = BundledCertificate::sign(fields, &groups, &[33; 32]).unwrap();
     let credential = ParsedCredential::new(leaf, None).unwrap();
-    ParsedLogin::encode(&credential, SessionId([1; 16]), domain, &groups).unwrap()
+    ParsedLogin::encode(&credential, SessionId(sid), domain, &groups).unwrap()
+}
+
+fn test_login_block() -> Vec<u8> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let mut sid = [0u8; 16];
+    sid[12..16].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    test_login_block_with_sid(sid)
 }
 
 #[test]
@@ -1065,4 +1090,52 @@ fn principal_bind_migrated_binds_and_reaps_cleanly() {
     assert_eq!(principal::for_snapshot(121), Ok(Some(principal)));
     principal::exit(121);
     assert_eq!(principal::for_snapshot(121), Ok(None));
+    assert_eq!(principal::bind_migrated(122, &block), Err(principal::EREVOKED));
+}
+
+
+#[test]
+fn rejects_anonymous_or_consumed_identity_transfer() {
+    let block = test_login_block();
+    let principal = ParsedLogin::decode(&block).unwrap().login;
+    let data = ProcSnapData {
+        arch: MigArch::X86_64,
+        pid: 42,
+        sec_flags: 0,
+        frozen: true,
+        threads: vec![ProcSnapThread { slot: 0, regs: vec![1; 8], stack: Vec::new() }],
+        fds: Vec::new(),
+        ns_mounts: Vec::new(),
+        ext: None,
+    };
+    let canonical = encode_proc_snap(&data, &block).unwrap();
+    assert_eq!(port::proc_mig::snapshot_principal(&canonical), Ok(principal));
+    let hdr = ProcSnapHeader::decode(&canonical[..ProcSnapHeader::LEN]).unwrap();
+    let data_len = hdr.data_len() as usize;
+    for version in [1u16, 2, 3] {
+        let mut old = canonical.clone();
+        old[..8].copy_from_slice(b"R9PSNAP1");
+        old[8..10].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(port::proc_mig::snapshot_principal(&old), Err("proc_mig: invalid snapshot header"));
+        assert!(decode_proc_snap(&old).is_err());
+    }
+    let mut zero = canonical.clone();
+    zero[44..48].copy_from_slice(&0u32.to_le_bytes());
+    assert!(decode_proc_snap(&zero).is_err());
+    let mut old_login = canonical.clone();
+    old_login[data_len..data_len + 8].copy_from_slice(b"R9LOGIN3");
+    assert!(decode_proc_snap(&old_login).is_err());
+    let mut trailing = canonical.clone();
+    trailing.push(0);
+    assert!(decode_proc_snap(&trailing).is_err());
+    assert_eq!(encode_proc_snap(&data, &[]), Err("proc_mig: invalid login block length"));
+    assert_eq!(
+        principal::check_member(None, 999, b"alice"),
+        Err(principal::EANONYMOUS)
+    );
+    assert_eq!(
+        principal::bind_migrated(0, &block),
+        Err(principal::EPID)
+    );
+    assert!(principal::bind_migrated(999, b"R9LOGIN3").is_err());
 }

@@ -24,9 +24,16 @@ fn expected_byte(file: usize, off: usize) -> u8 {
 }
 
 static LOOPBACK: Once = Once::new();
+static USER_HOOKS: Once = Once::new();
 
 #[test]
 fn two_cpu_semantics_gate() {
+    USER_HOOKS.call_once(|| {
+        port::devcons::set_user_hooks(port::devcons::UserHooks {
+            current: || b"glenda".to_vec(),
+            set: |_| {},
+        });
+    });
     port::devmnt::set_contention_hook_for_test(|| std::thread::yield_now());
     LOOPBACK.call_once(|| {
         assert!(aead_loop::maybe_start_from_cmdline("aeadloop=1"));

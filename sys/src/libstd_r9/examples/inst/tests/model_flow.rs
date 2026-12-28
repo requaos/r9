@@ -65,7 +65,7 @@ fn ready_core(label: &str) -> WizardCore {
 fn first_user_defaults_validation_and_nix_emission_keep_changes_out_of_nix() {
     let mut core = WizardCore::new(inventory(), temp_stage("user"));
     assert_eq!(core.first_user.username, "glenda");
-    assert_eq!(core.first_user.uid, 1000);
+    assert_eq!(core.first_user.uid, "1000");
     assert_eq!(core.first_user.home, "/usr/glenda");
     assert!(!core.user_password_set());
     assert!(core.set_first_user_password("first-pass", "different-pass").is_err());
@@ -82,14 +82,23 @@ fn first_user_defaults_validation_and_nix_emission_keep_changes_out_of_nix() {
 
     assert!(core.set_first_user_username("Bad Name").is_err());
     core.set_first_user_username("alice").unwrap();
-    core.set_first_user_uid(1001).unwrap();
+    core.set_first_user_uid("1001").unwrap();
     assert_eq!(core.first_user.home, "/usr/alice");
-    assert!(core.set_first_user_uid(0).is_err());
+    assert!(core.set_first_user_uid("0").is_err());
+    assert!(core.set_first_user_uid("01").is_err());
+    assert!(core.set_first_user_uid("18446744073709551616").is_err());
+    core.set_first_user_uid("18446744073709551615").unwrap();
+    let evaluated = core.validate_layer2_nixcfg().unwrap();
+    assert_eq!(
+        evaluated.spec.users.principals.get("alice").unwrap().uid,
+        "18446744073709551615"
+    );
+    core.set_first_user_uid("1001").unwrap();
     let evaluated = core.validate_layer2_nixcfg().unwrap();
     let user = evaluated.spec.users.users.get("alice").unwrap();
     assert_eq!(user.home, "/usr/alice");
     let principal = evaluated.spec.users.principals.get("alice").unwrap();
-    assert_eq!(principal.uid, 1001);
+    assert_eq!(principal.uid, "1001");
     assert!(!core.config_nix_buf.contains("console-pass-1"));
     assert!(!core.config_nix_buf.contains("first-pass"));
     assert!(!core.hardware_nix_buf.contains("first-pass"));

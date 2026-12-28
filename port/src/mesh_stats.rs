@@ -9,16 +9,20 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crypto::identity::Uid;
+
 pub const R9CS_MAGIC: &[u8; 8] = b"R9CS0001";
 pub const R9CS_LEN: usize = 64;
 pub const R9MS_MAGIC: &[u8; 4] = b"R9MS";
-pub const R9MS_LEN: usize = 96;
+pub const R9MS_LEN: usize = 104;
 pub const R9CF_MAGIC: &[u8; 8] = b"R9CF0001";
-pub const R9CF_LEN: usize = 144;
+pub const R9CF_LEN: usize = 152;
 pub const MAX_WINDOW_MS: u32 = 960;
-pub const ANON_OWNER_UID: u32 = 0xFFFF_FFFF;
-pub const FEDERATED_OWNER_UID_BIT: u32 = 0x8000_0000;
+pub const OWNER_KIND_ANONYMOUS: u8 = 0;
+pub const OWNER_KIND_FEDERATED: u8 = 1;
+pub const OWNER_KIND_DOMAIN_MEMBER: u8 = 2;
 pub const SYSTEM_OWNER_TIER: u8 = 0xFF;
+
 pub const MAX_R9MS_SNAPSHOT_ROWS: usize = 4096;
 pub const Q8_SEMANTIC_MIN: u8 = 13;
 
@@ -161,6 +165,12 @@ impl core::ops::BitOr for EdgeFlags {
     }
 }
 
+/// Explicit telemetry owner identity: kind plus a full-width `u64` UID.
+///
+/// Anonymous and system-pool owners use their explicit kinds with UID 0;
+/// no numeric sentinel or high-bit UID packing is used. The narrow variants
+/// remain only for unowned call sites and encode the same full-width wire
+/// representation; new code uses the `Uid` variants.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub enum OwnerKind {
     #[default]
@@ -168,55 +178,43 @@ pub enum OwnerKind {
     DomainMember { uid: u32 },
     Federated { uid: u32 },
     SystemPool,
+    DomainMemberUid { uid: Uid },
+    FederatedUid { uid: Uid },
 }
 
 impl OwnerKind {
-    pub fn to_wire(self) -> (u32, u8) {
+    /// Explicit wire kind byte and full-width UID. Anonymous and system-pool
+    /// owners carry UID 0, never a sentinel.
+    pub fn to_wire(self) -> (u8, u64) {
         match self {
-            Self::Anonymous => (ANON_OWNER_UID, 0),
-            Self::Federated { uid } => (uid, 1),
-            Self::DomainMember { uid } => (uid, 2),
-            Self::SystemPool => (0, SYSTEM_OWNER_TIER),
+            Self::Anonymous => (OWNER_KIND_ANONYMOUS, 0),
+            Self::Federated { uid } => (OWNER_KIND_FEDERATED, u64::from(uid)),
+            Self::FederatedUid { uid } => (OWNER_KIND_FEDERATED, uid.get()),
+            Self::DomainMember { uid } => (OWNER_KIND_DOMAIN_MEMBER, u64::from(uid)),
+            Self::DomainMemberUid { uid } => (OWNER_KIND_DOMAIN_MEMBER, uid.get()),
+            Self::SystemPool => (SYSTEM_OWNER_TIER, 0),
         }
     }
 
-    pub fn from_wire(owner_uid: u32, auth_tier: u8) -> Result<Self, StatDecodeError> {
-        match auth_tier {
-            0 => {
-                if owner_uid == ANON_OWNER_UID {
-                    Ok(Self::Anonymous)
-                } else {
-                    Err(StatDecodeError::InvalidOwner)
-                }
+    pub fn from_wire(owner_kind: u8, owner_uid: u64) -> Result<Self, StatDecodeError> {
+        match owner_kind {
+            OWNER_KIND_ANONYMOUS if owner_uid == 0 => Ok(Self::Anonymous),
+            OWNER_KIND_FEDERATED => {
+                let uid = Uid::new(owner_uid).map_err(|_| StatDecodeError::InvalidOwner)?;
+                Ok(Self::FederatedUid { uid })
             }
-            1 => {
-                if owner_uid >= FEDERATED_OWNER_UID_BIT && owner_uid != ANON_OWNER_UID {
-                    Ok(Self::Federated { uid: owner_uid })
-                } else {
-                    Err(StatDecodeError::InvalidOwner)
-                }
+            OWNER_KIND_DOMAIN_MEMBER => {
+                let uid = Uid::new(owner_uid).map_err(|_| StatDecodeError::InvalidOwner)?;
+                Ok(Self::DomainMemberUid { uid })
             }
-            2 => {
-                if owner_uid < FEDERATED_OWNER_UID_BIT {
-                    Ok(Self::DomainMember { uid: owner_uid })
-                } else {
-                    Err(StatDecodeError::InvalidOwner)
-                }
-            }
-            SYSTEM_OWNER_TIER => {
-                if owner_uid == 0 {
-                    Ok(Self::SystemPool)
-                } else {
-                    Err(StatDecodeError::InvalidOwner)
-                }
-            }
+            SYSTEM_OWNER_TIER if owner_uid == 0 => Ok(Self::SystemPool),
             _ => Err(StatDecodeError::InvalidOwner),
         }
     }
 
     pub fn validate_wire(self) -> Result<(), StatEncodeError> {
-        let (uid, tier) = self.to_wire();
-        match Self::from_wire(uid, tier) {
+        let (kind, uid) = self.to_wire();
+        match Self::from_wire(kind, uid) {
             Ok(_) => Ok(()),
             Err(_) => Err(StatEncodeError::InvalidOwner),
         }
@@ -390,13 +388,13 @@ pub fn encode_r9ms(row: &MeshEdgeStatWire) -> Result<Vec<u8>, StatEncodeError> {
         return Err(StatEncodeError::InvalidWindow);
     }
     row.owner.validate_wire()?;
-    let (owner_uid, auth_tier) = row.owner.to_wire();
+    let (owner_kind, owner_uid) = row.owner.to_wire();
     let mut out = Vec::with_capacity(R9MS_LEN);
     out.extend_from_slice(R9MS_MAGIC);
     out.extend_from_slice(&row.conv_id.to_le_bytes());
     out.extend_from_slice(&row.peer_node_id);
+    out.push(owner_kind);
     out.extend_from_slice(&owner_uid.to_le_bytes());
-    out.push(auth_tier);
     out.push(row.active_lanes);
     out.extend_from_slice(&row.state_flags.bits().to_le_bytes());
     out.extend_from_slice(&row.window_ms.to_le_bytes());
@@ -413,6 +411,7 @@ pub fn encode_r9ms(row: &MeshEdgeStatWire) -> Result<Vec<u8>, StatEncodeError> {
     out.extend_from_slice(&row.inflight_bytes.to_le_bytes());
     out.extend_from_slice(&row.drop_count.to_le_bytes());
     out.extend_from_slice(&(row.policy_seq as u32).to_le_bytes());
+    out.extend_from_slice(&[0u8; 4]);
     Ok(out)
 }
 
@@ -426,20 +425,20 @@ pub fn decode_r9ms(bytes: &[u8]) -> Result<MeshEdgeStatWire, StatDecodeError> {
     if &bytes[0..4] != R9MS_MAGIC {
         return Err(StatDecodeError::BadMagic);
     }
-    if bytes[39] != 0 {
+    if bytes[43] != 0 || bytes[100..104] != [0; 4] {
         return Err(StatDecodeError::NonZeroReservedPad);
     }
-    let active_lanes = bytes[29];
+    let active_lanes = bytes[33];
     if active_lanes & !0x07 != 0 {
         return Err(StatDecodeError::ReservedLanes);
     }
-    let state_flags = EdgeFlags::from_bits(le16(&bytes[30..32]))
+    let state_flags = EdgeFlags::from_bits(le16(&bytes[34..36]))
         .ok_or(StatDecodeError::ReservedFlags)?;
-    let window_ms = le32(&bytes[32..36]);
+    let window_ms = le32(&bytes[36..40]);
     if window_ms > MAX_WINDOW_MS {
         return Err(StatDecodeError::InvalidWindow);
     }
-    let owner = OwnerKind::from_wire(le32(&bytes[24..28]), bytes[28])?;
+    let owner = OwnerKind::from_wire(bytes[24], le64(&bytes[25..33]))?;
     let mut peer_node_id = [0u8; 16];
     peer_node_id.copy_from_slice(&bytes[8..24]);
     Ok(MeshEdgeStatWire {
@@ -449,18 +448,18 @@ pub fn decode_r9ms(bytes: &[u8]) -> Result<MeshEdgeStatWire, StatDecodeError> {
         active_lanes,
         state_flags,
         window_ms,
-        hop_count_est: le16(&bytes[36..38]),
-        feedback_scale_q8: bytes[38],
-        rx_bps: le64(&bytes[40..48]),
-        tx_bps: le64(&bytes[48..56]),
-        total_rx_bytes: le64(&bytes[56..64]),
-        total_tx_bytes: le64(&bytes[64..72]),
-        srtt_us: le32(&bytes[72..76]),
-        rttvar_us: le32(&bytes[76..80]),
-        min_rtt_us: le32(&bytes[80..84]),
-        inflight_bytes: le32(&bytes[84..88]),
-        drop_count: le32(&bytes[88..92]),
-        policy_seq: le32(&bytes[92..96]) as u64,
+        hop_count_est: le16(&bytes[40..42]),
+        feedback_scale_q8: bytes[42],
+        rx_bps: le64(&bytes[44..52]),
+        tx_bps: le64(&bytes[52..60]),
+        total_rx_bytes: le64(&bytes[60..68]),
+        total_tx_bytes: le64(&bytes[68..76]),
+        srtt_us: le32(&bytes[76..80]),
+        rttvar_us: le32(&bytes[80..84]),
+        min_rtt_us: le32(&bytes[84..88]),
+        inflight_bytes: le32(&bytes[88..92]),
+        drop_count: le32(&bytes[92..96]),
+        policy_seq: le32(&bytes[96..100]) as u64,
     })
 }
 
@@ -487,7 +486,7 @@ fn hex16(bytes: &[u8; 16]) -> String {
 }
 
 pub fn format_r9ms_line(row: &MeshEdgeStatWire) -> String {
-    let (owner_uid, auth_tier) = row.owner.to_wire();
+    let (auth_tier, owner_uid) = row.owner.to_wire();
     let shaping = if row.state_flags.contains(EdgeFlags::RBAC_SHAPING)
         || row.feedback_scale_q8 < 255
     {
@@ -594,7 +593,7 @@ impl CoherentFeedbackRecord {
                 return Err(StatEncodeError::InvalidScale);
             }
         }
-        let (owner_uid, auth_tier) = self.owner.to_wire();
+        let (owner_kind, owner_uid) = self.owner.to_wire();
         let mut out = [0u8; R9CF_LEN];
         out[0..8].copy_from_slice(R9CF_MAGIC);
         out[8..10].copy_from_slice(&self.version.to_le_bytes());
@@ -603,27 +602,27 @@ impl CoherentFeedbackRecord {
         out[16..20].copy_from_slice(&self.conv_id.to_le_bytes());
         out[20..24].copy_from_slice(&self.window_ms.to_le_bytes());
         out[24..40].copy_from_slice(&self.peer_node_id);
-        out[40..44].copy_from_slice(&owner_uid.to_le_bytes());
-        out[44] = auth_tier;
-        out[45] = self.active_lanes;
-        out[48..56].copy_from_slice(&self.policy_seq.to_le_bytes());
-        out[56..64].copy_from_slice(&self.feedback_tick.to_le_bytes());
-        out[64..72].copy_from_slice(&self.published_generation.to_le_bytes());
-        out[72..80].copy_from_slice(&self.window_start_ms.to_le_bytes());
-        out[80..88].copy_from_slice(&self.window_end_ms.to_le_bytes());
-        out[88..92].copy_from_slice(&self.srtt_us.to_le_bytes());
-        out[92..96].copy_from_slice(&self.rttvar_us.to_le_bytes());
-        out[96..100].copy_from_slice(&self.min_rtt_us.to_le_bytes());
-        out[100..104].copy_from_slice(&self.inflight_bytes.to_le_bytes());
-        out[104..108].copy_from_slice(&self.prev_drop_count.to_le_bytes());
-        out[108..112].copy_from_slice(&self.window_drop_count.to_le_bytes());
-        out[112..120].copy_from_slice(&self.total_auth_drops.to_le_bytes());
-        out[120..128].copy_from_slice(&self.total_security_rejects.to_le_bytes());
+        out[40] = owner_kind;
+        out[41..49].copy_from_slice(&owner_uid.to_le_bytes());
+        out[49] = self.active_lanes;
+        out[56..64].copy_from_slice(&self.policy_seq.to_le_bytes());
+        out[64..72].copy_from_slice(&self.feedback_tick.to_le_bytes());
+        out[72..80].copy_from_slice(&self.published_generation.to_le_bytes());
+        out[80..88].copy_from_slice(&self.window_start_ms.to_le_bytes());
+        out[88..96].copy_from_slice(&self.window_end_ms.to_le_bytes());
+        out[96..100].copy_from_slice(&self.srtt_us.to_le_bytes());
+        out[100..104].copy_from_slice(&self.rttvar_us.to_le_bytes());
+        out[104..108].copy_from_slice(&self.min_rtt_us.to_le_bytes());
+        out[108..112].copy_from_slice(&self.inflight_bytes.to_le_bytes());
+        out[112..116].copy_from_slice(&self.prev_drop_count.to_le_bytes());
+        out[116..120].copy_from_slice(&self.window_drop_count.to_le_bytes());
+        out[120..128].copy_from_slice(&self.total_auth_drops.to_le_bytes());
+        out[128..136].copy_from_slice(&self.total_security_rejects.to_le_bytes());
         for (i, scale) in self.base_fp10.iter().enumerate() {
-            out[128 + i * 2..130 + i * 2].copy_from_slice(&scale.to_le_bytes());
+            out[136 + i * 2..138 + i * 2].copy_from_slice(&scale.to_le_bytes());
         }
         for (i, scale) in self.elastic_fp10.iter().enumerate() {
-            out[136 + i * 2..138 + i * 2].copy_from_slice(&scale.to_le_bytes());
+            out[144 + i * 2..146 + i * 2].copy_from_slice(&scale.to_le_bytes());
         }
         Ok(out)
     }
@@ -650,30 +649,30 @@ impl CoherentFeedbackRecord {
         if flags & !0x03 != 0 {
             return Err(StatDecodeError::ReservedFlags);
         }
-        if le16(&bytes[14..16]) != 0 || le16(&bytes[46..48]) != 0 {
+        if le16(&bytes[14..16]) != 0 || bytes[50..56] != [0; 6] {
             return Err(StatDecodeError::NonZeroReserved);
         }
         let window_ms = le32(&bytes[20..24]);
         if window_ms > MAX_WINDOW_MS {
             return Err(StatDecodeError::InvalidWindow);
         }
-        let window_start_ms = le64(&bytes[72..80]);
-        let window_end_ms = le64(&bytes[80..88]);
+        let window_start_ms = le64(&bytes[80..88]);
+        let window_end_ms = le64(&bytes[88..96]);
         if window_end_ms < window_start_ms {
             return Err(StatDecodeError::InvalidWindow);
         }
-        let active_lanes = bytes[45];
+        let active_lanes = bytes[49];
         if active_lanes & !0x07 != 0 {
             return Err(StatDecodeError::ReservedLanes);
         }
-        let owner = OwnerKind::from_wire(le32(&bytes[40..44]), bytes[44])?;
+        let owner = OwnerKind::from_wire(bytes[40], le64(&bytes[41..49]))?;
         let mut peer_node_id = [0u8; 16];
         peer_node_id.copy_from_slice(&bytes[24..40]);
         let mut base_fp10 = [0u16; 4];
         let mut elastic_fp10 = [0u16; 4];
         for i in 0..4 {
-            base_fp10[i] = le16(&bytes[128 + i * 2..130 + i * 2]);
-            elastic_fp10[i] = le16(&bytes[136 + i * 2..138 + i * 2]);
+            base_fp10[i] = le16(&bytes[136 + i * 2..138 + i * 2]);
+            elastic_fp10[i] = le16(&bytes[144 + i * 2..146 + i * 2]);
         }
         for &scale in base_fp10.iter().chain(elastic_fp10.iter()) {
             if !(51..=2048).contains(&scale) {
@@ -689,19 +688,19 @@ impl CoherentFeedbackRecord {
             peer_node_id,
             owner,
             active_lanes,
-            policy_seq: le64(&bytes[48..56]),
-            feedback_tick: le64(&bytes[56..64]),
-            published_generation: le64(&bytes[64..72]),
+            policy_seq: le64(&bytes[56..64]),
+            feedback_tick: le64(&bytes[64..72]),
+            published_generation: le64(&bytes[72..80]),
             window_start_ms,
             window_end_ms,
-            srtt_us: le32(&bytes[88..92]),
-            rttvar_us: le32(&bytes[92..96]),
-            min_rtt_us: le32(&bytes[96..100]),
-            inflight_bytes: le32(&bytes[100..104]),
-            prev_drop_count: le32(&bytes[104..108]),
-            window_drop_count: le32(&bytes[108..112]),
-            total_auth_drops: le64(&bytes[112..120]),
-            total_security_rejects: le64(&bytes[120..128]),
+            srtt_us: le32(&bytes[96..100]),
+            rttvar_us: le32(&bytes[100..104]),
+            min_rtt_us: le32(&bytes[104..108]),
+            inflight_bytes: le32(&bytes[108..112]),
+            prev_drop_count: le32(&bytes[112..116]),
+            window_drop_count: le32(&bytes[116..120]),
+            total_auth_drops: le64(&bytes[120..128]),
+            total_security_rejects: le64(&bytes[128..136]),
             base_fp10,
             elastic_fp10,
         })

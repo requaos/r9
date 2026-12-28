@@ -2,9 +2,13 @@
 {
   networking.domain = "mesh";
   mesh.rbac = {
-    groups64 = {
-      member = 0;
-      auditor = 3;
+    policySeq = "1";
+    groupCeiling = [ "0" "3" ];
+    groupClaims = {
+      "3" = {
+        role = "auditor";
+        required = [ "0" ];
+      };
     };
     quotaProfiles = {
       telemetryLive = {
@@ -19,12 +23,14 @@
     roles = {
       telemetry = {
         quota = "telemetryLive";
+        groups = [ "0" ];
         acls."/" = { grant = [ "walk" ]; };
         acls."/net/mesh" = {
           grant = [ "walk" "read" "stat" ];
         };
       };
       auditor = {
+        groups = [ "3" ];
         acls."/" = { grant = [ "walk" ]; };
         acls."/net/mesh" = {
           grant = [ "walk" "read" "stat" "delegate" ];

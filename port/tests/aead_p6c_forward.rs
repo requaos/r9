@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crypto::identity::Uid;
 use crypto::key::Key;
 use crypto::lane::MeshLane;
 use ds::tpht::store::BoxedStore;
@@ -37,7 +38,6 @@ type Hub = LeaseHub<BoxedStore<8>>;
 
 const FILE_PATH: u64 = 2;
 const SECRET: [u8; 32] = [0x55; 32];
-const ANON_UID: u32 = 0xFFFF_FFFF;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 static TEST_NOW_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
@@ -70,7 +70,7 @@ fn test_clock() -> u64 {
 
 fn identity(uid: u32, node: u8, cap: u8, client_id: u32) -> ForwardIdentity {
     ForwardIdentity {
-        principal_uid: uid,
+        principal_uid: Uid::new(u64::from(uid)).ok(),
         peer_node: [node; 16],
         cap_token: [cap; 32],
         client_id,
@@ -753,7 +753,7 @@ fn aead_forwarding_preserves_principal_and_overlap_order() {
 
     // Unauthenticated identity and foreign principal/capability pairs are
     // refused before any upstream access.
-    let unauth = ForwardIdentity { principal_uid: ANON_UID, ..id_a };
+    let unauth = ForwardIdentity { principal_uid: None, ..id_a };
     let (state_u, session_u, _hub_u) = fixture_parts(id_a, b"u");
     let link_u = Box::new(SharedLink { state: Arc::clone(&state_u) });
     match UpstreamExportClient::new(session_u, 8192, unauth, link_u) {

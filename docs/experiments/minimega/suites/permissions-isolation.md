@@ -1,8 +1,8 @@
 # `permissions.isolation` suite
 
 > **Status:** Planning only; both flows are proposed and unexecuted.
-> **Verified against:** the planning package dated 2026-12-27.
-> **Scope:** The revised Phase 6 hardware-MMU/namespace and BulkPage pager scenarios. Retired software-RAM-encryption and PKEY variants are excluded.
+> **Reference baseline:** the canonical experiment catalog and current kernel/pager source and fixtures as of 2026-12-28.
+> **Scope:** Hardware-MMU/namespace isolation and BulkPage pager scenarios. Software-RAM-encryption and PKEY variants are excluded.
 
 The proposed subset uses one guest for process isolation and a second guest or device path for ciphertext DMA. Hardware tracing and fault injection are required capabilities; the topology does not imply they already exist.
 
@@ -21,9 +21,9 @@ flowchart LR
 
 ## `perm.mmu-rfnolegacy`
 
-**Functional oracle:** Hardware MMU isolates process address spaces; `RFNOLEGACY` survives fork/exec and rejects untrusted legacy bind/mount/open/walk/inherit; bounce frames are scrubbed.
+**Functional oracle:** Hardware MMU isolates process address spaces; `RFNOLEGACY` survives fork/exec and rejects untrusted pre-flag bind/mount/open/walk/inherit; bounce frames are scrubbed.
 
-This **proposed flow** tests the flag across both process transitions and every named legacy operation, then inspects bounce buffers after use. A pass requires address-space denial as well as syscall/namespace denial.
+This **proposed flow** tests the flag across both process transitions and every blocked bind/mount/open/walk/inherit operation, then inspects bounce buffers after use. A pass requires address-space denial as well as syscall/namespace denial.
 
 ```mermaid
 sequenceDiagram
@@ -42,8 +42,8 @@ sequenceDiagram
   K->>C: Create child with isolated MMU context
   C->>K: Exec untrusted test image
   K-->>C: Preserve RFNOLEGACY across exec
-  C->>K: Attempt legacy bind mount open walk and inherit
-  K-->>C: Reject every untrusted legacy operation
+  C->>K: Attempt untrusted bind mount open walk and inherit
+  K-->>C: Reject every untrusted operation
   C->>S: Attempt permitted authenticated channel with bounce frames
   S-->>C: Complete permitted exchange
   K->>K: Scrub bounce frames after use
@@ -56,7 +56,7 @@ sequenceDiagram
   R->>R: Kill test processes and clean isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#34-permissionsisolation); `docs/r9-mesh-permissions-and-test-plan.md:373-382`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#34-permissionsisolation); [permission test plan](../../../r9-mesh-permissions-and-test-plan.md), lines 373-382.
 
 ## `perm.bulkpage-pager`
 
@@ -95,7 +95,7 @@ sequenceDiagram
   R->>R: Scrub test pages and clean isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#34-permissionsisolation); `docs/r9-mesh-permissions-and-test-plan.md:384-393`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#34-permissionsisolation); [permission test plan](../../../r9-mesh-permissions-and-test-plan.md), lines 384-393.
 
 ## Benchmarks
 

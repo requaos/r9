@@ -585,7 +585,7 @@ fn zero_length_write_sends_the_zero_count_twrite() {
     let (fake, fids, _clunked, writes) = FakeServer::new_with_writes();
     let (r, w) = fake.split();
     let mnt = Mnt::negotiate(r, w, 0).expect("negotiate");
-    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach");
+    let root = devmnt::attach_as(&Arc::new(mnt), b"glenda", b"").expect("attach");
     // open top.txt OWRITE (the fake's tree's plain file)
     let leaf = devmnt::walk(&root, b"top.txt").expect("walk top.txt");
     let mut chan = devmnt::open(&leaf, 2 /* OWRITE */).expect("open OWRITE");
@@ -782,7 +782,7 @@ fn fixture_slash() -> Chan {
 /// snapshots); the lock covers the mount-table insert only.
 fn mount_fake(pg: &Lock<Pgrp>, slash: &Chan, target: &str, flag: u32) -> Chan {
     let (mnt, _fids) = session();
-    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach the fake tree");
+    let root = devmnt::attach_as(&Arc::new(mnt), b"glenda", b"").expect("attach the fake tree");
     let tgt = namec::namec(target.as_bytes(), slash, slash, pg, NamecMode::MountTarget)
         .expect("the mount target resolves");
     let node = LockNode::new();
@@ -849,7 +849,7 @@ fn devmnt_mount_redirect_clones_the_table_fid() {
     let slash = fixture_slash();
     let (mnt, fids) = session();
     let mnt = Arc::new(mnt);
-    let root = devmnt::attach(&mnt, b"").expect("attach the fake tree");
+    let root = devmnt::attach_as(&mnt, b"glenda", b"").expect("attach the fake tree");
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
         .expect("the mount target resolves");
@@ -898,7 +898,7 @@ fn union_over_the_fake(
 ) -> (Lock<Pgrp>, Chan, Rc<RefCell<HashMap<u32, u64>>>, Rc<RefCell<Vec<u32>>>) {
     let slash = fixture_slash();
     let (mnt, fids, clunked) = session_with_dir_knobs(refuse_open, refuse_read);
-    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach the fake tree");
+    let root = devmnt::attach_as(&Arc::new(mnt), b"glenda", b"").expect("attach the fake tree");
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
         .expect("the mount target resolves");
@@ -1134,7 +1134,7 @@ fn unmount_by_the_services_name_takes_the_mount_and_clunks_its_fid() {
     let mut fd = client.dup();
     devmnt::fversion(&mut fd, 0, &mut []).expect("fversion over the pipe");
     let mnt = fd.mnt_session().expect("the fd carries the session");
-    let root = devmnt::attach(&mnt, b"").expect("attach the fake tree");
+    let root = devmnt::attach_as(&mnt, b"glenda", b"").expect("attach the fake tree");
     let attach_fid: Vec<u32> = fids.borrow().keys().copied().collect();
     assert_eq!(attach_fid.len(), 1, "one attach fid server-side");
 
@@ -1220,7 +1220,7 @@ fn the_mount_session_leaves_with_the_mount() {
     devmnt::fversion(&mut fd, 0, &mut []).expect("fversion over the pipe");
     let root = {
         let mnt = fd.mnt_session().expect("the fd carries the session");
-        devmnt::attach(&mnt, b"").expect("attach the fake tree")
+        devmnt::attach_as(&mnt, b"glenda", b"").expect("attach the fake tree")
     };
     let slash = fixture_slash();
     let pg = Lock::new("pgrp-test", Pgrp::new());
@@ -1268,7 +1268,7 @@ fn the_mount_session_leaves_with_the_mount() {
 #[test]
 fn devmnt_read_all_exact_cap_and_over_cap() {
     let (mnt, _fids) = session();
-    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach the fake tree");
+    let root = devmnt::attach_as(&Arc::new(mnt), b"glenda", b"").expect("attach the fake tree");
     let adir = devmnt::walk(&root, b"adir").expect("walk adir");
     let leaf = devmnt::walk(&adir, b"leaf.txt").expect("walk leaf.txt");
     let opened = namec::open_chan(&leaf, 0).expect("open leaf.txt OREAD");
@@ -1303,7 +1303,7 @@ fn fid_for(fids: &Rc<RefCell<HashMap<u32, u64>>>, qid: u64) -> Option<u32> {
 fn devmnt_dup_close_clunks_exactly_once() {
     let (mnt, fids, clunked) = session_with_clunk_log();
     let mnt = Arc::new(mnt);
-    let root = devmnt::attach(&mnt, b"").expect("attach the fake tree");
+    let root = devmnt::attach_as(&mnt, b"glenda", b"").expect("attach the fake tree");
 
     let adir = devmnt::walk(&root, b"adir").expect("walk adir");
     let adir_fid = fid_for(&fids, QID_ADIR).expect("the server holds the adir fid");
@@ -1350,7 +1350,7 @@ fn devmnt_namec_walk_sweeps_intermediate_fids() {
     let slash = fixture_slash();
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let (mnt, fids, clunked) = session_with_clunk_log();
-    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach the fake tree");
+    let root = devmnt::attach_as(&Arc::new(mnt), b"glenda", b"").expect("attach the fake tree");
     let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
         .expect("the mount target resolves");
     let node = LockNode::new();
@@ -1389,7 +1389,7 @@ fn devmnt_namec_walk_error_clunks_intermediates() {
     let slash = fixture_slash();
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let (mnt, fids, _clunked) = session_with_clunk_log();
-    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach the fake tree");
+    let root = devmnt::attach_as(&Arc::new(mnt), b"glenda", b"").expect("attach the fake tree");
     let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
         .expect("the mount target resolves");
     let node = LockNode::new();
@@ -1726,7 +1726,7 @@ fn mounted_with_remove_log() -> (
     let removed = Rc::clone(&fake.removed);
     let (r, w) = fake.split();
     let mnt = Mnt::negotiate(r, w, 0).expect("the version handshake negotiates");
-    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach the fake tree");
+    let root = devmnt::attach_as(&Arc::new(mnt), b"glenda", b"").expect("attach the fake tree");
     let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
         .expect("the mount target resolves");
     let node = LockNode::new();
@@ -1797,7 +1797,7 @@ fn walk_through_a_mount_carries_the_servers_words_and_the_path() {
             fake.walk_err = walk_err;
             let (r, w) = fake.split();
             let mnt = Mnt::negotiate(r, w, 0).expect("negotiate");
-            let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach");
+            let root = devmnt::attach_as(&Arc::new(mnt), b"glenda", b"").expect("attach");
             let tgt = namec::namec(b"/dir", &slash, &slash, pg, NamecMode::MountTarget)
                 .expect("/dir resolves");
             let node = LockNode::new();
@@ -1866,7 +1866,7 @@ fn mounted_with_wstat_log() -> (
     let wstats = Rc::clone(&fake.wstats);
     let (r, w) = fake.split();
     let mnt = Mnt::negotiate(r, w, 0).expect("the version handshake negotiates");
-    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach the fake tree");
+    let root = devmnt::attach_as(&Arc::new(mnt), b"glenda", b"").expect("attach the fake tree");
     let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
         .expect("the mount target resolves");
     let node = LockNode::new();
@@ -1974,7 +1974,7 @@ fn words_refused<T>(r: core::result::Result<T, port::errstr::Words>) -> bool {
 fn legacy_union(marked: bool) -> (Lock<Pgrp>, Chan) {
     let slash = fixture_slash();
     let (mnt, _fids) = session();
-    let mut root = devmnt::attach(&Arc::new(mnt), b"").expect("attach the fake tree");
+    let mut root = devmnt::attach_as(&Arc::new(mnt), b"glenda", b"").expect("attach the fake tree");
     root.untrusted_wire = marked;
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
@@ -1987,7 +1987,7 @@ fn legacy_union(marked: bool) -> (Lock<Pgrp>, Chan) {
 #[test]
 fn a_legacy_mark_survives_walk_clone_open_and_the_namespace_walk() {
     let (mnt, _fids) = session();
-    let mut root = devmnt::attach(&Arc::new(mnt), b"").expect("attach");
+    let mut root = devmnt::attach_as(&Arc::new(mnt), b"glenda", b"").expect("attach");
     let plain = devmnt::walk(&root, b"top.txt").expect("walk");
     assert!(!root.untrusted_wire && !plain.untrusted_wire, "an attach (the aead path's too) is unmarked");
     assert!(!devmnt::open(&plain, OREAD).expect("open").untrusted_wire);
@@ -2075,7 +2075,7 @@ fn a_real_pipe_mount_is_trusted_and_stays_unmarked() {
     assert_eq!(port::legacy_9p::mount_gate(&client, true, false), Ok(false), "a flagged caller may mount a pipe");
     let mut fd = client.dup();
     devmnt::fversion(&mut fd, 0, &mut []).expect("fversion over the pipe");
-    let root = devmnt::attach(&fd.mnt_session().expect("session"), b"").expect("attach");
+    let root = devmnt::attach_as(&fd.mnt_session().expect("session"), b"glenda", b"").expect("attach");
     let walked = devmnt::walk(&root, b"top.txt").expect("walk");
     assert!(!root.untrusted_wire && !walked.untrusted_wire);
     namec::close_chan(&walked);
@@ -2100,7 +2100,7 @@ fn an_rerror_is_the_server_s_words() {
     }
 
     let (mnt, _fids, _clunked) = session_with_dir_knobs(true, false);
-    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach");
+    let root = devmnt::attach_as(&Arc::new(mnt), b"glenda", b"").expect("attach");
     assert_eq!(devmnt::open(&root, OREAD).err(), Some(devmnt::ESERVER), "unlisted words");
     let refused = devmnt::walk(&root, b"no-such").err().expect("the walk is refused");
     assert_eq!(refused, "file does not exist");

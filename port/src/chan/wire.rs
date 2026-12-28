@@ -16,11 +16,10 @@ use crate::features::{
 };
 
 use super::{
-    EXT_KNOWN, EXT_LEASE_FENCE, EXT_MANDATORY_MASK, EXT_PAGE_MANIFEST, EXT_SACK_NACK,
-    EXT_STATELESS_CAP, HEADER_LEN, HEADER_MAC_LEN, MAX_MSIZE_CEILING, MESH_ROUTE_HDR_LEN,
-    MIN_PACKET_LEN, NOTAG, OFF_EXTLEN, OFF_EXTMASK, OFF_FIDHANDLE, OFF_FLAGS, OFF_SEQ, OFF_SIZE,
-    OFF_TAG, OFF_TYPE,
-    PAYLOAD_MAC_LEN,
+    EXT_KNOWN, EXT_LEASE_FENCE, EXT_MANDATORY_MASK, EXT_PAGE_MANIFEST, EXT_RESUME_SELECTOR,
+    EXT_SACK_NACK, EXT_STATELESS_CAP, HEADER_LEN, HEADER_MAC_LEN, MAX_MSIZE_CEILING,
+    MESH_ROUTE_HDR_LEN, MIN_PACKET_LEN, NOTAG, OFF_EXTLEN, OFF_EXTMASK, OFF_FIDHANDLE, OFF_FLAGS,
+    OFF_SEQ, OFF_SIZE, OFF_TAG, OFF_TYPE, PAYLOAD_MAC_LEN,
 };
 
 /// The fixed 28-byte envelope header (D-06).
@@ -588,6 +587,11 @@ pub fn check_header_with_features(
         if !matches!(header.typ, RREAD | RSTREAM) {
             return Err("chan: EXT_PAGE_MANIFEST only rides Rread/Rstream");
         }
+    }
+    if header.ext_mask & EXT_RESUME_SELECTOR != 0
+        && !matches!(header.typ, TATTACH | RATTACH)
+    {
+        return Err("chan: EXT_RESUME_SELECTOR only rides Tattach/Rattach");
     }
     Ok(())
 }

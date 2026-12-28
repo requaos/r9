@@ -2,8 +2,13 @@
 //! `epoch[2]`, the sealed base 9P dispatch, and the O(1) CRL check
 //! (DIST-15 Part A).
 
-use crypto::cert::{CertError, MeshCert, RoaringCrl, RoaringSet};
-use crypto::key::Key;
+use crypto::identity::{
+    AuthorityKey, BundledCertificate, CertificateFields, CertificateRef, CredentialError, CrlFields,
+    CrlState, Domain, IssuerId, KeyId, ParsedCredential, RootPin, Serial, Subject, Uid,
+    VerifiedCrl,
+};
+use crypto::key::{DalekEd25519, Ed25519Signer, Key};
+use ds::idset64::IdSet64;
 use port::chan::msg::{self, Msg};
 use port::chan::tlv::Exts;
 use port::chan::transport::{Handshake, Role, Session, TransportConfig};
@@ -337,26 +342,68 @@ fn exportfs_bootstrap_and_sealed_attach_walk_read() {
 
 #[test]
 fn exportfs_verify_active_cap_entry_is_o1() {
-    let mut cert = MeshCert::empty();
-    cert.serial_id_le = 9u32.to_le_bytes();
-    cert.principal_uid_le = 1001u32.to_le_bytes();
-    let revoked = RoaringCrl {
-        serials: RoaringSet::from_values([9u32]),
-        uids: RoaringSet::from_values([1001u32]),
-        min_valid_epoch: 0,
+    let seed = [3u8; 32];
+    let pin = RootPin {
+        domain: Domain::from_name("test"),
+        key: AuthorityKey {
+            issuer_id: IssuerId::new([1; 16]).unwrap(),
+            kid: KeyId::new(5).unwrap(),
+            ed25519_pub: DalekEd25519.pubkey_from_seed(&seed),
+        },
     };
-    assert_eq!(verify_active_cap_entry(&revoked, &cert), Err(CertError::RevokedSerial(9)));
-    let uid_only = RoaringCrl {
-        serials: RoaringSet::from_values([]),
-        uids: RoaringSet::from_values([1001u32]),
-        min_valid_epoch: 0,
+    let uid = Uid::new(1001).unwrap();
+    let reference = CertificateRef {
+        domain: pin.domain,
+        issuer_id: pin.key.issuer_id,
+        serial: Serial::new(9).unwrap(),
     };
-    assert_eq!(verify_active_cap_entry(&uid_only, &cert), Err(CertError::RevokedPrincipal(1001)));
-    cert.serial_id_le = 10u32.to_le_bytes();
-    cert.principal_uid_le = 1002u32.to_le_bytes();
-    assert_eq!(verify_active_cap_entry(&revoked, &cert), Ok(()));
-}
+    let fields = CertificateFields {
+        reference,
+        issuer_kid: pin.key.kid,
+        subject: Subject::User(uid),
+        static_x25519_pub: [15; 32],
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[9; 32]),
+        valid_from: 1,
+        expires: 9,
+    };
+    let groups = IdSet64::new();
+    let leaf = BundledCertificate::sign(fields, &groups, &seed).unwrap();
+    let parsed = ParsedCredential::new(leaf, None).unwrap();
+    let cert = parsed.leaf();
+    let make_state = |serials: &[u64], uids: &[u64]| {
+        let ss = IdSet64::from_sorted_unique(serials).unwrap();
+        let us = IdSet64::from_sorted_unique(uids).unwrap();
+        let issuers = if ss.is_empty() {
+            Vec::new()
+        } else {
+            vec![(pin.key.issuer_id, &ss)]
+        };
+        let bytes = CrlFields { seq: 1, min_valid_epoch: 0, current_epoch: 9 }
+            .sign(&pin, &us, &issuers, &seed)
+            .unwrap();
+        let state = CrlState::restore(VerifiedCrl::verify(&bytes, &pin, 100).unwrap());
+        (state, bytes)
+    };
+    let (revoked_state, _) = make_state(&[9], &[1001]);
+    let revoked = revoked_state.fresh(100).unwrap();
+    assert_eq!(
+        verify_active_cap_entry(&revoked, cert, None),
+        Err(CredentialError::RevokedCertificate(reference))
+    );
+    let (uid_state, _) = make_state(&[], &[1001]);
+    let uid_fresh = uid_state.fresh(100).unwrap();
+    assert_eq!(
+        verify_active_cap_entry(&uid_fresh, cert, None),
+        Err(CredentialError::RevokedUser(pin.domain, uid))
+    );
+    let (ok_state, ok_bytes) = make_state(&[], &[]);
+    let ok = ok_state.fresh(100).unwrap();
+    assert_eq!(verify_active_cap_entry(&ok, cert, None), Ok(()));
 
+    let mut old_magic = ok_bytes.clone();
+    old_magic[..8].copy_from_slice(b"R9CRL002");
+    assert!(VerifiedCrl::verify(&old_magic, &pin, 100).is_err());
+}
 /// A Noise-shaped mock: Msg1 leaves the client, Msg2 answers from the
 /// server, and both ends finish on the same generated session secret —
 /// distinct from the fixed seam's `SECRET`.

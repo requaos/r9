@@ -10,16 +10,15 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-/// The anonymous principal's UID.
-pub const ANON_UID: u32 = r9_rbac::ANON_UID;
+use crypto::identity::Uid;
 
-/// A mesh identity presented to the chat server.
+/// An explicit mesh identity presented to the chat server.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct Principal {
-    /// The local or mapped federated UID.
-    pub uid: u32,
-    /// Extra `roads` claim bits used for role resolution.
-    pub claim_bits: u64,
+pub enum Principal {
+    /// The Tier-0 anonymous principal; no numeric sentinel exists.
+    Anonymous,
+    /// An authenticated full-width user identity.
+    User { uid: Uid },
 }
 
 impl Default for Principal {
@@ -30,42 +29,50 @@ impl Default for Principal {
 
 impl Principal {
     /// A native principal with no external claims.
-    pub const fn native(uid: u32) -> Self {
-        Self { uid, claim_bits: 0 }
+    pub const fn native(uid: Uid) -> Self {
+        Self::User { uid }
     }
 
     /// The Tier-0 anonymous principal.
     pub const fn anonymous() -> Self {
-        Self { uid: ANON_UID, claim_bits: 0 }
+        Self::Anonymous
     }
 
     /// Whether this is the anonymous principal.
     pub const fn is_anonymous(self) -> bool {
-        self.uid == ANON_UID
+        matches!(self, Self::Anonymous)
     }
 
-    /// Map a 9P `uname` to a principal.  `uid:N` is exact; the suite names
-    /// used by the mesh permission plan are stable; anything else hashes
-    /// into the native UID range.
+    /// The explicit user UID, absent for anonymous.
+    pub const fn uid(self) -> Option<Uid> {
+        match self {
+            Self::Anonymous => None,
+            Self::User { uid } => Some(uid),
+        }
+    }
+
+    /// Map a 9P `uname` to a principal. `uid:N` is an exact full-width UID;
+    /// the suite names used by the mesh permission plan are stable; anything
+    /// else hashes into the native UID range.
     pub fn from_uname(uname: &[u8]) -> Self {
         let name = String::from_utf8_lossy(uname);
         let name = name.trim();
-        if name.is_empty() || name == "none" || name == "anonymous" {
+        if name.is_empty() || matches!(name, "none" | "anon" | "anonymous") {
             return Self::anonymous();
         }
         if let Some(raw) = name.strip_prefix("uid:")
-            && let Ok(uid) = raw.parse::<u32>()
+            && let Ok(uid) = raw.parse::<Uid>()
         {
-            return if uid == ANON_UID { Self::anonymous() } else { Self::native(uid) };
+            return Self::native(uid);
         }
         Self::native(uid_for_name(name))
     }
 }
 
 /// The stable UIDs from the mesh permissions plan, with a deterministic
-/// fallback for unknown names.
-pub fn uid_for_name(name: &str) -> u32 {
-    match name {
+/// full-width fallback for unknown names.
+pub fn uid_for_name(name: &str) -> Uid {
+    let value = match name {
         "larry" => 1001,
         "curly" => 1002,
         "moe" => 1003,
@@ -73,26 +80,26 @@ pub fn uid_for_name(name: &str) -> u32 {
         "dan" => 1006,
         "glenda" => 1000,
         _ => {
-            let mut hash = 2166136261u32;
+            let mut hash = 2166136261u64;
             for byte in name.as_bytes() {
-                hash ^= u32::from(*byte);
+                hash ^= u64::from(*byte);
                 hash = hash.wrapping_mul(16777619);
             }
             2000 + (hash % 7000)
         }
-    }
+    };
+    Uid::new(value).expect("deterministic UID is nonzero")
 }
 
 /// The display name for a UID.
-pub fn name_for_uid(uid: u32) -> String {
-    match uid {
+pub fn name_for_uid(uid: Uid) -> String {
+    match uid.get() {
         1000 => String::from("glenda"),
         1001 => String::from("larry"),
         1002 => String::from("curly"),
         1003 => String::from("moe"),
         1005 => String::from("eve"),
         1006 => String::from("dan"),
-        ANON_UID => String::from("none"),
         other => format!("uid:{other}"),
     }
 }
@@ -161,9 +168,9 @@ pub struct RoomInfo {
     /// Its visibility policy.
     pub mode: RoomMode,
     /// The principal that created it.
-    pub owner: u32,
+    pub owner: Uid,
     /// Listed members and their rights.
-    pub members: BTreeSet<u32>,
+    pub members: BTreeSet<Uid>,
     /// The number of messages retained.
     pub messages: usize,
 }
@@ -176,7 +183,7 @@ pub struct Message {
     /// The room name.
     pub room: String,
     /// The sender's UID.
-    pub uid: u32,
+    pub uid: Uid,
     /// The sender's display name.
     pub sender: String,
     /// Seconds since the Unix epoch, or a server sequence.

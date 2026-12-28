@@ -5,6 +5,8 @@
 
 use std::time::Instant;
 
+use crypto::identity::Uid;
+
 use meshviz::collector::{
     Collector, CollectorOutcome, FixtureScript, FixtureTransport, PeerTarget, TelemetryBudget,
     DEFAULT_POLL_INTERVAL_MS, MAX_COMPLETIONS, MAX_HISTORY_SAMPLES, MAX_PEERS,
@@ -60,7 +62,7 @@ fn row(conv: u32, peer_tag: u8) -> MeshEdgeStatWire {
     MeshEdgeStatWire {
         conv_id: conv,
         peer_node_id: [peer_tag; 16],
-        owner: OwnerKind::DomainMember { uid: 1000 },
+        owner: OwnerKind::DomainMemberUid { uid: Uid::new(1000).unwrap() },
         active_lanes: 0x07,
         state_flags: EdgeFlags::RBAC_SHAPING,
         window_ms: 960,

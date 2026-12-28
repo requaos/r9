@@ -120,14 +120,14 @@ pub fn run(args: &[String]) {
             let role = args[0].as_str();
             let mut cmd = if role == "move" {
                 let mut cmd = Command::new("/bin/factotum");
-                cmd.args(["login-v3", "/is4/cpu-client.conf", "/bin/is4live", "deploy", "moving"]);
+                cmd.args(["login", "/is4/cpu-client.conf", "/bin/is4live", "deploy", "moving"]);
                 cmd
             } else {
                 let mut cmd = Command::new("/bin/migd");
                 if role == "moving" {
-                    cmd.args(["--send-v3", dst, "/is4/move-client.conf"]);
+                    cmd.args(["--send", dst, "/is4/move-client.conf"]);
                 } else {
-                    cmd.args(["--receive-v3", dst, "/is4/move-server.conf"]);
+                    cmd.args(["--receive", dst, "/is4/move-server.conf"]);
                 }
                 cmd
             };
@@ -154,7 +154,7 @@ pub fn run(args: &[String]) {
         "native-server" => {
             let mut ctl = fs::OpenOptions::new().write(true).open("#m/ctl").unwrap();
             let cmd = format!(
-                "export-v2 17012 import /mnt/factotum/rpc ada {WIDE} 1 /tmp/public /tmp/current /is4/witness.pub"
+                "export 17012 import /mnt/factotum/rpc ada {WIDE} 1 /tmp/public /tmp/current /is4/witness.pub"
             );
             assert!(ctl.write_all(cmd.as_bytes()).is_err());
             assert_ne!(fs::read("/tmp/current").unwrap(), fs::read("/is4/old.ack").unwrap());
@@ -163,7 +163,7 @@ pub fn run(args: &[String]) {
         "native-client" => {
             service_account();
             let mut ctl = fs::OpenOptions::new().write(true).open("#m/ctl").unwrap();
-            ctl.write_all(b"mount-v2 17012 import /mnt/factotum/rpc ada 127.0.0.1 /n").unwrap();
+            ctl.write_all(b"mount 17012 import /mnt/factotum/rpc ada 127.0.0.1 /n").unwrap();
             assert_eq!(fs::read("/n/probe").unwrap(), b"is4-export\n");
             assert!(fs::read("/n/lib/namespace").is_err());
             println!("is4deploy: native sealed read ok");

@@ -252,7 +252,8 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "r9-draw",
- "r9-enroll-v2",
+ "r9-enroll",
+ "r9-issuer",
  "r9-rbac",
  "r9term-proto",
  "rnix",
@@ -297,7 +298,7 @@ dependencies = [
  "factotum",
  "meshsession",
  "r9-9p",
- "r9-enroll-v2",
+ "r9-enroll",
  "r9term-proto",
  "rqrr",
 ]
@@ -307,8 +308,13 @@ name = "enrollsrv"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "domctl",
+ "ds",
  "r9-9p",
+ "r9-enroll",
+ "r9-identity-store",
  "r9term-proto",
+ "zeroize",
 ]
 
 [[package]]
@@ -473,6 +479,7 @@ name = "meshsession"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "ds",
  "r9-9p",
  "r9-identity-transport",
  "r9term-proto",
@@ -538,7 +545,7 @@ name = "r9-draw"
 version = "0.1.0"
 
 [[package]]
-name = "r9-enroll-v2"
+name = "r9-enroll"
 version = "0.1.0"
 dependencies = [
  "crypto",
@@ -556,6 +563,13 @@ dependencies = [
 [[package]]
 name = "r9-identity-transport"
 version = "0.1.0"
+
+[[package]]
+name = "r9-issuer"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
 
 [[package]]
 name = "r9-rbac"

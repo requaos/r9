@@ -929,8 +929,8 @@ fn soft_over_fallback(soft_silent: bool) -> (Lock<Pgrp>, Chan, FakeState, FakeSt
     let slash = slash();
     let (fallback, fallback_state) = fake_mnt(false, FALLBACK_WALK_QID);
     let (soft, soft_state) = fake_mnt(soft_silent, SOFT_WALK_QID);
-    let fallback_root = devmnt::attach(&fallback, b"").expect("attach fallback");
-    let soft_root = devmnt::attach(&soft, b"").expect("attach soft");
+    let fallback_root = devmnt::attach_as(&fallback, b"glenda", b"").expect("attach fallback");
+    let soft_root = devmnt::attach_as(&soft, b"glenda", b"").expect("attach soft");
     let target = namec::namec(b"/dev", &slash, &slash, &pg, NamecMode::MountTarget)
         .expect("resolve the mount target");
     {

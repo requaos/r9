@@ -12,13 +12,181 @@ let
     (builtins.stringLength s == len)
     && (builtins.match "[0-9a-fA-F]{${toString len}}" s != null);
 
-  defaultGroups = {
-    wheel = 0;
-    compute = 1;
-    storage = 2;
-    gpu = 3;
-    members = 4;
-  };
+  isNonzeroHexPin = s:
+    builtins.isString s
+    && isHexString 64 s
+    && builtins.match "0+" s == null;
+
+  validDomainLabel = label:
+    builtins.isString label
+    && builtins.stringLength label >= 1
+    && builtins.stringLength label <= 63
+    && builtins.match "[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?" label != null;
+
+  validRexecDomain = value:
+    builtins.isString value
+    && builtins.stringLength value >= 1
+    && builtins.stringLength value <= 253
+    && builtins.match "[A-Za-z0-9.-]+" value != null
+    && builtins.match ".*\\.\\..*" value == null
+    && builtins.all
+      (part: !builtins.isString part || validDomainLabel part)
+      (builtins.split "\\." value);
+
+  validRexecAccount = value:
+    builtins.isString value
+    && builtins.stringLength value >= 1
+    && builtins.stringLength value <= 27
+    && builtins.match "[A-Za-z][A-Za-z0-9._-]*" value != null
+    && value != "none"
+    && value != "root";
+
+  validRexecProfile = value:
+    builtins.isString value
+    && builtins.stringLength value >= 1
+    && builtins.stringLength value <= 64
+    && builtins.match "[A-Za-z0-9_-]+" value != null;
+
+  validRexecListenAddr = value:
+    builtins.isString value
+    && (
+      let parts = builtins.match "tcp!([^![:space:]]+)!([0-9]+)" value; in
+      parts != null
+      && builtins.stringLength (builtins.elemAt parts 0) <= 255
+      && isCanonicalUintString false (builtins.elemAt parts 1)
+      && builtins.stringLength (builtins.elemAt parts 1) <= 5
+      && (
+        builtins.stringLength (builtins.elemAt parts 1) < 5
+        || builtins.elemAt parts 1 <= "65535"
+      )
+    );
+
+  hasParentPathComponent = value:
+    builtins.any
+      (part: builtins.isString part && part == "..")
+      (builtins.split "/" value);
+
+  validRexecPath = value:
+    builtins.isString value
+    && builtins.stringLength value >= 1
+    && builtins.substring 0 1 value == "/"
+    && builtins.match ".*[[:cntrl:]].*" value == null
+    && !(hasParentPathComponent value);
+
+  isCanonicalUintString = allowZero: value:
+    builtins.isString value
+    && (
+      (value == "0" && allowZero)
+      || (
+        let len = builtins.stringLength value;
+        in len >= 1 && len <= 20
+          && builtins.match "[1-9][0-9]*" value != null
+          && (len < 20 || value <= "18446744073709551615")
+      )
+    );
+
+  validGroupToken = value:
+    builtins.isString value
+    && (
+      let text = value;
+          len = builtins.stringLength text;
+      in if builtins.match "[0-9]+" text != null
+      then isCanonicalUintString true text
+      else len >= 1 && len <= 27
+        && builtins.match "[^ /:[:cntrl:]]+" text != null
+    );
+
+  validGroupList = value:
+    builtins.isList value && builtins.all validGroupToken value;
+
+  rbacRetiredKeyAbsent = value:
+    if builtins.isAttrs value then
+      builtins.all
+        (key:
+          key != "groups64"
+          && key != "allowedGroups64Ceiling"
+          && key != "claimRoleMap"
+          && rbacRetiredKeyAbsent value.${key})
+        (builtins.attrNames value)
+    else if builtins.isList value then builtins.all rbacRetiredKeyAbsent value
+    else true;
+
+  rbacRolesValid = roles:
+    builtins.isAttrs roles
+    && builtins.all
+      (roleName:
+        let role = roles.${roleName}; in
+        builtins.isAttrs role
+        && (!(role ? groups) || validGroupList role.groups)
+        && (!(role ? quota) || builtins.isString role.quota))
+      (builtins.attrNames roles);
+
+  rbacProviderValid = provider:
+    builtins.isAttrs provider
+    && (!(provider ? groupCeiling) || validGroupList provider.groupCeiling)
+    && (!(provider ? groupClaims)
+      || (builtins.isAttrs provider.groupClaims
+        && builtins.all
+          (token:
+            let claim = provider.groupClaims.${token}; in
+            validGroupToken token
+            && builtins.isAttrs claim
+            && (!(claim ? required) || validGroupList claim.required)
+            && claim ? role && builtins.isString claim.role)
+          (builtins.attrNames provider.groupClaims)))
+    && (!(provider ? projections)
+      || (
+        if builtins.isAttrs provider.projections then
+          builtins.all
+            (origin:
+              validGroupToken origin
+              && validGroupToken provider.projections.${origin})
+            (builtins.attrNames provider.projections)
+        else if builtins.isList provider.projections then
+          builtins.all
+            (item:
+              builtins.isAttrs item
+              && item ? origin && item ? serving
+              && validGroupToken item.origin
+              && validGroupToken item.serving)
+            provider.projections
+        else false
+      ))
+    && (!(provider ? mappings)
+      || (builtins.isAttrs provider.mappings
+        && builtins.all
+          (origin:
+            isCanonicalUintString true origin
+            && isCanonicalUintString true provider.mappings.${origin})
+          (builtins.attrNames provider.mappings)));
+
+  rbacFederationValid = federation:
+    builtins.isAttrs federation
+    && (!(federation ? providers)
+      || (builtins.isAttrs federation.providers
+        && builtins.all
+          (name: rbacProviderValid federation.providers.${name})
+          (builtins.attrNames federation.providers)));
+
+  rbacPrincipalKeyValid = key:
+    let parts = builtins.match "([^:]+):([0-9]+)" key; in
+    parts != null && isCanonicalUintString false (builtins.elemAt parts 1);
+
+  rbacPrincipalOverridesValid = overrides:
+    builtins.isAttrs overrides
+    && builtins.all
+      (principal:
+        let value = overrides.${principal}; in
+        rbacPrincipalKeyValid principal
+        && (
+          if builtins.isString value then true
+          else if builtins.isAttrs value then
+            (!(value ? quota) || builtins.isString value.quota)
+            && (!(value ? mappedUid) || isCanonicalUintString false value.mappedUid)
+            && (!(value ? projectedGroups) || validGroupList value.projectedGroups)
+          else false
+        ))
+      (builtins.attrNames overrides);
 
   defaultSigningKid =
     if config.mesh.authority.mode == "company-seed" then 2 else 1;
@@ -58,11 +226,6 @@ in
           type = types.nullOr types.str;
           default = null;
           description = "Directory exported at /n/dom/<domain>/nodes/.";
-        };
-        groups = mkOption {
-          type = types.attrsOf (types.ints.between 0 63);
-          default = defaultGroups;
-          description = "Symbolic group name -> bit index (0..63) in MeshCert.groups.";
         };
         attenuatedGroups = mkOption {
           type = types.listOf types.str;
@@ -140,9 +303,9 @@ in
 
       rbac = {
         policySeq = mkOption {
-          type = types.ints.u32;
-          default = 0;
-          description = "Canonical mesh.rbac quota policy sequence (R9RBAC02 full u64 on wire; config is u32-bounded here).";
+          type = types.str;
+          default = "0";
+          description = "Canonical policy sequence as an unsigned decimal string (0..18446744073709551615).";
         };
         quotaProfiles = mkOption {
           type = types.attrs;
@@ -178,18 +341,6 @@ in
           type = types.nullOr types.str;
           default = null;
           description = "Absolute path or nvram:// URI for the factotum vault, never an inline secret.";
-        };
-        vaultVersion = mkOption {
-          type = types.enum [ "v1" "v2" ];
-          default = "v2";
-          description = "Factotum vault format version.";
-        };
-        noiseIkV2 = {
-          enable = mkOption {
-            type = types.bool;
-            default = true;
-            description = "Enable the Noise IK v2 handshake profile.";
-          };
         };
         autoReloadCrl = mkOption {
           type = types.bool;
@@ -278,16 +429,75 @@ in
             default = 2000;
             description = "Milliseconds budget for final cutover.";
           };
-          allowV3Principal = mkOption {
-            type = types.bool;
-            default = true;
-            description = "Allow v3 principal migration handshakes.";
-          };
           evacuateOnDrain = mkOption {
             type = types.bool;
             default = true;
             description = "Evacuate live processes when the node drains.";
           };
+        };
+      };
+
+      rexec = {
+        enable = mkEnableOption "Canonical protected-profile per-call rexec under listen on TCP 17009";
+        listenAddr = mkOption {
+          type = types.str;
+          default = "tcp!*!17009";
+          description = "listen1 address for per-call rexexec; disabled by default so 17009 is never opened implicitly.";
+        };
+        service = mkOption {
+          type = types.enum [ "rexec" ];
+          default = "rexec";
+          description = "Canonical rexec service name (normalized to Service::Rexec); no legacy service modes.";
+        };
+        dom = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Serving mesh domain (server name) passed as dom=; required when enabled.";
+        };
+        user = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Mapped local service account passed as user=; required when enabled and never none or root.";
+        };
+        uid = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Full-width canonical mapped account UID as an unsigned decimal string passed as uid=; required when enabled.";
+        };
+        profile = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Protected Factotum profile name (existing cpu profile kind) passed as profile=; required when enabled.";
+        };
+        rpc = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Absolute path to the protected Factotum RPC passed as rpc=; required when enabled, never an inline secret.";
+        };
+        publication = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Absolute witnessed publication directory passed as publication=; required when enabled.";
+        };
+        receipt = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Absolute witnessed publication receipt path passed as receipt=; required when enabled.";
+        };
+        witness = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Nonzero 64-hex public witness pin passed as witness=, never a private key or secret; required when enabled.";
+        };
+        nodeDigest = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Nonzero 64-hex public BLAKE3 node.cred digest passed as node_digest=; required when enabled.";
+        };
+        epochFloor = mkOption {
+          type = types.ints.between 1 65535;
+          default = 1;
+          description = "Nonzero minimum CRL epoch accepted by rexec and passed as epoch_floor=.";
         };
       };
 
@@ -339,13 +549,6 @@ in
           type = types.ints.positive;
           default = 720;
           description = "Issued certificate lifetime in hours.";
-        };
-        offlineV2 = {
-          enable = mkOption {
-            type = types.bool;
-            default = true;
-            description = "Enable offline v2 enrollment bundles.";
-          };
         };
       };
 
@@ -450,6 +653,20 @@ in
       message = "security.rbac.policyPath must be an absolute path when security.rbac.enable is true";
     }
     {
+      code = "E_RBAC_QUOTA";
+      assertion = isCanonicalUintString true config.mesh.rbac.policySeq;
+      message = "mesh.rbac.policySeq must be a canonical unsigned decimal string in 0..=18446744073709551615";
+    }
+    {
+      code = "E_RBAC_QUOTA";
+      assertion =
+        rbacRetiredKeyAbsent config.mesh.rbac
+        && rbacRolesValid config.mesh.rbac.roles
+        && rbacFederationValid config.mesh.rbac.federation
+        && rbacPrincipalOverridesValid config.mesh.rbac.principalOverrides;
+      message = "mesh.rbac must use canonical full-width decimal ID strings and directory group tokens without retired group-mask keys";
+    }
+    {
       code = "E_ROADS_ISSUER_REQUIRED";
       assertion =
         !config.services.roads.enable
@@ -467,6 +684,52 @@ in
         config.services.cpu.migration.maxPreCopyRounds >= 1
         && config.services.cpu.migration.maxPreCopyRounds <= 32;
       message = "services.cpu.migration.maxPreCopyRounds must be in 1..=32";
+    }
+    {
+      code = "E_REXEC_CONFIG";
+      assertion =
+        config.services.rexec.service == "rexec"
+        && validRexecListenAddr config.services.rexec.listenAddr
+        && (config.services.rexec.dom == null || validRexecDomain config.services.rexec.dom)
+        && (config.services.rexec.user == null || validRexecAccount config.services.rexec.user)
+        && (config.services.rexec.profile == null || validRexecProfile config.services.rexec.profile)
+        && (config.services.rexec.witness == null || isNonzeroHexPin config.services.rexec.witness)
+        && (config.services.rexec.nodeDigest == null || isNonzeroHexPin config.services.rexec.nodeDigest)
+        && config.services.rexec.epochFloor >= 1
+        && config.services.rexec.epochFloor <= 65535;
+      message = "services.rexec must use canonical rexec vocabulary: tcp!host!port listenAddr, domain, mapped account, profile, nonzero 64-hex public witness/nodeDigest pins, and epochFloor 1..=65535";
+    }
+    {
+      code = "E_REXEC_CONFIG";
+      assertion =
+        !config.services.rexec.enable
+        || (
+          config.services.rexec.dom != null
+          && config.services.rexec.user != null
+          && config.services.rexec.uid != null
+          && config.services.rexec.profile != null
+          && config.services.rexec.rpc != null
+          && config.services.rexec.publication != null
+          && config.services.rexec.receipt != null
+          && config.services.rexec.witness != null
+          && config.services.rexec.nodeDigest != null
+        );
+      message = "services.rexec requires complete canonical protected-profile/trust configuration when enabled";
+    }
+    {
+      code = "E_INLINE_SECRET_FORBIDDEN";
+      assertion =
+        (config.services.rexec.rpc == null || validRexecPath config.services.rexec.rpc)
+        && (config.services.rexec.publication == null || validRexecPath config.services.rexec.publication)
+        && (config.services.rexec.receipt == null || validRexecPath config.services.rexec.receipt);
+      message = "services.rexec rpc/publication/receipt must be absolute paths without '..', never inline secrets";
+    }
+    {
+      code = "E_INVALID_UID";
+      assertion =
+        config.services.rexec.uid == null
+        || isCanonicalUintString false config.services.rexec.uid;
+      message = "services.rexec.uid must be a canonical unsigned decimal string in 1..=18446744073709551615";
     }
     {
       code = "E_INLINE_SECRET_FORBIDDEN";

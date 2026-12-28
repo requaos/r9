@@ -1,65 +1,69 @@
-//! Phase 3: generation-1 cutover, the sealed `/mnt/term` pump and CRL checks.
+//! Phase 3: generation-1 cutover, the sealed `/mnt/term` pump and canonical
+//! revocation checks.
 
 #![forbid(unsafe_code)]
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::Path;
 
-use crypto::cert::{CrlChecker, InlineAuthorityDir, RoaringCrl};
+use crypto::identity::{CertificateRef, Revocations, Uid};
 use crypto::lane::MeshLane;
 use crypto::mac::{Blake3, blake3_keyed};
+use meshsession::AuthenticatedClientIdentity;
 use r9_9p::{Msg, NOTAG, read_message, write_message};
 use r9term_proto::mux::{
     self, Extensions, MuxError, SealedAeadMux, read_lane_frame, write_lane_frame,
 };
 
-use crate::bootstrap_srv::AuthenticatedClientIdentity;
-
 const EXT_CAP_TOKEN: u16 = mux::EXT_CAP_TOKEN;
 
 /// The live capability a reversed session carries.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActiveCapEntry {
     pub cap_token: [u8; 32],
-    pub principal_uid: u32,
-    pub cert_serial: u32,
-    pub delegated_parent_serial: u32,
-    pub delegated_parent_uid: u32,
-    pub groups_mask: u64,
+    pub leaf: CertificateRef,
+    pub parent: Option<CertificateRef>,
+    pub uid: Option<Uid>,
+}
+
+impl Drop for ActiveCapEntry {
+    fn drop(&mut self) {
+        self.cap_token.fill(0);
+        core::hint::black_box(&self.cap_token);
+    }
 }
 
 impl From<&AuthenticatedClientIdentity> for ActiveCapEntry {
     fn from(identity: &AuthenticatedClientIdentity) -> Self {
         ActiveCapEntry {
             cap_token: identity.cap_token,
-            principal_uid: identity.principal_uid,
-            cert_serial: identity.leaf_serial,
-            delegated_parent_serial: identity.delegated_parent_serial,
-            delegated_parent_uid: identity.delegated_parent_uid,
-            groups_mask: identity.groups_mask,
+            leaf: CertificateRef {
+                domain: identity.domain,
+                issuer_id: identity.issuer_id,
+                serial: identity.serial,
+            },
+            parent: identity.parent,
+            uid: identity.uid,
         }
     }
 }
 
-/// The O(1) leaf + ancestral revocation check.
-pub fn verify_active_cap_entry<R: CrlChecker>(
+/// Full certificate-reference leaf + parent and named-UID revocation check.
+pub fn verify_active_cap_entry<R: Revocations + ?Sized>(
     crl: &R,
     entry: &ActiveCapEntry,
-) -> Option<(u32, u64)> {
-    if entry.cert_serial != 0 && crl.is_serial_revoked(entry.cert_serial) {
+) -> Option<()> {
+    if entry.leaf.domain != crl.domain()
+        || entry.parent.is_some_and(|parent| parent.domain != entry.leaf.domain)
+        || crl.is_certificate_revoked(entry.leaf)
+        || entry.parent.is_some_and(|parent| crl.is_certificate_revoked(parent))
+        || entry
+            .uid
+            .is_some_and(|uid| crl.is_user_revoked(entry.leaf.domain, uid))
+    {
         return None;
     }
-    if entry.principal_uid != 0 && crl.is_principal_revoked(entry.principal_uid) {
-        return None;
-    }
-    if entry.delegated_parent_serial != 0 && crl.is_serial_revoked(entry.delegated_parent_serial) {
-        return None;
-    }
-    if entry.delegated_parent_uid != 0 && crl.is_principal_revoked(entry.delegated_parent_uid) {
-        return None;
-    }
-    Some((entry.principal_uid, entry.groups_mask))
+    Some(())
 }
 
 /// The generation-1 key material from the legacy derivation.
@@ -112,7 +116,7 @@ pub enum BridgeError {
     Protocol(&'static str),
     /// The transport failed.
     Io(io::ErrorKind),
-    /// A live CRL check revoked the leaf or its delegating authority.
+    /// A live CRL check revoked the leaf, its parent or its user.
     Revoked,
     /// The generation reached the re-key threshold with no new keys.
     RekeyRequired,
@@ -131,10 +135,6 @@ impl From<io::Error> for BridgeError {
 }
 
 /// The byte stream between the local `#|` pipe pair and the sealed socket.
-///
-/// The production implementation wraps `std::io::pipe()` ends; tests use an
-/// in-memory or `UnixStream` pair.  The child mounts one end through
-/// `std::os::r9::mount`; the bridge pumps the other.
 pub trait TermPipeBridge {
     /// Read one plain, delimited 9P frame, or `None` at end of file.
     fn read_plain_frame(&mut self) -> Result<Option<Vec<u8>>, BridgeError>;
@@ -170,10 +170,6 @@ impl<T: Read + Write> TermPipeBridge for StreamTermPipe<T> {
 }
 
 /// Make the bidirectional `#|` pair for the isolated child.
-///
-/// r9's kernel pipe is one object with a queue each way; `std::io::pipe`
-/// exposes its two ends, and each becomes a `File` the bridge and the child
-/// can both read and write.
 #[cfg(target_os = "r9")]
 #[allow(unexpected_cfgs)]
 pub fn r9_pipe_pair() -> io::Result<(StreamTermPipe<std::fs::File>, std::fs::File)> {
@@ -252,22 +248,6 @@ pub fn local_rversion(plain_frame: &[u8], negotiated_msize: u32) -> Option<Vec<u
     Msg::Rversion { tag: NOTAG, msize: effective, version: b"9P2000".to_vec() }.to_vec()
 }
 
-/// Load and verify a `revoked.roar` view, returning it with its sequence
-/// ([`meshsession::crl::decode_crl`]; sessions use its [`meshsession::LiveCrl`]).
-pub fn load_roaring_crl(
-    path: &Path,
-    domain: &str,
-    authorities: &InlineAuthorityDir,
-    current_epoch: u16,
-    min_accepted_seq: u64,
-) -> Result<(RoaringCrl, u64), String> {
-    let raw = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let (crl, header) =
-        meshsession::crl::decode_crl(&raw, domain, authorities, current_epoch, min_accepted_seq)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok((crl, header.crl_seq()))
-}
-
 /// The generation-1 bidirectional pump.
 pub struct Gen1TermBridge<P: TermPipeBridge> {
     mux: SealedAeadMux,
@@ -333,16 +313,13 @@ impl<P: TermPipeBridge> Gen1TermBridge<P> {
         (self.tx_frames, self.rx_frames)
     }
 
-    /// The live ancestral CRL check.
-    pub fn admit<R: CrlChecker>(&self, crl: &R) -> bool {
+    /// The live ancestral revocation check.
+    pub fn admit<R: Revocations + ?Sized>(&self, crl: &R) -> bool {
         !self.closed && verify_active_cap_entry(crl, &self.cap).is_some()
     }
 
     /// Pump one local request and its sealed reply.
-    ///
-    /// The child's `Tversion` is answered locally; every other request is
-    /// sealed, and its reply is unsealed and written back as a plain frame.
-    pub fn serve_one<RW: Read + Write, R: CrlChecker>(
+    pub fn serve_one<RW: Read + Write, R: Revocations + ?Sized>(
         &mut self,
         conn: &mut RW,
         crl: &R,
@@ -356,7 +333,7 @@ impl<P: TermPipeBridge> Gen1TermBridge<P> {
         }
     }
 
-    fn serve_one_inner<RW: Read + Write, R: CrlChecker>(
+    fn serve_one_inner<RW: Read + Write, R: Revocations + ?Sized>(
         &mut self,
         conn: &mut RW,
         crl: &R,
@@ -419,7 +396,7 @@ impl<P: TermPipeBridge> Gen1TermBridge<P> {
     }
 
     /// Pump until the child closes its end or a failure terminates it.
-    pub fn serve_loop<RW: Read + Write, R: CrlChecker>(
+    pub fn serve_loop<RW: Read + Write, R: Revocations + ?Sized>(
         &mut self,
         conn: &mut RW,
         crl: &R,
@@ -452,29 +429,87 @@ impl<P: TermPipeBridge> Drop for Gen1TermBridge<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crypto::cert::{
-        DalekEd25519, MESH_CERT_VERSION, MeshCert, NoRevocations, RoaringSet, SignedCrlHeader,
-        hash_auth_domain,
+    use crypto::identity::{
+        CrlFields, CrlState, Domain, FreshCrl, IssuerId, KeyId, RootPin, Serial,
+        VerifiedCrl,
     };
+    use crypto::key::{DalekEd25519, Ed25519Signer};
     use crypto::lane::Direction;
+    use ds::idset64::IdSet64;
+    use std::collections::BTreeMap;
 
-    fn crl(serials: &[u32], uids: &[u32]) -> RoaringCrl {
-        RoaringCrl {
-            serials: RoaringSet::from_values(serials.iter().copied()),
-            uids: RoaringSet::from_values(uids.iter().copied()),
-            min_valid_epoch: 1,
+    const NOW: u64 = 1_000_000;
+    const ROOT_SEED: [u8; 32] = [0x11; 32];
+
+    fn pin() -> RootPin {
+        RootPin {
+            domain: Domain::from_name("lab.r9"),
+            key: crypto::identity::AuthorityKey {
+                issuer_id: IssuerId::new([0x11; 16]).unwrap(),
+                kid: KeyId::new(1).unwrap(),
+                ed25519_pub: DalekEd25519.pubkey_from_seed(&ROOT_SEED),
+            },
         }
     }
 
-    fn entry(leaf: u32, uid: u32, parent: u32, parent_uid: u32) -> ActiveCapEntry {
+    struct CrlFixture {
+        state: CrlState,
+    }
+
+    impl CrlFixture {
+        fn new(revoked: &[CertificateRef], uids: &[u64]) -> Self {
+            let uid_set = IdSet64::from_sorted_unique(uids).unwrap();
+            let mut by_issuer: BTreeMap<IssuerId, Vec<u64>> = BTreeMap::new();
+            for reference in revoked {
+                by_issuer.entry(reference.issuer_id).or_default().push(reference.serial.get());
+            }
+            let mut sets = Vec::new();
+            let mut owners = Vec::new();
+            for (issuer, mut serials) in by_issuer {
+                serials.sort_unstable();
+                serials.dedup();
+                owners.push(issuer);
+                sets.push(IdSet64::from_sorted_unique(&serials).unwrap());
+            }
+            let issuers: Vec<_> = owners.iter().copied().zip(sets.iter()).collect();
+            let raw = CrlFields { seq: 1, current_epoch: 10, min_valid_epoch: 1 }
+                .sign(&pin(), &uid_set, &issuers, &ROOT_SEED)
+                .unwrap();
+            let verified = VerifiedCrl::verify(&raw, &pin(), NOW).unwrap();
+            Self { state: CrlState::restore(verified) }
+        }
+
+        fn fresh(&self) -> FreshCrl<'_> {
+            self.state.fresh(NOW).unwrap()
+        }
+    }
+
+    fn empty_crl() -> CrlFixture {
+        CrlFixture::new(&[], &[])
+    }
+
+    fn entry(leaf: u64, uid: Option<u64>, parent: Option<u64>) -> ActiveCapEntry {
+        let domain = pin().domain;
+        let root_issuer = pin().key.issuer_id;
+        let sub_issuer = IssuerId::new([0x22; 16]).unwrap();
         ActiveCapEntry {
             cap_token: [0x33; 32],
-            principal_uid: uid,
-            cert_serial: leaf,
-            delegated_parent_serial: parent,
-            delegated_parent_uid: parent_uid,
-            groups_mask: 0x05,
+            leaf: CertificateRef {
+                domain,
+                issuer_id: if parent.is_some() { sub_issuer } else { root_issuer },
+                serial: Serial::new(leaf).unwrap(),
+            },
+            parent: parent.map(|serial| CertificateRef {
+                domain,
+                issuer_id: root_issuer,
+                serial: Serial::new(serial).unwrap(),
+            }),
+            uid: uid.map(|u| Uid::new(u).unwrap()),
         }
+    }
+
+    fn leaf_ref(entry: &ActiveCapEntry) -> CertificateRef {
+        entry.leaf
     }
 
     #[test]
@@ -492,12 +527,18 @@ mod tests {
 
     #[test]
     fn ancestral_revocation_cuts_the_live_capability() {
-        let cap = entry(701, 1001, 501, 1006);
-        assert_eq!(verify_active_cap_entry(&NoRevocations, &cap), Some((1001, 0x05)));
-        assert_eq!(verify_active_cap_entry(&crl(&[701], &[]), &cap), None);
-        assert_eq!(verify_active_cap_entry(&crl(&[501], &[]), &cap), None);
-        assert_eq!(verify_active_cap_entry(&crl(&[], &[1006]), &cap), None);
-        assert_eq!(verify_active_cap_entry(&crl(&[999], &[]), &cap), Some((1001, 0x05)));
+        let cap = entry(701, Some(1001), Some(501));
+        let empty = empty_crl();
+        assert_eq!(verify_active_cap_entry(&empty.fresh(), &cap), Some(()));
+        let leaf = CrlFixture::new(&[leaf_ref(&cap)], &[]);
+        assert_eq!(verify_active_cap_entry(&leaf.fresh(), &cap), None);
+        let parent_ref = cap.parent.unwrap();
+        let parent = CrlFixture::new(&[parent_ref], &[]);
+        assert_eq!(verify_active_cap_entry(&parent.fresh(), &cap), None);
+        let user = CrlFixture::new(&[], &[1001]);
+        assert_eq!(verify_active_cap_entry(&user.fresh(), &cap), None);
+        let other = CrlFixture::new(&[CertificateRef { serial: Serial::new(999).unwrap(), ..cap.leaf }], &[]);
+        assert_eq!(verify_active_cap_entry(&other.fresh(), &cap), Some(()));
     }
 
     #[test]
@@ -554,14 +595,15 @@ mod tests {
         let cap = mux.cutover_reverse_term(&[0x55; 32], &[0x44; 32], 7, 4, &[0xab; 16]).unwrap();
         let mut bridge = Gen1TermBridge::new(
             mux,
-            entry(701, 1001, 501, 1006),
+            entry(701, Some(1001), Some(501)),
             cap,
             StreamTermPipe::new(io::Cursor::new(request)),
             0,
         );
         let mut conn = io::Cursor::new(Vec::new());
+        let empty = empty_crl();
         assert_eq!(
-            bridge.serve_one(&mut conn, &NoRevocations),
+            bridge.serve_one(&mut conn, &empty.fresh()),
             Err(BridgeError::Mux(MuxError::SizeMismatch))
         );
         assert!(conn.into_inner().is_empty());
@@ -571,35 +613,33 @@ mod tests {
 
     #[test]
     fn signed_crl_file_loads_and_drives_the_admission_check() {
-        use crypto::cert::{Ed25519Signer, SIGNED_CRL_HDR_LEN};
-        const ROOT_SEED: [u8; 32] = [0x11; 32];
-        let root_pub = DalekEd25519.pubkey_from_seed(&ROOT_SEED);
-        let serials = RoaringSet::from_values([701u32]).to_bytes();
-        let uids = RoaringSet::from_values([1006u32]).to_bytes();
-        let header = SignedCrlHeader::sign(
-            &DalekEd25519,
-            &ROOT_SEED,
-            1,
-            3,
-            1,
-            &hash_auth_domain("lab.r9"),
-            &serials,
-            &uids,
-        );
-        let mut raw = header.to_bytes().to_vec();
-        raw.extend_from_slice(&serials);
-        raw.extend_from_slice(&uids);
-        assert_eq!(raw.len(), SIGNED_CRL_HDR_LEN + serials.len() + uids.len());
-
+        let cap = entry(701, Some(1001), Some(501));
+        let domain = pin().domain;
+        let root_issuer = pin().key.issuer_id;
+        let leaf = CertificateRef {
+            domain,
+            issuer_id: root_issuer,
+            serial: Serial::new(701).unwrap(),
+        };
+        let uids = IdSet64::from_sorted_unique(&[1001]).unwrap();
+        let serials = IdSet64::from_sorted_unique(&[701]).unwrap();
+        let raw = CrlFields { seq: 3, current_epoch: 10, min_valid_epoch: 1 }
+            .sign(&pin(), &uids, &[(root_issuer, &serials)], &ROOT_SEED)
+            .unwrap();
         let path = std::env::temp_dir().join(format!("cpusrv-crl-{}.roar", std::process::id()));
         fs::write(&path, &raw).unwrap();
-        let dir = InlineAuthorityDir { root_kid: 1, root_ed25519_pub: root_pub, delegated: None };
-        let (loaded, seq) = load_roaring_crl(&path, "lab.r9", &dir, 4, 0).unwrap();
+        let verified = VerifiedCrl::verify(&raw, &pin(), NOW).unwrap();
+        let state = CrlState::restore(verified);
+        let fresh = state.fresh(NOW).unwrap();
         let _ = fs::remove_file(&path);
-        assert_eq!(seq, 3);
-        assert!(loaded.is_serial_revoked(701));
-        assert!(loaded.is_principal_revoked(1006));
-        assert!(!loaded.is_serial_revoked(702));
+        assert_eq!(fresh.fields().seq, 3);
+        assert!(fresh.is_certificate_revoked(leaf));
+        assert!(fresh.is_user_revoked(domain, Uid::new(1001).unwrap()));
+        assert!(!fresh.is_certificate_revoked(CertificateRef {
+            serial: Serial::new(702).unwrap(),
+            ..leaf
+        }));
+        assert_eq!(verify_active_cap_entry(&fresh, &cap), None);
     }
 
     #[test]
@@ -609,15 +649,17 @@ mod tests {
         let nonce = [0xAB; 16];
         let mut server = Sealed::server(&secret, &h0);
         let expected = server.cutover_reverse_term(&h0, &secret, 7, 4, &nonce).unwrap();
+        let cap = entry(701, Some(1001), Some(501));
+        let revoked = CrlFixture::new(&[cap.leaf], &[]);
         let mut bridge = Gen1TermBridge::new(
             server,
-            entry(701, 1001, 501, 1006),
+            cap,
             expected,
             StreamTermPipe::new(std::io::Cursor::new(Vec::new())),
             0,
         );
         let mut conn = std::io::Cursor::new(Vec::new());
-        assert_eq!(bridge.serve_one(&mut conn, &crl(&[701], &[])), Err(BridgeError::Revoked));
+        assert_eq!(bridge.serve_one(&mut conn, &revoked.fresh()), Err(BridgeError::Revoked));
         assert!(bridge.mux().is_closed());
     }
 
@@ -635,19 +677,20 @@ mod tests {
             false,
         );
         let expected = server.cutover_reverse_term(&h0, &secret, 7, 4, &nonce).unwrap();
+        let cap = entry(701, Some(1001), Some(501));
+        let revoked = CrlFixture::new(&[cap.parent.unwrap()], &[]);
         let mut bridge = Gen1TermBridge::new(
             server,
-            entry(701, 1001, 501, 1006),
+            cap,
             expected,
             StreamTermPipe::new(std::io::Cursor::new(Vec::new())),
             0,
         );
         let mut conn = std::io::Cursor::new(Vec::new());
-        assert_eq!(bridge.serve_one(&mut conn, &crl(&[501], &[])), Err(BridgeError::Revoked));
+        assert_eq!(bridge.serve_one(&mut conn, &revoked.fresh()), Err(BridgeError::Revoked));
         assert!(bridge.mux().is_closed());
     }
 
-    // A tiny alias keeps the first bridge test's setup readable.
     struct Sealed;
     impl Sealed {
         fn server(secret: &[u8; 32], h0: &[u8; 32]) -> SealedAeadMux {
@@ -664,22 +707,46 @@ mod tests {
 
     #[test]
     fn a_certificate_carries_the_delegated_parent_into_the_cap_entry() {
-        let mut cert = MeshCert::empty();
-        cert.version = MESH_CERT_VERSION;
-        assert_eq!(cert.version, 1);
+        let domain = pin().domain;
+        let root_issuer = pin().key.issuer_id;
+        let sub_issuer = IssuerId::new([0x22; 16]).unwrap();
+        let uid = Uid::new(1001).unwrap();
+        let leaf = CertificateRef {
+            domain,
+            issuer_id: sub_issuer,
+            serial: Serial::new(701).unwrap(),
+        };
+        let parent = CertificateRef {
+            domain,
+            issuer_id: root_issuer,
+            serial: Serial::new(501).unwrap(),
+        };
         let id = AuthenticatedClientIdentity {
             cap_token: [1; 32],
-            peer_node_id: [2; 16],
-            principal_uid: 1001,
+            domain,
+            issuer_id: sub_issuer,
+            issuer_kid: KeyId::new(2).unwrap(),
+            serial: Serial::new(701).unwrap(),
             leaf_serial: 701,
+            uid: Some(uid),
+            principal_uid: 1001,
+            node_id: crypto::identity::NodeId([2; 16]),
+            peer_node_id: crypto::identity::NodeId([2; 16]),
+            principal: crypto::identity::Principal::User(domain, uid),
+            parent: Some(parent),
             delegated_parent_serial: 501,
-            delegated_parent_uid: 1006,
-            groups_mask: 5,
+            serving_domain: domain,
             server_epoch: 4,
+            effective: IdSet64::from_sorted_unique(&[0, 2]).unwrap(),
+            effective_frame: Vec::new(),
+            credential: Vec::new(),
             cert_flags: 3,
         };
         let cap = ActiveCapEntry::from(&id);
-        assert_eq!(cap.cert_serial, 701);
-        assert_eq!(cap.delegated_parent_serial, 501);
+        assert_eq!(cap.leaf, leaf);
+        assert_eq!(cap.parent, Some(parent));
+        assert_eq!(cap.uid, Some(uid));
+        let empty = empty_crl();
+        assert!(verify_active_cap_entry(&empty.fresh(), &cap).is_some());
     }
 }

@@ -518,130 +518,190 @@ relay_lines() { # relay_lines FILE
 		-e "s/^([ABC]): panic or UART RX loss\$/$relay_tag: kernel panic marker on the wire (\\1)/p" \
 		"$1" 2>/dev/null || true
 }
-# --- optional host-side domctl domain generation ---
+# --- optional host-side canonical domain generation (meshsetup) ---
 keys_dir="$run_dir/keys"
 has_domain=$(jq -r 'if .domain != null then "true" else "false" end' <<<"$plan_json")
 if [ "$has_domain" = true ]; then
-	domctl=$(jq -r '.domctl' <<<"$plan_json")
-	[ -x "$domctl" ] || err "domctl missing at $domctl"
 	mkdir -p "$keys_dir"
 	chmod 700 "$keys_dir"
 	dom=$(jq -r '.domain.dom // "mesh"' <<<"$plan_json")
 	kid=$(jq -r '.domain.kid // 1' <<<"$plan_json")
 	epoch=$(jq -r '.domain.epoch // 1' <<<"$plan_json")
-	"$domctl" init-ca "dom=$dom" "kid=$kid" "epoch=$epoch" "out=$keys_dir" "ca_key=$keys_dir/ca.key" \
-		>"$keys_dir/ca.out" || err "domctl init-ca failed"
-	ca_line=$(grep '^key proto=mesh_ca ' "$keys_dir/ca.out")
-	ca_pub=$(printf '%s\n' "$ca_line" | sed -n 's/.* pub=\([0-9a-f]*\).*/\1/p')
-	psk=$(tr -d '\n' <"$keys_dir/dom.psk")
-	[ -n "$ca_pub" ] && [ -n "$psk" ] || err "domctl init-ca output did not parse"
-	printf '%s\n' "$ca_pub" >"$keys_dir/ca.pub"
-
-	while IFS= read -r dnode; do
-		dn=$(jq -r '.name' <<<"$dnode")
-		dserial=$(jq -r '.serial' <<<"$dnode")
-		drole=$(jq -r '.role // "client"' <<<"$dnode")
-		duid=$(jq -r '.uid // empty' <<<"$dnode")
-		dgroups=$(jq -r '.groups // empty' <<<"$dnode")
-		dsign=$(jq -r '.signPub // false' <<<"$dnode")
-		dcert=$(jq -r '.emitCertHex // false' <<<"$dnode")
-
-		nout=$("$domctl" gen-node "out=$keys_dir/$dn.key") || err "gen-node $dn failed"
-		npub=$(printf '%s\n' "$nout" | sed -n 's/^pub=//p')
-		nnode=$(printf '%s\n' "$nout" | sed -n 's/^node=//p')
-		[ -n "$npub" ] && [ -n "$nnode" ] || err "gen-node $dn output did not parse"
-		printf '%s\n' "$npub" >"$keys_dir/$dn.pub"
-		printf '%s\n' "$nnode" >"$keys_dir/$dn.node"
-		if [ "$dsign" = true ]; then
-			nsign=$("$domctl" sign-pub "priv_file=$keys_dir/$dn.key" | sed -n 's/^sign=//p')
-			[ -n "$nsign" ] || err "sign-pub $dn failed"
-			printf '%s\n' "$nsign" >"$keys_dir/$dn.sign"
-		fi
-		ic_args=("dom=$dom" "ca_key=$keys_dir/ca.key" "kid=$kid" "pub=$npub" "serial=$dserial")
-		[ -z "$duid" ] || ic_args+=("uid=$duid")
-		[ -z "$dgroups" ] || ic_args+=("groups=$dgroups")
-		ic_args+=("out_dir=$keys_dir/peers" "priv_file=$keys_dir/$dn.key")
-		iout=$("$domctl" issue-cert "${ic_args[@]}") || err "issue-cert $dn failed"
-		id_client=$(printf '%s\n' "$iout" | grep '^key proto=mesh_id ')
-		id_server=$(printf '%s\n' "$id_client" | sed 's/ role=client / role=server /')
-		[ -n "$id_client" ] || err "issue-cert $dn emitted no mesh_id"
-		printf '%s\n' "$id_client" >"$keys_dir/$dn.id.client"
-		printf '%s\n' "$id_server" >"$keys_dir/$dn.id.server"
-		if [ "$drole" = server ]; then
-			cp "$keys_dir/$dn.id.server" "$keys_dir/$dn.id"
+	[ "$kid" = 1 ] && [ "$epoch" = 1 ] \
+		|| err "canonical meshsetup authority requires kid=1 epoch=1 (config requested kid=$kid epoch=$epoch)"
+	if [ "${R9_MESH_EXPECT:-mounted}" = refused ] \
+		|| jq -e '.domain.feeds[]? | select(((.revokeSerials // []) | length > 0) or (.revokeOnRefused != null))' \
+			<<<"$plan_json" >/dev/null 2>&1; then
+		err "canonical revoked R9CRL fixture generation is unavailable from meshsetup; supply a canonical revocation fixture generator (WP6 dependency)"
+	fi
+	MESHSETUP="${R9_MESHSETUP:-$(jq -r '.meshsetup // empty' <<<"$plan_json")}"
+	if [ -z "$MESHSETUP" ]; then
+		if command -v meshsetup >/dev/null 2>&1; then
+			MESHSETUP=$(command -v meshsetup)
+		elif [ -x "$R9_ROOT/sys/src/libstd_r9/examples/meshsetup/target/debug/meshsetup" ]; then
+			MESHSETUP="$R9_ROOT/sys/src/libstd_r9/examples/meshsetup/target/debug/meshsetup"
+		elif command -v cargo >/dev/null 2>&1; then
+			( cd "$R9_ROOT/sys/src/libstd_r9/examples/meshsetup" && cargo build --quiet ) \
+				|| err "host meshsetup build failed"
+			MESHSETUP="$R9_ROOT/sys/src/libstd_r9/examples/meshsetup/target/debug/meshsetup"
 		else
-			cp "$keys_dir/$dn.id.client" "$keys_dir/$dn.id"
+			err "canonical host meshsetup required (set R9_MESHSETUP or use the launch plan supply)"
 		fi
-		printf '%s\n' "$iout" | sed -n 's/^cert=//p' >"$keys_dir/$dn.cert"
-		[ -s "$keys_dir/$dn.cert" ] || err "issue-cert $dn emitted no cert hex"
-		if [ "$dcert" = true ]; then
-			cp "$keys_dir/$dn.cert" "$keys_dir/$dn.cert.hex"
+	fi
+	[ -x "$MESHSETUP" ] || err "meshsetup not executable: $MESHSETUP"
+	first_client=$(jq -r '[.domain.nodes[] | select((.role // "client") != "server")][0] // empty
+		| [(.uid // 1001 | tostring), ((.groups // []) | if type == "array" then join(",") else tostring end)] | @tsv' \
+		<<<"$plan_json")
+	IFS=$'\t' read -r first_uid first_groups <<<"$first_client"
+	[ -n "${first_uid:-}" ] || first_uid=1001
+	[ -n "${first_groups:-}" ] || first_groups="cpu_access,compute"
+	od -An -N 32 -tx1 /dev/urandom | tr -d ' \n' >"$keys_dir/meshsetup.pw"
+	printf '\n' >>"$keys_dir/meshsetup.pw"
+	chmod 600 "$keys_dir/meshsetup.pw"
+	"$MESHSETUP" create --root "$keys_dir/mesh" --domain "$dom" --user glenda \
+		--uid "$first_uid" --groups "$first_groups" --address 127.0.0.1 --port 17010 \
+		--password-file "$keys_dir/meshsetup.pw" --stage-only --no-start-cpusrv \
+		>"$keys_dir/create.out" || err "meshsetup create failed"
+	mesh_state="$keys_dir/mesh/adm/mesh/$dom"
+	[ -f "$mesh_state/state" ] || err "canonical mesh state missing at $mesh_state"
+	ca_pub=$(tr -d ' \n' <"$mesh_state/ca.pub")
+	issuer=$(sed -n 's/^issuer=//p' "$mesh_state/state")
+	server_node=$(sed -n 's/^server_node=//p' "$mesh_state/state")
+	first_node=$(sed -n 's/^first_node=//p' "$mesh_state/state")
+	[ -n "$ca_pub" ] && [ -n "$issuer" ] && [ -n "$server_node" ] && [ -n "$first_node" ] \
+		|| err "meshsetup create output did not parse"
+	ca_line="key proto=mesh_ca dom=$dom issuer=$issuer kid=$kid epoch=$epoch pub=$ca_pub"
+	crl_line="key proto=mesh_crl dom=$dom path=/n/dom/$dom/revoked.roar"
+	printf '%s\n' "$ca_pub" >"$keys_dir/ca.pub"
+	printf '%s\n' "$ca_line" >"$keys_dir/ca.line"
+	cp "$mesh_state/dom.psk" "$keys_dir/dom.psk"
+	cred_hex() { od -An -v -tx1 "$1" | tr -d ' \n'; }
+	cred_serial() { od -An -v -tu8 -j 64 -N 8 "$1" | tr -d ' \n'; }
+	cred_pub() { od -An -v -tx1 -j 96 -N 32 "$1" | tr -d ' \n'; }
+	cred_sign() { od -An -v -tx1 -j 160 -N 32 "$1" | tr -d ' \n'; }
+	# Fresh runtime-generated client key slots for extra nodes (index 0 = node c etc).
+	slot_xseed=()
+	slot_eseed=()
+	slot_xpub=()
+	slot_epub=()
+	mesh_key_lines=$(CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$R9_ROOT/target/canonical-export-rexec-fixtures}" \
+		cargo run --quiet --locked \
+		--manifest-path "$R9_ROOT/gates/mesh/canonical-export-rexec-fixtures/Cargo.toml" \
+		-- mesh-keys 3) || err "fresh gate client keys failed"
+	while IFS=$'\t' read -r sxs ses sxp sep; do
+		[ -n "$sxs" ] || continue
+		slot_xseed+=("$sxs")
+		slot_eseed+=("$ses")
+		slot_xpub+=("$sxp")
+		slot_epub+=("$sep")
+	done <<<"$mesh_key_lines"
+	server_seen=0
+	first_client_seen=0
+	invite_slot=0
+	while IFS=$'\t' read -r dn drole dserial duid dgroups; do
+		[ -n "$dn" ] || continue
+		if [ "$drole" = server ]; then
+			server_seen=$((server_seen + 1))
+			[ "$server_seen" -eq 1 ] \
+				|| err "canonical gate domain supports one server Node credential (node $dn)"
+			[ -z "$dgroups" ] \
+				|| err "canonical meshsetup server credential has no group set; node $dn needs a canonical fixture generator"
+			node_hex=$server_node
+			cred_file="$mesh_state/peers/$server_node.cred"
+			xseed=$(tr -d ' \n' <"$mesh_state/server.x25519")
+			eseed=$(tr -d ' \n' <"$mesh_state/server.ed25519")
+			node_role=server
+		elif [ "$first_client_seen" -eq 0 ]; then
+			first_client_seen=1
+			node_hex=$first_node
+			cred_file="$mesh_state/peers/$first_node.cred"
+			xseed=""
+			eseed=""
+			node_role=client
+		else
+			[ "$invite_slot" -lt "${#slot_xseed[@]}" ] \
+				|| err "canonical gate domain has too many client nodes"
+			client_uid=${duid:-$((1001 + first_client_seen))}
+			client_groups=${dgroups:-cpu_access,compute}
+			iout=$("$MESHSETUP" invite --root "$keys_dir/mesh" --domain "$dom" \
+				--pubkey "${slot_xpub[$invite_slot]}" \
+				--sign-pub "${slot_epub[$invite_slot]}" \
+				--name "$dn" --user "$dn" --uid "$client_uid" \
+				--groups "$client_groups") || err "meshsetup invite $dn failed"
+			node_hex=$(printf '%s\n' "$iout" | sed -n 's/^domain=.* node=\([0-9a-f]*\).*/\1/p')
+			rel=$(printf '%s\n' "$iout" | sed -n 's/^domain=.* cred=\(peers\/[0-9a-f]*\.cred\).*/\1/p')
+			[ -n "$node_hex" ] && [ -n "$rel" ] && [ -f "$mesh_state/$rel" ] \
+				|| err "meshsetup invite $dn output did not parse"
+			cred_file="$mesh_state/$rel"
+			xseed=${slot_xseed[$invite_slot]}
+			eseed=${slot_eseed[$invite_slot]}
+			invite_slot=$((invite_slot + 1))
+			first_client_seen=$((first_client_seen + 1))
+			node_role=client
 		fi
-	done < <(jq -c '.domain.nodes[]' <<<"$plan_json")
-
-	# A feed that asks for peer signing must have a signing public key on
-	# every named peer; fail generation instead of silently dropping sign=.
-	while IFS= read -r fentry; do
-		fn=$(jq -r '.key' <<<"$fentry")
-		fcfg=$(jq -c '.value' <<<"$fentry")
-		if [ "$(jq -r '.peerSign // false' <<<"$fcfg")" = true ]; then
-			while IFS= read -r p; do
-				[ -n "$p" ] || continue
-				if [ ! -s "$keys_dir/$p.sign" ]; then
-					err "peerSign=true in feed $fn requires signPub=true for peer $p"
-				fi
-			done < <(jq -r '(.peers // [])[]' <<<"$fcfg")
+		[ -s "$cred_file" ] || err "credential for node $dn missing"
+		hex=$(cred_hex "$cred_file")
+		serial=$(cred_serial "$cred_file")
+		pub=$(cred_pub "$cred_file")
+		sign=$(cred_sign "$cred_file")
+		if [ -n "$dserial" ] && [ "$dserial" != "$serial" ]; then
+			err "node $dn asks serial=$dserial but canonical meshsetup allocated serial=$serial"
 		fi
-	done < <(jq -c '.domain.feeds | to_entries[]' <<<"$plan_json")
-
-	while IFS= read -r fentry; do
-		fn=$(jq -r '.key' <<<"$fentry")
-		fcfg=$(jq -c '.value' <<<"$fentry")
+		printf '%s\n' "$node_hex" >"$keys_dir/$dn.node"
+		printf '%s\n' "$pub" >"$keys_dir/$dn.pub"
+		printf '%s\n' "$sign" >"$keys_dir/$dn.sign"
+		printf '%s\n' "$serial" >"$keys_dir/$dn.serial"
+		printf '%s\n' "$hex" >"$keys_dir/$dn.cred.hex"
+		printf '%s\n' "$node_role" >"$keys_dir/$dn.role"
+		if [ -n "$xseed" ]; then
+			printf '%s\n' "$xseed" >"$keys_dir/$dn.key"
+			printf '%s\n' "$eseed" >"$keys_dir/$dn.eseed"
+		fi
+		if [ "$node_role" = server ]; then
+			id_line="key proto=mesh_id role=server dom=$dom issuer=$issuer serial=$serial cred=$hex !priv=$xseed !sign=$eseed"
+		else
+			id_line="key proto=mesh_id role=client dom=$dom issuer=$issuer serial=$serial cred=$hex"
+		fi
+		printf '%s\n' "$id_line" >"$keys_dir/$dn.id"
+		printf '%s\n' "$id_line" >"$keys_dir/$dn.id.$node_role"
+	done < <(jq -r '.domain.nodes[] | [
+		.name, (.role // "client"), (.serial // 0 | tostring),
+		(.uid // "" | tostring),
+		((.groups // []) | if type == "array" then join(",") else tostring end)
+	] | @tsv' <<<"$plan_json")
+	if [ "$server_seen" -eq 0 ]; then
+		err "canonical gate domain needs a server node"
+	fi
+	while IFS=$'\t' read -r fn fcfg; do
+		[ -n "$fn" ] || continue
 		feed_path="$keys_dir/$fn.feed"
 		{
 			if [ "$(jq -r '.ca // true' <<<"$fcfg")" = true ]; then
 				echo "$ca_line"
 			fi
+			echo "$crl_line"
 			fid=$(jq -r '.id // empty' <<<"$fcfg")
-			if [ -n "$fid" ]; then
+			if [ -n "$fid" ] && [ -f "$keys_dir/$fid.id" ]; then
 				cat "$keys_dir/$fid.id"
 			fi
-			if [ "$(jq -r '.serverId // false' <<<"$fcfg")" = true ]; then
-				cat "$keys_dir/$fn.id.server"
-			fi
-			peer_sign=$(jq -r '.peerSign // false' <<<"$fcfg")
+			# serverId is superseded: canonical R9CRED credentials carry one
+			# identity per node and no client/server key duplication.
 			while IFS= read -r p; do
 				[ -n "$p" ] || continue
-				pnode=$(cat "$keys_dir/$p.node")
-				ppub=$(cat "$keys_dir/$p.pub")
-				if [ "$peer_sign" = true ] && [ -f "$keys_dir/$p.sign" ]; then
-					psign=$(cat "$keys_dir/$p.sign")
-					if [ -s "$keys_dir/$p.cert" ]; then
-						pcert=$(cat "$keys_dir/$p.cert")
-						echo "key proto=mesh_peer dom=$dom node=$pnode rs=$ppub sign=$psign cert=$pcert !psk=$psk"
-					else
-						echo "key proto=mesh_peer dom=$dom node=$pnode rs=$ppub sign=$psign !psk=$psk"
-					fi
-				else
-					echo "key proto=mesh_peer dom=$dom node=$pnode rs=$ppub !psk=$psk"
-				fi
+				pnode=$(tr -d ' \n' <"$keys_dir/$p.node")
+				pserial=$(tr -d ' \n' <"$keys_dir/$p.serial")
+				phex=$(tr -d ' \n' <"$keys_dir/$p.cred.hex")
+				echo "key proto=mesh_peer dom=$dom node=$pnode issuer=$issuer serial=$pserial cred=$phex"
 			done < <(jq -r '(.peers // [])[]' <<<"$fcfg")
-			if [ "$(jq -r '.psk // true' <<<"$fcfg")" = true ]; then
-				echo "key proto=mesh_peer dom=$dom !psk=$psk"
-			fi
-			while IFS= read -r rs; do
-				[ -n "$rs" ] || continue
-				echo "key proto=mesh_crl dom=$dom serials=$rs floor=0"
-			done < <(jq -r '(.revokeSerials // [])[]' <<<"$fcfg")
-			rev_ref=$(jq -r '.revokeOnRefused // empty' <<<"$fcfg")
-			if [ -n "$rev_ref" ] && [ "${R9_MESH_EXPECT:-mounted}" = refused ]; then
-				echo "key proto=mesh_crl dom=$dom serials=$rev_ref floor=0"
-			fi
 		} >"$feed_path"
-	done < <(jq -c '.domain.feeds | to_entries[]' <<<"$plan_json")
-	chmod 600 "$keys_dir"/*.feed "$keys_dir"/*.key 2>/dev/null || true
+	done < <(jq -r '.domain.feeds | to_entries[] | [.key, (.value | tojson)] | @tsv' <<<"$plan_json")
+	chmod 600 "$keys_dir"/*.feed "$keys_dir"/*.key "$keys_dir"/meshsetup.pw 2>/dev/null || true
 	if [ -n "$relay_tag" ]; then
-		echo "$relay_tag: stage ok — domain (CA kid=$kid, A serial=1, B serial=2, mode ${R9_MESH_EXPECT:-mounted})"
+		a_serial="-"
+		b_serial="-"
+		[ -f "$keys_dir/a.serial" ] && a_serial=$(tr -d ' \n' <"$keys_dir/a.serial")
+		[ -f "$keys_dir/b.serial" ] && b_serial=$(tr -d ' \n' <"$keys_dir/b.serial")
+		echo "$relay_tag: stage ok — domain (CA kid=$kid, A serial=$a_serial, B serial=$b_serial, mode ${R9_MESH_EXPECT:-mounted})"
 	fi
 fi
 

@@ -27,21 +27,19 @@ pub fn write_qr_utf8<W: Write>(
     writeln!(out, "┌──────────────────────────────────────────────────────────────┐")?;
     writeln!(
         out,
-        "│ Plan r9 Mesh Enrollment (9P2000.aead)   QR v{:02} ({}x{})     │",
+        "│ Plan r9 Canonical Enrollment            QR v{:02} ({}x{})     │",
         qr.version, qr.size, qr.size
     )?;
     writeln!(out, "│ Domain : {:<20} Principal : {:<18} │", invite.domain, invite.label_user)?;
     writeln!(
         out,
-        "│ Verify 6-Digit SAS on r9term :  [ {:03}-{:03} ]  Groups: 0x{:04x} │",
-        sas_hi,
-        sas_lo,
-        invite.groups_mask & 0xFFFF
+        "│ Verify 6-Digit SAS on r9term :  [ {:03}-{:03} ]                      │",
+        sas_hi, sas_lo
     )?;
     if let Some(ttl) = invite.ttl_secs {
         writeln!(out, "│ Mode   : Single-Use Online Ticket (Expires in {:>4}s)        │", ttl)?;
     } else {
-        writeln!(out, "│ Mode   : Air-Gapped Pre-Signed MeshCert Bundle               │")?;
+        writeln!(out, "│ Mode   : Air-Gapped Enrollment File + Verification QR        │")?;
     }
     writeln!(out, "└──────────────────────────────────────────────────────────────┘")?;
 
@@ -100,19 +98,18 @@ mod tests {
 
     fn summary() -> InviteSummary {
         InviteSummary {
-            qr_uri: "r9enroll://v1/xx".to_string(),
+            qr_uri: "r9enroll://xx".to_string(),
             domain: "lab.r9".to_string(),
             label_user: "larry".to_string(),
             sas_digits: 482_910,
             ttl_secs: Some(300),
-            groups_mask: 0x05,
             ticket_path: None,
         }
     }
 
     #[test]
     fn renders_the_full_matrix_with_quiet_zone() {
-        let qr = QrMatrix::encode_bytes_ecc_m(b"r9enroll://v1/xx").expect("encode");
+        let qr = QrMatrix::encode_bytes_ecc_m(b"r9enroll://xx").expect("encode");
         let mut out = Vec::new();
         write_qr_utf8(&mut out, &qr, &summary(), false).expect("render");
         let text = String::from_utf8(out).expect("utf8");
@@ -154,7 +151,7 @@ mod tests {
 
     #[test]
     fn every_module_survives_the_glyph_mapping() {
-        let qr = QrMatrix::encode_bytes_ecc_m(b"r9enroll://v1/module-map").expect("encode");
+        let qr = QrMatrix::encode_bytes_ecc_m(b"r9enroll://module-map").expect("encode");
         for dark_bg in [false, true] {
             let mut out = Vec::new();
             write_qr_utf8(&mut out, &qr, &summary(), dark_bg).expect("render");

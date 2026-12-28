@@ -42,7 +42,7 @@ export R9_QEMU_LOG="$diag_log"
     echo "head: $(git rev-parse HEAD)"
     echo "at:   $(date -u)"
     echo
-    echo "=== 1/4 gate: x86-64 mesh identity (domctl MeshCerts, noise_ik mount), KVM ==="
+    echo "=== 1/4 gate: x86-64 mesh identity (canonical R9CRED credentials, noise_ik mount), KVM ==="
     nix run .#boot-r9-auth-x64
     echo "GATE_EXIT=$?"
     echo

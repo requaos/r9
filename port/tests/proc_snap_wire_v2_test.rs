@@ -1,29 +1,28 @@
-//! `/proc/<pid>/snap` wire v2: u32 fd and mount counts in the header and
-//! u32 mount slots in the records, with v1 streams still decoded.
+//! `/proc/<pid>/snap` canonical `R9PSNAP\0` envelope: reserved-zero version,
+//! u32 fd and mount counts, and a mandatory trailing `R9LOGIN\0` identity block.
 
 use crypto::identity::login::{ParsedLogin, SessionId};
 use crypto::identity::{
     BundledCertificate, CertificateFields, CertificateRef, Domain, IssuerId, KeyId, ParsedCredential, Serial,
     Subject, Uid,
 };
+use crypto::key::{DalekEd25519, Ed25519Signer};
 use ds::idset64::IdSet64;
 use port::dat::{Chan, DEV_CONS, DEV_ENV, DEV_ROOT, Qid};
 use port::fid::{StatefulHandle, VolatilityClass};
 use port::migration_wire::{
     DirtySegmentDesc, MAX_SNAP_BYTES, MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS, MigArch, MigWireError,
-    PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, PSNAP_WIRE_V1, PSNAP_WIRE_VERSION, PSNAP_WIRE_V3, ProcSnapHeader,
-    SEG_FLAG_READ, SEG_FLAG_WRITE, SnapFdPayload, SnapFdRecord,
+    PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, PSNAP_IDENTITY_MAGIC, PSNAP_MAX_IDENTITY_BYTES,
+    ProcSnapHeader, SEG_FLAG_READ, SEG_FLAG_WRITE, SnapFdPayload, SnapFdRecord,
 };
 use port::pgrp::{
     MCREATE, MAFTER, MBEFORE, MNT_MESH_SOFT, MountRecordKind, MREPL, Pgrp,
 };
-use port::principal;
 use port::proc_mig::{
     AeadStageRecord, ESNAPTOOBIG, FD_FLAG_CEXEC, FD_FLAG_RCLOSE, FD_FLAG_SHARED_FGRP, FD_FLAG_UNTRUSTED_WIRE,
     MigSegmentsLayout, NON_MIGRATABLE, NS_FLAG_KNOWN_MASK, NsMountEntry, ProcSnapData, ProcSnapThread,
     SnapFdAux, SnapPipeState, SnapProcExt, THREAD_FLAG_HAS_NOTIFY_HANDLER, THREAD_FLAG_NOTIFIED,
-    THREAD_FLAG_RFSTACK, ThreadExtMeta, decode_proc_snap, encode_identified, encode_proc_snap,
-    encode_proc_snap_as,
+    THREAD_FLAG_RFSTACK, ThreadExtMeta, decode_proc_snap, encode_proc_snap,
 };
 
 fn mounts(n: u32, first_slot: u32) -> Vec<NsMountEntry> {
@@ -71,13 +70,16 @@ fn data(ns_mounts: Vec<NsMountEntry>, fds: Vec<SnapFdRecord>) -> ProcSnapData {
     }
 }
 
-/// Decode a whole stream the way a target does: header (any version),
-/// threads, fd records, mount records.
-fn decode(blob: &[u8]) -> (u16, Vec<SnapFdRecord>, Vec<NsMountEntry>) {
-    let (hdr, version) = ProcSnapHeader::decode_versioned(blob).expect("header");
+/// Decode a whole canonical stream the way a target does: header, threads,
+/// fd records, mount records, then the mandatory trailing identity block.
+fn decode(blob: &[u8]) -> (Vec<SnapFdRecord>, Vec<NsMountEntry>) {
+    let (hdr, identity_len) =
+        ProcSnapHeader::decode_with_identity(&blob[..ProcSnapHeader::LEN]).expect("header");
+    assert_eq!(hdr.total_len(identity_len) as usize, blob.len());
+    let data_end = hdr.data_len() as usize;
     let mut at = ProcSnapHeader::LEN;
     for _ in 0..hdr.thread_count {
-        at += ProcSnapThread::decode(&blob[at..]).unwrap().wire_len();
+        at += ProcSnapThread::decode(&blob[at..data_end]).unwrap().wire_len();
     }
     let fds = (0..hdr.fd_count)
         .map(|_| {
@@ -89,42 +91,50 @@ fn decode(blob: &[u8]) -> (u16, Vec<SnapFdRecord>, Vec<NsMountEntry>) {
     let ns_start = at;
     let mounts = (0..hdr.ns_mount_count)
         .map(|_| {
-            let m = NsMountEntry::decode(&blob[at..]).unwrap();
+            let m = NsMountEntry::decode(&blob[at..data_end]).unwrap();
             at += m.wire_len();
             m
         })
         .collect();
-    assert_eq!(at, blob.len());
+    assert_eq!(at, data_end);
     assert_eq!((at - ns_start) as u32, hdr.ns_blob_bytes);
-    (version, fds, mounts)
+    assert!(blob.len() > data_end);
+    (fds, mounts)
 }
 
 #[test]
-fn a_full_snapshot_round_trips_as_v2_and_as_v1() {
+fn a_full_snapshot_round_trips_as_canonical_identity() {
     let d = data(mounts(MAX_SNAP_NS_MOUNTS as u32, 0), fds(MAX_SNAP_FDS as u32, 0));
-    let v2 = encode_proc_snap(&d).unwrap();
-    assert_eq!(decode(&v2), (PSNAP_WIRE_VERSION, d.fds.clone(), d.ns_mounts.clone()));
-    let v1 = encode_proc_snap_as(&d, PSNAP_WIRE_V1).unwrap();
-    assert_eq!(decode(&v1), (PSNAP_WIRE_V1, d.fds.clone(), d.ns_mounts.clone()));
-    assert_eq!(v1[ProcSnapHeader::LEN..], v2[ProcSnapHeader::LEN..], "the records are the same bytes");
+    let block = login_block();
+    let blob = encode_proc_snap(&d, &block).unwrap();
+    assert_eq!(decode(&blob), (d.fds.clone(), d.ns_mounts.clone()));
+    assert_eq!(&blob[..8], &PSNAP_IDENTITY_MAGIC);
+    assert_eq!(&blob[8..10], &[0, 0]);
+    let hdr = ProcSnapHeader::decode(&blob[..ProcSnapHeader::LEN]).unwrap();
+    assert_eq!(hdr.total_len(block.len() as u32), blob.len() as u64);
+    assert_eq!(&blob[blob.len() - block.len()..], block.as_slice());
+    let (dec, principal) = decode_proc_snap(&blob).unwrap();
+    assert_eq!(principal, ParsedLogin::decode(&block).unwrap().login);
+    assert_eq!(dec.fds, d.fds);
+    assert_eq!(dec.ns_mounts, d.ns_mounts);
 }
 
-/// Mount slots past u16 (70,000 and up) travel in v2 and are refused for v1.
+/// Mount slots past u16 (70,000 and up) travel as full u32 slots.
 #[test]
-fn mount_slots_past_u16_need_v2() {
+fn mount_slots_past_u16_round_trip() {
     let d = data(mounts(300, 70_000), fds(40, 70_100));
-    let v2 = encode_proc_snap(&d).unwrap();
-    let (_, got_fds, got_mounts) = decode(&v2);
+    let block = login_block();
+    let blob = encode_proc_snap(&d, &block).unwrap();
+    let (got_fds, got_mounts) = decode(&blob);
     assert_eq!(got_mounts, d.ns_mounts);
     assert_eq!(got_fds, d.fds);
     assert_eq!(got_mounts.last().unwrap().mount_slot, 70_299);
-    assert_eq!(encode_proc_snap_as(&d, PSNAP_WIRE_V1), Err("proc_mig: a mount slot past u16 needs snapshot wire v2"));
 }
 
-/// A mount record's slot high half sits in bytes v1 reserved (12..14); a
-/// hand-built v1 record decodes, the last two bytes stay reserved.
+/// A mount record's slot high half sits in bytes 12..14; the last two bytes
+/// stay reserved.
 #[test]
-fn a_v1_mount_record_decodes_and_the_remaining_reserve_is_checked() {
+fn mount_record_slot_high_half_and_reserve_are_checked() {
     let mut v1 = vec![0u8; 16];
     v1[0..2].copy_from_slice(&513u16.to_le_bytes());
     v1[4..8].copy_from_slice(&3u32.to_le_bytes());
@@ -152,10 +162,11 @@ fn a_v1_mount_record_decodes_and_the_remaining_reserve_is_checked() {
 fn the_mount_cap_is_8192_and_an_over_long_snapshot_is_refused() {
     assert_eq!(MAX_SNAP_NS_MOUNTS, 8192);
     assert_eq!(MAX_SNAP_BYTES, 1024 * 1024 - port::devmnt::IOHDRSZ);
+    let block = login_block();
     let full = data(mounts(8192, 0), Vec::new());
-    let blob = encode_proc_snap(&full).unwrap();
+    let blob = encode_proc_snap(&full, &block).unwrap();
     assert!(blob.len() <= MAX_SNAP_BYTES as usize);
-    assert_eq!(decode(&blob).2, full.ns_mounts);
+    assert_eq!(decode(&blob).1, full.ns_mounts);
 
     let long = |n: u32| {
         let mut m = mounts(n, 0);
@@ -165,18 +176,23 @@ fn the_mount_cap_is_8192_and_an_over_long_snapshot_is_refused() {
         }
         data(m, Vec::new())
     };
-    assert_eq!(encode_proc_snap(&long(8192)), Err(ESNAPTOOBIG));
+    assert_eq_oversize(encode_proc_snap(&long(8192), &block));
     assert!(ESNAPTOOBIG.contains(&MAX_SNAP_BYTES.to_string()), "the error names the limit");
-    assert!(encode_proc_snap(&long(1900)).unwrap().len() <= MAX_SNAP_BYTES as usize);
-    assert_eq!(encode_proc_snap(&long(2000)), Err(ESNAPTOOBIG));
+    assert!(encode_proc_snap(&long(1900), &block).unwrap().len() <= MAX_SNAP_BYTES as usize);
+    assert_eq!(encode_proc_snap(&long(2000), &block), Err(ESNAPTOOBIG));
+}
+
+fn assert_eq_oversize(result: port::Result<Vec<u8>>) {
+    assert_eq!(result, Err(ESNAPTOOBIG));
 }
 
 #[test]
 fn counts_over_the_caps_are_refused() {
+    let block = login_block();
     let over = data(mounts(MAX_SNAP_NS_MOUNTS as u32 + 1, 0), Vec::new());
-    assert_eq!(encode_proc_snap(&over), Err("proc_mig: invalid snapshot mount count"));
+    assert_eq!(encode_proc_snap(&over, &block), Err("proc_mig: invalid snapshot mount count"));
     let over = data(Vec::new(), fds(MAX_SNAP_FDS as u32 + 1, 0));
-    assert_eq!(encode_proc_snap(&over), Err("proc_mig: invalid snapshot fd count"));
+    assert_eq!(encode_proc_snap(&over, &block), Err("proc_mig: invalid snapshot fd count"));
 }
 
 // ---------------------------------------------------------------------------
@@ -197,6 +213,7 @@ fn login_block() -> Vec<u8> {
         valid_from: 1,
         expires: 12,
         static_x25519_pub: [11; 32],
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[55; 32]),
     };
     let groups = IdSet64::from_sorted_unique(&[0, 63, 64, 4294967297]).unwrap();
     let leaf = BundledCertificate::sign(fields, &groups, &[33; 32]).unwrap();
@@ -288,30 +305,23 @@ fn rich_data() -> ProcSnapData {
 }
 
 #[test]
-fn extended_snapshot_round_trips_as_v2_and_v3() {
+fn extended_snapshot_round_trips_with_identity() {
     assert_eq!(NS_FLAG_KNOWN_MASK, 0x0337);
     let d = rich_data();
-    let v2 = encode_proc_snap(&d).unwrap();
-    let (dec2, p2) = decode_proc_snap(&v2).expect("v2 decode");
-    assert_eq!(p2, None);
-    assert_eq!(dec2, d);
-
     let block = login_block();
-    let principal = ParsedLogin::decode(&block).unwrap().login;
-    principal::bind_migrated(4242, &block).unwrap();
-    let v3 = encode_identified(&d, PSNAP_WIRE_V3, Some(principal)).unwrap();
-    let (dec3, p3) = decode_proc_snap(&v3).expect("v3 decode");
-    assert_eq!(p3, Some(principal));
-    assert_eq!(dec3, d);
-    assert_eq!(v3.len(), v2.len() + block.len());
-    assert_eq!(ProcSnapHeader::decode(&v3), Err(MigWireError::UnsupportedVersion(PSNAP_WIRE_V3)));
-    principal::exit(4242);
+    let blob = encode_proc_snap(&d, &block).unwrap();
+    let (dec, principal) = decode_proc_snap(&blob).expect("canonical decode");
+    assert_eq!(principal, ParsedLogin::decode(&block).unwrap().login);
+    assert_eq!(dec, d);
+    let hdr = ProcSnapHeader::decode(&blob[..ProcSnapHeader::LEN]).unwrap();
+    assert_eq!(hdr.total_len(block.len() as u32), blob.len() as u64);
 }
 
 #[test]
 fn extended_snapshot_decode_rejects_malformed_wire() {
     let d = rich_data();
-    let blob = encode_proc_snap(&d).unwrap();
+    let block = login_block();
+    let blob = encode_proc_snap(&d, &block).unwrap();
     assert!(decode_proc_snap(&blob[..blob.len() - 1]).is_err(), "truncated");
     assert!(decode_proc_snap(&[blob.as_slice(), &[0]].concat()).is_err(), "trailing byte");
     let mut bad = blob.clone();
@@ -329,9 +339,9 @@ fn extended_snapshot_decode_rejects_malformed_wire() {
 
     let mut bad_flags = d.clone();
     bad_flags.ns_mounts[0].flags = 0x0008;
-    assert_eq!(encode_proc_snap(&bad_flags), Err("proc_mig: unknown mount-namespace flags"));
+    assert_eq!(encode_proc_snap(&bad_flags, &block), Err("proc_mig: unknown mount-namespace flags"));
     bad_flags.ns_mounts[0].flags = 0x0300;
-    assert_eq!(encode_proc_snap(&bad_flags), Err("proc_mig: unknown mount-namespace flags"));
+    assert_eq!(encode_proc_snap(&bad_flags, &block), Err("proc_mig: unknown mount-namespace flags"));
 
     let hdr = ProcSnapHeader::decode(&blob[..ProcSnapHeader::LEN]).unwrap();
     let ns_start = ProcSnapHeader::LEN + hdr.ureg_blob_bytes as usize + hdr.fd_count as usize * SnapFdRecord::LEN;
@@ -343,7 +353,7 @@ fn extended_snapshot_decode_rejects_malformed_wire() {
     min.ns_mounts.clear();
     min.ext = Some(SnapProcExt {
         name: b"x".to_vec(),
-        user: Vec::new(),
+        user: b"glenda".to_vec(),
         argv: Vec::new(),
         cwd: Vec::new(),
         root: Vec::new(),
@@ -354,7 +364,7 @@ fn extended_snapshot_decode_rejects_malformed_wire() {
         fd_aux: Vec::new(),
         pipes: Vec::new(),
     });
-    let minblob = encode_proc_snap(&min).unwrap();
+    let minblob = encode_proc_snap(&min, &block).unwrap();
     let hdr = ProcSnapHeader::decode(&minblob[..ProcSnapHeader::LEN]).unwrap();
     let ext_start = ProcSnapHeader::LEN + hdr.ureg_blob_bytes as usize + hdr.fd_count as usize * SnapFdRecord::LEN;
     let mut bad = minblob.clone();
@@ -364,7 +374,7 @@ fn extended_snapshot_decode_rejects_malformed_wire() {
     bad[ext_start] ^= 1;
     assert!(decode_proc_snap(&bad).is_err(), "bad ext magic");
     let mut bad = minblob.clone();
-    bad[ext_start + 72] ^= 1;
+    bad[ext_start + 80] ^= 1;
     assert!(decode_proc_snap(&bad).is_err(), "bad segments magic in ext");
 }
 
@@ -467,4 +477,34 @@ fn detailed_mount_snapshot_records_exact_replay_metadata() {
     assert_eq!(rec4.mount_point, b"/m");
     assert_eq!(rec4.flags & 0x3, MREPL as u16);
     assert!(pg.noattach());
+}
+
+
+#[test]
+fn rejects_r9psnap1_v3_and_r9login3() {
+    let d = data(mounts(1, 0), fds(1, 0));
+    let block = login_block();
+    let canonical = encode_proc_snap(&d, &block).unwrap();
+    let hdr = ProcSnapHeader::decode(&canonical[..ProcSnapHeader::LEN]).unwrap();
+    let data_end = hdr.data_len() as usize;
+    assert_eq!(decode_proc_snap(&canonical).map(|(_, p)| p), Ok(ParsedLogin::decode(&block).unwrap().login));
+    for version in [1u16, 2, 3] {
+        let mut old = canonical.clone();
+        old[..8].copy_from_slice(b"R9PSNAP1");
+        old[8..10].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(ProcSnapHeader::decode(&old[..ProcSnapHeader::LEN]), Err(MigWireError::BadMagic));
+        assert!(decode_proc_snap(&old).is_err());
+    }
+    let mut version = canonical.clone();
+    version[8..10].copy_from_slice(&3u16.to_le_bytes());
+    assert_eq!(ProcSnapHeader::decode(&version[..ProcSnapHeader::LEN]), Err(MigWireError::NonZeroReserved));
+    let mut old_login = canonical.clone();
+    old_login[data_end..data_end + 8].copy_from_slice(b"R9LOGIN3");
+    assert!(decode_proc_snap(&old_login).is_err());
+    let mut zero = canonical.clone();
+    zero[44..48].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(ProcSnapHeader::decode(&zero[..ProcSnapHeader::LEN]), Err(MigWireError::CountExceedsCeiling { count: 0, max: PSNAP_MAX_IDENTITY_BYTES }));
+    let mut reserved = canonical.clone();
+    reserved[48] = 1;
+    assert_eq!(ProcSnapHeader::decode(&reserved[..ProcSnapHeader::LEN]), Err(MigWireError::NonZeroReserved));
 }

@@ -312,7 +312,8 @@ Result: **2/2 PASS**. Captures are retained under
 output). The bootfs image was 173 members with `meshviz` staged; the signed
 R9RBAC02 policy files were compiled from `gates/mesh/rbac-telemetry.nix`
 (seq 1, telemetry quota profile) and `gates/mesh/rbac-telemetry-v2.nix`
-(seq 2, quota revision) with the same domain/trust key.
+(seq 2, quota revision; later renamed `rbac-telemetry-requota.nix`) with the
+same domain/trust key.
 
 Observed guest assertions on both runs:
 

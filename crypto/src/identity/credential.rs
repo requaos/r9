@@ -1,26 +1,16 @@
+use super::wire::{
+    CERT_LABEL, CERT_LEN, CERT_MAGIC, CERT_TBS_LEN, CREDENTIAL_HEADER_LEN as HEADER_LEN,
+    CREDENTIAL_MAGIC as MAGIC, GROUP_LIMITS, GROUP_LABEL, MAX_CREDENTIAL_LEN, MAX_DIRECT_LEN,
+};
 use super::{
     CertificateRef, Domain, Gid, IdError, IssuerId, KeyId, NodeId, Principal, Serial, Uid,
 };
-use crate::cert::{DalekEd25519, Ed25519Signer, Ed25519Verifier, authority_binding_id};
-use crate::mac::Blake3;
-use crate::noise_ik::node_id_from_pubkey;
+use crate::key::{DalekEd25519, Ed25519Signer, Ed25519Verifier};
+use crate::mac::{Blake3, authority_binding_id, node_id_from_pubkey};
 use alloc::vec::Vec;
-use ds::idset64::{self, IdSet64, Limits};
+use ds::idset64::{self, IdSet64};
 
-pub const GROUP_LIMITS: Limits = Limits {
-    bytes: 65_536,
-    buckets: 2_048,
-    containers: 4_096,
-    members: 1_048_576,
-    charge: 704 * 1024,
-};
-pub const CERT_LEN: usize = 256;
-const TBS_LEN: usize = 192;
-const CERT_LABEL: &[u8] = b"r9 mesh cert v2\0";
-const HEADER_LEN: usize = 16;
-const MAGIC: &[u8; 8] = b"R9CRED02";
-pub const MAX_DIRECT_LEN: usize = HEADER_LEN + CERT_LEN + GROUP_LIMITS.bytes;
-pub const MAX_CREDENTIAL_LEN: usize = HEADER_LEN + 2 * (CERT_LEN + GROUP_LIMITS.bytes);
+const TBS_LEN: usize = CERT_TBS_LEN;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CredentialError {
@@ -78,6 +68,21 @@ pub enum Subject {
     Authority(AuthorityKey),
 }
 
+fn valid_beacon_key(key: &[u8; 32]) -> bool {
+    if *key == [0; 32] {
+        return false;
+    }
+    let Ok(verifying) = ed25519_dalek::VerifyingKey::from_bytes(key) else {
+        return false;
+    };
+    if verifying.is_weak() {
+        return false;
+    }
+    curve25519_dalek::edwards::CompressedEdwardsY(*key)
+        .decompress()
+        .is_some_and(|point| point.compress().to_bytes() == *key)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CertificateFields {
     pub reference: CertificateRef,
@@ -85,6 +90,7 @@ pub struct CertificateFields {
     pub valid_from: u16,
     pub expires: u16,
     pub static_x25519_pub: [u8; 32],
+    pub beacon_signing_pub: [u8; 32],
     pub subject: Subject,
 }
 
@@ -98,26 +104,48 @@ impl CertificateFields {
         })
     }
 
+    /// The issuer-signed Ed25519 beacon signing key, absent for authorities.
+    pub fn beacon_signing_pub(&self) -> Option<&[u8; 32]> {
+        match self.subject {
+            Subject::Authority(_) => None,
+            Subject::Node | Subject::User(_) => Some(&self.beacon_signing_pub),
+        }
+    }
+
     fn validate(&self) -> Result<(), Error> {
         if self.valid_from > self.expires || self.static_x25519_pub == [0; 32] {
             return Err(Error::InvalidField);
         }
-        if let Subject::Authority(key) = self.subject
-            && (key.issuer_id == self.reference.issuer_id || key.ed25519_pub == [0; 32])
-        {
-            return Err(Error::InvalidField);
+        match self.subject {
+            Subject::Authority(key) => {
+                if key.issuer_id == self.reference.issuer_id
+                    || key.ed25519_pub == [0; 32]
+                    || self.beacon_signing_pub != [0; 32]
+                {
+                    return Err(Error::InvalidField);
+                }
+            }
+            Subject::Node | Subject::User(_) => {
+                if !valid_beacon_key(&self.beacon_signing_pub) {
+                    return Err(Error::InvalidField);
+                }
+            }
         }
         Ok(())
     }
 
     fn tbs(&self, digest: &[u8; 32]) -> [u8; TBS_LEN] {
         let mut out = [0; TBS_LEN];
-        out[..4].copy_from_slice(b"R9MC");
-        out[4] = 2;
+        out[..4].copy_from_slice(CERT_MAGIC);
+        out[4] = 0;
         out[5] = match self.subject {
-            Subject::Node => 1,
+            Subject::Node => {
+                out[144..176].copy_from_slice(&self.beacon_signing_pub);
+                1
+            }
             Subject::User(uid) => {
                 out[56..64].copy_from_slice(&uid.get().to_le_bytes());
+                out[144..176].copy_from_slice(&self.beacon_signing_pub);
                 3
             }
             Subject::Authority(key) => {
@@ -140,7 +168,7 @@ impl CertificateFields {
     }
 }
 
-/// An R9MC v2 record alone is insufficient to establish identity or membership.
+/// An R9MC record alone is insufficient to establish identity or membership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Certificate {
     pub fields: CertificateFields,
@@ -151,17 +179,17 @@ pub struct Certificate {
 impl Certificate {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let b: &[u8; CERT_LEN] = bytes.try_into().map_err(|_| Error::Length)?;
-        if &b[..4] != b"R9MC" || b[4] != 2 {
+        if &b[..4] != CERT_MAGIC || b[4] != 0 {
             return Err(Error::Unsupported);
         }
         let uid = u64::from_le_bytes(b[56..64].try_into().unwrap());
         let subject_kid = u16::from_le_bytes([b[8], b[9]]);
-        if b[14..16] != [0; 2] || (b[5] != 4 && (subject_kid != 0 || b[144..192] != [0; 48])) {
+        if b[14..16] != [0; 2] {
             return Err(Error::InvalidField);
         }
         let subject = match b[5] {
-            1 if uid == 0 => Subject::Node,
-            3 => Subject::User(Uid::new(uid)?),
+            1 if uid == 0 && subject_kid == 0 && b[176..192] == [0; 16] => Subject::Node,
+            3 if subject_kid == 0 && b[176..192] == [0; 16] => Subject::User(Uid::new(uid)?),
             4 if uid == 0 => Subject::Authority(AuthorityKey {
                 issuer_id: IssuerId::new(b[144..160].try_into().unwrap())?,
                 kid: KeyId::new(subject_kid)?,
@@ -179,6 +207,7 @@ impl Certificate {
             valid_from: u16::from_le_bytes([b[10], b[11]]),
             expires: u16::from_le_bytes([b[12], b[13]]),
             static_x25519_pub: b[80..112].try_into().unwrap(),
+            beacon_signing_pub: if b[5] == 4 { [0; 32] } else { b[144..176].try_into().unwrap() },
             subject,
         };
         fields.validate()?;
@@ -197,6 +226,11 @@ impl Certificate {
         out[..TBS_LEN].copy_from_slice(&self.fields.tbs(&self.group_digest));
         out[TBS_LEN..].copy_from_slice(&self.signature);
         out
+    }
+
+    /// The issuer-signed Ed25519 beacon signing key, absent for authorities.
+    pub fn beacon_signing_pub(&self) -> Option<&[u8; 32]> {
+        self.fields.beacon_signing_pub()
     }
 
     fn verify(&self, key: &AuthorityKey, epoch: u16, crl: &impl Revocations) -> Result<(), Error> {
@@ -228,7 +262,7 @@ impl Certificate {
 
 pub(super) fn digest_frame(domain: Domain, frame: &[u8]) -> [u8; 32] {
     let mut hash = Blake3::new();
-    hash.update(b"r9 mesh groups\0");
+    hash.update(GROUP_LABEL);
     hash.update(&domain.0);
     hash.update(frame);
     hash.finalize()
@@ -268,7 +302,7 @@ impl BundledCertificate {
         Ok(Self { cert: Certificate { fields, group_digest, signature }, groups })
     }
 
-    /// Read one R9MC + R9IDSET1 pair, e.g. the parent supplied to a delegated issuer.
+    /// Read one R9MC + R9IDSET\0 pair, e.g. the parent supplied to a delegated issuer.
     /// Only a complete credential can be verified against the root pin.
     pub fn from_bytes(mut bytes: &[u8]) -> Result<Self, Error> {
         let pair = Self::read(&mut bytes)?;

@@ -84,6 +84,14 @@ proc load_feed {who feed tag} {
             incr expected
         }
     }
+    # Disable console echo while private feed lines cross the UART so the
+    # generated seeds never appear in capture logs or transcripts.
+    send "echo rawon > /dev/consctl\r"
+    expect {
+        -re {\n% } {}
+        timeout { puts stderr "$who: rawon prompt timeout"; exit 1 }
+        eof { puts stderr "$who: rawon EOF"; exit 1 }
+    }
     set n 0
     foreach line $lines {
         if {[string trim $line] eq ""} {
@@ -95,10 +103,10 @@ proc load_feed {who feed tag} {
         while {$i < $len} {
             set chunk [string range $line $i [expr {$i + 90}]]
             if {$first} {
-                send "echo -n '$chunk' > /tmp/k\r"
+                send "echo -n '$chunk' > /tmp/k\n"
                 set first 0
             } else {
-                send "echo -n '$chunk' >> /tmp/k\r"
+                send "echo -n '$chunk' >> /tmp/k\n"
             }
             # TCG stretches every guest command; wait for the prompt
             # after each chunk instead of firing an unpaced 120 ms burst
@@ -111,7 +119,7 @@ proc load_feed {who feed tag} {
         }
         # `&&` makes the key load's exit status part of the gate: a local
         # factotum refusal must never be mistaken for a clean load.
-        send "cat /tmp/k > /mnt/factotum/ctl && echo $tag-$n\r"
+        send "cat /tmp/k > /mnt/factotum/ctl && echo $tag-$n\n"
         startup_progress "waiting for feed $n acknowledgement"
         expect -re "\n$tag-$n\r" { } \
             timeout { puts stderr "$who: feed $tag-$n write refused"; exit 1 }
@@ -119,6 +127,12 @@ proc load_feed {who feed tag} {
         expect -re {\n% } { } \
             timeout { puts stderr "$who: feed prompt $tag-$n timeout"; exit 1 }
         incr n
+    }
+    send "echo rawoff > /dev/consctl\n"
+    expect {
+        -re {\n% } {}
+        timeout { puts stderr "$who: rawoff prompt timeout"; exit 1 }
+        eof { puts stderr "$who: rawoff EOF"; exit 1 }
     }
     # Read back the keyring: every feed line must have become one key.
     # This is the assertion that closes the hollow-CRL hole — a failed
@@ -200,7 +214,7 @@ proc wait_marker {path re who what} {
     }
 }
 
-# Copy one line of host text (a hex MeshCert) into a guest file through the
+# Copy one line of host text (a hex canonical credential or trust line) into a guest file through the
 # console, in prompt-paced chunks: the console line buffer is 128 bytes.
 proc load_file {who src dst} {
     set fh [open $src r]

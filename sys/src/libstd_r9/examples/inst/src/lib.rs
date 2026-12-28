@@ -21,7 +21,7 @@ pub mod widget;
 pub mod wizard;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use r9_nixcfg::schema::EnrollmentMethod;
@@ -72,7 +72,7 @@ pub struct InstOptions {
     pub join_bundle: Option<String>,
     pub password_file: Option<String>,
     pub user: Option<String>,
-    pub uid: Option<u32>,
+    pub uid: Option<String>,
     pub mesh_endpoint: Option<String>,
 }
 
@@ -152,9 +152,8 @@ pub fn parse_args(raw: &[String]) -> Result<InstOptions, String> {
             "--user" => options.user = Some(value("--user")?),
             "--uid" => {
                 let uid = value("--uid")?;
-                options.uid = Some(
-                    uid.parse::<u32>().map_err(|_| format!("invalid --uid '{uid}'"))?,
-                );
+                WizardCore::validate_uid(&uid).map_err(|_| format!("invalid --uid '{uid}'"))?;
+                options.uid = Some(uid);
             }
             "--mesh-endpoint" => options.mesh_endpoint = Some(value("--mesh-endpoint")?),
             "--arch" => {
@@ -231,7 +230,7 @@ pub fn build_core(
     if let Some(user) = &options.user {
         core.set_first_user_username(user)?;
     }
-    if let Some(uid) = options.uid {
+    if let Some(uid) = &options.uid {
         core.set_first_user_uid(uid)?;
     }
     if let Some(password_file) = &options.password_file {
@@ -340,20 +339,92 @@ fn patch_staged_root_ca(core: &mut WizardCore, path: &[&str], ca_pub: &str) -> R
     Ok(())
 }
 
+fn join_material_candidate(root: &Path, names: &[&str]) -> Option<PathBuf> {
+    names.iter().map(|name| root.join(name)).find(|path| path.is_file())
+}
+
+fn read_join_bundle_and_qr(
+    core: &WizardCore,
+    options: &InstOptions,
+) -> Result<(Vec<u8>, String), String> {
+    let selected = core
+        .join_bundle_path
+        .clone()
+        .ok_or("join flow requires an offline enrollment bundle and verification QR before apply")?;
+    let material_dir = options.join_material_dir.as_deref().map(Path::new);
+    let bundle_candidates = ["approved.r9join", "bundle.r9enrol", "enrollment.r9enrol"];
+    let qr_candidates = ["approved.r9qr", "enrollment.qr", "qr"];
+    let mut selected_qr = None;
+    let mut selected_bundle = None;
+    if selected.starts_with("r9enroll://") {
+        selected_qr = Some(selected.clone());
+    } else {
+        let source = Path::new(&selected);
+        let raw = fs::read(source).map_err(|error| format!("join bundle {selected}: {error}"))?;
+        if raw.starts_with(b"R9ENROL\0") {
+            selected_bundle = Some(raw);
+        } else if let Ok(text) = std::str::from_utf8(&raw)
+            && text.trim().starts_with("r9enroll://")
+        {
+            selected_qr = Some(text.trim().to_owned());
+        } else {
+            return Err(format!(
+                "join bundle {selected}: expected a canonical R9ENROL file or r9enroll:// verification QR"
+            ));
+        }
+    }
+    if let Some(root) = material_dir {
+        if selected_bundle.is_none()
+            && let Some(path) = join_material_candidate(root, &bundle_candidates)
+        {
+            selected_bundle = Some(fs::read(&path).map_err(|error| {
+                format!("join material {}: {error}", path.display())
+            })?);
+        }
+        if selected_qr.is_none()
+            && let Some(path) = join_material_candidate(root, &qr_candidates)
+        {
+            selected_qr = Some(
+                fs::read_to_string(&path)
+                    .map_err(|error| format!("join material {}: {error}", path.display()))?
+                    .trim()
+                    .to_owned(),
+            );
+        }
+    }
+    if selected_qr.is_none() && selected_bundle.is_some() {
+        let source = Path::new(&selected);
+        for candidate in [
+            source.with_extension("r9qr"),
+            source.with_extension("qr"),
+            PathBuf::from(format!("{selected}.qr")),
+        ] {
+            if candidate.is_file() {
+                selected_qr = Some(
+                    fs::read_to_string(&candidate)
+                        .map_err(|error| format!("{}: {error}", candidate.display()))?
+                        .trim()
+                        .to_owned(),
+                );
+                break;
+            }
+        }
+    }
+    let bundle = selected_bundle
+        .ok_or("join flow requires the exact canonical R9ENROL offline bundle file")?;
+    let qr = selected_qr
+        .ok_or("join flow requires the separate r9enroll:// verification QR")?;
+    Ok((bundle, qr))
+}
+
 fn stage_mesh_identity(
     core: &mut WizardCore,
     options: &InstOptions,
     lines: &mut Vec<String>,
 ) -> Result<(), String> {
     if core.topology == TopologyChoice::JoinExistingDomain || !core.generates_ca() {
-        let bundle = core
-            .join_bundle_path
-            .clone()
-            .ok_or("join flow requires an offline enrollment bundle before apply")?;
-        let source = Path::new(&bundle);
-        let text = fs::read_to_string(source)
-            .map_err(|error| format!("join bundle {bundle}: {error}"))?;
-        let material = meshsetup::parse_offline_invite(text.trim())?;
+        let (bundle, qr_uri) = read_join_bundle_and_qr(core, options)?;
+        let material = meshsetup::parse_offline_invite(&qr_uri, &bundle)?;
         if material.domain != core.domain {
             return Err(format!(
                 "join bundle domain '{}' does not match configured domain '{}'",
@@ -362,8 +433,11 @@ fn stage_mesh_identity(
         }
         if core.join_method == EnrollmentMethod::OfflineBundle {
             let dest = core.stage_dir.join("approved.r9join");
-            fs::write(&dest, text.trim().as_bytes())
+            fs::write(&dest, &bundle)
                 .map_err(|error| format!("stage join bundle {}: {error}", dest.display()))?;
+            let qr_dest = core.stage_dir.join("approved.r9qr");
+            fs::write(&qr_dest, qr_uri.as_bytes())
+                .map_err(|error| format!("stage join QR {}: {error}", qr_dest.display()))?;
         }
         if let Some(material_dir) = &options.join_material_dir {
             let root = Path::new(material_dir);
@@ -371,9 +445,15 @@ fn stage_mesh_identity(
                 fs::read(root.join(name))
                     .map_err(|error| format!("join material {}/{name}: {error}", root.display()))
             };
-            let server_cert_raw = read("server.cert")?;
-            let server_cert = crypto::cert::MeshCert::from_bytes(&server_cert_raw)
-                .map_err(|e| format!("join material server.cert: {e:?}"))?;
+            let server_credential = read("server.cred")?;
+            let crl_path = root.join("revoked.roar");
+            let crl = read("revoked.roar")?;
+            let crl_published_unix = fs::metadata(&crl_path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
             let read_hex32 = |name: &str| -> Result<[u8; 32], String> {
                 let raw = read(name)?;
                 let text = std::str::from_utf8(&raw)
@@ -402,6 +482,11 @@ fn stage_mesh_identity(
             } else {
                 None
             };
+            let client_sign = if root.join("client.ed25519").is_file() {
+                Some(read_hex32("client.ed25519")?)
+            } else {
+                None
+            };
             let password = core
                 .secrets
                 .user_password()
@@ -409,26 +494,30 @@ fn stage_mesh_identity(
                 .ok_or("join flow requires the first-user password")?;
             let params = meshsetup::JoinParams {
                 domain: material.domain.clone(),
-                ca_kid: material.ca_kid,
-                ca_pub: material.ca_pub,
+                root_issuer: material.root_issuer,
+                ca_kid: material.root_kid,
+                ca_pub: material.root_ed25519_pub,
                 psk,
-                crl: read("revoked.roar")?,
+                crl,
+                crl_published_unix,
                 users: read("users")?,
                 users_sig: read("users.sig")?,
                 server_x25519,
                 server_ed25519,
-                server_cert,
-                client_cert: Some(material.user_cert),
+                server_credential,
+                client_credential: None,
                 client_x25519,
+                client_sign,
                 endpoint: options
                     .mesh_endpoint
                     .clone()
                     .unwrap_or_else(|| "127.0.0.1".to_owned()),
                 port: meshsetup::DEFAULT_PORT,
                 nic: None,
-                offline_uri: Some(text.trim().to_owned()),
+                offline_bundle: Some(bundle.clone()),
+                qr_uri: Some(qr_uri.clone()),
                 expected_sas: Some(material.sas_digits),
-                required_groups: material.groups_mask,
+                required_groups: material.groups.clone(),
                 first_user: Some(core.first_user.username.clone()),
                 first_password: password,
             };
@@ -440,7 +529,7 @@ fn stage_mesh_identity(
             )?;
             lines.push(format!("staged joined mesh identity domain={}", core.domain));
         }
-        patch_staged_root_ca(core, &["mesh", "join", "rootCaPub"], &hex_32(&material.ca_pub))?;
+        patch_staged_root_ca(core, &["mesh", "join", "rootCaPub"], &hex_32(&material.root_ed25519_pub))?;
         return Ok(());
     }
 
@@ -456,8 +545,12 @@ fn stage_mesh_identity(
         port: meshsetup::DEFAULT_PORT,
         nic: None,
         first_user: core.first_user.username.clone(),
-        first_uid: core.first_user.uid,
-        first_groups: meshsetup::DEFAULT_USER_GROUPS,
+        first_uid: core
+            .first_user
+            .uid
+            .parse::<u64>()
+            .map_err(|_| format!("invalid first-user uid '{}'", core.first_user.uid))?,
+        first_groups: meshsetup::default_user_groups(),
         first_password: password,
         kid: meshsetup::DEFAULT_KID,
         epoch: meshsetup::DEFAULT_EPOCH,
@@ -781,5 +874,109 @@ mod tests {
         assert_eq!(options.stage_dir, "/tmp/inst-stage");
         assert_eq!(options.rebuild_bin, "/bin/r9-rebuild");
         assert!(!options.dry_run);
+    }
+
+    #[test]
+    fn join_staging_consumes_canonical_bundle_qr_and_material_without_local_ca() {
+        use crypto::key::{DalekEd25519, Dh25519, Ed25519Signer, X25519};
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "r9-inst-join-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let authority = base.join("authority");
+        let stage = base.join("stage");
+        let material_dir = base.join("material");
+        fs::create_dir_all(&authority).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::create_dir_all(&material_dir).unwrap();
+        let mut random = meshsetup::OsRandom;
+        let mut create_params = meshsetup::CreateParams::default();
+        create_params.endpoint = "10.0.0.24".to_string();
+        create_params.first_password = b"join-pass".to_vec();
+        let created = meshsetup::create_domain(
+            &authority,
+            &create_params,
+            &mut random,
+            meshsetup::now_unix(),
+        )
+        .unwrap();
+        let client_seed = [0x55u8; 32];
+        let client_pub = X25519.pubkey_from_secret(&client_seed);
+        let beacon_seed = [0x56u8; 32];
+        let inv = meshsetup::invite_client(
+            &authority,
+            None,
+            &meshsetup::InviteParams {
+                client_name: "inst-client".to_string(),
+                public_key: client_pub,
+                beacon_signing_public_key: Some(DalekEd25519.pubkey_from_seed(&beacon_seed)),
+                user: None,
+                uid: None,
+                groups: None,
+            },
+            meshsetup::now_unix(),
+        )
+        .unwrap();
+        let bundle_path = base.join("approved.r9join");
+        fs::write(&bundle_path, &inv.bundle).unwrap();
+        fs::write(base.join("approved.r9qr"), inv.qr_uri.as_bytes()).unwrap();
+        let authority_dir = authority.join("adm/mesh/glenda.r9");
+        let state = fs::read_to_string(authority_dir.join("state")).unwrap();
+        let server_node = state
+            .lines()
+            .find_map(|line| line.strip_prefix("server_node=").map(str::to_string))
+            .unwrap();
+        fs::copy(
+            authority_dir.join("peers").join(format!("{server_node}.cred")),
+            material_dir.join("server.cred"),
+        )
+        .unwrap();
+        for name in ["server.x25519", "server.ed25519", "dom.psk"] {
+            fs::copy(authority_dir.join(name), material_dir.join(name)).unwrap();
+        }
+        for name in ["revoked.roar", "users", "users.sig"] {
+            fs::copy(authority_dir.join(name), material_dir.join(name)).unwrap();
+        }
+        fs::write(material_dir.join("client.x25519"), format!("{}\n", hex_32(&client_seed))).unwrap();
+        fs::write(material_dir.join("client.ed25519"), format!("{}\n", hex_32(&beacon_seed))).unwrap();
+        let mut core =
+            WizardCore::new(HardwareInventory::default(), stage.to_str().unwrap());
+        core.topology = TopologyChoice::JoinExistingDomain;
+        core.domain = created.domain.clone();
+        core.join_bundle_path = Some(bundle_path.to_string_lossy().into_owned());
+        core.join_method = EnrollmentMethod::OfflineBundle;
+        core.set_first_user_username("glenda").unwrap();
+        core.set_first_user_password("join-pass", "join-pass").unwrap();
+        let options = InstOptions {
+            stage_dir: stage.to_string_lossy().into_owned(),
+            join_material_dir: Some(material_dir.to_string_lossy().into_owned()),
+            mesh_endpoint: Some("10.0.0.24".to_owned()),
+            ..InstOptions::default()
+        };
+        let mut lines = Vec::new();
+        stage_mesh_identity(&mut core, &options, &mut lines).unwrap();
+        assert!(lines.iter().any(|line| line.contains("staged joined mesh identity")), "{lines:?}");
+        let joined_dir = stage.join("adm/mesh/glenda.r9");
+        assert!(joined_dir.join("state").is_file());
+        assert!(!joined_dir.join("ca.key").exists());
+        assert!(stage.join("usr/glenda/lib/mesh.vault").is_file());
+        assert_eq!(fs::read(stage.join("approved.r9join")).unwrap(), inv.bundle);
+        assert_eq!(
+            fs::read_to_string(stage.join("approved.r9qr")).unwrap(),
+            inv.qr_uri
+        );
+        assert_eq!(
+            fs::metadata(joined_dir.join("dom.psk")).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Legacy enrollment URIs are rejected before staging.
+        let bad_qr = inv.qr_uri.replacen("r9enroll://", "r9enroll://v1/", 1);
+        assert!(meshsetup::parse_offline_invite(&bad_qr, &inv.bundle).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 }

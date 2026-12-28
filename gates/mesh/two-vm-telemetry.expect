@@ -18,6 +18,12 @@ if {$policy_key eq ""} {
     puts stderr "two-vm-telemetry: R9_A_POLICY_KEY unset"
     exit 2
 }
+set users_hex [expr {[info exists env(R9_A_USERS_HEX)] ? $env(R9_A_USERS_HEX) : ""}]
+set users_sig_hex [expr {[info exists env(R9_A_USERS_SIG_HEX)] ? $env(R9_A_USERS_SIG_HEX) : ""}]
+if {$role eq "a" && ($users_hex eq "" || $users_sig_hex eq "")} {
+    puts stderr "two-vm-telemetry: R9_A_USERS_HEX/R9_A_USERS_SIG_HEX unset"
+    exit 2
+}
 set extra_personas [expr {[info exists env(R9_A_POLICY2_HEX)] && $env(R9_A_POLICY2_HEX) ne ""}]
 if {$extra_personas} {
     foreach name {R9_B1_ID R9_B2_ID R9_B3_ID R9_B_FIRST R9_A_REQUOTED} {
@@ -84,8 +90,10 @@ if {$role eq "a"} {
     stage A cd {\nCD-OK\r}
     send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $aip 255.255.0.0; cat /net/ipselftab; echo NET-OK\r"
     stage A net {\nNET-OK\r}
+    load_file A $env(R9_A_USERS_HEX) /tmp/users.hex
+    load_file A $env(R9_A_USERS_SIG_HEX) /tmp/users.sig.hex
     load_file A $env(R9_A_POLICY_HEX) /tmp/policy.hex
-    send "echo 'rbac-hex /tmp/policy.hex $policy_key' >'#m/ctl'; echo RBAC-OK\r"
+    send "echo 'rbac-hex /tmp/policy.hex $policy_key /tmp/users.hex /tmp/users.sig.hex' >'#m/ctl'; echo RBAC-OK\r"
     stage A policy {\nRBAC-OK\r}
     send "meshviz --summary >/tmp/meshviz-summary && echo M-OK\r"
     stage A meshviz {\nM-OK\r}
@@ -95,7 +103,7 @@ if {$role eq "a"} {
     if {$extra_personas} {
         wait_file $env(R9_B_FIRST)
         load_file A $env(R9_A_POLICY2_HEX) /tmp/policy2.hex
-        send "echo 'rbac-hex /tmp/policy2.hex $policy_key' >'#m/ctl'; echo REQUOTA-OK\r"
+        send "echo 'rbac-hex /tmp/policy2.hex $policy_key /tmp/users.hex /tmp/users.sig.hex' >'#m/ctl'; echo REQUOTA-OK\r"
         stage A requota {\nREQUOTA-OK\r}
         exec touch $env(R9_A_REQUOTED)
     }
@@ -129,7 +137,7 @@ if {$extra_personas} {
 
     # Owner persona (local:1001): authorized aggregate R9MS read.
     send "meshviz --probe-once --live '${aip}!564' --domain mesh --node ${anode}\r"
-    stage B probe-owner {meshviz: probe-once endpoint=[^\r\n]*records=1 bytes=96 [^\r\n]*policy_seq=1 iteration=1}
+    stage B probe-owner {meshviz: probe-once endpoint=[^\r\n]*records=1 bytes=104 [^\r\n]*policy_seq=1 iteration=1}
     stage B probe-owner-close {meshviz: probe-close bytes=}
     stage B probe-owner-prompt {\n% }
 
@@ -170,7 +178,7 @@ if {$extra_personas} {
 } else {
     send "meshviz --probe-once --live '${aip}!564' --domain mesh --node ${anode}\r"
     stage B probe {meshviz: probe-once endpoint=}
-    stage B probe-row {records=1 bytes=96}
+    stage B probe-row {records=1 bytes=104}
 }
 send "meshviz --probe-soak --live '${aip}!564' --domain mesh --node ${anode} --probes 1000\r"
 stage B probe-soak {meshviz: probe-soak endpoint=[^\r\n]*probes=1000 ok=1000 [^\r\n]*p50_us=[0-9]+ p95_us=[0-9]+ p99_us=[0-9]+}

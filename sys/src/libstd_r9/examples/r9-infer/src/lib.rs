@@ -29,6 +29,6 @@ pub use backend::{BackendKernel, NativeBackend, NeonBackend, RvvImeBackend, nati
 pub use model::ComputeBackend;
 pub use rknn::{RknnBackend, RknnFallback, RknnStats};
 pub use guardrail::{
-    GuardedInference, InferenceLimits, InferenceScope, InferenceTurn, PrincipalCapability,
-    SealedPrincipalClaims, SealedTransportBridge,
+    AuthTier, GuardedInference, InferenceLimits, InferenceScope, InferenceTurn,
+    PrincipalCapability, SealedPrincipalClaims, SealedTransportBridge,
 };

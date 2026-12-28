@@ -4,8 +4,8 @@
 //!
 //! `/mnt/chat/ctl` creates rooms; each room exposes `ctl`, `log`, `post`
 //! and `members`.  Every walk and open resolves the caller through a
-//! compiled `R9RBAC01` policy, so an unauthorized peer or the anonymous
-//! Tier-0 principal sees no room metadata and no transcript bytes.
+//! compiled canonical `R9RBAC\0\0` policy, so an unauthorized peer or the
+//! anonymous Tier-0 principal sees no room metadata and no transcript bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -14,9 +14,11 @@ use std::time::{Duration, Instant};
 use r9_9p::{
     DMDIR, Fid, Handler, OREAD, Qid, Result as P9Result, STREAM_OPEN_READ, Stat, VolatilityClass,
 };
+use crypto::identity::{Domain, Uid};
+use ds::idset64::IdSet64;
 use r9_rbac::{
-    DecodedPolicy, DecodedRbacHeader, PermMask, PolicyScopeIndex, PrincipalRecord, ProviderRecord,
-    ScopeMode, ScopeRecord, ScopeRuleEntry,
+    DecodedPolicy, DecodedRbacHeader, DirectoryLabels, PermMask, PolicyScopeIndex,
+    PrincipalRecord, ProviderRecord, QuotaPolicy, ScopeMode, ScopeRecord, ScopeRuleEntry,
 };
 
 pub use crate::model::{MemberPerms, Message, Principal, RoomInfo, RoomMode};
@@ -33,20 +35,21 @@ const ROLE_PUBLIC: u16 = 2;
 const FIRST_ROOM_ROLE: u16 = 0x0100;
 const STREAM_CREDIT_WINDOW: u32 = 64 * 1024;
 
-/// A verified R9RBAC01 image.  The evaluator only needs the folded tables.
+/// A verified canonical RBAC policy. The evaluator only needs the folded tables.
 pub type CompiledPolicy = DecodedPolicy;
 
 /// One room and its in-memory transcript.
 #[derive(Clone, Debug)]
 struct Room {
     info: RoomInfo,
-    members: BTreeMap<u32, MemberPerms>,
+    members: BTreeMap<Uid, MemberPerms>,
     messages: Vec<Message>,
 }
 
 /// The state shared by every 9P conversation on a chat server.
 pub struct ChatState {
     rooms: BTreeMap<String, Room>,
+    users: BTreeSet<Uid>,
     acl: Acl,
     acl_seq: u64,
     next_message: u64,
@@ -57,9 +60,11 @@ pub struct ChatState {
 impl ChatState {
     fn empty() -> Self {
         let rooms = BTreeMap::new();
-        let acl = Acl::compile(&rooms, 1);
+        let users = BTreeSet::new();
+        let acl = Acl::compile(&rooms, &users, 1);
         Self {
             rooms,
+            users,
             acl,
             acl_seq: 1,
             next_message: 1,
@@ -70,14 +75,21 @@ impl ChatState {
 
     fn rebuild(&mut self) {
         self.acl_seq = self.acl_seq.saturating_add(1);
-        self.acl = Acl::compile(&self.rooms, self.acl_seq);
+        self.acl = Acl::compile(&self.rooms, &self.users, self.acl_seq);
         self.changed.notify_all();
     }
 
-    fn create_room(&mut self, owner: u32, name: &str, mode: RoomMode) -> Result<RoomInfo, String> {
-        if owner == crate::model::ANON_UID {
-            return Err(String::from("permission denied"));
+    fn ensure_user(&mut self, uid: Uid) -> bool {
+        if self.users.insert(uid) {
+            self.rebuild();
+            true
+        } else {
+            false
         }
+    }
+
+    fn create_room(&mut self, owner: Uid, name: &str, mode: RoomMode) -> Result<RoomInfo, String> {
+        self.users.insert(owner);
         if !crate::model::valid_room_name(name) {
             return Err(String::from("bad room name"));
         }
@@ -99,10 +111,8 @@ impl ChatState {
         Ok(info)
     }
 
-    fn add_member(&mut self, room: &str, uid: u32, perms: MemberPerms) -> Result<(), String> {
-        if uid == crate::model::ANON_UID {
-            return Err(String::from("the anonymous principal cannot be a member"));
-        }
+    fn add_member(&mut self, room: &str, uid: Uid, perms: MemberPerms) -> Result<(), String> {
+        self.users.insert(uid);
         let Some(room_state) = self.rooms.get_mut(room) else {
             return Err(format!("room {room} does not exist"));
         };
@@ -112,7 +122,7 @@ impl ChatState {
         Ok(())
     }
 
-    fn remove_member(&mut self, room: &str, uid: u32) -> Result<(), String> {
+    fn remove_member(&mut self, room: &str, uid: Uid) -> Result<(), String> {
         let Some(room_state) = self.rooms.get_mut(room) else {
             return Err(format!("room {room} does not exist"));
         };
@@ -136,6 +146,7 @@ impl ChatState {
         if body.is_empty() {
             return Err(String::from("empty message"));
         }
+        let uid = principal.uid().ok_or_else(|| String::from("permission denied"))?;
         if !self.acl.permit(principal, Some(room), PermMask::WRITE | PermMask::APPEND) {
             return Err(String::from("permission denied"));
         }
@@ -148,8 +159,8 @@ impl ChatState {
         let message = Message {
             id,
             room: room.to_owned(),
-            uid: principal.uid,
-            sender: crate::model::name_for_uid(principal.uid),
+            uid,
+            sender: crate::model::name_for_uid(uid),
             timestamp,
             body: body.to_owned(),
         };
@@ -195,7 +206,7 @@ impl ChatState {
         self.rooms.contains_key(room)
     }
 
-    fn room_owner(&self, room: &str) -> Option<u32> {
+    fn room_owner(&self, room: &str) -> Option<Uid> {
         self.rooms.get(room).map(|room_state| room_state.info.owner)
     }
 
@@ -219,7 +230,7 @@ struct Acl {
 }
 
 impl Acl {
-    fn compile(rooms: &BTreeMap<String, Room>, policy_seq: u64) -> Self {
+    fn compile(rooms: &BTreeMap<String, Room>, users: &BTreeSet<Uid>, policy_seq: u64) -> Self {
         let mut scopes = vec![
             scope_record(SCOPE_ROOT, 0, "/"),
             scope_record(SCOPE_MNT, SCOPE_ROOT, "/mnt"),
@@ -257,37 +268,62 @@ impl Acl {
             }
         }
 
-        rules.sort_by_key(|rule| ((rule.scope_id as u32) << 16) | u32::from(rule.role_id));
+        rules.sort_by_key(|rule| (rule.scope_id, rule.role_id));
 
+        let roles = member_roles(rooms);
+        let mut all_users: BTreeSet<Uid> = users.clone();
+        all_users.extend(roles.keys().copied());
         let mut principals = Vec::new();
-        for (uid, roles) in member_roles(rooms) {
+        for uid in all_users {
+            let active_roles = roles.get(&uid).cloned().unwrap_or_default();
+            let flags = if active_roles.is_empty() {
+                0
+            } else {
+                r9_rbac::PRIN_FLAG_HAS_EXPLICIT_ROLES
+            };
             principals.push(PrincipalRecord {
                 provider_slot: 0,
-                flags: r9_rbac::PRIN_FLAG_HAS_EXPLICIT_ROLES,
-                principal_uid: uid,
-                mapped_local_uid: uid,
-                projected_groups64: 0,
-                active_roles: roles,
+                flags,
+                uid,
+                mapped_uid: uid,
+                projected_groups: IdSet64::new(),
+                active_roles,
                 overrides: Vec::new(),
             });
         }
-        principals.sort_by_key(|principal| principal.principal_uid);
-
+        principals.sort_by_key(|principal| (principal.provider_slot, principal.uid.get()));
+        let user_labels = principals
+            .iter()
+            .map(|principal| crate::model::name_for_uid(principal.mapped_uid))
+            .collect::<Vec<_>>();
+        let domain_hash = Domain::from_name("chat-rs.local").0;
+        scopes = scopes
+            .into_iter()
+            .map(|mut scope| {
+                scope.path_hash64 = r9_rbac::wire::scope_path_hash64(&domain_hash, &scope.canon_path);
+                scope
+            })
+            .collect();
         let header = DecodedRbacHeader {
-            version: r9_rbac::RBAC_VERSION_V1,
             issuer_kid: 1,
             flags: 0,
             policy_seq,
             issued_epoch: 1,
             min_valid_epoch: 1,
             anon_perm_ceiling: PermMask::EMPTY,
-            domain_hash: [0u8; 16],
+            anon_flags: 0,
+            anon_role_id: None,
+            domain_hash,
             provider_count: 1,
             claim_count: 0,
-            scope_count: scopes.len() as u16,
+            scope_count: scopes.len() as u32,
             rule_count: rules.len() as u32,
-            principal_count: principals.len() as u16,
+            principal_count: principals.len() as u32,
+            projection_count: 0,
+            quota_profile_count: 2,
+            quota_binding_count: 0,
             arena_byte_len: 0,
+            issuer_id: crypto::identity::IssuerId::new([0x11; 16]).expect("nonzero issuer"),
             body_blake3: [0u8; 32],
             ed25519_sig: [0u8; 64],
         };
@@ -298,27 +334,35 @@ impl Acl {
                     provider_slot: 0,
                     enabled: true,
                     crl_fail_closed: true,
-                    provider_domain_hash: [0u8; 16],
-                    allowed_groups64_ceiling: u64::MAX,
+                    provider_domain_hash: domain_hash,
+                    group_ceiling: IdSet64::new(),
                     allowed_perm_ceiling: PermMask::ALL_V1,
                     default_roles: vec![ROLE_BASE, ROLE_PUBLIC],
                     max_crl_staleness_sec: 3600,
                 }],
-                claim_maps: Vec::new(),
+                claims: Vec::new(),
                 scopes,
                 scope_role_rules: rules,
                 principals,
+                projections: Vec::new(),
+                quota: QuotaPolicy::default(),
+                directory: DirectoryLabels {
+                    sequence: 1,
+                    digest: [0u8; 32],
+                    user_labels,
+                    group_labels: Vec::new(),
+                    block_len: 0,
+                },
             },
             room_scopes,
         }
     }
 
     fn permit(&self, principal: Principal, room: Option<&str>, need: PermMask) -> bool {
-        if principal.is_anonymous() {
+        let Some(uid) = principal.uid() else {
             return false;
-        }
-        let Some(ctx) = self.policy.resolve_principal(0, principal.uid, principal.claim_bits)
-        else {
+        };
+        let Some(ctx) = self.policy.resolve_principal(0, uid, &IdSet64::new()) else {
             return false;
         };
         let index = PolicyScopeIndex::new(&self.policy);
@@ -342,7 +386,7 @@ fn scope_record(id: u16, parent: u16, path: &str) -> ScopeRecord {
         scope_id: id,
         parent_scope_id: parent,
         canon_path: path.to_owned(),
-        path_hash64: 1,
+        path_hash64: 0,
         scope_mode: ScopeMode::ExplicitAcl,
         stateless_epoch: 1,
         flags: 0,
@@ -353,8 +397,8 @@ fn rule(scope_id: u16, role_id: u16, allow: PermMask) -> ScopeRuleEntry {
     ScopeRuleEntry { scope_id, role_id, allow, guard_deny: PermMask::EMPTY }
 }
 
-fn member_roles(rooms: &BTreeMap<String, Room>) -> BTreeMap<u32, Vec<u16>> {
-    let mut out: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
+fn member_roles(rooms: &BTreeMap<String, Room>) -> BTreeMap<Uid, Vec<u16>> {
+    let mut out: BTreeMap<Uid, Vec<u16>> = BTreeMap::new();
     for (index, room) in rooms.values().enumerate() {
         let read_role = FIRST_ROOM_ROLE.saturating_add((index as u16) * 2);
         let post_role = read_role.saturating_add(1);
@@ -394,9 +438,11 @@ impl ChatServer {
         let server = Self::new();
         {
             let mut state = server.state();
-            let _ = state.create_room(1001, "lobby", RoomMode::Public);
-            let _ = state.create_room(1001, "pair_ab", RoomMode::Private);
-            let _ = state.add_member("pair_ab", 1002, MemberPerms::BOTH);
+            let larry = Uid::new(1001).unwrap();
+            let curly = Uid::new(1002).unwrap();
+            let _ = state.create_room(larry, "lobby", RoomMode::Public);
+            let _ = state.create_room(larry, "pair_ab", RoomMode::Private);
+            let _ = state.add_member("pair_ab", curly, MemberPerms::BOTH);
         }
         server
     }
@@ -406,17 +452,17 @@ impl ChatServer {
     }
 
     /// Create a room; the owner becomes a full member.
-    pub fn create_room(&self, owner: u32, name: &str, mode: RoomMode) -> Result<RoomInfo, String> {
+    pub fn create_room(&self, owner: Uid, name: &str, mode: RoomMode) -> Result<RoomInfo, String> {
         self.state().create_room(owner, name, mode)
     }
 
     /// Add or update a room member.
-    pub fn add_member(&self, room: &str, uid: u32, perms: MemberPerms) -> Result<(), String> {
+    pub fn add_member(&self, room: &str, uid: Uid, perms: MemberPerms) -> Result<(), String> {
         self.state().add_member(room, uid, perms)
     }
 
     /// Remove a room member.
-    pub fn remove_member(&self, room: &str, uid: u32) -> Result<(), String> {
+    pub fn remove_member(&self, room: &str, uid: Uid) -> Result<(), String> {
         self.state().remove_member(room, uid)
     }
 
@@ -427,27 +473,47 @@ impl ChatServer {
 
     /// Append a message as `principal`.
     pub fn append(&self, principal: Principal, room: &str, body: &str) -> Result<Message, String> {
-        self.state().append(principal, room, body)
+        let mut state = self.state();
+        if let Some(uid) = principal.uid() {
+            state.ensure_user(uid);
+        }
+        state.append(principal, room, body)
     }
 
     /// Read a transcript, enforcing the room's read ACL.
     pub fn transcript(&self, principal: Principal, room: &str) -> Result<Vec<Message>, String> {
-        self.state().transcript(principal, room)
+        let mut state = self.state();
+        if let Some(uid) = principal.uid() {
+            state.ensure_user(uid);
+        }
+        state.transcript(principal, room)
     }
 
     /// The rooms visible to `principal`, with message counts.
     pub fn summaries(&self, principal: Principal) -> Vec<RoomInfo> {
-        self.state().summaries(principal)
+        let mut state = self.state();
+        if let Some(uid) = principal.uid() {
+            state.ensure_user(uid);
+        }
+        state.summaries(principal)
     }
 
     /// One visible room's metadata.
     pub fn room_info(&self, principal: Principal, room: &str) -> Option<RoomInfo> {
-        self.state().info(principal, room)
+        let mut state = self.state();
+        if let Some(uid) = principal.uid() {
+            state.ensure_user(uid);
+        }
+        state.info(principal, room)
     }
 
     /// The global control text for `principal`.
     pub fn ctl_text(&self, principal: Principal) -> Result<String, String> {
-        ctl_text_with(&self.state(), principal)
+        let mut state = self.state();
+        if let Some(uid) = principal.uid() {
+            state.ensure_user(uid);
+        }
+        ctl_text_with(&state, principal)
     }
 }
 
@@ -537,6 +603,9 @@ impl Handler for ChatServer {
 
     fn attach(&mut self, fid: &mut Fid<Self::Aux>, uname: &[u8], aname: &[u8]) -> P9Result<Qid> {
         let principal = Principal::from_uname(uname);
+        if let Some(uid) = principal.uid() {
+            self.state().ensure_user(uid);
+        }
         let aname = String::from_utf8_lossy(aname);
         let aname = aname.trim();
         let node = if aname.is_empty() || aname == "/" {
@@ -655,7 +724,7 @@ impl Handler for ChatServer {
             ChatNode::Ctl => {}
             ChatNode::RoomCtl(room) => {
                 if writing {
-                    if state.room_owner(room) != Some(principal.uid) {
+                    if state.room_owner(room) != principal.uid() {
                         return Err(String::from("permission denied"));
                     }
                 } else if !state.room_readable(principal, room) {
@@ -674,7 +743,7 @@ impl Handler for ChatServer {
             }
             ChatNode::RoomMembers(room) => {
                 if writing {
-                    if state.room_owner(room) != Some(principal.uid) {
+                    if state.room_owner(room) != principal.uid() {
                         return Err(String::from("permission denied"));
                     }
                 } else if !state.room_readable(principal, room) {
@@ -776,7 +845,10 @@ impl Handler for ChatServer {
                                 .next()
                                 .and_then(RoomMode::parse)
                                 .ok_or("new requires public|private")?;
-                            state.create_room(principal.uid, name, mode)?;
+                            let uid = principal
+                                .uid()
+                                .ok_or_else(|| String::from("permission denied"))?;
+                            state.create_room(uid, name, mode)?;
                         }
                         "noop" => {}
                         other => return Err(format!("unknown ctl verb: {other}")),
@@ -784,7 +856,7 @@ impl Handler for ChatServer {
                 }
             }
             ChatNode::RoomCtl(room) | ChatNode::RoomMembers(room) => {
-                if state.room_owner(room) != Some(principal.uid) {
+                if state.room_owner(room) != principal.uid() {
                     return Err(String::from("permission denied"));
                 }
                 for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -794,7 +866,7 @@ impl Handler for ChatServer {
                             let uid = words
                                 .next()
                                 .ok_or("add requires a uid")?
-                                .parse::<u32>()
+                                .parse::<Uid>()
                                 .map_err(|_| String::from("invalid uid"))?;
                             let perms = match words.next() {
                                 Some(value) => MemberPerms::parse(value).ok_or_else(|| {
@@ -808,7 +880,7 @@ impl Handler for ChatServer {
                             let uid = words
                                 .next()
                                 .ok_or("remove requires a uid")?
-                                .parse::<u32>()
+                                .parse::<Uid>()
                                 .map_err(|_| String::from("invalid uid"))?;
                             state.remove_member(room, uid)?;
                         }

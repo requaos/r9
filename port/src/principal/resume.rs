@@ -1,5 +1,5 @@
 use super::*;
-use crate::migration_wire::{MigArch, ProcSnapHeader};
+use crate::migration_wire::{MigArch, PSNAP_IDENTITY_MAGIC, ProcSnapHeader};
 use crate::proc_mig::{ProcSnapThread, snapshot_login};
 
 /// Only the two live integer registers and one of four fixed continuation points cross nodes.
@@ -11,13 +11,13 @@ pub struct ChecksumResume {
 }
 
 pub fn checksum_resume(bytes: &[u8]) -> Result<ChecksumResume> {
-    let (header, _, _) = ProcSnapHeader::decode_envelope(bytes).map_err(|_| EBADTEXT)?;
+    let header = ProcSnapHeader::decode(bytes).map_err(|_| EBADTEXT)?;
     if header.arch != MigArch::Aarch64
         || header.thread_count != 1
-        || snapshot_login(bytes)?.is_none()
     {
         return Err(EBADTEXT);
     }
+    snapshot_login(bytes)?;
     let payload = bytes.get(64..64 + header.ureg_blob_bytes as usize).ok_or(EBADTEXT)?;
     let thread = ProcSnapThread::decode(payload)?;
     if thread.slot != 0
@@ -49,12 +49,12 @@ pub fn checksum_resume(bytes: &[u8]) -> Result<ChecksumResume> {
 }
 
 pub(crate) fn posted(bytes: &[u8]) -> Result<(Principal, Option<ChecksumResume>)> {
-    if bytes.starts_with(b"R9PSNAP1") {
+    if bytes.starts_with(&PSNAP_IDENTITY_MAGIC) {
         if !cfg!(target_arch = "aarch64") {
             return Err(EBADTEXT);
         }
         return Ok((
-            crate::proc_mig::snapshot_principal(bytes)?.ok_or(EANONYMOUS)?,
+            crate::proc_mig::snapshot_principal(bytes)?,
             Some(checksum_resume(bytes)?),
         ));
     }

@@ -290,7 +290,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
         self.mtime = mtime;
     }
 
-    /// Attach a verified `R9RBAC01` policy for the principal-aware `_as`
+    /// Attach a verified `R9RBAC\0\0` policy for the principal-aware `_as`
     /// methods. Ordinary path operations do not consult the policy.
     pub fn attach_rbac(&mut self, policy: CompiledPolicy) {
         self.rbac = Some(RbacEnforcer::new(policy));
@@ -327,14 +327,14 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
 
     fn authorize(&self, caller: RbacCaller, path: &[u8], need: PermMask) -> Result<()> {
         match &self.rbac {
-            Some(enforcer) => enforcer.check(caller, path, need),
+            Some(enforcer) => enforcer.check(&caller, path, need),
             None => Ok(()),
         }
     }
 
     fn authorize_parent(&self, caller: RbacCaller, path: &[u8], need: PermMask) -> Result<()> {
         match &self.rbac {
-            Some(enforcer) => enforcer.check(caller, &rbac::parent_path(path), need),
+            Some(enforcer) => enforcer.check(&caller, &rbac::parent_path(path), need),
             None => Ok(()),
         }
     }
@@ -397,7 +397,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
     /// `rename` needs `REMOVE` on the source parent and `CREATE` on the
     /// destination parent.
     pub fn rename_as(&mut self, caller: RbacCaller, from: &[u8], to: &[u8]) -> Result<()> {
-        self.authorize_parent(caller, from, PermMask::REMOVE)?;
+        self.authorize_parent(caller.clone(), from, PermMask::REMOVE)?;
         self.authorize_parent(caller, to, PermMask::CREATE)?;
         self.rename(from, to)
     }

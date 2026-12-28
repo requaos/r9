@@ -474,12 +474,21 @@ let
         [ ])
       ++ (if clangEnable then [ "clang" "apex-sysroot" "rust-lld" ] else [ ]);
 
+  # Canonical rexec deployment packages, mirrored 1:1 by
+  # pkgs::rexec_system_packages in sys/src/lib/r9-nixcfg/src/pkgs.rs.
+  # Selecting packages never enables the TCP 17009 listener; the service
+  # stays disabled unless services.rexec.enable is explicitly set.
+  rexec_system_packages =
+    { enable ? false }:
+    if enable then [ "nettools" "cpusrv" "factotum" ] else [ ];
+
   # Role daemon auto-wiring, mirrored 1:1 by pkgs::RoleAutoWire in
   # sys/src/lib/r9-nixcfg/src/pkgs.rs.  User packages are filtered to the
   # known r9pkgs catalog so an invalid entry fails only E_UNKNOWN_PKG at its
   # own options assertion.
   role_system_packages =
     { cpuEnable ? false
+    , rexecEnable ? false
     , cpuMigrationEnable ? false
     , gpuEnable ? false
     , gpuInferEnable ? false
@@ -541,11 +550,12 @@ let
     ++ (if gitEnable then [ "r9-git" ] else [ ])
     ++ (if starshipEnable then [ "r9-starship" ] else [ ])
     ++ (if gfx05Enable then [ "gfx05" ] else [ ])
-    ++ builtins.filter has_package userPackages;
+    ++ builtins.filter has_package userPackages
+    ++ rexec_system_packages { enable = rexecEnable; };
 in
 {
   inherit catalog names pkgs profile_packages base_system_packages
     desktop_system_packages desktop_source_trees toolchain_system_packages
-    role_system_packages role_source_trees;
+    rexec_system_packages role_system_packages role_source_trees;
   inherit has_package allowed_in_layer;
 }

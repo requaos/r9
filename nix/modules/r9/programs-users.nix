@@ -11,6 +11,17 @@ let
   boolOption = default: mkOption { type = types.bool; inherit default; };
   strOption = default: mkOption { type = types.str; inherit default; };
   intOption = default: mkOption { type = types.int; inherit default; };
+  isCanonicalUintString = allowZero: value:
+    builtins.isString value
+    && (
+      (value == "0" && allowZero)
+      || (
+        let len = builtins.stringLength value;
+        in len >= 1 && len <= 20
+          && builtins.match "[1-9][0-9]*" value != null
+          && (len < 20 || value <= "18446744073709551615")
+      )
+    );
   nullOrStrOption = mkOption { type = types.nullOr types.str; default = null; };
   strListOption = default: mkOption { type = types.listOf types.str; inherit default; };
   strAttrsOption = mkOption { type = types.attrsOf types.str; default = { }; };
@@ -169,13 +180,13 @@ let
   principalSubmodule = { name, ... }: {
     options = {
       uid = mkOption {
-        type = types.ints.u32;
-        description = "Dense 32-bit principal_uid indexed by revoked.roar CRLs.";
+        type = types.str;
+        description = "Full-width canonical principal UID as an unsigned decimal string (1..18446744073709551615).";
       };
       groups = mkOption {
         type = types.listOf types.str;
         default = [ ];
-        description = "Symbolic group memberships from mesh.authority.groups.";
+        description = "Group directory labels or canonical decimal GIDs.";
       };
       home = mkOption {
         type = types.str;
@@ -234,6 +245,14 @@ let
           (builtins.attrValues config.users.users);
       message = "users.users.<name>.packages entry not found in r9pkgs catalog";
     }
+    {
+      code = "E_INVALID_UID";
+      assertion =
+        builtins.all
+          (principal: isCanonicalUintString false principal.uid)
+          (builtins.attrValues config.users.principals);
+      message = "users.principals.<name>.uid must be a canonical unsigned decimal string in 1..=18446744073709551615";
+    }
   ];
 
   moduleTable = fields: mkOption {
@@ -247,7 +266,7 @@ in
     users.principals = mkOption {
       type = types.attrsOf (types.submodule principalSubmodule);
       default = { };
-      description = "Local operator principals and MeshCert UID/group mappings.";
+      description = "Local operator principals with full-width canonical UID strings and group labels/GIDs.";
     };
 
     users.users = mkOption {

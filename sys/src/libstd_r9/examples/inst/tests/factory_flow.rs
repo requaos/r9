@@ -201,7 +201,7 @@ fn factory_reset_cli_requires_typed_confirmation_and_parses_new_flags() {
     assert!(parsed.factory_reset);
     assert_eq!(parsed.confirm_reset.as_deref(), Some("ERASE"));
     assert_eq!(parsed.user.as_deref(), Some("alice"));
-    assert_eq!(parsed.uid, Some(1001));
+    assert_eq!(parsed.uid.as_deref(), Some("1001"));
     build_core(&parsed, inventory()).unwrap();
 }
 

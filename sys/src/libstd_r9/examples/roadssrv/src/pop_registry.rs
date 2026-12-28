@@ -5,22 +5,49 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crypto::cert::MESH_CERT_LEN;
+use crypto::identity::{IssuerId, Uid};
 use crypto::mac::verify_keyed;
+use ds::idset64::IdSet64;
 use zeroize::Zeroizing;
 
 use crate::types::{ClaimRequest, PopProofRecord};
 
 pub const DEFAULT_POP_WINDOW_MS: u64 = 15 * 60 * 1_000;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone)]
 pub struct StagedInviteTicket {
     pub ticket_id: [u8; 16],
     pub ticket_secret: Zeroizing<[u8; 32]>,
-    pub assigned_roads_uid: u32,
-    pub granted_claims_mask: u64,
+    pub assigned_roads_uid: Uid,
+    pub granted_groups: IdSet64,
     pub expires_ms: u64,
 }
+
+impl fmt::Debug for StagedInviteTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StagedInviteTicket")
+            .field("ticket_id", &self.ticket_id)
+            .field("assigned_roads_uid", &self.assigned_roads_uid)
+            .field("granted_groups_len", &self.granted_groups.len())
+            .field("expires_ms", &self.expires_ms)
+            .finish()
+    }
+}
+
+fn set_eq(a: &IdSet64, b: &IdSet64) -> bool {
+    a.len() == b.len() && a.iter().eq(b.iter())
+}
+
+impl PartialEq for StagedInviteTicket {
+    fn eq(&self, other: &Self) -> bool {
+        self.ticket_id == other.ticket_id
+            && *self.ticket_secret == *other.ticket_secret
+            && self.assigned_roads_uid == other.assigned_roads_uid
+            && set_eq(&self.granted_groups, &other.granted_groups)
+            && self.expires_ms == other.expires_ms
+    }
+}
+impl Eq for StagedInviteTicket {}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SerialLifecycle {
@@ -30,17 +57,50 @@ pub enum SerialLifecycle {
     Revoked,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone)]
 pub struct IssuedUserRecord {
-    pub serial_id: u32,
-    pub master_roads_uid: u32,
+    pub serial_id: u64,
+    pub master_roads_uid: Uid,
     pub is_pairwise: bool,
     pub expected_x25519_pub: [u8; 32],
-    pub claims_mask: u64,
-    pub signed_cert_bytes: [u8; MESH_CERT_LEN],
+    pub groups: IdSet64,
+    pub domain_hash: [u8; 16],
+    pub issuer_id: IssuerId,
+    pub signed_credential_bytes: Vec<u8>,
     pub pop_deadline_ms: u64,
     pub state: SerialLifecycle,
 }
+
+impl fmt::Debug for IssuedUserRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedUserRecord")
+            .field("serial_id", &self.serial_id)
+            .field("master_roads_uid", &self.master_roads_uid)
+            .field("is_pairwise", &self.is_pairwise)
+            .field("groups_len", &self.groups.len())
+            .field("domain_hash", &self.domain_hash)
+            .field("issuer_id", &self.issuer_id)
+            .field("pop_deadline_ms", &self.pop_deadline_ms)
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+impl PartialEq for IssuedUserRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.serial_id == other.serial_id
+            && self.master_roads_uid == other.master_roads_uid
+            && self.is_pairwise == other.is_pairwise
+            && self.expected_x25519_pub == other.expected_x25519_pub
+            && set_eq(&self.groups, &other.groups)
+            && self.domain_hash == other.domain_hash
+            && self.issuer_id == other.issuer_id
+            && self.signed_credential_bytes == other.signed_credential_bytes
+            && self.pop_deadline_ms == other.pop_deadline_ms
+            && self.state == other.state
+    }
+}
+impl Eq for IssuedUserRecord {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PopError {
@@ -48,14 +108,14 @@ pub enum PopError {
     TicketExpired,
     TicketMacMismatch,
     DuplicateTicket,
-    DuplicateSerial(u32),
+    DuplicateSerial(u64),
     InvalidPrincipalUid,
-    SerialNotFound(u32),
+    SerialNotFound(u64),
     SerialSpaceExhausted,
-    NotPendingPop { serial_id: u32 },
-    PopExpired { serial_id: u32 },
-    IdentityMismatch { serial_id: u32 },
-    PairwiseRequesterNotActive { master_roads_uid: u32 },
+    NotPendingPop { serial_id: u64 },
+    PopExpired { serial_id: u64 },
+    IdentityMismatch { serial_id: u64 },
+    PairwiseRequesterNotActive { master_roads_uid: Uid },
 }
 
 impl fmt::Display for PopError {
@@ -90,10 +150,10 @@ impl std::error::Error for PopError {}
 /// The atomic ticket and issued-serial state machine.
 #[derive(Clone, Debug)]
 pub struct PopRegistry {
-    next_serial: u32,
+    next_serial: u64,
     tickets: BTreeMap<[u8; 16], StagedInviteTicket>,
-    records: BTreeMap<u32, IssuedUserRecord>,
-    pairwise_by_master: BTreeMap<u32, BTreeSet<u32>>,
+    records: BTreeMap<u64, IssuedUserRecord>,
+    pairwise_by_master: BTreeMap<Uid, BTreeSet<u64>>,
 }
 
 impl Default for PopRegistry {
@@ -112,8 +172,8 @@ impl PopRegistry {
         Self::default()
     }
 
-    /// Allocates a dense serial not already staged.
-    pub fn alloc_serial(&mut self) -> Result<u32, PopError> {
+    /// Allocates a dense full-width serial not already staged.
+    pub fn alloc_serial(&mut self) -> Result<u64, PopError> {
         loop {
             let serial = self.next_serial;
             self.next_serial =
@@ -147,9 +207,9 @@ impl PopRegistry {
     /// serial before a pairwise sub-certificate may be minted.
     pub fn validate_pairwise_requester(
         &self,
-        master_roads_uid: u32,
-        caller_serial: u32,
-    ) -> Result<u64, PopError> {
+        master_roads_uid: Uid,
+        caller_serial: u64,
+    ) -> Result<IdSet64, PopError> {
         let record = self
             .records
             .get(&caller_serial)
@@ -160,7 +220,7 @@ impl PopRegistry {
         {
             return Err(PopError::PairwiseRequesterNotActive { master_roads_uid });
         }
-        Ok(record.claims_mask)
+        Ok(record.groups.clone())
     }
 
     pub fn stage_ticket(
@@ -168,9 +228,6 @@ impl PopRegistry {
         ticket: StagedInviteTicket,
         now_ms: u64,
     ) -> Result<(), PopError> {
-        if ticket.assigned_roads_uid == 0 || ticket.assigned_roads_uid == r9_rbac::ANON_UID {
-            return Err(PopError::InvalidPrincipalUid);
-        }
         if ticket.expires_ms <= now_ms {
             return Err(PopError::TicketExpired);
         }
@@ -195,10 +252,7 @@ impl PopRegistry {
     }
 
     pub fn stage_issued(&mut self, record: IssuedUserRecord) -> Result<(), PopError> {
-        if record.serial_id == 0
-            || record.master_roads_uid == 0
-            || record.master_roads_uid == r9_rbac::ANON_UID
-        {
+        if record.serial_id == 0 || record.domain_hash == [0u8; 16] {
             return Err(PopError::InvalidPrincipalUid);
         }
         if self.records.contains_key(&record.serial_id) {
@@ -219,16 +273,16 @@ impl PopRegistry {
         Ok(())
     }
 
-    pub fn record(&self, serial_id: u32) -> Option<&IssuedUserRecord> {
+    pub fn record(&self, serial_id: u64) -> Option<&IssuedUserRecord> {
         self.records.get(&serial_id)
     }
 
     /// Every staged serial, in ascending order.
-    pub fn serials(&self) -> impl Iterator<Item = u32> + '_ {
+    pub fn serials(&self) -> impl Iterator<Item = u64> + '_ {
         self.records.keys().copied()
     }
 
-    pub fn has_active_master_uid(&self, master_roads_uid: u32) -> bool {
+    pub fn has_active_master_uid(&self, master_roads_uid: Uid) -> bool {
         self.records.values().any(|record| {
             !record.is_pairwise
                 && record.master_roads_uid == master_roads_uid
@@ -244,8 +298,8 @@ impl PopRegistry {
         self.tickets.len()
     }
 
-    /// Activates a PENDING_POP serial only when the Noise handshake proves the
-    /// staged static X25519 key and the principal identity.
+    /// Activates a PENDING_POP serial only when the canonical proof matches
+    /// the staged domain, issuer, serial, principal, epoch and X25519 key.
     pub fn verify_and_activate_pop(
         &mut self,
         proof: &PopProofRecord,
@@ -261,9 +315,10 @@ impl PopRegistry {
         if now_ms > record.pop_deadline_ms {
             return Err(PopError::PopExpired { serial_id: proof.serial_id });
         }
-        let expected_uid = if record.is_pairwise { 0 } else { record.master_roads_uid };
-        if proof.principal_uid != expected_uid
-            || !ct_eq_32(&proof.proven_x25519_pub, &record.expected_x25519_pub)
+        if proof.domain_hash != record.domain_hash
+            || proof.issuer_id != record.issuer_id
+            || proof.principal_uid != record.master_roads_uid
+            || !proof.proves_key(&record.expected_x25519_pub)
         {
             return Err(PopError::IdentityMismatch { serial_id: proof.serial_id });
         }
@@ -272,7 +327,7 @@ impl PopRegistry {
     }
 
     /// Reaps unclaimed serials without burning the applicant's `roads_uid`.
-    pub fn sweep_expired_pending_pop(&mut self, now_ms: u64) -> Vec<u32> {
+    pub fn sweep_expired_pending_pop(&mut self, now_ms: u64) -> Vec<u64> {
         let mut expired = Vec::new();
         for record in self.records.values_mut() {
             if record.state == SerialLifecycle::PendingPop && now_ms > record.pop_deadline_ms {
@@ -285,7 +340,7 @@ impl PopRegistry {
     }
 
     /// The master serial plus every pairwise sub-serial the user holds.
-    pub fn collect_all_serials_for_uid_revocation(&self, master_roads_uid: u32) -> Vec<u32> {
+    pub fn collect_all_serials_for_uid_revocation(&self, master_roads_uid: Uid) -> Vec<u64> {
         let mut serials = BTreeSet::new();
         for record in self.records.values() {
             if record.master_roads_uid == master_roads_uid {
@@ -299,7 +354,7 @@ impl PopRegistry {
     }
 
     /// Revokes a master identity and every unlinkable sub-certificate it owns.
-    pub fn revoke_master_uid(&mut self, master_roads_uid: u32) -> Vec<u32> {
+    pub fn revoke_master_uid(&mut self, master_roads_uid: Uid) -> Vec<u64> {
         let serials = self.collect_all_serials_for_uid_revocation(master_roads_uid);
         for serial in &serials {
             if let Some(record) = self.records.get_mut(serial) {
@@ -309,47 +364,53 @@ impl PopRegistry {
         serials
     }
 
-    pub fn pairwise_serials(&self, master_roads_uid: u32) -> impl Iterator<Item = u32> + '_ {
+    pub fn pairwise_serials(&self, master_roads_uid: Uid) -> impl Iterator<Item = u64> + '_ {
         self.pairwise_by_master.get(&master_roads_uid).into_iter().flatten().copied()
     }
-}
-
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::PopProofRecord;
+    use crypto::key::Dh25519;
 
-    fn ticket(id: u8, uid: u32, expires_ms: u64) -> StagedInviteTicket {
+    fn uid(value: u64) -> Uid {
+        Uid::new(value).unwrap()
+    }
+
+    fn set(ids: &[u64]) -> IdSet64 {
+        IdSet64::from_sorted_unique(ids).unwrap()
+    }
+
+    fn domain_hash() -> [u8; 16] {
+        crypto::mac::hash_auth_domain("litho-jv.roads")
+    }
+
+    fn issuer_id() -> IssuerId {
+        r9_roads::issuer_id_for_domain_hash(&domain_hash()).unwrap()
+    }
+
+    fn ticket(id: u8, uid_value: u64, expires_ms: u64) -> StagedInviteTicket {
         StagedInviteTicket {
             ticket_id: [id; 16],
             ticket_secret: Zeroizing::new([id; 32]),
-            assigned_roads_uid: uid,
-            granted_claims_mask: 0x0003,
+            assigned_roads_uid: uid(uid_value),
+            granted_groups: set(&[0, 1]),
             expires_ms,
         }
     }
 
-    fn record(
-        serial: u32,
-        uid: u32,
-        pubkey: [u8; 32],
-        pairwise: bool,
-        deadline: u64,
-    ) -> IssuedUserRecord {
+    fn record(serial: u64, uid_value: u64, pubkey: [u8; 32], pairwise: bool, deadline: u64) -> IssuedUserRecord {
         IssuedUserRecord {
             serial_id: serial,
-            master_roads_uid: uid,
+            master_roads_uid: uid(uid_value),
             is_pairwise: pairwise,
             expected_x25519_pub: pubkey,
-            claims_mask: 0x0003,
-            signed_cert_bytes: [0u8; MESH_CERT_LEN],
+            groups: set(&[0, 1]),
+            domain_hash: domain_hash(),
+            issuer_id: issuer_id(),
+            signed_credential_bytes: Vec::new(),
             pop_deadline_ms: deadline,
             state: SerialLifecycle::PendingPop,
         }
@@ -360,22 +421,26 @@ mod tests {
         let mut registry = PopRegistry::new();
         registry.stage_ticket(ticket(1, 500, 10_000), 0).unwrap();
         let claimed = registry.claim_ticket(&[1u8; 16], 100).unwrap();
-        assert_eq!(claimed.assigned_roads_uid, 500);
+        assert_eq!(claimed.assigned_roads_uid, uid(500));
         assert_eq!(registry.claim_ticket(&[1u8; 16], 100), Err(PopError::TicketNotFoundOrBurned));
 
-        let pubkey = [0x11u8; 32];
+        let pubkey = crypto::key::X25519.pubkey_from_secret(&[0x11u8; 32]);
         registry.stage_issued(record(77, 500, pubkey, false, 5_000)).unwrap();
-        let bad = PopProofRecord {
-            serial_id: 77,
-            principal_uid: 500,
-            proven_x25519_pub: [0x22u8; 32],
-            handshake_epoch: 1,
-        };
+        let wrong_pub = crypto::key::X25519.pubkey_from_secret(&[0x22u8; 32]);
+        let bad = PopProofRecord::new(
+            domain_hash(),
+            issuer_id(),
+            77,
+            uid(500),
+            1,
+            wrong_pub,
+        )
+        .unwrap();
         assert_eq!(
             registry.verify_and_activate_pop(&bad, 200),
             Err(PopError::IdentityMismatch { serial_id: 77 })
         );
-        let good = PopProofRecord { proven_x25519_pub: pubkey, ..bad };
+        let good = PopProofRecord::new(domain_hash(), issuer_id(), 77, uid(500), 1, pubkey).unwrap();
         let active = registry.verify_and_activate_pop(&good, 200).unwrap();
         assert_eq!(active.state, SerialLifecycle::Active);
         assert_eq!(registry.pending_count(), 0);
@@ -390,15 +455,15 @@ mod tests {
 
         assert_eq!(
             registry.stage_issued(record(71, 500, [0x14u8; 32], true, 10_000)),
-            Err(PopError::PairwiseRequesterNotActive { master_roads_uid: 500 })
+            Err(PopError::PairwiseRequesterNotActive { master_roads_uid: uid(500) })
         );
         let mut master = record(70, 500, [0x10u8; 32], false, 10_000);
         master.state = SerialLifecycle::Active;
         registry.stage_issued(master).unwrap();
         registry.stage_issued(record(78, 500, [0x12u8; 32], true, 10_000)).unwrap();
         registry.stage_issued(record(79, 500, [0x13u8; 32], true, 10_000)).unwrap();
-        assert_eq!(registry.collect_all_serials_for_uid_revocation(500), vec![70, 77, 78, 79]);
-        assert_eq!(registry.revoke_master_uid(500), vec![70, 77, 78, 79]);
+        assert_eq!(registry.collect_all_serials_for_uid_revocation(uid(500)), vec![70, 77, 78, 79]);
+        assert_eq!(registry.revoke_master_uid(uid(500)), vec![70, 77, 78, 79]);
         assert_eq!(registry.record(78).unwrap().state, SerialLifecycle::Revoked);
     }
 }

@@ -6,12 +6,12 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 
-use crypto::cert::CrlChecker;
+use crypto::identity::Revocations;
 use crypto::lane::Direction;
+use meshsession::AuthenticatedClientIdentity;
 use r9term_proto::mux::{MuxError, SealedAeadMux, read_lane_frame, write_lane_frame};
 use zeroize::Zeroizing;
 
-use crate::bootstrap_srv::{AuthenticatedClientIdentity, Phase1Outcome};
 use crate::cpu_vfs::CpuVfs;
 use crate::gen1_bridge::{ActiveCapEntry, verify_active_cap_entry};
 
@@ -95,20 +95,29 @@ pub(crate) struct CloneState {
 
 impl SealedCpuSession {
     /// Build the generation-0 mux and the `/mnt/cpu` namespace.
-    pub fn new(outcome: Phase1Outcome) -> Self {
-        let id = outcome.identity;
+    pub fn new(
+        session_secret: Zeroizing<[u8; 32]>,
+        h0: [u8; 32],
+        msize: u32,
+        uname: String,
+        identity: AuthenticatedClientIdentity,
+    ) -> Self {
+        let uid = identity.principal_uid;
+        let peer = identity.peer_node_id.0;
+        let epoch = identity.server_epoch;
+        let token = Zeroizing::new(identity.cap_token);
         Self {
             inner: CloneState::new(
-                Zeroizing::new(outcome.session_secret),
-                outcome.h0,
-                outcome.negotiated_msize,
-                outcome.uname.clone(),
-                Zeroizing::new(id.cap_token),
-                u64::from(id.principal_uid),
-                id.peer_node_id,
-                id.server_epoch,
+                session_secret,
+                h0,
+                msize,
+                uname,
+                token,
+                uid,
+                peer,
+                epoch,
             ),
-            identity: ZeroizedIdentity(id),
+            identity: ZeroizedIdentity(identity),
         }
     }
 
@@ -120,14 +129,15 @@ impl SealedCpuSession {
         &self.inner.mux
     }
 
-    pub fn run_phase2<RW: Read + Write, R: CrlChecker>(
+    pub fn run_phase2<RW: Read + Write, R: Revocations>(
         self,
         conn: &mut RW,
         crl: &R,
         now_unix: u64,
-    ) -> Result<ReverseCutover, SessionError> {
+    ) -> Result<ReverseCutover<ActiveCapEntry>, SessionError> {
         let cap = ActiveCapEntry::from(&self.identity.0);
-        self.inner.run(conn, now_unix, cap, || verify_active_cap_entry(crl, &cap).is_some())
+        let check = cap.clone();
+        self.inner.run(conn, now_unix, cap, || verify_active_cap_entry(crl, &check).is_some())
     }
 }
 

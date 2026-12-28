@@ -3,7 +3,7 @@
 //! A fid carries its absolute path and the principal its connection
 //! attached as.  Every request that touches the tree goes through Fossil's
 //! `*_as` methods (or its enforcer directly for WALK), so a loaded
-//! `R9RBAC01` policy is obeyed on every operation.  An open file keeps
+//! `R9RBAC\0\0` policy is obeyed on every operation.  An open file keeps
 //! Fossil's [`OpenHandle`], which revalidates against the active policy on
 //! the next read or write: `rbac-reload` demotes an already-attached
 //! session without a reconnect.
@@ -28,7 +28,9 @@ use fossil::rbac::{OpenHandle, RbacCaller, RbacEnforcer, canonical_path};
 use r9_9p::{
     DMDIR, Fid, Handler, ORDWR, OREAD, OWRITE, Qid, Result, Stat, VolatilityClass,
 };
-use r9_rbac::{ANON_UID, FEDERATED_UID_HIGH_BIT, PermMask};
+use crypto::identity::{CertificateRef, Uid};
+use ds::idset64::IdSet64;
+use r9_rbac::PermMask;
 use venti::blockdev::BlockDevice;
 use venti::compress::CompressLevel;
 use venti::gc::SweepMode;
@@ -100,39 +102,35 @@ impl FidState {
 
 /// The peer a sealed 9P2000.aead connection proved through factotum.
 ///
-/// The attach name is checked against this grant, and every fid's RBAC
-/// principal comes from the authenticated UID rather than the wire name.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// The attach name is checked against this canonical grant, and every fid's
+/// RBAC principal comes from the authenticated credential rather than the
+/// wire name.
+#[derive(Clone)]
 pub struct AuthenticatedPeer {
-    pub principal_uid: u32,
-    pub groups_mask: u64,
-    pub leaf_serial: u32,
+    pub uid: Uid,
+    pub granted_groups: IdSet64,
+    pub leaf: CertificateRef,
     pub uname: String,
-    pub cert_flags: u8,
 }
 
 impl AuthenticatedPeer {
     /// The RBAC principal this grant stands for.
     pub fn principal(&self) -> RbacCaller {
-        if self.principal_uid >= FEDERATED_UID_HIGH_BIT {
-            RbacCaller::federated(self.principal_uid, 0)
-        } else {
-            RbacCaller::native(self.principal_uid)
-        }
+        RbacCaller::native_with_groups(self.uid, self.granted_groups.clone())
     }
 }
 
 fn authenticated_principal(uname: &[u8], peer: &AuthenticatedPeer) -> Result<RbacCaller> {
-    if peer.cert_flags & crypto::cert::CertFlags::USER == 0 {
-        return Err("permission denied".to_string());
-    }
     if uname.is_empty() {
         return Err("permission denied".to_string());
     }
     let text = std::str::from_utf8(uname).map_err(|_| "permission denied".to_string())?;
     let named = !peer.uname.is_empty() && text == peer.uname;
-    if !named && principal_for(uname) != peer.principal() {
-        return Err("permission denied".to_string());
+    if !named {
+        match principal_for(uname) {
+            RbacCaller::User { provider_slot: 0, uid, .. } if uid == peer.uid => {}
+            _ => return Err("permission denied".to_string()),
+        }
     }
     Ok(peer.principal())
 }
@@ -190,7 +188,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
         }
     }
 
-    /// Bind the authenticated MeshCert grant this connection speaks for.
+    /// Bind the authenticated canonical grant this connection speaks for.
     pub fn with_authenticated_peer(mut self, peer: AuthenticatedPeer) -> Self {
         self.authenticated = Some(peer);
         self
@@ -265,7 +263,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
         }
         let (path, principal) = {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
-            (aux.path.clone(), aux.principal)
+            (aux.path.clone(), aux.principal.clone())
         };
         let outcome = {
             let aux = fid.aux.as_mut().ok_or("unknown fid")?;
@@ -285,7 +283,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
 
     fn authorize(&mut self, caller: RbacCaller, path: &[u8], need: PermMask) -> Result<()> {
         let outcome = match self.fs_ref()?.rbac() {
-            Some(enforcer) => enforcer.check(caller, path, need),
+            Some(enforcer) => enforcer.check(&caller, path, need),
             None => Ok(()),
         };
         match outcome {
@@ -355,8 +353,8 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
         Some((name, last))
     }
 
-    fn authorize_walk(&mut self, caller: RbacCaller, path: &[u8]) -> Result<()> {
-        self.authorize(caller, path, PermMask::WALK)
+    fn authorize_walk(&mut self, caller: &RbacCaller, path: &[u8]) -> Result<()> {
+        self.authorize(caller.clone(), path, PermMask::WALK)
     }
 
     fn qid_of(&self, path: &[u8], entry: Option<&DirEntry>) -> Qid {
@@ -567,14 +565,14 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
     fn listing(&mut self, fid: &Fid<FidState>) -> Result<Vec<u8>> {
         let aux = fid.aux.as_ref().ok_or("unknown fid")?;
         let path = aux.path.clone();
-        let caller = aux.principal;
+        let caller = aux.principal.clone();
         let uid = fid.uid.clone();
         let mut entries = Vec::new();
         if !self.is_synthetic_dir(&path) {
             let mut found = Vec::new();
             let listed = {
                 let fs = self.fs_mut()?;
-                fs.list_as(caller, fs_path(&path), |entry| found.push(entry.clone()))
+                fs.list_as(caller.clone(), fs_path(&path), |entry| found.push(entry.clone()))
             };
             match listed {
                 Ok(_) => {}
@@ -609,9 +607,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
         self.flush_pending(fid)?;
         let (path, principal) = {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
-            (aux.path.clone(), aux.principal)
+            (aux.path.clone(), aux.principal.clone())
         };
-        self.authorize(principal, &path, PermMask::READ)?;
+        self.authorize(principal.clone(), &path, PermMask::READ)?;
         let outcome = {
             let aux = fid.aux.as_mut().ok_or("unknown fid")?;
             let handle = aux.open.as_mut().ok_or("file is not open")?;
@@ -815,10 +813,10 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
         if entry.kind == KIND_DIR {
             return Err("wstat: cannot truncate a directory".to_string());
         }
-        self.authorize(caller, path, PermMask::REMOVE.union(PermMask::CREATE))?;
+        self.authorize(caller.clone(), path, PermMask::REMOVE.union(PermMask::CREATE))?;
         let mode = self.mode_of(path, 0o644);
         self.touch_mode(mode);
-        self.fs_mut()?.remove_as(caller, fs_path(path)).map_err(words)?;
+        self.fs_mut()?.remove_as(caller.clone(), fs_path(path)).map_err(words)?;
         self.fs_mut()?.create_as(caller, fs_path(path)).map_err(words)?;
         Ok(())
     }
@@ -842,8 +840,8 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             },
             None => principal_for(uname),
         };
-        if let Some(existing) = self.connection
-            && existing != principal
+        if let Some(existing) = &self.connection
+            && existing != &principal
         {
             self.stats.denied += 1;
             return Err("connection already attached as another principal".to_string());
@@ -858,21 +856,21 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             {
                 return Err("not a directory".to_string());
             }
-            self.authorize_walk(principal, &path)?;
+            self.authorize_walk(&principal, &path)?;
             self.snapshot_qid(&path)?
         } else if self.is_synthetic_dir(&path) {
-            self.authorize_walk(principal, &path)?;
+            self.authorize_walk(&principal, &path)?;
             self.qid_of(&path, None)
         } else {
             let entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
             if entry.kind != KIND_DIR {
                 return Err("not a directory".to_string());
             }
-            self.authorize_walk(principal, &path)?;
+            self.authorize_walk(&principal, &path)?;
             self.qid_of(&path, Some(&entry))
         };
         if self.connection.is_none() {
-            self.connection = Some(principal);
+            self.connection = Some(principal.clone());
         }
         fid.aux = Some(FidState::new(path, principal));
         self.stats.attaches += 1;
@@ -881,17 +879,17 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
 
     fn clone(&mut self, from: &Fid<FidState>, to: &mut Fid<FidState>) -> Result<()> {
         let aux = from.aux.as_ref().ok_or("unknown fid")?;
-        to.aux = Some(FidState::new(aux.path.clone(), aux.principal));
+        to.aux = Some(FidState::new(aux.path.clone(), aux.principal.clone()));
         Ok(())
     }
 
     fn walk1(&mut self, fid: &mut Fid<FidState>, name: &[u8]) -> Result<Qid> {
         let (base, principal) = {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
-            (aux.path.clone(), aux.principal)
+            (aux.path.clone(), aux.principal.clone())
         };
         let target = self.walk_target(&base, name)?;
-        self.authorize_walk(principal, &target)?;
+        self.authorize_walk(&principal, &target)?;
         let qid = if is_snapshot_area(&target) {
             self.snapshot_qid(&target)?
         } else if self.is_ctl(&target) || self.is_synthetic_dir(&target) {
@@ -911,7 +909,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
     fn open(&mut self, fid: &mut Fid<FidState>, mode: u8) -> Result<(Qid, u32)> {
         let (path, principal) = {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
-            (aux.path.clone(), aux.principal)
+            (aux.path.clone(), aux.principal.clone())
         };
         let truncate = mode & r9_9p::OTRUNC != 0;
         let requested = requested_perms(mode)?;
@@ -920,7 +918,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             if truncate || access == OWRITE || access == ORDWR {
                 return Err(FossilError::ReadOnly.to_string());
             }
-            self.authorize(principal, &path, requested)?;
+            self.authorize(principal.clone(), &path, requested)?;
             let qid = self.snapshot_qid(&path)?;
             if let Some(aux) = fid.aux.as_mut() {
                 aux.open = None;
@@ -932,7 +930,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             if truncate {
                 return Err("truncate prohibited in the control namespace".to_string());
             }
-            self.authorize(principal, &path, requested)?;
+            self.authorize(principal.clone(), &path, requested)?;
             let qid = self.qid_of(&path, None);
             if let Some(aux) = fid.aux.as_mut() {
                 aux.open = None;
@@ -944,7 +942,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             if truncate {
                 return Err("truncate prohibited in the control namespace".to_string());
             }
-            self.authorize(principal, &path, PermMask::READ)?;
+            self.authorize(principal.clone(), &path, PermMask::READ)?;
             let qid = self.qid_of(&path, None);
             if let Some(aux) = fid.aux.as_mut() {
                 aux.open = None;
@@ -957,8 +955,8 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             if entry.kind == KIND_DIR {
                 return Err("is a directory".to_string());
             }
-            self.authorize(principal, &path, requested.union(PermMask::WRITE))?;
-            self.truncate_to_zero(principal, &path)?;
+            self.authorize(principal.clone(), &path, requested.union(PermMask::WRITE))?;
+            self.truncate_to_zero(principal.clone(), &path)?;
             entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
         }
         let opened = {
@@ -989,7 +987,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
     ) -> Result<(Qid, u32)> {
         let (base, principal) = {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
-            (aux.path.clone(), aux.principal)
+            (aux.path.clone(), aux.principal.clone())
         };
         if is_snapshot_area(&base) {
             return Err(FossilError::ReadOnly.to_string());
@@ -1016,9 +1014,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         let created = {
             let fs = self.fs_mut()?;
             if directory {
-                fs.mkdir_as(principal, fs_path(&path))
+                fs.mkdir_as(principal.clone(), fs_path(&path))
             } else {
-                fs.create_as(principal, fs_path(&path))
+                fs.create_as(principal.clone(), fs_path(&path))
             }
         };
         let entry = match created {
@@ -1056,10 +1054,10 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         }
         let (path, principal) = {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
-            (aux.path.clone(), aux.principal)
+            (aux.path.clone(), aux.principal.clone())
         };
         let n = if is_snapshot_area(&path) {
-            self.authorize(principal, &path, PermMask::READ)?;
+            self.authorize(principal.clone(), &path, PermMask::READ)?;
             let is_dir = is_snapshot_namespace(&path)
                 || self.snapshot_lookup(&path)?.kind == KIND_DIR;
             if is_dir {
@@ -1069,7 +1067,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
                 self.snapshot_read(&path, offset, buf)?
             }
         } else if self.is_ctl(&path) {
-            self.authorize(principal, &path, PermMask::READ)?;
+            self.authorize(principal.clone(), &path, PermMask::READ)?;
             copy_out(&self.ctl_output, offset as usize, buf)
         } else if self.is_synthetic_dir(&path) {
             let listing = self.listing(fid)?;
@@ -1096,20 +1094,20 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         }
         let (path, principal) = {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
-            (aux.path.clone(), aux.principal)
+            (aux.path.clone(), aux.principal.clone())
         };
         if is_snapshot_area(&path) {
             return Err(FossilError::ReadOnly.to_string());
         }
         if self.is_ctl(&path) {
-            self.run_ctl(principal, data)?;
+            self.run_ctl(principal.clone(), data)?;
             self.stats.writes += 1;
             return Ok(data.len() as u32);
         }
         if self.is_synthetic_dir(&path) {
             return Err("is a directory".to_string());
         }
-        self.authorize(principal, &path, PermMask::WRITE)?;
+        self.authorize(principal.clone(), &path, PermMask::WRITE)?;
         let mode = self.mode_of(&path, 0o644);
         self.touch_mode(mode);
         let buffered = {
@@ -1150,7 +1148,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
     fn remove(&mut self, fid: &mut Fid<FidState>) -> Result<()> {
         let (path, principal) = {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
-            (aux.path.clone(), aux.principal)
+            (aux.path.clone(), aux.principal.clone())
         };
         if is_snapshot_area(&path) {
             return Err(FossilError::ReadOnly.to_string());
@@ -1178,24 +1176,24 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
     fn stat(&mut self, fid: &Fid<FidState>) -> Result<Stat> {
         let aux = fid.aux.as_ref().ok_or("unknown fid")?;
         let path = aux.path.clone();
-        let principal = aux.principal;
+        let principal = aux.principal.clone();
         if is_snapshot_area(&path) {
-            self.authorize(principal, &path, PermMask::STAT)?;
+            self.authorize(principal.clone(), &path, PermMask::STAT)?;
             let stat = self.snapshot_stat(&path, &fid.uid)?;
             self.stats.stats += 1;
             return Ok(stat);
         }
         if self.is_ctl(&path) {
-            self.authorize(principal, &path, PermMask::STAT)?;
+            self.authorize(principal.clone(), &path, PermMask::STAT)?;
             self.stats.stats += 1;
             return Ok(self.stat_of_ctl(&fid.uid));
         }
         if self.is_synthetic_dir(&path) {
-            self.authorize(principal, &path, PermMask::STAT)?;
+            self.authorize(principal.clone(), &path, PermMask::STAT)?;
             self.stats.stats += 1;
             return Ok(self.stat_of_ctl_dir(&path, &fid.uid));
         }
-        self.authorize(principal, &path, PermMask::STAT)?;
+        self.authorize(principal.clone(), &path, PermMask::STAT)?;
         let entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
         let pending_len =
             fid.aux.as_ref().and_then(|aux| aux.pending.as_ref()).map(|bytes| bytes.len());
@@ -1214,7 +1212,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
     fn wstat(&mut self, fid: &mut Fid<FidState>, stat: &Stat) -> Result<()> {
         let (path, principal) = {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
-            (aux.path.clone(), aux.principal)
+            (aux.path.clone(), aux.principal.clone())
         };
         if is_snapshot_area(&path) {
             return Err(FossilError::ReadOnly.to_string());
@@ -1222,7 +1220,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         if self.is_ctl(&path) || self.is_synthetic_dir(&path) {
             return Err("wstat prohibited in the control namespace".to_string());
         }
-        self.authorize(principal, &path, PermMask::WSTAT)?;
+        self.authorize(principal.clone(), &path, PermMask::WSTAT)?;
         self.flush_pending(fid)?;
         if stat.mode != 0xffff_ffff
             || stat.mtime != 0xffff_ffff
@@ -1258,12 +1256,12 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             let mode = self.mode_of(&current, 0o644);
             self.touch_mode(mode);
             self.fs_mut()?
-                .rename_as(principal, fs_path(&current), fs_path(&target))
+                .rename_as(principal.clone(), fs_path(&current), fs_path(&target))
                 .map_err(words)?;
             current = target;
         }
         if stat.length != -1 {
-            self.truncate_to_zero(principal, &current)?;
+            self.truncate_to_zero(principal.clone(), &current)?;
         }
         if let Some(aux) = fid.aux.as_mut() {
             aux.path = current;
@@ -1297,10 +1295,10 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
     }
 }
 
-/// The principal an attach name maps to: a bare decimal or `native:<uid>`
-/// is native, `federated:<mapped>:<claims>` is federated, `anon`, `none`
-/// or an empty name is Tier-0, and every other name is anonymous — an
-/// unverified name is never trusted as a UID.
+/// The principal an attach name maps to: a bare canonical decimal or
+/// `native:<uid>` is a serving-domain principal; `anon`, `none`, empty, and
+/// every other unverified name (including any `federated:` spelling, which
+/// cannot carry explicit verified provider/group evidence) is Tier-0.
 pub fn principal_for(uname: &[u8]) -> RbacCaller {
     let name = uname;
     if name.is_empty() || name == b"anon" || name == b"none" {
@@ -1310,34 +1308,13 @@ pub fn principal_for(uname: &[u8]) -> RbacCaller {
         Ok(text) => text,
         Err(_) => return RbacCaller::anonymous(),
     };
-    if let Some(rest) = text.strip_prefix("federated:") {
-        let mut parts = rest.split(':');
-        let mapped = parts.next().and_then(parse_u32);
-        let claims = match parts.next() {
-            None => Some(0),
-            Some(raw) => parse_u64(raw),
-        };
-        if let (Some(uid), Some(claims)) = (mapped, claims)
-            && uid >= FEDERATED_UID_HIGH_BIT
-            && uid != ANON_UID
-            && parts.next().is_none()
-        {
-            return RbacCaller::federated(uid, claims);
-        }
+    if text.starts_with("federated:") {
         return RbacCaller::anonymous();
     }
     let rest = text.strip_prefix("native:").unwrap_or(text);
-    match parse_u32(rest) {
-        Some(uid) if uid < FEDERATED_UID_HIGH_BIT && uid != ANON_UID => RbacCaller::native(uid),
-        _ => RbacCaller::anonymous(),
-    }
-}
-
-fn parse_u32(text: &str) -> Option<u32> {
-    if let Some(hex) = text.strip_prefix("0x") {
-        u32::from_str_radix(hex, 16).ok()
-    } else {
-        text.parse().ok()
+    match parse_u64(rest).and_then(|uid| Uid::new(uid).ok()) {
+        Some(uid) => RbacCaller::native(uid),
+        None => RbacCaller::anonymous(),
     }
 }
 

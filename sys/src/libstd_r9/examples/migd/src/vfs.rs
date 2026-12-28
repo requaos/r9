@@ -15,7 +15,7 @@
 //! `ctl` qid. Reads and writes use the session's `ctl` handlers, with an
 //! initial reply of `sid <n>`, but `stat` still reports `new` and its qid.
 //! The `mem` file stages 4 KiB pages at `offset = vpage_idx << 12`; `snap`
-//! takes the encoded `R9PSNAP1` payload.
+//! takes the encoded canonical `R9PSNAP\0` identity-bearing payload.
 
 use std::collections::BTreeMap;
 

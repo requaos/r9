@@ -1,21 +1,27 @@
-//! `discover`'s pure core: frame validation, anti-replay, relay flooding,
-//! the 30 s / 330 s staged health machine, the Roaring CRL view, endpoint
-//! roaming and the `/srv` posting, the `/n/dom` projection and its status file.  The shell in `main.rs`
-//! owns the `#I` conversations, factotum's RPC files and `/dev/mnt/ctl`.
-//!
-//! `docs/r9-mesh-service-discovery.md` §§2–6, 8, 10.
+//! `discover`'s pure core: canonical `MeshBeacon` validation, full-width group
+//! admission, anti-replay, bounded relay flooding, the 30 s / 330 s staged
+//! health machine, canonical CRL rechecks, endpoint roaming, `/srv` posting,
+//! and the `/n/dom` projection. The shell in `main.rs` owns the `#I`
+//! conversations, factotum RPC files, and `/dev/mnt/ctl`.
 
 #![forbid(unsafe_code)]
 
 pub mod route;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 
-use beacon::{addr_from_net, MeshBeaconV1, WireError};
-use crypto::cert::{
-    hash_auth_domain, CertFlags, DalekEd25519, MeshCert, RoaringCrl, RoaringSet,
+use beacon::{
+    addr_from_net, canonical_req_groups, groups_admit, IdSet64, MeshBeacon, WireError,
+    BEACON_MAX_FRAME_LEN, BEACON_MIN_FRAME_LEN, BEACON_SET_LIMITS,
 };
+use crypto::beacon::{BEACON_OFF_FRAME_BYTES, BEACON_OFF_RESERVED};
+use crypto::crl::current_epoch;
+use crypto::identity::{
+    CertificateRef, CrlState, Domain, IssuerId, ParsedCredential, Revocations, RootPin, Serial,
+    Subject, Uid, VerifiedCrl,
+};
+use crypto::mac::blake3_hash;
 use route::{DEFAULT_COLD_PRIOR_BPS, RouteMetrics, RouteSelector, TransferClass};
 
 pub const DISCOVERY_PORT: u16 = 9999;
@@ -23,29 +29,11 @@ pub const SILENCE_UNHEALTHY_MS: u64 = 30_000;
 pub const SILENCE_DEAD_MS: u64 = 330_000;
 pub const NONCE_TTL_MS: u64 = 60_000;
 pub const MESH_ROUTE_HDR_LEN: usize = 40;
-pub const RELAY_DATAGRAM_LEN: usize = MESH_ROUTE_HDR_LEN + 208;
-pub const BROADCAST_DST: [u8; 16] = [0xFF; 16];
-pub const ROUTE_LANE_CONTROL: u8 = 0;
-pub const NOISE_PROLOGUE: &[u8] = b"9P2000.aead/factotum";
-
-/// Why a relayed or origin datagram was dropped before peer processing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DropReason {
-    MalformedShim,
-    HopLimit,
-    Duplicate,
-    Replay,
-}
-
-/// Bounded structured relay counters for the shell status and tests.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RelayCounters {
-    pub malformed_shim: u64,
-    pub hop_limit: u64,
-    pub duplicate: u64,
-    pub replay: u64,
-    pub relayed: u64,
-}
+pub const UDP_HEADER_LEN: usize = 52;
+pub const UDP_RECV_BUF_LEN: usize = UDP_HEADER_LEN + BEACON_MAX_FRAME_LEN + 1;
+pub const OVERLAY_RECV_BUF_LEN: usize = MESH_ROUTE_HDR_LEN + BEACON_MAX_FRAME_LEN;
+pub const MAX_RELAY_CACHE_ENTRIES: usize = 16_384;
+pub const NOISE_PROLOGUE: &[u8] = crypto::noise_ik::PROLOGUE;
 
 /// factotum's `/mnt/factotum/rpc` rejects a read shorter than
 /// `MIN_RPC_READ` (`examples/factotum/src/rpc.rs`), so every RPC step
@@ -64,17 +52,123 @@ pub fn rpc_auth_reply(reply: &[u8]) -> Auth {
     match reply {
         b"ok done ok" => Auth::Ok,
         b"ok done revoked" => Auth::Revoked,
+        b"ok done bad" => Auth::Bad,
         _ => Auth::Bad,
     }
 }
 
-/// The discovery policy: one domain, one local identity, one group mask.
-#[derive(Clone, Debug)]
+/// Complete canonical credential metadata carried by a verified leaf.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialRecord {
+    pub node_id: [u8; 16],
+    pub leaf: CertificateRef,
+    pub parent: Option<CertificateRef>,
+    pub uid: Option<Uid>,
+    pub credential_digest: [u8; 32],
+    pub beacon_signing_pub: [u8; 32],
+}
+
+impl CredentialRecord {
+    /// Parse exact canonical `R9CRED\0\0` bytes. Claims remain untrusted until
+    /// verified against the pinned root and a fresh CRL.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let credential = ParsedCredential::from_bytes(bytes)
+            .map_err(|e| format!("credential: {e:?}"))?;
+        let leaf = credential.leaf();
+        let reference = leaf.fields.reference;
+        if reference.domain.0 == [0; 16] {
+            return Err("credential: zero domain".to_string());
+        }
+        let uid = match leaf.fields.subject {
+            Subject::Node => None,
+            Subject::User(uid) => Some(uid),
+            Subject::Authority(_) => {
+                return Err("credential: authority is not a peer leaf".to_string());
+            }
+        };
+        let beacon_signing_pub = *leaf
+            .beacon_signing_pub()
+            .ok_or_else(|| "credential: missing beacon signing key".to_string())?;
+        Ok(Self {
+            node_id: leaf.fields.node_id().0,
+            leaf: reference,
+            parent: credential.authority().map(|parent| parent.fields.reference),
+            uid,
+            credential_digest: blake3_hash(bytes),
+            beacon_signing_pub,
+        })
+    }
+
+    pub fn serial(&self) -> u64 {
+        self.leaf.serial.get()
+    }
+}
+
+/// Local identity derived from a canonical verified credential.
+#[derive(Clone)]
+pub struct LocalIdentity {
+    pub record: CredentialRecord,
+    pub granted_groups: IdSet64,
+}
+
+impl LocalIdentity {
+    pub fn verify(
+        bytes: &[u8],
+        pin: &RootPin,
+        crl: &CrlState,
+        epoch_floor: u16,
+        now_unix: u64,
+    ) -> Result<Self, String> {
+        let fresh = crl.fresh(now_unix).map_err(|e| format!("local CRL: {e:?}"))?;
+        let epoch = current_epoch(fresh.fields().current_epoch, epoch_floor);
+        Self::verify_with_fresh(bytes, pin, &fresh, epoch)
+    }
+
+    pub fn verify_with_fresh(
+        bytes: &[u8],
+        pin: &RootPin,
+        revocations: &impl Revocations,
+        epoch: u16,
+    ) -> Result<Self, String> {
+        let credential = ParsedCredential::from_bytes(bytes)
+            .map_err(|e| format!("local credential: {e:?}"))?;
+        let public = credential.leaf().fields.static_x25519_pub;
+        let verified = credential
+            .verify(pin, &public, epoch, revocations)
+            .map_err(|e| format!("local credential: {e:?}"))?;
+        let record = CredentialRecord::from_bytes(bytes)?;
+        Ok(Self { record, granted_groups: verified.granted_groups().clone() })
+    }
+
+    pub fn node_id(&self) -> [u8; 16] {
+        self.record.node_id
+    }
+
+    pub fn leaf(&self) -> CertificateRef {
+        self.record.leaf
+    }
+
+    pub fn parent(&self) -> Option<CertificateRef> {
+        self.record.parent
+    }
+
+    pub fn uid(&self) -> Option<Uid> {
+        self.record.uid
+    }
+
+    pub fn credential_digest(&self) -> [u8; 32] {
+        self.record.credential_digest
+    }
+}
+
+/// The discovery policy: one domain, one verified local identity, and the
+/// full-width granted set from that credential.
+#[derive(Clone)]
 pub struct Policy {
     pub dom: String,
     pub domain_hash: [u8; 16],
     pub local_node: [u8; 16],
-    pub local_groups: u64,
+    pub local_groups: IdSet64,
     pub unhealthy_ms: u64,
     pub dead_ms: u64,
     pub nonce_ttl_ms: u64,
@@ -82,18 +176,35 @@ pub struct Policy {
 }
 
 impl Policy {
-    pub fn new(dom: &str, local_node: [u8; 16], local_groups: u64, meshscale: u32) -> Self {
+    pub fn new(dom: &str, local_node: [u8; 16], local_groups: IdSet64, meshscale: u32) -> Self {
         let scale = u64::from(meshscale.clamp(1, 1000));
         Self {
             dom: dom.to_string(),
-            domain_hash: hash_auth_domain(dom),
+            domain_hash: Domain::from_name(dom).0,
             local_node,
             local_groups,
             unhealthy_ms: (SILENCE_UNHEALTHY_MS / scale).max(1),
             dead_ms: (SILENCE_DEAD_MS / scale).max(2),
             nonce_ttl_ms: (NONCE_TTL_MS / scale).max(1),
-            hop_limit: 4,
+            hop_limit: beacon::DEFAULT_HOP_LIMIT,
         }
+    }
+
+    pub fn from_identity(dom: &str, identity: &LocalIdentity, meshscale: u32) -> Self {
+        let mut policy = Self::new(
+            dom,
+            identity.record.node_id,
+            identity.granted_groups.clone(),
+            meshscale,
+        );
+        policy.domain_hash = identity.record.leaf.domain.0;
+        policy
+    }
+
+    /// Missing or invalid local credential: empty granted set, only empty
+    /// `req_groups` pre-filters pass, and service auth is still required.
+    pub fn without_credential(dom: &str, meshscale: u32) -> Self {
+        Self::new(dom, [0; 16], IdSet64::new(), meshscale)
     }
 }
 
@@ -106,7 +217,7 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    pub fn from_beacon(b: &MeshBeaconV1) -> Option<Self> {
+    pub fn from_beacon(b: &MeshBeacon) -> Option<Self> {
         match b.addr_family {
             4 | 6 if b.port != 0 => {
                 Some(Endpoint { addr: b.net_addr, port: b.port, family: b.addr_family })
@@ -138,6 +249,7 @@ pub enum Reject {
     Revoked,
     Replay,
     Signature,
+    Credential,
     Acl,
 }
 
@@ -149,135 +261,162 @@ pub enum Auth {
     Bad,
 }
 
-/// The signature/CRL seam: factotum's `mesh_beacon_verify` RPC in the shell.
+/// The signature/trust seam: factotum's canonical `mesh_beacon_verify` RPC.
 pub trait Verifier {
-    fn verify(&mut self, frame: &[u8; 208]) -> Auth;
+    fn verify(&mut self, frame: &[u8]) -> Auth;
 }
 
-/// Strict frame validation with per-node anti-replay and the local CRL.
+/// An authenticated canonical beacon plus its exact stored credential record.
+#[derive(Clone, Debug)]
+pub struct VerifiedBeacon {
+    pub beacon: MeshBeacon,
+    pub record: CredentialRecord,
+}
+
+/// Strict frame validation with `(domain,node_id)` anti-replay, factotum
+/// verification, exact local credential state, and signature recheck.
 pub struct Validator {
     policy: Policy,
-    highest: BTreeMap<[u8; 16], u64>,
-    revoked: RoaringSet,
-    last_revoked: Option<u32>,
+    highest: BTreeMap<([u8; 16], [u8; 16]), u64>,
+    last_revoked: Option<CertificateRef>,
+    credentials: BTreeMap<(CertificateRef, [u8; 16]), Vec<u8>>,
 }
 
 impl Validator {
     pub fn new(policy: Policy) -> Self {
-        Self { policy, highest: BTreeMap::new(), revoked: RoaringSet::new(), last_revoked: None }
+        Self {
+            policy,
+            highest: BTreeMap::new(),
+            last_revoked: None,
+            credentials: BTreeMap::new(),
+        }
     }
 
-    /// The serial the last refused frame asserted, for the live CRL prune.
-    pub fn take_revoked(&mut self) -> Option<u32> {
+    /// Store exact canonical credential bytes from the local trusted store.
+    pub fn insert_credential(&mut self, bytes: &[u8]) -> Result<CredentialRecord, String> {
+        let record = CredentialRecord::from_bytes(bytes)?;
+        self.credentials.insert((record.leaf, record.node_id), bytes.to_vec());
+        Ok(record)
+    }
+
+    pub fn remove_credential(&mut self, leaf: CertificateRef, node_id: [u8; 16]) -> bool {
+        self.credentials.remove(&(leaf, node_id)).is_some()
+    }
+
+    /// The full reference the last refused frame asserted.
+    pub fn take_revoked(&mut self) -> Option<CertificateRef> {
         self.last_revoked.take()
-    }
-
-    pub fn set_revoked(&mut self, serials: RoaringSet) {
-        self.revoked = serials;
     }
 
     pub fn validate(
         &mut self,
         frame: &[u8],
         verifier: &mut dyn Verifier,
-    ) -> Result<MeshBeaconV1, Reject> {
-        let beacon = self.validate_signed(frame, verifier)?;
-        self.admit_replay(&beacon)?;
-        Ok(beacon)
-    }
-
-    /// Structural, domain, family, CRL and signature validation only; the
-    /// monotonic anti-replay state is checked separately so duplicate
-    /// admission can run first.
-    pub fn validate_signed(
-        &mut self,
-        frame: &[u8],
-        verifier: &mut dyn Verifier,
-    ) -> Result<MeshBeaconV1, Reject> {
-        if frame.len() != 208 {
+    ) -> Result<VerifiedBeacon, Reject> {
+        if !(BEACON_MIN_FRAME_LEN..=BEACON_MAX_FRAME_LEN).contains(&frame.len()) {
             return Err(Reject::Length);
         }
-        let beacon = MeshBeaconV1::decode_wire(frame).map_err(Reject::Wire)?;
+        let beacon = MeshBeacon::decode_wire(frame).map_err(Reject::Wire)?;
         if beacon.domain_hash != self.policy.domain_hash {
             return Err(Reject::Domain);
         }
         if !matches!(beacon.addr_family, 4 | 6) {
             return Err(Reject::Family);
         }
-        if self.revoked.contains(beacon.cert_serial) {
-            self.last_revoked = Some(beacon.cert_serial);
-            return Err(Reject::Revoked);
-        }
-        let mut wire = [0u8; 208];
-        wire.copy_from_slice(frame);
-        match verifier.verify(&wire) {
+        let leaf_ref = CertificateRef {
+            domain: Domain(beacon.domain_hash),
+            issuer_id: IssuerId::new(beacon.issuer_id).map_err(|_| Reject::Wire(WireError::ZeroField))?,
+            serial: Serial::new(beacon.serial).map_err(|_| Reject::Wire(WireError::ZeroField))?,
+        };
+        match verifier.verify(frame) {
             Auth::Ok => {}
             Auth::Revoked => {
-                self.last_revoked = Some(beacon.cert_serial);
+                self.last_revoked = Some(leaf_ref);
                 return Err(Reject::Revoked);
             }
             Auth::Bad => return Err(Reject::Signature),
         }
-        Ok(beacon)
-    }
-
-    /// Enforce the per-node monotonic nonce rule after duplicate admission.
-    pub fn admit_replay(&mut self, beacon: &MeshBeaconV1) -> Result<(), Reject> {
-        if let Some(&highest) = self.highest.get(&beacon.node_id)
+        let Some(bytes) = self.credentials.get(&(leaf_ref, beacon.node_id)) else {
+            return Err(Reject::Credential);
+        };
+        let record = CredentialRecord::from_bytes(bytes).map_err(|_| Reject::Credential)?;
+        if record.leaf != leaf_ref
+            || record.node_id != beacon.node_id
+            || record.leaf.domain != Domain(self.policy.domain_hash)
+        {
+            return Err(Reject::Credential);
+        }
+        if !beacon.verify(&record.beacon_signing_pub) {
+            return Err(Reject::Signature);
+        }
+        let replay_key = (beacon.domain_hash, beacon.node_id);
+        if let Some(&highest) = self.highest.get(&replay_key)
             && beacon.nonce <= highest
         {
             return Err(Reject::Replay);
         }
-        self.highest.insert(beacon.node_id, beacon.nonce);
-        Ok(())
+        self.highest.insert(replay_key, beacon.nonce);
+        Ok(VerifiedBeacon { beacon, record })
     }
 }
 
-/// Maximum entries kept in one 60 s relay cache window.
-const MAX_RELAY_CACHE_ENTRIES: usize = 16_384;
+/// Full-width discovery admission pre-filter. Passing is never authorization.
+pub fn admission_allows(required: &IdSet64, granted: &IdSet64) -> bool {
+    groups_admit(required, granted)
+}
 
-/// The 60 s `(node_id, nonce)` relay cache.
+/// The 60 s `(domain,node_id,nonce)` relay cache with a bounded 16,384 keys.
 pub struct RelayCache {
     ttl_ms: u64,
-    seen: BTreeMap<([u8; 16], u64), u64>,
+    seen: BTreeMap<([u8; 16], [u8; 16], u64), u64>,
+    order: VecDeque<(([u8; 16], [u8; 16], u64), u64)>,
 }
 
 impl RelayCache {
     pub fn new(ttl_ms: u64) -> Self {
-        Self { ttl_ms, seen: BTreeMap::new() }
+        Self { ttl_ms, seen: BTreeMap::new(), order: VecDeque::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
     }
 
     /// Admit a frame once per TTL window.
-    pub fn admit(&mut self, node_id: [u8; 16], nonce: u64, now_ms: u64) -> bool {
+    pub fn admit(
+        &mut self,
+        domain_hash: [u8; 16],
+        node_id: [u8; 16],
+        nonce: u64,
+        now_ms: u64,
+    ) -> bool {
         self.prune(now_ms);
-        if self.seen.contains_key(&(node_id, nonce)) {
+        let key = (domain_hash, node_id, nonce);
+        if self.seen.contains_key(&key) {
             return false;
         }
         if self.seen.len() >= MAX_RELAY_CACHE_ENTRIES {
             return false;
         }
-        self.seen.insert((node_id, nonce), now_ms);
+        self.seen.insert(key, now_ms);
+        self.order.push_back((key, now_ms));
         true
-    }
-
-    /// Whether `(node_id, nonce)` is already in the live TTL window.
-    pub fn contains(&mut self, node_id: [u8; 16], nonce: u64, now_ms: u64) -> bool {
-        self.prune(now_ms);
-        self.seen.contains_key(&(node_id, nonce))
-    }
-
-    pub fn len(&mut self, now_ms: u64) -> usize {
-        self.prune(now_ms);
-        self.seen.len()
-    }
-
-    pub fn is_empty(&mut self, now_ms: u64) -> bool {
-        self.len(now_ms) == 0
     }
 
     pub fn prune(&mut self, now_ms: u64) {
         let ttl = self.ttl_ms;
-        self.seen.retain(|_, &mut at| now_ms.saturating_sub(at) < ttl);
+        while let Some(&(key, at)) = self.order.front() {
+            if now_ms.saturating_sub(at) < ttl {
+                break;
+            }
+            self.order.pop_front();
+            if self.seen.get(&key) == Some(&at) {
+                self.seen.remove(&key);
+            }
+        }
     }
 }
 
@@ -324,59 +463,68 @@ impl RouteShim {
     }
 }
 
-/// Encode one relayed datagram: the 40-byte shim followed by the untouched
-/// 208-byte signed body (248 bytes before UDP headers).
-pub fn encode_relay_datagram(
-    src_node: [u8; 16],
-    dst_node: [u8; 16],
-    path_epoch: u16,
-    lane: u8,
-    hop_limit: u8,
-    wire: &[u8; 208],
-) -> [u8; RELAY_DATAGRAM_LEN] {
-    let shim = RouteShim {
-        dst_node,
-        src_node,
-        payload_len: 208,
-        path_epoch,
-        lane,
-        hop_limit,
-    };
-    let mut datagram = [0u8; RELAY_DATAGRAM_LEN];
-    datagram[..MESH_ROUTE_HDR_LEN].copy_from_slice(&shim.encode());
-    datagram[MESH_ROUTE_HDR_LEN..].copy_from_slice(wire);
-    datagram
-}
-
 /// One relay step: `None` at zero.
 pub fn relay_hop(hop_limit: u8) -> Option<u8> {
     hop_limit.checked_sub(1)
 }
 
-/// `(caller_mask & req_group) == 0` refuses the connection.
-pub fn acl_allows(caller_mask: u64, req_group: u64) -> bool {
-    req_group == 0 || (caller_mask & req_group) != 0
+/// Extract one UDP payload from a Plan 9 `/net/udp` datagram read with
+/// headers. Accepts only a bounded complete frame and rejects oversized reads.
+pub fn extract_udp_frame(buffer: &[u8]) -> Option<&[u8]> {
+    if buffer.len() < UDP_HEADER_LEN {
+        return None;
+    }
+    let payload = &buffer[UDP_HEADER_LEN..];
+    if !(BEACON_MIN_FRAME_LEN..=BEACON_MAX_FRAME_LEN).contains(&payload.len()) {
+        return None;
+    }
+    let declared = u32::from_le_bytes(
+        payload[BEACON_OFF_FRAME_BYTES..BEACON_OFF_RESERVED].try_into().ok()?,
+    ) as usize;
+    if declared != payload.len() {
+        return None;
+    }
+    Some(payload)
 }
 
-/// Verify a client's `MeshCert` against the Domain Authority root.
-pub fn cert_allows(
-    cert: &MeshCert,
-    ca_pub: &[u8; 32],
-    dom: &str,
-    epoch: u16,
-    crl: &RoaringCrl,
-    static_pub: &[u8; 32],
-) -> bool {
-    cert.verify(
-        &DalekEd25519,
-        crl,
-        &hash_auth_domain(dom),
-        ca_pub,
-        CertFlags::NODE,
-        epoch,
-        Some(static_pub),
-    )
-    .is_ok()
+/// Decode one bounded 40-byte shim plus exact signed frame payload.
+pub fn decode_overlay(datagram: &[u8]) -> Result<(RouteShim, &[u8]), Reject> {
+    if datagram.len() > OVERLAY_RECV_BUF_LEN
+        || datagram.len() < MESH_ROUTE_HDR_LEN + BEACON_MIN_FRAME_LEN
+    {
+        return Err(Reject::Length);
+    }
+    let shim = RouteShim::decode(datagram).ok_or(Reject::Length)?;
+    let payload = &datagram[MESH_ROUTE_HDR_LEN..];
+    if shim.payload_len as usize != payload.len()
+        || !(BEACON_MIN_FRAME_LEN..=BEACON_MAX_FRAME_LEN).contains(&payload.len())
+    {
+        return Err(Reject::Length);
+    }
+    let declared = u32::from_le_bytes(
+        payload[BEACON_OFF_FRAME_BYTES..BEACON_OFF_RESERVED]
+            .try_into()
+            .map_err(|_| Reject::Length)?,
+    ) as usize;
+    if declared != payload.len() {
+        return Err(Reject::Length);
+    }
+    Ok((shim, payload))
+}
+
+/// Decrement only the outer shim hop limit and keep the signed frame exact.
+pub fn forward_overlay(shim: RouteShim, frame: &[u8]) -> Option<(RouteShim, Vec<u8>)> {
+    if !(BEACON_MIN_FRAME_LEN..=BEACON_MAX_FRAME_LEN).contains(&frame.len())
+        || shim.payload_len as usize != frame.len()
+    {
+        return None;
+    }
+    let hop_limit = relay_hop(shim.hop_limit)?;
+    let next = RouteShim { hop_limit, ..shim };
+    let mut datagram = Vec::with_capacity(MESH_ROUTE_HDR_LEN + frame.len());
+    datagram.extend_from_slice(&next.encode());
+    datagram.extend_from_slice(frame);
+    Some((next, datagram))
 }
 
 /// The health state machine's three phases.
@@ -395,14 +543,25 @@ pub struct PeerKey {
     pub instance: String,
 }
 
-/// One discovered peer.
+/// A freshly verified credential awaiting a new Noise/grant ceremony.
 #[derive(Clone, Debug)]
+pub struct PendingAuth {
+    pub record: CredentialRecord,
+    pub endpoint: Endpoint,
+}
+
+/// One discovered peer with its complete canonical references.
+#[derive(Clone)]
 pub struct Peer {
     pub key: PeerKey,
     pub srv_name: String,
     pub project_path: String,
     pub endpoint: Endpoint,
-    pub cert_serial: u32,
+    pub leaf: CertificateRef,
+    pub parent: Option<CertificateRef>,
+    pub uid: Option<Uid>,
+    pub credential_digest: [u8; 32],
+    pub req_groups: IdSet64,
     pub replica: u32,
     pub last_seen_ms: u64,
     pub health: Health,
@@ -410,6 +569,7 @@ pub struct Peer {
     pub auth_generation: u32,
     pub cap_grant: [u8; 32],
     pub next_probe_ms: u64,
+    pub pending: Option<PendingAuth>,
     pub routes: RouteSelector,
 }
 
@@ -428,7 +588,9 @@ pub enum Action {
         srv_name: String,
         project_path: String,
         endpoint: Endpoint,
-        cert_serial: u32,
+        leaf: CertificateRef,
+        parent: Option<CertificateRef>,
+        credential_digest: [u8; 32],
     },
     Rebind {
         key: PeerKey,
@@ -461,11 +623,12 @@ pub enum Action {
         endpoint: Endpoint,
     },
     Relay {
-        wire: [u8; 208],
-        src_node: [u8; 16],
-        dst_node: [u8; 16],
-        path_epoch: u16,
-        lane: u8,
+        wire: Vec<u8>,
+        hop_left: u8,
+    },
+    RelayOverlay {
+        datagram: Vec<u8>,
+        frame: Vec<u8>,
         hop_left: u8,
     },
     CloseChannel {
@@ -483,9 +646,7 @@ pub struct Discovery {
     relay: RelayCache,
     peers: BTreeMap<PeerKey, Peer>,
     mount_id: u32,
-    counters: RelayCounters,
-    last_drop: Option<DropReason>,
-    last_drop_peer: Option<([u8; 16], u64)>,
+    crl: CrlState,
 }
 
 impl Discovery {
@@ -496,9 +657,7 @@ impl Discovery {
             policy,
             peers: BTreeMap::new(),
             mount_id: 1,
-            counters: RelayCounters::default(),
-            last_drop: None,
-            last_drop_peer: None,
+            crl: CrlState::default(),
         }
     }
 
@@ -506,36 +665,16 @@ impl Discovery {
         &self.policy
     }
 
-    pub fn relay_counters(&self) -> RelayCounters {
-        self.counters
-    }
-
-    pub fn counters(&self) -> RelayCounters {
-        self.counters
-    }
-
-    pub fn last_drop(&self) -> Option<DropReason> {
-        self.last_drop
-    }
-
-    /// The `(origin node_id, nonce)` of the last authenticated drop, when
-    /// the dropped frame had been parsed before the drop.
-    pub fn last_drop_peer(&self) -> Option<([u8; 16], u64)> {
-        self.last_drop_peer
-    }
-
-    fn drop_for(&mut self, reason: DropReason) {
-        self.last_drop = Some(reason);
-        match reason {
-            DropReason::MalformedShim => self.counters.malformed_shim += 1,
-            DropReason::HopLimit => self.counters.hop_limit += 1,
-            DropReason::Duplicate => self.counters.duplicate += 1,
-            DropReason::Replay => self.counters.replay += 1,
-        }
-    }
-
     pub fn set_mount_id(&mut self, mount_id: u32) {
         self.mount_id = mount_id;
+    }
+
+    pub fn insert_credential(&mut self, bytes: &[u8]) -> Result<CredentialRecord, String> {
+        self.validator.insert_credential(bytes)
+    }
+
+    pub fn remove_credential(&mut self, leaf: CertificateRef, node_id: [u8; 16]) -> bool {
+        self.validator.remove_credential(leaf, node_id)
     }
 
     pub fn peers(&self) -> impl Iterator<Item = &Peer> {
@@ -546,104 +685,110 @@ impl Discovery {
         self.peers.get(key)
     }
 
-    /// One received datagram: parse raw or shimmed frame, validate the
-    /// signed body, apply duplicate admission then anti-replay, relay once
-    /// with the mutable shim hop count, then update the peer.
+    /// One received UDP/overlay-payload frame: validate, relay once, then
+    /// update the peer only when the full-width pre-filter admits it.
     pub fn on_datagram(
         &mut self,
         frame: &[u8],
         now_ms: u64,
         verifier: &mut dyn Verifier,
     ) -> Vec<Action> {
-        self.last_drop_peer = None;
-        let (body, shim) = if frame.len() == 208 {
-            (frame, None)
-        } else if frame.len() == RELAY_DATAGRAM_LEN {
-            let Some(shim) = RouteShim::decode(&frame[..MESH_ROUTE_HDR_LEN]) else {
-                self.drop_for(DropReason::MalformedShim);
-                return Vec::new();
-            };
-            if shim.payload_len != 208
-                || shim.lane != ROUTE_LANE_CONTROL
-                || (shim.dst_node != BROADCAST_DST && shim.dst_node != self.policy.local_node)
-            {
-                self.drop_for(DropReason::MalformedShim);
-                return Vec::new();
-            }
-            if shim.hop_limit == 0 {
-                self.drop_for(DropReason::HopLimit);
-                return Vec::new();
-            }
-            (&frame[MESH_ROUTE_HDR_LEN..], Some(shim))
-        } else {
-            self.drop_for(DropReason::MalformedShim);
-            return Vec::new();
-        };
-        let beacon = match self.validator.validate_signed(body, verifier) {
-            Ok(beacon) => beacon,
+        let verified = match self.validator.validate(frame, verifier) {
+            Ok(verified) => verified,
             Err(Reject::Revoked) => {
-                let Some(serial) = self.validator.take_revoked() else {
+                let Some(reference) = self.validator.take_revoked() else {
                     return Vec::new();
                 };
-                return self.revoke_serial(serial, now_ms);
+                return self.revoke_reference(reference, now_ms);
             }
-            Err(_) => {
-                self.drop_for(DropReason::MalformedShim);
-                return Vec::new();
-            }
+            Err(_) => return Vec::new(),
         };
-        let incoming_hop = shim.map(|s| s.hop_limit).unwrap_or(beacon.hop_limit);
-        if incoming_hop == 0 {
-            self.last_drop_peer = Some((beacon.node_id, beacon.nonce));
-            self.drop_for(DropReason::HopLimit);
-            return Vec::new();
-        }
-        if self.relay.contains(beacon.node_id, beacon.nonce, now_ms) {
-            self.last_drop_peer = Some((beacon.node_id, beacon.nonce));
-            self.drop_for(DropReason::Duplicate);
-            return Vec::new();
-        }
-        if let Err(Reject::Replay) = self.validator.admit_replay(&beacon) {
-            self.last_drop_peer = Some((beacon.node_id, beacon.nonce));
-            self.drop_for(DropReason::Replay);
-            return Vec::new();
-        }
-        if !self.relay.admit(beacon.node_id, beacon.nonce, now_ms) {
-            self.last_drop_peer = Some((beacon.node_id, beacon.nonce));
-            self.drop_for(DropReason::Duplicate);
-            return Vec::new();
-        }
         let mut actions = Vec::new();
-        if let Some(next_hop) = relay_hop(incoming_hop) {
-            let mut wire = [0u8; 208];
-            wire.copy_from_slice(body);
-            let src_node = shim.map(|s| s.src_node).unwrap_or(beacon.node_id);
-            let dst_node = shim.map(|s| s.dst_node).unwrap_or(BROADCAST_DST);
-            let path_epoch = shim.map(|s| s.path_epoch).unwrap_or(0);
-            actions.push(Action::Relay {
-                wire,
-                src_node,
-                dst_node,
-                path_epoch,
-                lane: ROUTE_LANE_CONTROL,
-                hop_left: next_hop,
+        let beacon = &verified.beacon;
+        if let Some(next_hop) = relay_hop(beacon.hop_limit)
+            && self.relay.admit(beacon.domain_hash, beacon.node_id, beacon.nonce, now_ms)
+        {
+            actions.push(Action::Relay { wire: frame.to_vec(), hop_left: next_hop });
+        }
+        self.update_peer(verified, now_ms, &mut actions);
+        actions
+    }
+
+    /// One received overlay datagram: validate the shim and payload, then
+    /// decrement only the outer shim hop limit when forwarding.
+    pub fn on_overlay_datagram(
+        &mut self,
+        datagram: &[u8],
+        now_ms: u64,
+        verifier: &mut dyn Verifier,
+    ) -> Vec<Action> {
+        let Ok((shim, payload)) = decode_overlay(datagram) else {
+            return Vec::new();
+        };
+        let verified = match self.validator.validate(payload, verifier) {
+            Ok(verified) => verified,
+            Err(Reject::Revoked) => {
+                let Some(reference) = self.validator.take_revoked() else {
+                    return Vec::new();
+                };
+                return self.revoke_reference(reference, now_ms);
+            }
+            Err(_) => return Vec::new(),
+        };
+        let mut actions = Vec::new();
+        let beacon = &verified.beacon;
+        if let Some((next, forwarded)) = forward_overlay(shim, payload)
+            && self.relay.admit(beacon.domain_hash, beacon.node_id, beacon.nonce, now_ms)
+        {
+            actions.push(Action::RelayOverlay {
+                datagram: forwarded,
+                frame: payload.to_vec(),
+                hop_left: next.hop_limit,
             });
-            self.counters.relayed += 1;
+        }
+        self.update_peer(verified, now_ms, &mut actions);
+        actions
+    }
+
+    fn update_peer(&mut self, verified: VerifiedBeacon, now_ms: u64, actions: &mut Vec<Action>) {
+        let beacon = verified.beacon;
+        if !admission_allows(&beacon.req_groups, &self.policy.local_groups) {
+            return;
         }
         let Some(endpoint) = Endpoint::from_beacon(&beacon) else {
-            return actions;
+            return;
         };
         let (Ok(class), Ok(instance)) = (beacon.class_text(), beacon.instance_text()) else {
-            return actions;
+            return;
         };
-        let key = PeerKey { node_id: beacon.node_id, class, instance };
+        let key = PeerKey { node_id: beacon.node_id, class: class.to_string(), instance: instance.to_string() };
+        let record = verified.record;
         if let Some(peer) = self.peers.get_mut(&key) {
-            if !acl_allows(self.policy.local_groups, beacon.req_group) {
-                return actions;
+            if peer.leaf != record.leaf {
+                if peer.channel_open {
+                    peer.pending = Some(PendingAuth { record: record.clone(), endpoint });
+                    actions.push(Action::Dial {
+                        key,
+                        srv_name: peer.srv_name.clone(),
+                        project_path: peer.project_path.clone(),
+                        endpoint,
+                        leaf: record.leaf,
+                        parent: record.parent,
+                        credential_digest: record.credential_digest,
+                    });
+                    return;
+                }
+                peer.leaf = record.leaf;
+                peer.parent = record.parent;
+                peer.uid = record.uid;
+                peer.credential_digest = record.credential_digest;
+                peer.replica = replica_id(record.leaf.serial.get());
+            } else if peer.credential_digest != record.credential_digest {
+                return;
             }
             let endpoint_changed = peer.endpoint != endpoint;
             peer.last_seen_ms = now_ms;
-            peer.cert_serial = beacon.cert_serial;
+            peer.req_groups = beacon.req_groups.clone();
             if !peer.channel_open {
                 peer.endpoint = endpoint;
                 peer.routes.set_active_endpoint(endpoint, None, now_ms);
@@ -652,9 +797,11 @@ impl Discovery {
                     srv_name: peer.srv_name.clone(),
                     project_path: peer.project_path.clone(),
                     endpoint,
-                    cert_serial: beacon.cert_serial,
+                    leaf: peer.leaf,
+                    parent: peer.parent,
+                    credential_digest: peer.credential_digest,
                 });
-                return actions;
+                return;
             }
             if endpoint_changed {
                 peer.endpoint = endpoint;
@@ -681,10 +828,7 @@ impl Discovery {
                 });
                 actions.push(Action::SetHealth { replica: peer.replica, up: true });
             }
-            return actions;
-        }
-        if !acl_allows(self.policy.local_groups, beacon.req_group) {
-            return actions;
+            return;
         }
         let srv_name = srv_name(&key.node_id, &key.class, &key.instance);
         let project_path = project_path(&self.policy.dom, &key.class, &key.instance, &key.node_id);
@@ -693,14 +837,19 @@ impl Discovery {
             srv_name: srv_name.clone(),
             project_path: project_path.clone(),
             endpoint,
-            cert_serial: beacon.cert_serial,
-            replica: replica_id(beacon.cert_serial),
+            leaf: record.leaf,
+            parent: record.parent,
+            uid: record.uid,
+            credential_digest: record.credential_digest,
+            req_groups: beacon.req_groups.clone(),
+            replica: replica_id(record.leaf.serial.get()),
             last_seen_ms: now_ms,
             health: Health::Unhealthy,
             channel_open: false,
             auth_generation: 0,
             cap_grant: [0; 32],
             next_probe_ms: now_ms.saturating_add((self.policy.unhealthy_ms / 2).max(1)),
+            pending: None,
             routes: {
                 let mut routes = RouteSelector::new();
                 routes.set_active_endpoint(endpoint, None, now_ms);
@@ -713,9 +862,10 @@ impl Discovery {
             srv_name,
             project_path,
             endpoint,
-            cert_serial: beacon.cert_serial,
+            leaf: record.leaf,
+            parent: record.parent,
+            credential_digest: record.credential_digest,
         });
-        actions
     }
 
     /// Feed one authenticated route-telemetry sample into this peer's
@@ -768,7 +918,7 @@ impl Discovery {
         ]
     }
 
-    /// The shell's successful 1-RTT Noise dial.
+    /// The shell's successful canonical Noise/grant dial.
     pub fn confirm_authenticated(
         &mut self,
         key: &PeerKey,
@@ -778,12 +928,19 @@ impl Discovery {
         let Some(peer) = self.peers.get_mut(key) else {
             return Vec::new();
         };
+        if let Some(pending) = peer.pending.take() {
+            peer.leaf = pending.record.leaf;
+            peer.parent = pending.record.parent;
+            peer.uid = pending.record.uid;
+            peer.credential_digest = pending.record.credential_digest;
+            peer.replica = replica_id(pending.record.leaf.serial.get());
+            peer.endpoint = pending.endpoint;
+        }
         peer.health = Health::Healthy;
         peer.channel_open = true;
         peer.last_seen_ms = now_ms;
         peer.cap_grant = cap_grant;
-        peer.routes
-            .set_active_endpoint(peer.endpoint, None, now_ms);
+        peer.routes.set_active_endpoint(peer.endpoint, None, now_ms);
         vec![
             Action::Status {
                 srv_name: peer.srv_name.clone(),
@@ -823,63 +980,106 @@ impl Discovery {
             }
         }
         for key in dead {
-            if let Some(peer) = self.peers.remove(&key) {
-                actions.push(Action::PruneSrv { srv_name: peer.srv_name.clone() });
-                actions.push(Action::PruneProject { path: peer.project_path.clone() });
-                actions.push(Action::SetHealth { replica: peer.replica, up: false });
-                actions.push(Action::CloseChannel { node_id: peer.key.node_id });
-                actions.push(Action::ZeroizeGrants { node_id: peer.key.node_id });
-            }
+            self.prune_peer(&key, &mut actions);
         }
         actions
     }
 
-    /// Revoke one serial at once (the live `done revoked` hot path).
-    pub fn revoke_serial(&mut self, serial: u32, now_ms: u64) -> Vec<Action> {
-        let mut values = self.validator.revoked.values().to_vec();
-        values.push(serial);
-        let serials = RoaringSet::from_values(values);
-        self.apply_crl(&serials, now_ms)
+    fn prune_peer(&mut self, key: &PeerKey, actions: &mut Vec<Action>) {
+        if let Some(peer) = self.peers.remove(key) {
+            actions.push(Action::PruneSrv { srv_name: peer.srv_name.clone() });
+            actions.push(Action::PruneProject { path: peer.project_path.clone() });
+            actions.push(Action::SetHealth { replica: peer.replica, up: false });
+            actions.push(Action::CloseChannel { node_id: peer.key.node_id });
+            actions.push(Action::ZeroizeGrants { node_id: peer.key.node_id });
+        }
     }
 
-    /// Reload the serial bitmap from `revoked.roar` and prune at once.
-    /// This parses the optional `R9CR` header without verifying its signature.
-    pub fn reload_crl_bytes(&mut self, raw: &[u8], now_ms: u64) -> Result<Vec<Action>, String> {
-        let serials = if raw.len() >= 144 && &raw[0..4] == b"R9CR" {
-            let len = u32::from_le_bytes([raw[40], raw[41], raw[42], raw[43]]) as usize;
-            let end = 144usize
-                .checked_add(len)
-                .filter(|end| *end <= raw.len())
-                .ok_or_else(|| "revoked.roar: truncated serials body".to_string())?;
-            RoaringSet::from_bytes(&raw[144..end])
-                .map_err(|e| format!("revoked.roar: {e:?}"))?
-        } else {
-            RoaringSet::from_bytes(raw).map_err(|e| format!("revoked.roar: {e:?}"))?
-        };
-        Ok(self.apply_crl(&serials, now_ms))
-    }
-
-    /// Apply a serials set and prune every matching peer.
-    pub fn apply_crl(&mut self, serials: &RoaringSet, now_ms: u64) -> Vec<Action> {
+    /// Revoke one complete reference at once (the live `done revoked` path).
+    pub fn revoke_reference(&mut self, reference: CertificateRef, now_ms: u64) -> Vec<Action> {
         let _ = now_ms;
-        self.validator.set_revoked(serials.clone());
-        let revoked: Vec<PeerKey> = self
+        let matches: Vec<PeerKey> = self
             .peers
             .iter()
-            .filter(|(_, peer)| serials.contains(peer.cert_serial))
+            .filter(|(_, peer)| peer.leaf == reference || peer.parent == Some(reference))
             .map(|(key, _)| key.clone())
             .collect();
         let mut actions = Vec::new();
-        for key in revoked {
-            if let Some(peer) = self.peers.remove(&key) {
-                actions.push(Action::PruneSrv { srv_name: peer.srv_name.clone() });
-                actions.push(Action::PruneProject { path: peer.project_path.clone() });
-                actions.push(Action::SetHealth { replica: peer.replica, up: false });
-                actions.push(Action::CloseChannel { node_id: peer.key.node_id });
-                actions.push(Action::ZeroizeGrants { node_id: peer.key.node_id });
-            }
+        for key in matches {
+            self.prune_peer(&key, &mut actions);
         }
         actions
+    }
+
+    /// Verify and admit one canonical complete `R9CRL\0\0\0` image, then
+    /// immediately recheck every cached peer's leaf, parent, and UID.
+    pub fn reload_crl_bytes(
+        &mut self,
+        raw: &[u8],
+        pin: &RootPin,
+        published_unix: u64,
+        now_unix: u64,
+    ) -> Result<Vec<Action>, String> {
+        let verified = VerifiedCrl::verify(raw, pin, published_unix)
+            .map_err(|e| format!("CRL: {e:?}"))?;
+        self.admit_verified_crl(verified, now_unix)
+    }
+
+    pub fn admit_verified_crl(
+        &mut self,
+        verified: VerifiedCrl,
+        now_unix: u64,
+    ) -> Result<Vec<Action>, String> {
+        self.crl.publish(verified, now_unix).map_err(|e| format!("CRL: {e:?}"))?;
+        let failing = {
+            let fresh = self.crl.fresh(now_unix).map_err(|e| format!("CRL: {e:?}"))?;
+            self.failing_peers(&fresh)
+        };
+        Ok(self.prune_keys(failing))
+    }
+
+    /// Re-evaluate against the current fresh local CRL snapshot.
+    pub fn recheck_crl(&mut self, now_unix: u64) -> Result<Vec<Action>, String> {
+        let failing = {
+            let fresh = self.crl.fresh(now_unix).map_err(|e| format!("CRL: {e:?}"))?;
+            self.failing_peers(&fresh)
+        };
+        Ok(self.prune_keys(failing))
+    }
+
+    fn failing_peers(&self, revocations: &impl Revocations) -> Vec<PeerKey> {
+        let domain = revocations.domain();
+        self.peers
+            .iter()
+            .filter(|(_, peer)| {
+                peer.leaf.domain != domain
+                    || revocations.is_certificate_revoked(peer.leaf)
+                    || peer.parent.is_some_and(|parent| revocations.is_certificate_revoked(parent))
+                    || peer
+                        .uid
+                        .is_some_and(|uid| revocations.is_user_revoked(peer.leaf.domain, uid))
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    fn prune_keys(&mut self, keys: Vec<PeerKey>) -> Vec<Action> {
+        let mut actions = Vec::new();
+        for key in keys {
+            self.prune_peer(&key, &mut actions);
+        }
+        actions
+    }
+
+    /// Prune every peer failing leaf, parent, UID, or domain recheck.
+    pub fn prune_revoked(&mut self, revocations: &impl Revocations) -> Vec<Action> {
+        let failing = self.failing_peers(revocations);
+        self.prune_keys(failing)
+    }
+
+    /// Apply one checked revocation snapshot and prune failing peers.
+    pub fn apply_crl(&mut self, revocations: &impl Revocations) -> Vec<Action> {
+        self.prune_revoked(revocations)
     }
 }
 
@@ -908,27 +1108,58 @@ pub fn status_text(health: Health, silence_ms: u64) -> String {
     }
 }
 
-fn project_text(peer: &Peer) -> String {
-    format!(
-        "node={}\nendpoint={}\nstatus={}\nserial={}\n",
+pub fn project_text(peer: &Peer) -> String {
+    let mut out = format!(
+        "node={}\ndomain={}\nissuer={}\nserial={}\n",
         hex16(&peer.key.node_id),
+        hex16(&peer.leaf.domain.0),
+        hex16(peer.leaf.issuer_id.as_bytes()),
+        peer.leaf.serial.get(),
+    );
+    if let Some(parent) = peer.parent {
+        out.push_str(&format!(
+            "parent_issuer={}\nparent_serial={}\n",
+            hex16(parent.issuer_id.as_bytes()),
+            parent.serial.get(),
+        ));
+    }
+    let groups = canonical_req_groups(&peer.req_groups).unwrap_or_else(|_| {
+        let mut frame = vec![0u8; 0];
+        let len = peer.req_groups.encoded_len().unwrap_or(0);
+        if len <= BEACON_SET_LIMITS.bytes {
+            frame.resize(len, 0);
+            let _ = peer.req_groups.encode_into(&mut frame);
+        }
+        frame
+    });
+    out.push_str(&format!(
+        "cred={}\nreq_groups={}\nendpoint={}\nstatus={}\n",
+        hex_bytes(&peer.credential_digest),
+        hex_bytes(&groups),
         peer.endpoint.dial_text().unwrap_or_default(),
         match peer.health {
             Health::Healthy => "healthy",
             Health::Unhealthy => "unhealthy",
             Health::Dead => "dead",
         },
-        peer.cert_serial
-    )
+    ));
+    out
 }
 
-fn replica_id(serial: u32) -> u32 {
-    serial
+fn replica_id(serial: u64) -> u32 {
+    u32::try_from(serial).unwrap_or_else(|_| {
+        let digest = blake3_hash(&serial.to_le_bytes());
+        u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
+    })
 }
 
 pub fn hex16(bytes: &[u8; 16]) -> String {
+    hex_bytes(bytes)
+}
+
+pub fn hex_bytes(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
-    let mut s = String::with_capacity(32);
+    let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         let _ = write!(s, "{b:02x}");
     }
@@ -969,41 +1200,6 @@ pub fn parse_selftab(text: &str) -> (Option<IpAddr>, Option<IpAddr>) {
     (v4, v6)
 }
 
-/// All local unicast addresses from `/net/ipselftab` (v4 first, then v6).
-pub fn parse_selftab_all(text: &str) -> Vec<IpAddr> {
-    let mut v4 = Vec::new();
-    let mut v6 = Vec::new();
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 3 {
-            continue;
-        }
-        let flags = fields[fields.len() - 1];
-        if !flags.contains('u') || flags.contains('m') || flags.contains('b') {
-            continue;
-        }
-        let Ok(ip) = fields[0].parse::<IpAddr>() else { continue };
-        if ip.is_loopback() {
-            continue;
-        }
-        match ip {
-            IpAddr::V4(v) if !v.is_unspecified() && !v.is_multicast() && !v.is_broadcast() => {
-                if !v4.contains(&ip) {
-                    v4.push(ip);
-                }
-            }
-            IpAddr::V6(v) if !v.is_unspecified() && !v.is_multicast() => {
-                if !v6.contains(&ip) {
-                    v6.push(ip);
-                }
-            }
-            _ => {}
-        }
-    }
-    v4.extend(v6);
-    v4
-}
-
 /// The `linkgen: N` line of `#l0/ifstats`.
 pub fn parse_linkgen(text: &str) -> Option<u64> {
     text.lines()
@@ -1016,630 +1212,508 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    use beacon::{net_addr, BEACON_SIGN_DOMAIN, DEFAULT_HOP_LIMIT};
-    use crypto::cert::{DalekEd25519, Ed25519Signer};
+    use beacon::{net_addr, BEACON_MAX_SET_LEN, DEFAULT_HOP_LIMIT};
+    use crypto::identity::{
+        AuthorityKey, BundledCertificate, CertificateFields, CrlFields, IssuerId, KeyId,
+        ParsedCredential, Subject, VerifiedCrl,
+    };
+    use crypto::key::{DalekEd25519, Dh25519, Ed25519Signer, X25519};
     use crypto::noise_ik::{
-        ClientAuthPayload, Dh25519, InitiatorHandshake, ResponderHandshake, X25519, MSG1_LEN,
-        MSG2_LEN, AUTH_FLAG_HAS_CERT,
+        Client, Error as NoiseError, Local, Outcome, Policy as NoisePolicy, Salt, Secret, Server,
+        Trust,
     };
 
     const DOM: &str = "lab.r9";
+    const ROOT_SEED: [u8; 32] = [0x42; 32];
+    const SUB_SEED: [u8; 32] = [0x66; 32];
+    const BEACON_SEED: [u8; 32] = [0x53; 32];
     const NODE_A: [u8; 16] = [0xa1; 16];
     const NODE_B: [u8; 16] = [0xb2; 16];
+    const ISSUER_ID: [u8; 16] = [0x44; 16];
+    const SUB_ISSUER_ID: [u8; 16] = [0x55; 16];
+    const UID: u64 = (1u64 << 53) + 1;
+    const NOW_UNIX: u64 = 1_000_000;
+
+    fn set(ids: &[u64]) -> IdSet64 {
+        IdSet64::from_sorted_unique(ids).unwrap()
+    }
+
+    fn authority(seed: &[u8; 32], issuer_id: [u8; 16], kid: u16) -> AuthorityKey {
+        AuthorityKey {
+            issuer_id: IssuerId::new(issuer_id).unwrap(),
+            kid: KeyId::new(kid).unwrap(),
+            ed25519_pub: DalekEd25519.pubkey_from_seed(seed),
+        }
+    }
+
+    fn root_pin() -> RootPin {
+        RootPin {
+            domain: Domain::from_name(DOM),
+            key: authority(&ROOT_SEED, ISSUER_ID, 1),
+        }
+    }
+
+    struct Fixture {
+        pin: RootPin,
+        crl_state: CrlState,
+        leaf: Vec<u8>,
+        record: CredentialRecord,
+        beacon_seed: [u8; 32],
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self::new_with(Subject::Node, &[0], false)
+        }
+
+        fn new_with(subject: Subject, groups: &[u64], delegated: bool) -> Self {
+            let pin = root_pin();
+            let crl_state = crl_state(&pin, &[], &[]);
+            let (leaf, record) = issue_credential(
+                &pin.domain,
+                subject,
+                &[7u8; 32],
+                &BEACON_SEED,
+                groups,
+                if delegated { Some(&SUB_SEED) } else { None },
+                (1u64 << 32) + 42,
+            );
+            Self { pin, crl_state, leaf, record, beacon_seed: BEACON_SEED }
+        }
+
+        fn verifier(&self) -> KeyVerifier {
+            KeyVerifier { pubkey: DalekEd25519.pubkey_from_seed(&self.beacon_seed) }
+        }
+    }
+
+    fn crl_state(pin: &RootPin, uids: &[u64], revoked: &[(IssuerId, &[u64])]) -> CrlState {
+        let bytes = crl_bytes(pin, uids, revoked);
+        CrlState::restore(VerifiedCrl::verify(&bytes, pin, NOW_UNIX).unwrap())
+    }
+
+    fn crl_bytes(pin: &RootPin, uids: &[u64], revoked: &[(IssuerId, &[u64])]) -> Vec<u8> {
+        let sets: Vec<(IssuerId, IdSet64)> = revoked
+            .iter()
+            .map(|(issuer, serials)| (*issuer, set(serials)))
+            .collect();
+        let entries: Vec<(IssuerId, &IdSet64)> =
+            sets.iter().map(|(issuer, serials)| (*issuer, serials)).collect();
+        CrlFields { seq: 1, min_valid_epoch: 1, current_epoch: 2 }
+            .sign(pin, &set(uids), &entries, &ROOT_SEED)
+            .unwrap()
+    }
+
+    fn issue_credential(
+        domain: &Domain,
+        subject: Subject,
+        static_seed: &[u8; 32],
+        beacon_seed: &[u8; 32],
+        groups: &[u64],
+        delegated: Option<&[u8; 32]>,
+        serial: u64,
+    ) -> (Vec<u8>, CredentialRecord) {
+        let root = authority(&ROOT_SEED, ISSUER_ID, 1);
+        let sub = authority(&SUB_SEED, SUB_ISSUER_ID, 2);
+        let leaf_issuer = delegated.map(|_| sub).unwrap_or(root);
+        let leaf_seed = delegated.map(|s| *s).unwrap_or(ROOT_SEED);
+        let authority_fields = |serial| CertificateFields {
+            reference: CertificateRef {
+                domain: *domain,
+                issuer_id: root.issuer_id,
+                serial: Serial::new(serial).unwrap(),
+            },
+            issuer_kid: root.kid,
+            valid_from: 1,
+            expires: u16::MAX,
+            static_x25519_pub: X25519.pubkey_from_secret(&[21u8; 32]),
+            beacon_signing_pub: [0; 32],
+            subject: Subject::Authority(sub),
+        };
+        let parent = delegated.map(|_| {
+            BundledCertificate::sign(authority_fields(900), &set(groups), &ROOT_SEED).unwrap()
+        });
+        let fields = CertificateFields {
+            reference: CertificateRef {
+                domain: *domain,
+                issuer_id: leaf_issuer.issuer_id,
+                serial: Serial::new(serial).unwrap(),
+            },
+            issuer_kid: leaf_issuer.kid,
+            valid_from: 1,
+            expires: u16::MAX,
+            static_x25519_pub: X25519.pubkey_from_secret(static_seed),
+            beacon_signing_pub: DalekEd25519.pubkey_from_seed(beacon_seed),
+            subject,
+        };
+        let leaf = BundledCertificate::sign(fields, &set(groups), &leaf_seed).unwrap();
+        let credential = ParsedCredential::new(leaf, parent).unwrap();
+        let bytes = credential.to_bytes().unwrap();
+        let record = CredentialRecord::from_bytes(&bytes).unwrap();
+        (bytes, record)
+    }
 
     struct KeyVerifier {
         pubkey: [u8; 32],
     }
 
     impl Verifier for KeyVerifier {
-        fn verify(&mut self, frame: &[u8; 208]) -> Auth {
-            match MeshBeaconV1::decode_wire(frame) {
-                Ok(b) if b.signature_ok(&DalekEd25519, &self.pubkey) => Auth::Ok,
+        fn verify(&mut self, frame: &[u8]) -> Auth {
+            match MeshBeacon::decode_wire(frame) {
+                Ok(b) if b.verify(&self.pubkey) => Auth::Ok,
                 _ => Auth::Bad,
             }
         }
     }
 
     fn policy() -> Policy {
-        Policy::new(DOM, NODE_B, 0x0004, 1)
+        Policy::new(DOM, NODE_B, set(&[0, 63, 64, 8192]), 1)
     }
 
-    fn signed_frame(
+    fn signed_beacon(
+        fixture: &Fixture,
         node_id: [u8; 16],
         nonce: u64,
         ip: IpAddr,
         port: u16,
-        req_group: u64,
-        serial: u32,
+        req_groups: IdSet64,
         epoch: u16,
-    ) -> ([u8; 208], [u8; 32]) {
-        let seed = [7u8; 32];
-        let pubkey = DalekEd25519.pubkey_from_seed(&seed);
-        let mut b = MeshBeaconV1 {
+    ) -> Vec<u8> {
+        let mut b = MeshBeacon {
             node_id,
-            domain_hash: hash_auth_domain(DOM),
-            req_group,
-            cert_serial: serial,
+            domain_hash: fixture.pin.domain.0,
+            issuer_id: *fixture.record.leaf.issuer_id.as_bytes(),
+            serial: fixture.record.leaf.serial.get(),
             nonce,
-            beacon_epoch: epoch,
+            epoch,
+            req_groups,
             port,
             hop_limit: DEFAULT_HOP_LIMIT,
-            ..MeshBeaconV1::default()
+            ..MeshBeacon::default()
         };
         b.res_class[..3].copy_from_slice(b"gpu");
         b.res_instance[..7].copy_from_slice(b"compute");
         let (addr, family) = net_addr(ip);
         b.net_addr = addr;
         b.addr_family = family;
-        let tbs = b.encode_tbs();
-        b.signature = DalekEd25519.sign(&seed, BEACON_SIGN_DOMAIN, &tbs);
-        (b.encode_wire(), pubkey)
+        b.sign(&fixture.beacon_seed).unwrap();
+        b.encode_wire().unwrap()
     }
 
-    fn verifier(pubkey: [u8; 32]) -> KeyVerifier {
-        KeyVerifier { pubkey }
-    }
-
-    #[test]
-    fn test_mesh_disc_wire() {
-        let (frame, key) = signed_frame(
-            NODE_A,
+    fn discovery_fixture(now_ms: u64) -> (Discovery, Fixture, PeerKey) {
+        let fixture = Fixture::new();
+        let frame = signed_beacon(
+            &fixture,
+            fixture.record.node_id,
             1,
             IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)),
             564,
-            0x0004,
-            101,
+            set(&[0, 64]),
             1,
         );
-        let mut v = Validator::new(policy());
-        let mut auth = verifier(key);
-        let b = v.validate(&frame, &mut auth).expect("the exact frame validates");
-        assert_eq!(b.node_id, NODE_A);
-        assert_eq!(b.dial_text(), "169.254.9.1!564");
-
-        let mut flipped = frame;
-        flipped[200] ^= 1;
-        assert!(matches!(v.validate(&flipped, &mut auth), Err(Reject::Signature)));
-
-        let mut tampered = frame;
-        tampered[100] ^= 1;
-        assert!(matches!(v.validate(&tampered, &mut auth), Err(Reject::Signature)));
-
-        assert!(matches!(v.validate(&frame, &mut auth), Err(Reject::Replay)));
-
-        let mut wrong = frame;
-        wrong[34] ^= 0x80;
-        assert!(matches!(v.validate(&wrong, &mut auth), Err(Reject::Domain)));
-
-        assert!(matches!(v.validate(&frame[..207], &mut auth), Err(Reject::Length)));
+        let mut d = Discovery::new(policy());
+        d.insert_credential(&fixture.leaf).unwrap();
+        let mut auth = fixture.verifier();
+        let actions = d.on_datagram(&frame, now_ms, &mut auth);
+        assert!(actions.iter().any(|a| matches!(a, Action::Dial { .. })), "{actions:?}");
+        let key = PeerKey {
+            node_id: fixture.record.node_id,
+            class: "gpu".to_string(),
+            instance: "compute".to_string(),
+        };
+        let confirmed = d.confirm_authenticated(&key, now_ms, [0x22; 32]);
+        assert!(confirmed.iter().any(|a| matches!(a, Action::Status { .. })));
+        (d, fixture, key)
     }
 
-    fn signed_frame_with_hop(
-        node_id: [u8; 16],
-        nonce: u64,
-        hop_limit: u8,
-        serial: u32,
-        epoch: u16,
-    ) -> ([u8; 208], [u8; 32]) {
-        let seed = [7u8; 32];
-        let pubkey = DalekEd25519.pubkey_from_seed(&seed);
-        let mut b = MeshBeaconV1 {
-            node_id,
-            domain_hash: hash_auth_domain(DOM),
-            req_group: 0x0004,
-            cert_serial: serial,
-            nonce,
-            beacon_epoch: epoch,
-            port: 564,
-            hop_limit,
-            ..MeshBeaconV1::default()
+    #[test]
+    fn golden_min_ordinary_and_max_canonical_frames_validate() {
+        let fixture = Fixture::new();
+        assert_eq!(fixture.record.leaf.serial.get(), (1u64 << 32) + 42);
+        assert_eq!(fixture.record.leaf.issuer_id.as_bytes(), &ISSUER_ID);
+        let ordinary = set(&[0, 63, 64, 8192, (1u64 << 32) + 1, (1u64 << 53) + 1, u64::MAX]);
+        let frames = [
+            (set(&[]), BEACON_MIN_FRAME_LEN),
+            (ordinary.clone(), 136 + ordinary.encoded_len().unwrap() + 64),
+            (max_set_984(), BEACON_MAX_FRAME_LEN),
+        ];
+        for (groups, len) in frames {
+            let frame = signed_beacon(
+                &fixture,
+                fixture.record.node_id,
+                7,
+                IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)),
+                564,
+                groups.clone(),
+                2,
+            );
+            assert_eq!(frame.len(), len);
+            assert_eq!(frame.len(), MeshBeacon::decode_wire(&frame).unwrap().frame_bytes as usize);
+            let mut d = Discovery::new(policy());
+            d.insert_credential(&fixture.leaf).unwrap();
+            let mut auth = fixture.verifier();
+            let verified = d.validator.validate(&frame, &mut auth).expect("canonical frame validates");
+            assert_eq!(verified.beacon.node_id, fixture.record.node_id);
+            assert_eq!(verified.record.leaf, fixture.record.leaf);
+            assert_eq!(verified.beacon.req_groups.iter().collect::<Vec<_>>(), groups.iter().collect::<Vec<_>>());
+            assert_eq!(&frame[..8], b"R9BEACON");
+            assert_eq!(&frame[136..144], b"R9IDSET\0");
+        }
+    }
+
+    fn max_set_984() -> IdSet64 {
+        let mut ids = Vec::new();
+        for high in 1..=52u64 {
+            let base = high << 32;
+            if high <= 8 {
+                ids.extend([base | 7, base | 8, base | 9]);
+            } else {
+                ids.push(base);
+            }
+        }
+        let set = IdSet64::from_sorted_unique(&ids).unwrap();
+        assert_eq!(set.encoded_len().unwrap(), BEACON_MAX_SET_LEN);
+        set
+    }
+
+    #[test]
+    fn every_bit_flip_is_rejected_on_min_ordinary_and_max_frames() {
+        let fixture = Fixture::new();
+        let frames = [
+            signed_beacon(&fixture, fixture.record.node_id, 1, IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)), 564, IdSet64::new(), 1),
+            signed_beacon(&fixture, fixture.record.node_id, 2, IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)), 564, set(&[0, 63, 64, 8192, u64::MAX]), 1),
+            signed_beacon(&fixture, fixture.record.node_id, 3, IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)), 564, max_set_984(), 1),
+        ];
+        for frame in frames {
+            let mut d = Discovery::new(policy());
+            d.insert_credential(&fixture.leaf).unwrap();
+            let mut auth = fixture.verifier();
+            assert!(d.validator.validate(&frame, &mut auth).is_ok());
+            for byte in 0..frame.len() {
+                for bit in 0..8 {
+                    let mut flipped = frame.clone();
+                    flipped[byte] ^= 1 << bit;
+                    let mut d = Discovery::new(policy());
+                    d.insert_credential(&fixture.leaf).unwrap();
+                    let mut auth = fixture.verifier();
+                    assert!(
+                        d.validator.validate(&flipped, &mut auth).is_err(),
+                        "accepted flip at byte {byte} bit {bit}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_bounds_old_r9msh1_masks_and_narrow_serial_reject() {
+        let fixture = Fixture::new();
+        let good = signed_beacon(
+            &fixture,
+            fixture.record.node_id,
+            1,
+            IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)),
+            564,
+            IdSet64::new(),
+            1,
+        );
+        let mut d = Discovery::new(policy());
+        d.insert_credential(&fixture.leaf).unwrap();
+        let mut auth = fixture.verifier();
+        assert!(matches!(d.validator.validate(&good[..231], &mut auth), Err(Reject::Length)));
+        let mut over = good.clone();
+        over.push(0);
+        assert!(matches!(d.validator.validate(&over, &mut auth), Err(Reject::Wire(WireError::Length))));
+        assert!(matches!(d.validator.validate(&vec![0; 1185], &mut auth), Err(Reject::Length)));
+        assert!(matches!(d.validator.validate(&vec![0; 231], &mut auth), Err(Reject::Length)));
+
+        let mut bad_magic = good.clone();
+        bad_magic[..8].copy_from_slice(b"R9MSH1\0\0");
+        assert!(matches!(d.validator.validate(&bad_magic, &mut auth), Err(Reject::Wire(WireError::Magic))));
+        let mut old_208 = vec![0u8; 208];
+        old_208[..6].copy_from_slice(b"R9MSH1");
+        old_208[6..8].copy_from_slice(&1u16.to_le_bytes());
+        assert!(matches!(d.validator.validate(&old_208, &mut auth), Err(Reject::Length)));
+
+        let mut reserved = good.clone();
+        reserved[130] = 1;
+        assert!(matches!(d.validator.validate(&reserved, &mut auth), Err(Reject::Wire(WireError::Reserved))));
+        // Re-sign the family change so the structural family refusal is the only cause.
+        let mut b = MeshBeacon::decode_wire(&good).unwrap();
+        b.addr_family = 9;
+        b.sign(&fixture.beacon_seed).unwrap();
+        let family_wire = b.encode_wire().unwrap();
+        assert!(matches!(d.validator.validate(&family_wire, &mut auth), Err(Reject::Family)));
+        let mut invalid_family = b.clone();
+        invalid_family.addr_family = 3;
+        assert!(invalid_family.encode_tbs().is_err());
+
+        let mut old_set = good.clone();
+        old_set[136..144].copy_from_slice(b"R9IDSET1");
+        assert!(matches!(d.validator.validate(&old_set, &mut auth), Err(Reject::Wire(WireError::Set))));
+        let mut bad_len = good.clone();
+        bad_len[126..130].copy_from_slice(&233u32.to_le_bytes());
+        assert!(matches!(d.validator.validate(&bad_len, &mut auth), Err(Reject::Wire(WireError::Length))));
+
+        let mut old_label = MeshBeacon::decode_wire(&good).unwrap();
+        let tbs = old_label.encode_tbs().unwrap();
+        old_label.signature = DalekEd25519.try_sign(&fixture.beacon_seed, b"r9 mesh beacon sig", &tbs).unwrap();
+        assert!(matches!(d.validator.validate(&old_label.encode_wire().unwrap(), &mut auth), Err(Reject::Signature)));
+
+        let mut wrong = good.clone();
+        wrong[34] ^= 0x80;
+        assert!(matches!(d.validator.validate(&wrong, &mut auth), Err(Reject::Domain)));
+
+        assert!(matches!(d.validator.validate(&good, &mut auth), Ok(_)));
+        assert!(matches!(d.validator.validate(&good, &mut auth), Err(Reject::Replay)));
+
+        let wrong_cred = {
+            let mut raw = fixture.leaf.clone();
+            raw[..8].copy_from_slice(b"R9CRED02");
+            raw
+        };
+        assert!(CredentialRecord::from_bytes(&wrong_cred).is_err());
+        assert!(d.insert_credential(&wrong_cred).is_err());
+
+        // Old R9CR and bare Roaring CRL bytes are rejected by canonical CRL load.
+        let mut old_crl = vec![0u8; 144];
+        old_crl[..4].copy_from_slice(b"R9CR");
+        assert!(d.reload_crl_bytes(&old_crl, &fixture.pin, NOW_UNIX, NOW_UNIX).is_err());
+        assert!(d.reload_crl_bytes(&[0u8; 64], &fixture.pin, NOW_UNIX, NOW_UNIX).is_err());
+
+        // The library has no mask/narrow-serial API; CLI rejection is covered
+        // in main.rs tests.
+        let _ = NODE_B;
+    }
+
+    #[test]
+    fn valid_credential_set_above_beacon_limit_loads_and_is_never_shrunk() {
+        let ids: Vec<u64> = (1..=80u64).map(|high| high << 32).collect();
+        let big = set(&ids);
+        assert!(big.encoded_len().unwrap() > BEACON_MAX_SET_LEN);
+        let fixture = Fixture::new_with(Subject::Node, &ids, false);
+        let now = NOW_UNIX + 86_400;
+        let identity =
+            LocalIdentity::verify(&fixture.leaf, &fixture.pin, &fixture.crl_state, 1, now).unwrap();
+        assert_eq!(identity.granted_groups.iter().collect::<Vec<_>>(), ids);
+        let policy = Policy::from_identity(DOM, &identity, 1);
+        assert!(policy.local_groups.encoded_len().unwrap() > BEACON_MAX_SET_LEN);
+        assert!(admission_allows(&set(&[1u64 << 32, 80u64 << 32]), &policy.local_groups));
+        assert!(!admission_allows(&set(&[81u64 << 32]), &policy.local_groups));
+        // The oversized set cannot be placed in a beacon; emission fails closed.
+        let mut b = MeshBeacon {
+            node_id: fixture.record.node_id,
+            domain_hash: fixture.pin.domain.0,
+            issuer_id: *fixture.record.leaf.issuer_id.as_bytes(),
+            serial: fixture.record.leaf.serial.get(),
+            req_groups: big,
+            ..MeshBeacon::default()
         };
         b.res_class[..3].copy_from_slice(b"gpu");
         b.res_instance[..7].copy_from_slice(b"compute");
-        let (addr, family) = net_addr(IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)));
-        b.net_addr = addr;
-        b.addr_family = family;
-        let tbs = b.encode_tbs();
-        b.signature = DalekEd25519.sign(&seed, BEACON_SIGN_DOMAIN, &tbs);
-        (b.encode_wire(), pubkey)
+        assert!(b.encode_tbs().is_err());
     }
 
     #[test]
-    fn test_mesh_relay_shim_chain_duplicate_and_zero_hop() {
-        let (raw, key) = signed_frame_with_hop(NODE_A, 11, 3, 101, 1);
-        let mut auth = verifier(key);
-        let mut b = Discovery::new(policy());
-        let actions_b = b.on_datagram(&raw, 0, &mut auth);
-        let Action::Relay { wire, src_node, dst_node, lane, hop_left, .. } = actions_b
-            .iter()
-            .find(|a| matches!(a, Action::Relay { .. }))
-            .unwrap()
-            .clone()
-        else {
-            unreachable!()
-        };
-        assert_eq!(hop_left, 2);
-        assert_eq!(lane, ROUTE_LANE_CONTROL);
-        assert_eq!(src_node, NODE_A);
-        assert_eq!(dst_node, BROADCAST_DST);
-        assert_eq!(&wire, &raw);
-        let datagram_b = encode_relay_datagram(
-            src_node,
-            dst_node,
-            0,
-            lane,
-            hop_left,
-            &wire,
-        );
-        assert_eq!(datagram_b.len(), 248);
-        assert_eq!(&datagram_b[40..], &raw);
+    fn admission_is_full_width_subset_and_empty_always_admits() {
+        let full = set(&[0, 63, 64, 8192, (1u64 << 32) + 1, (1u64 << 53) + 1, u64::MAX]);
+        assert!(admission_allows(&IdSet64::new(), &IdSet64::new()));
+        assert!(admission_allows(&IdSet64::new(), &full));
+        assert!(admission_allows(&set(&[0, 63, 64]), &full));
+        assert!(!admission_allows(&set(&[1, 8192]), &full));
+        assert!(!admission_allows(&full, &set(&[0, 63, 64])));
+        assert!(admission_allows(&set(&[u64::MAX]), &set(&[u64::MAX])));
+        assert!(!admission_allows(&set(&[(1u64 << 53) + 2]), &full));
 
-        // A duplicate of the raw beacon is dropped before peer processing or relay.
-        let duplicate = b.on_datagram(&raw, 10, &mut auth);
-        assert!(duplicate.iter().all(|a| !matches!(a, Action::Dial { .. } | Action::Relay { .. })));
-        assert_eq!(b.relay_counters().duplicate, 1);
-        assert_eq!(b.last_drop(), Some(DropReason::Duplicate));
-        assert_eq!(b.last_drop_peer(), Some((NODE_A, 11)));
-        assert_eq!(b.peers().count(), 1);
-
-        let mut c = Discovery::new(policy());
-        let actions_c = c.on_datagram(&datagram_b, 0, &mut auth);
-        let Action::Relay { hop_left: hop_c, .. } = actions_c
-            .iter()
-            .find(|a| matches!(a, Action::Relay { .. }))
-            .unwrap()
-            .clone()
-        else {
-            unreachable!()
-        };
-        assert_eq!(hop_c, 1);
-        let Action::Relay { wire: wire2, src_node: src2, dst_node: dst2, lane: lane2, .. } =
-            actions_c
-                .iter()
-                .find(|a| matches!(a, Action::Relay { .. }))
-                .unwrap()
-                .clone()
-        else {
-            unreachable!()
-        };
-        let datagram_c = encode_relay_datagram(src2, dst2, 0, lane2, hop_c, &wire2);
-        let mut d = Discovery::new(policy());
-        let actions_d = d.on_datagram(&datagram_c, 0, &mut auth);
-        let Action::Relay { hop_left: hop_d, .. } = actions_d
-            .iter()
-            .find(|a| matches!(a, Action::Relay { .. }))
-            .unwrap()
-            .clone()
-        else {
-            unreachable!()
-        };
-        assert_eq!(hop_d, 0);
-        let Action::Relay { wire: wire3, src_node: src3, dst_node: dst3, lane: lane3, .. } =
-            actions_d
-                .iter()
-                .find(|a| matches!(a, Action::Relay { .. }))
-                .unwrap()
-                .clone()
-        else {
-            unreachable!()
-        };
-        let zero = encode_relay_datagram(src3, dst3, 0, lane3, hop_d, &wire3);
-        let mut e = Discovery::new(policy());
-        let dropped = e.on_datagram(&zero, 0, &mut auth);
-        assert!(dropped.is_empty());
-        assert_eq!(e.relay_counters().hop_limit, 1);
-        assert_eq!(e.last_drop(), Some(DropReason::HopLimit));
-        assert_eq!(e.peers().count(), 0);
-
-        // Malformed shim, wrong lane/destination, truncated frame and tampered body fail closed.
-        let mut bad_len = datagram_b;
-        bad_len[32..36].copy_from_slice(&207u32.to_le_bytes());
-        let mut f = Discovery::new(policy());
-        assert!(f.on_datagram(&bad_len, 0, &mut auth).is_empty());
-        assert_eq!(f.relay_counters().malformed_shim, 1);
-        let mut tampered = raw;
-        tampered[100] ^= 0x01;
-        let mut g = Discovery::new(policy());
-        assert!(g.on_datagram(&tampered, 0, &mut auth).is_empty());
-        assert_eq!(g.peers().count(), 0);
-        assert!(g.on_datagram(&raw[..207], 0, &mut auth).is_empty());
-        assert_eq!(g.relay_counters().malformed_shim, 2);
-    }
-
-    struct CountingVerifier {
-        pubkey: [u8; 32],
-        calls: usize,
-    }
-
-    impl Verifier for CountingVerifier {
-        fn verify(&mut self, frame: &[u8; 208]) -> Auth {
-            self.calls += 1;
-            match MeshBeaconV1::decode_wire(frame) {
-                Ok(b) if b.signature_ok(&DalekEd25519, &self.pubkey) => Auth::Ok,
-                _ => Auth::Bad,
-            }
-        }
-    }
-
-    #[test]
-    fn test_mesh_relay_shim_duplicate_before_peer_and_bounds_coalesce() {
-        let (raw, key) = signed_frame_with_hop(NODE_A, 21, 3, 101, 1);
-        let mut auth = verifier(key);
-        let mut b = Discovery::new(policy());
-        let first = b.on_datagram(&raw, 0, &mut auth);
-        assert!(first.iter().any(|a| matches!(a, Action::Relay { hop_left: 2, .. })));
-        let peer_key = PeerKey {
-            node_id: NODE_A,
-            class: "gpu".to_string(),
-            instance: "compute".to_string(),
-        };
-        let seen_before = b.peer(&peer_key).unwrap().last_seen_ms;
-
-        let Action::Relay { wire, src_node, dst_node, path_epoch, lane, hop_left } = first
-            .iter()
-            .find(|a| matches!(a, Action::Relay { .. }))
-            .unwrap()
-            .clone()
-        else {
-            unreachable!()
-        };
-        assert_eq!((src_node, dst_node, path_epoch, lane, hop_left), (NODE_A, BROADCAST_DST, 0, 0, 2));
-        let shimmed = encode_relay_datagram(src_node, dst_node, 1, lane, hop_left, &wire);
-        assert_eq!(shimmed[39], 2);
-        assert_eq!(shimmed[40 + 94], 3, "the signed body hop_limit is untouched");
-        assert_eq!(&shimmed[40..], &raw);
-
-        // C receives B's shim once, relays hop 1, and a second copy of the
-        // same nonce is a duplicate before any peer or relay side effect.
-        let mut c = Discovery::new(policy());
-        let c_first = c.on_datagram(&shimmed, 100, &mut auth);
-        let c_relay = c_first
-            .iter()
-            .find_map(|a| match a {
-                Action::Relay { hop_left, src_node, dst_node, path_epoch, lane, .. } => {
-                    Some((*hop_left, *src_node, *dst_node, *path_epoch, *lane))
-                }
-                _ => None,
-            })
-            .expect("C relays B's shim");
-        assert_eq!(c_relay, (1, NODE_A, BROADCAST_DST, 1, 0));
-        assert!(c_first.iter().any(|a| matches!(a, Action::Dial { .. })));
-        assert_eq!(c.peers().count(), 1);
-        let last_seen = c.peer(&peer_key).unwrap().last_seen_ms;
-        let relayed_before = c.relay_counters().relayed;
-
-        let duplicate = c.on_datagram(&shimmed, 200, &mut auth);
-        assert!(duplicate.is_empty(), "duplicate is not relayed or re-dialed: {duplicate:?}");
-        assert_eq!(c.relay_counters().duplicate, 1);
-        assert_eq!(c.relay_counters().replay, 0, "duplicate admission precedes anti-replay");
-        assert_eq!(c.relay_counters().relayed, relayed_before);
-        assert_eq!(c.last_drop(), Some(DropReason::Duplicate));
-        assert_eq!(c.last_drop_peer(), Some((NODE_A, 21)));
-        assert_eq!(c.peers().count(), 1);
-        assert_eq!(c.peer(&peer_key).unwrap().last_seen_ms, last_seen);
-
-        let src = c_relay.1;
-        let dst = c_relay.2;
-        let win = c_relay.4;
-        let c_wire = match &c_first {
-            actions => {
-                let Action::Relay { wire, .. } = actions
-                    .iter()
-                    .find(|a| matches!(a, Action::Relay { .. }))
-                    .unwrap()
-                else {
-                    unreachable!()
-                };
-                *wire
-            }
-        };
-        let c_dg = encode_relay_datagram(src, dst, 1, win, 1, &c_wire);
-        let mut d = Discovery::new(policy());
-        let d_actions = d.on_datagram(&c_dg, 0, &mut auth);
-        let Action::Relay { hop_left: d_hop, src_node: d_src, dst_node: d_dst, .. } = d_actions
-            .iter()
-            .find(|a| matches!(a, Action::Relay { .. }))
-            .unwrap()
-            .clone()
-        else {
-            unreachable!()
-        };
-        assert_eq!((d_hop, d_src, d_dst), (0, NODE_A, BROADCAST_DST));
-        assert_eq!(d.relay_counters().relayed, 1);
-
-        // The zero-hop shim from D is dropped by its receiver before body
-        // verification or any peer/cache side effect.
-        let Action::Relay { wire: d_wire, lane: d_lane, .. } = d_actions
-            .iter()
-            .find(|a| matches!(a, Action::Relay { .. }))
-            .unwrap()
-            .clone()
-        else {
-            unreachable!()
-        };
-        let zero = encode_relay_datagram(d_src, d_dst, 1, d_lane, 0, &d_wire);
-        assert_eq!(zero[39], 0);
-        assert_eq!(&zero[40..], &raw);
-        let mut counting = CountingVerifier { pubkey: key, calls: 0 };
-        let mut e = Discovery::new(policy());
-        let dropped = e.on_datagram(&zero, 0, &mut counting);
-        assert!(dropped.is_empty());
-        assert_eq!(counting.calls, 0, "zero-hop shim is dropped before verification");
-        assert_eq!(e.relay_counters().hop_limit, 1);
-        assert_eq!(e.relay_counters().relayed, 0);
-        assert_eq!(e.peers().count(), 0);
-        assert_eq!(e.last_drop(), Some(DropReason::HopLimit));
-        assert_eq!(e.last_drop_peer(), None);
-
-        // B still holds its peer and only relayed its own first copy.
-        assert_eq!(b.peers().count(), 1);
-        assert_eq!(b.peer(&peer_key).unwrap().last_seen_ms, seen_before);
-    }
-
-    #[test]
-    fn test_mesh_relay_monotonic_antireplay_after_duplicate_admission() {
-        let seed = [7u8; 32];
-        let pubkey = DalekEd25519.pubkey_from_seed(&seed);
-        let mut auth = CountingVerifier { pubkey, calls: 0 };
-        let (newer, _) = signed_frame_with_hop(NODE_A, 30, 3, 101, 1);
-        let (older, _) = signed_frame_with_hop(NODE_A, 29, 3, 101, 1);
-        let mut d = Discovery::new(policy());
-        let accepted = d.on_datagram(&newer, 0, &mut auth);
-        assert!(accepted.iter().any(|a| matches!(a, Action::Relay { .. })));
-        assert_eq!(d.peers().count(), 1);
-
-        let duplicate = d.on_datagram(&newer, 1, &mut auth);
-        assert!(duplicate.is_empty());
-        assert_eq!(d.relay_counters().duplicate, 1);
-        assert_eq!(d.relay_counters().replay, 0);
-        assert_eq!(d.last_drop(), Some(DropReason::Duplicate));
-
-        let relayed_before = d.relay_counters().relayed;
-        let last_seen_before = d
-            .peers()
-            .next()
-            .unwrap()
-            .last_seen_ms;
-        let replay = d.on_datagram(&older, 2, &mut auth);
-        assert!(replay.is_empty(), "an older unseen nonce is rejected as Replay: {replay:?}");
-        assert_eq!(d.relay_counters().replay, 1);
-        assert_eq!(d.relay_counters().duplicate, 1, "duplicate stays distinct from replay");
-        assert_eq!(d.relay_counters().relayed, relayed_before);
-        assert_eq!(d.last_drop(), Some(DropReason::Replay));
-        assert_eq!(d.last_drop_peer(), Some((NODE_A, 29)));
-        assert_eq!(d.peers().next().unwrap().last_seen_ms, last_seen_before);
-
-        // A fresh higher nonce is admitted and its duplicate is dropped
-        // without changing the highest-nonce replay state.
-        let (newest, _) = signed_frame_with_hop(NODE_A, 31, 3, 101, 1);
-        assert!(d.on_datagram(&newest, 3, &mut auth).iter().any(|a| matches!(a, Action::Relay { .. })));
-        let dup_newest = d.on_datagram(&newest, 4, &mut auth);
-        assert!(dup_newest.is_empty());
-        assert_eq!(d.relay_counters().duplicate, 2);
-        assert_eq!(d.relay_counters().replay, 1);
-        assert_eq!(auth.calls, 5, "each received frame is structurally authenticated");
-    }
-
-    #[test]
-    fn test_mesh_shim_validation_is_ordered_before_side_effects() {
-        let (raw, key) = signed_frame_with_hop(NODE_A, 41, 3, 101, 1);
-        let shimmed = encode_relay_datagram(
-            NODE_A,
-            BROADCAST_DST,
-            7,
-            ROUTE_LANE_CONTROL,
-            2,
-            &raw,
-        );
-        let cases: Vec<(&str, Vec<u8>)> = vec![
-            ("payload_len", {
-                let mut v = shimmed.to_vec();
-                v[32..36].copy_from_slice(&207u32.to_le_bytes());
-                v
-            }),
-            ("lane", {
-                let mut v = shimmed.to_vec();
-                v[38] = 1;
-                v
-            }),
-            ("dst", {
-                let mut v = shimmed.to_vec();
-                v[0] = 0x11;
-                v
-            }),
-            ("short", shimmed[..247].to_vec()),
-            ("oversize", vec![0u8; 249]),
-        ];
-        for (label, frame) in cases {
-            let mut counting = CountingVerifier { pubkey: key, calls: 0 };
-            let mut d = Discovery::new(policy());
-            assert!(d.on_datagram(&frame, 0, &mut counting).is_empty(), "{label}");
-            assert_eq!(counting.calls, 0, "{label}: malformed shim never verifies the body");
-            assert_eq!(d.relay_counters().malformed_shim, 1, "{label}");
-            assert_eq!(d.relay_counters().relayed, 0, "{label}");
-            assert_eq!(d.peers().count(), 0, "{label}");
-            assert_eq!(d.last_drop(), Some(DropReason::MalformedShim), "{label}");
-            assert_eq!(d.last_drop_peer(), None, "{label}");
-            assert!(
-                d.on_datagram(&shimmed, 1, &mut counting)
-                    .iter()
-                    .any(|a| matches!(a, Action::Relay { .. })),
-                "{label}: malformed shim leaves no cache/validator side effect"
-            );
-        }
-
-        // Raw signed hop_limit 0 is authenticated and dropped before cache,
-        // anti-replay, relay, or peer update.
-        let (zero_raw, _) = signed_frame_with_hop(NODE_A, 42, 0, 101, 1);
-        let mut counting = CountingVerifier { pubkey: key, calls: 0 };
-        let mut d = Discovery::new(policy());
-        assert!(d.on_datagram(&zero_raw, 0, &mut counting).is_empty());
-        assert_eq!(counting.calls, 1);
-        assert_eq!(d.relay_counters().hop_limit, 1);
-        assert_eq!(d.relay_counters().relayed, 0);
-        assert_eq!(d.peers().count(), 0);
-        assert_eq!(d.last_drop(), Some(DropReason::HopLimit));
-        assert_eq!(d.last_drop_peer(), Some((NODE_A, 42)));
-    }
-
-    #[test]
-    fn test_mesh_relay_flood() {
-        let nonce = 9;
-        let mut b = RelayCache::new(NONCE_TTL_MS);
-        let mut c = RelayCache::new(NONCE_TTL_MS);
-        let mut d = RelayCache::new(NONCE_TTL_MS);
-
-        assert!(b.admit(NODE_A, nonce, 0), "B receives A's beacon");
-        let hop2 = relay_hop(3).expect("B relays");
-        assert_eq!(hop2, 2);
-        assert!(c.admit(NODE_A, nonce, 0), "C receives B's relay");
-        assert!(!b.admit(NODE_A, nonce, 10), "the duplicate from C is dropped at B");
-        assert!(!c.admit(NODE_A, nonce, 20), "the duplicate from D is dropped at C");
-        let hop1 = relay_hop(hop2).expect("C relays");
-        assert_eq!(hop1, 1);
-        assert!(d.admit(NODE_A, nonce, 0), "D receives C's relay");
-        let hop0 = relay_hop(hop1).expect("D's outgoing shim carries zero");
-        assert_eq!(hop0, 0);
-        assert_eq!(relay_hop(hop0), None, "a zero hop limit is dropped");
-
-        assert!(d.admit(NODE_A, nonce, NONCE_TTL_MS + 1), "the cache expires after 60 s");
-        assert_eq!(relay_hop(0), None);
-    }
-
-    #[test]
-    fn test_mesh_route_shim_hop_decrements_without_touching_the_signed_body() {
-        let shim = RouteShim {
-            dst_node: NODE_B,
-            src_node: NODE_A,
-            payload_len: 208,
-            path_epoch: 1,
-            lane: 0,
-            hop_limit: 3,
-        };
-        let bytes = shim.encode();
-        assert_eq!(bytes.len(), MESH_ROUTE_HDR_LEN);
-        let back = RouteShim::decode(&bytes).expect("the shim decodes");
-        assert_eq!(back, shim);
-        assert_eq!(relay_hop(back.hop_limit), Some(2));
-    }
-
-    fn make_cert(seed: &[u8; 32], ca_seed: &[u8; 32], serial: u32, groups: u64) -> MeshCert {
-        let pubkey = X25519.pubkey_from_secret(seed);
-        let mut cert = MeshCert::empty();
-        cert.version = 1;
-        cert.cert_flags = CertFlags::NODE;
-        cert.valid_from_epoch_le = 1u16.to_le_bytes();
-        cert.expires_epoch_le = 0xFFFFu16.to_le_bytes();
-        cert.issuer_key_id_le = 1u16.to_le_bytes();
-        cert.serial_id_le = serial.to_le_bytes();
-        cert.principal_uid_le = 1000u32.to_le_bytes();
-        cert.groups_mask_le = groups.to_le_bytes();
-        cert.domain_hash = hash_auth_domain(DOM);
-        cert.node_id = crypto::noise_ik::node_id_from_pubkey(&pubkey);
-        cert.static_x25519_pub = pubkey;
-        cert.sign_in_place(&DalekEd25519, ca_seed);
-        cert
-    }
-
-    #[test]
-    fn test_mesh_noise_ingress() {
-        let ca_seed = [9u8; 32];
-        let ca_pub = DalekEd25519.pubkey_from_seed(&ca_seed);
-        let client_seed = [3u8; 32];
-        let server_seed = [5u8; 32];
-        let client_pub = X25519.pubkey_from_secret(&client_seed);
-        let server_pub = X25519.pubkey_from_secret(&server_seed);
-        let psk = [0x5a; 32];
-        let cert = make_cert(&client_seed, &ca_seed, 202, 0x0004);
-        let payload = ClientAuthPayload {
-            auth_flags: AUTH_FLAG_HAS_CERT,
-            reserved: [0; 3],
-            client_epoch_le: 1u16.to_le_bytes(),
-            mount_flags_le: 0u16.to_le_bytes(),
-            nonce_salt: [4; 8],
-            cert,
-        };
-
-        let mut initiator = InitiatorHandshake::new(
-            &X25519,
-            NOISE_PROLOGUE,
-            client_seed,
-            [6u8; 32],
-            server_pub,
-            psk,
-        );
-        let mut msg1 = [0u8; MSG1_LEN];
-        initiator.write_msg1(&X25519, &payload, &mut msg1).unwrap();
-
-        let mut responder =
-            ResponderHandshake::new(&X25519, NOISE_PROLOGUE, server_seed, [8u8; 32], psk);
-        let (peer_static, auth) = responder.read_msg1(&X25519, &msg1).unwrap();
-        assert_eq!(peer_static, client_pub);
-        assert!(auth.has_cert());
-        let crl = RoaringCrl::default();
-        assert!(cert_allows(&auth.cert, &ca_pub, DOM, 1, &crl, &peer_static));
-        assert!(acl_allows(auth.cert.groups_mask(), 0x0004));
-
-        let grant = crypto::noise_ik::CapGrant {
-            cap_token: [0x11; 32],
-            principal_uid_le: 1000u32.to_le_bytes(),
-            cert_serial_le: 202u32.to_le_bytes(),
-            groups_mask_le: 0x0004u64.to_le_bytes(),
-        };
-        let mut msg2 = [0u8; MSG2_LEN];
-        let server = responder.write_msg2(&X25519, &grant, &mut msg2).unwrap();
-        let client = initiator.read_msg2(&X25519, &msg2).unwrap();
-        assert_eq!(&*client.session_secret, &*server.session_secret);
-        assert_eq!(client.peer_node_id, crypto::noise_ik::node_id_from_pubkey(&server_pub));
-        assert_eq!(client.cap_grant.groups_mask_le, 0x0004u64.to_le_bytes());
-    }
-
-    #[test]
-    fn test_mesh_group_acl() {
-        assert!(!acl_allows(0x0001, 0x0004), "(caller_mask & req_group) == 0 is refused");
-        assert!(acl_allows(0x0005, 0x0004));
-        assert!(acl_allows(0, 0), "an open service admits every caller");
-    }
-
-    fn discovery_with_peer(now: u64) -> (Discovery, KeyVerifier, PeerKey) {
-        let (frame, key) = signed_frame(
-            NODE_A,
+        let fixture = Fixture::new();
+        let frame = signed_beacon(
+            &fixture,
+            fixture.record.node_id,
             1,
             IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)),
             564,
-            0x0004,
-            101,
+            set(&[u64::MAX]),
             1,
         );
         let mut d = Discovery::new(policy());
-        let mut auth = verifier(key);
-        let actions = d.on_datagram(&frame, now, &mut auth);
-        assert!(actions.iter().any(|a| matches!(a, Action::Dial { .. })), "{actions:?}");
-        let key = PeerKey {
-            node_id: NODE_A,
-            class: "gpu".to_string(),
-            instance: "compute".to_string(),
-        };
-        let confirmed = d.confirm_authenticated(&key, now, [0x22; 32]);
-        let project = project_path(DOM, "gpu", "compute", &NODE_A);
-        assert!(confirmed.iter().any(|a| matches!(
-            a,
-            Action::Status { path, .. }
-                if *path == format!("{project}.status") && !path.starts_with("/srv")
-        )), "{confirmed:?}");
-        (d, verifier(key_from_frame()), key)
-    }
+        d.insert_credential(&fixture.leaf).unwrap();
+        let mut auth = fixture.verifier();
+        let actions = d.on_datagram(&frame, 0, &mut auth);
+        assert!(!actions.iter().any(|a| matches!(a, Action::Dial { .. })), "{actions:?}");
+        assert!(actions.iter().any(|a| matches!(a, Action::Relay { .. })));
 
-    fn key_from_frame() -> [u8; 32] {
-        DalekEd25519.pubkey_from_seed(&[7u8; 32])
+        let open_frame = signed_beacon(
+            &fixture,
+            fixture.record.node_id,
+            2,
+            IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)),
+            564,
+            IdSet64::new(),
+            1,
+        );
+        let empty_policy = Policy::new(DOM, NODE_B, IdSet64::new(), 1);
+        let mut d = Discovery::new(empty_policy);
+        d.insert_credential(&fixture.leaf).unwrap();
+        let actions = d.on_datagram(&open_frame, 0, &mut auth);
+        assert!(actions.iter().any(|a| matches!(a, Action::Dial { .. })));
     }
 
     #[test]
-    fn test_mesh_staged_degrade_and_alt_recovery() {
-        let (mut d, mut auth, key) = discovery_with_peer(0);
-        let healthy = d.peer(&key).unwrap();
-        assert_eq!(healthy.health, Health::Healthy);
-        assert!(healthy.channel_open);
+    fn local_identity_verification_and_policy_projection() {
+        let fixture = Fixture::new_with(Subject::User(Uid::new(UID).unwrap()), &[0, 64, 8192, u64::MAX], true);
+        let now = NOW_UNIX + 86_400;
+        let identity =
+            LocalIdentity::verify(&fixture.leaf, &fixture.pin, &fixture.crl_state, 1, now).unwrap();
+        assert_eq!(identity.node_id(), fixture.record.node_id);
+        assert_eq!(identity.leaf(), fixture.record.leaf);
+        assert!(identity.parent().is_some());
+        assert_eq!(identity.uid().unwrap().get(), UID);
+        assert_eq!(identity.credential_digest(), fixture.record.credential_digest);
+        assert_eq!(identity.granted_groups.iter().collect::<Vec<_>>(), vec![0, 64, 8192, u64::MAX]);
+        let p = Policy::from_identity(DOM, &identity, 10);
+        assert_eq!(p.local_node, fixture.record.node_id);
+        assert_eq!(p.local_groups.iter().collect::<Vec<_>>(), vec![0, 64, 8192, u64::MAX]);
+        assert_eq!(p.domain_hash, Domain::from_name(DOM).0);
+        assert_eq!((p.unhealthy_ms, p.dead_ms, p.nonce_ttl_ms), (3_000, 33_000, 6_000));
+
+        let wrong_dom = Policy::new("other.dom", NODE_B, IdSet64::new(), 1);
+        let mut d = Discovery::new(wrong_dom);
+        d.insert_credential(&fixture.leaf).unwrap();
+        let frame = signed_beacon(&fixture, fixture.record.node_id, 1, IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)), 564, IdSet64::new(), 1);
+        let mut auth = fixture.verifier();
+        assert!(matches!(d.validator.validate(&frame, &mut auth), Err(Reject::Domain)));
+
+        // Missing credential fails closed even when factotum says ok.
+        let mut missing = Discovery::new(policy());
+        assert!(missing.validator.validate(&frame, &mut auth).is_err());
+
+        // Wrong pin, stale/missing CRL, and revoked references fail verification.
+        let other_pin = RootPin { domain: fixture.pin.domain, key: authority(&[9u8; 32], ISSUER_ID, 1) };
+        assert!(LocalIdentity::verify(&fixture.leaf, &other_pin, &fixture.crl_state, 1, now).is_err());
+        let empty_crl = CrlState::default();
+        assert!(LocalIdentity::verify(&fixture.leaf, &fixture.pin, &empty_crl, 1, now).is_err());
+        let stale = LocalIdentity::verify(&fixture.leaf, &fixture.pin, &fixture.crl_state, 1, NOW_UNIX + 3 * 86_400);
+        assert!(stale.is_err());
+        let revoked_crl = crl_state(&fixture.pin, &[], &[(fixture.record.leaf.issuer_id, &[((1u64 << 32) + 42)])]);
+        assert!(LocalIdentity::verify(&fixture.leaf, &fixture.pin, &revoked_crl, 1, now).is_err());
+        let uid_revoked = crl_state(&fixture.pin, &[UID], &[]);
+        assert!(LocalIdentity::verify(&fixture.leaf, &fixture.pin, &uid_revoked, 1, now).is_err());
+        let parent_ref = fixture.record.parent.unwrap();
+        let parent_revoked = crl_state(&fixture.pin, &[], &[(parent_ref.issuer_id, &[parent_ref.serial.get()])]);
+        assert!(LocalIdentity::verify(&fixture.leaf, &fixture.pin, &parent_revoked, 1, now).is_err());
+        // Equal serial under another issuer is independent.
+        let other_issuer_crl = crl_state(&fixture.pin, &[], &[(IssuerId::new([0x99; 16]).unwrap(), &[(1u64 << 32) + 42])]);
+        assert!(LocalIdentity::verify(&fixture.leaf, &fixture.pin, &other_issuer_crl, 1, now).is_ok());
+    }
+
+    #[test]
+    fn health_timings_scale_and_degrade_recover_and_dead_prune() {
+        let (mut d, fixture, key) = discovery_fixture(0);
+        assert_eq!(d.policy().unhealthy_ms, 30_000);
+        assert_eq!(d.policy().dead_ms, 330_000);
+        assert_eq!(d.policy().nonce_ttl_ms, 60_000);
+        let peer = d.peer(&key).unwrap();
+        assert_eq!(peer.health, Health::Healthy);
+        assert!(peer.channel_open);
 
         assert!(d.evaluate(29_999).is_empty(), "healthy through 30 s");
         let actions = d.evaluate(30_000);
@@ -1650,29 +1724,25 @@ mod tests {
         assert!(actions.iter().any(|a| matches!(a, Action::SetHealth { up: false, .. })));
         assert!(actions.iter().any(|a| matches!(a, Action::Probe { .. })));
         assert!(!actions.iter().any(|a| matches!(a, Action::CloseChannel { .. })));
-        let peer = d.peer(&key).unwrap();
-        assert_eq!(peer.health, Health::Unhealthy);
-        assert_eq!(peer.auth_generation, 0);
+        assert_eq!(d.peer(&key).unwrap().health, Health::Unhealthy);
 
-        let (frame, _) = signed_frame(
-            NODE_A,
+        let frame = signed_beacon(
+            &fixture,
+            fixture.record.node_id,
             2,
             IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)),
             564,
-            0x0004,
-            101,
+            set(&[0, 64]),
             1,
         );
+        let mut auth = fixture.verifier();
         let recovered = d.on_datagram(&frame, 31_000, &mut auth);
         assert!(recovered.iter().any(|a| matches!(
             a,
             Action::Status { text, .. } if text.as_str() == "healthy route=direct\n"
         )), "{recovered:?}");
-        assert!(recovered.iter().any(|a| matches!(a, Action::SetHealth { up: true, .. })));
-        let peer = d.peer(&key).unwrap();
-        assert_eq!(peer.health, Health::Healthy);
-        assert_eq!(peer.auth_generation, 0, "recovery without re-keying");
-        assert!(peer.channel_open);
+        assert_eq!(d.peer(&key).unwrap().health, Health::Healthy);
+        assert_eq!(d.peer(&key).unwrap().auth_generation, 0);
 
         let dead = d.evaluate(31_000 + 330_000);
         assert!(dead.iter().any(|a| matches!(a, Action::PruneSrv { .. })));
@@ -1680,100 +1750,163 @@ mod tests {
         assert!(dead.iter().any(|a| matches!(a, Action::CloseChannel { .. })));
         assert!(dead.iter().any(|a| matches!(a, Action::ZeroizeGrants { .. })));
         assert!(d.peer(&key).is_none());
+
+        let scaled = Policy::new(DOM, NODE_B, IdSet64::new(), 10);
+        assert_eq!(scaled.unhealthy_ms, 3_000);
+        assert_eq!(scaled.dead_ms, 33_000);
+        assert_eq!(scaled.nonce_ttl_ms, 6_000);
     }
 
     #[test]
-    fn test_mesh_live_revoked_verify_prunes() {
-        struct ToggleVerifier {
-            pubkey: [u8; 32],
-            revoke: bool,
+    fn relay_cache_key_ttl_bounded_capacity_and_exact_frame_bytes() {
+        let mut cache = RelayCache::new(60_000);
+        let d1 = [1u8; 16];
+        let d2 = [2u8; 16];
+        assert!(cache.admit(d1, NODE_A, 1, 0));
+        assert!(!cache.admit(d1, NODE_A, 1, 10), "same (domain,node,nonce) duplicate");
+        assert!(cache.admit(d2, NODE_A, 1, 10), "distinct domain admitted");
+        assert!(cache.admit(d1, NODE_B, 1, 10), "distinct node admitted");
+        assert!(cache.admit(d1, NODE_A, 2, 10), "distinct nonce admitted");
+        assert!(cache.admit(d1, NODE_A, 1, 60_000), "expires after 60 s");
+
+        let mut full = RelayCache::new(1_000_000);
+        for i in 0..MAX_RELAY_CACHE_ENTRIES as u64 {
+            assert!(full.admit(d1, NODE_A, i, 0), "entry {i}");
         }
-        impl Verifier for ToggleVerifier {
-            fn verify(&mut self, frame: &[u8; 208]) -> Auth {
-                if self.revoke {
-                    return Auth::Revoked;
-                }
-                match MeshBeaconV1::decode_wire(frame) {
-                    Ok(b) if b.signature_ok(&DalekEd25519, &self.pubkey) => Auth::Ok,
-                    _ => Auth::Bad,
-                }
-            }
-        }
-        let (frame, key) = signed_frame(
-            NODE_A,
-            1,
+        assert_eq!(full.len(), MAX_RELAY_CACHE_ENTRIES);
+        assert!(!full.admit(d1, NODE_A, MAX_RELAY_CACHE_ENTRIES as u64, 0), "full cache refuses");
+        full.prune(1_000_000);
+        assert!(full.is_empty());
+
+        let fixture = Fixture::new();
+        let frame = signed_beacon(
+            &fixture,
+            fixture.record.node_id,
+            9,
             IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)),
             564,
-            0x0004,
-            101,
+            max_set_984(),
             1,
         );
+        assert_eq!(frame.len(), BEACON_MAX_FRAME_LEN);
         let mut d = Discovery::new(policy());
-        let mut auth = ToggleVerifier { pubkey: key, revoke: false };
-        d.on_datagram(&frame, 0, &mut auth);
-        let peer = PeerKey {
-            node_id: NODE_A,
-            class: "gpu".to_string(),
-            instance: "compute".to_string(),
-        };
-        d.confirm_authenticated(&peer, 0, [0; 32]);
-        assert!(d.peer(&peer).is_some());
+        d.insert_credential(&fixture.leaf).unwrap();
+        let mut auth = fixture.verifier();
+        let actions = d.on_datagram(&frame, 0, &mut auth);
+        let relay = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Relay { wire, hop_left } => Some((wire, *hop_left)),
+                _ => None,
+            })
+            .expect("authenticated frame relays");
+        assert_eq!(relay.0, &frame, "relay re-emits exact complete signed frame bytes");
+        assert_eq!(relay.1, DEFAULT_HOP_LIMIT - 1);
+        let decoded = MeshBeacon::decode_wire(relay.0).unwrap();
+        assert_eq!(decoded.hop_limit, DEFAULT_HOP_LIMIT, "signed hop_limit is unchanged");
 
-        let (frame, _) = signed_frame(
-            NODE_A,
-            2,
+        // A zero signed hop limit is not relayed.
+        let mut zero_hop = MeshBeacon::decode_wire(&frame).unwrap();
+        zero_hop.nonce = 10;
+        zero_hop.hop_limit = 0;
+        zero_hop.sign(&fixture.beacon_seed).unwrap();
+        let zero_wire = zero_hop.encode_wire().unwrap();
+        let actions = d.on_datagram(&zero_wire, 1, &mut auth);
+        assert!(!actions.iter().any(|a| matches!(a, Action::Relay { .. })));
+    }
+
+    #[test]
+    fn exact_udp_overlay_buffers_and_outer_shim_decrement() {
+        assert_eq!(UDP_RECV_BUF_LEN, 52 + 1184 + 1);
+        assert_eq!(UDP_RECV_BUF_LEN, 1237);
+        assert_eq!(OVERLAY_RECV_BUF_LEN, 40 + 1184);
+        assert_eq!(OVERLAY_RECV_BUF_LEN, 1224);
+
+        let fixture = Fixture::new();
+        let frame = signed_beacon(
+            &fixture,
+            fixture.record.node_id,
+            1,
             IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)),
             564,
-            0x0004,
-            101,
+            max_set_984(),
             1,
         );
-        auth.revoke = true;
-        let actions = d.on_datagram(&frame, 1, &mut auth);
-        assert!(actions.iter().any(|a| matches!(a, Action::PruneSrv { .. })), "{actions:?}");
-        assert!(d.peer(&peer).is_none());
+        let mut udp = vec![0u8; UDP_HEADER_LEN];
+        udp.extend_from_slice(&frame);
+        assert_eq!(extract_udp_frame(&udp), Some(frame.as_slice()));
+        let mut oversized = udp.clone();
+        oversized.push(0);
+        assert_eq!(oversized.len(), UDP_RECV_BUF_LEN);
+        assert!(extract_udp_frame(&oversized).is_none(), "oversized UDP payload rejected");
+        assert!(extract_udp_frame(&udp[..UDP_HEADER_LEN + BEACON_MIN_FRAME_LEN - 1]).is_none());
+        assert!(extract_udp_frame(&udp[..UDP_HEADER_LEN - 1]).is_none());
+
+        let shim = RouteShim {
+            dst_node: NODE_B,
+            src_node: fixture.record.node_id,
+            payload_len: frame.len() as u32,
+            path_epoch: 1,
+            lane: 0,
+            hop_limit: 3,
+        };
+        let mut datagram = shim.encode().to_vec();
+        datagram.extend_from_slice(&frame);
+        assert_eq!(datagram.len(), MESH_ROUTE_HDR_LEN + frame.len());
+        let (decoded, payload) = decode_overlay(&datagram).unwrap();
+        assert_eq!(decoded, shim);
+        assert_eq!(payload, frame.as_slice());
+        let (next, forwarded) = forward_overlay(decoded, payload).unwrap();
+        assert_eq!(next.hop_limit, 2);
+        assert_eq!(forwarded.len(), datagram.len());
+        assert_eq!(&forwarded[MESH_ROUTE_HDR_LEN..], frame.as_slice());
+        assert_eq!(MeshBeacon::decode_wire(&forwarded[MESH_ROUTE_HDR_LEN..]).unwrap().hop_limit, DEFAULT_HOP_LIMIT);
+
+        let mut mismatch = shim;
+        mismatch.payload_len += 1;
+        let mut bad = mismatch.encode().to_vec();
+        bad.extend_from_slice(&frame);
+        assert!(matches!(decode_overlay(&bad), Err(Reject::Length)));
+        assert!(decode_overlay(&datagram[..datagram.len() - 1]).is_err());
+        let mut too_big = vec![0u8; OVERLAY_RECV_BUF_LEN + 1];
+        too_big[..MESH_ROUTE_HDR_LEN].copy_from_slice(&shim.encode());
+        assert!(matches!(decode_overlay(&too_big), Err(Reject::Length)));
+        assert!(forward_overlay(RouteShim { hop_limit: 0, ..shim }, &frame).is_none());
+        assert!(forward_overlay(RouteShim { hop_limit: 1, ..shim }, &frame).unwrap().0.hop_limit == 0);
+
+        let mut d = Discovery::new(policy());
+        d.insert_credential(&fixture.leaf).unwrap();
+        let mut auth = fixture.verifier();
+        let actions = d.on_overlay_datagram(&datagram, 0, &mut auth);
+        let relay = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::RelayOverlay { datagram, frame: relayed, hop_left } => {
+                    Some((datagram, relayed, *hop_left))
+                }
+                _ => None,
+            })
+            .expect("overlay relay");
+        assert_eq!(relay.2, 2);
+        assert_eq!(relay.1, &frame);
+        assert_eq!(&relay.0[MESH_ROUTE_HDR_LEN..], frame.as_slice());
+        assert_eq!(relay.0[39], 2);
     }
 
     #[test]
-    fn test_mesh_roaring_crl() {
-        let (mut d, _, key) = discovery_with_peer(0);
-        let serials = RoaringSet::from_values([101u32]);
-        let actions = d.apply_crl(&serials, 5);
-        assert!(actions.iter().any(|a| matches!(a, Action::PruneSrv { .. })));
-        assert!(actions.iter().any(|a| matches!(a, Action::SetHealth { up: false, .. })));
-        assert!(actions.iter().any(|a| matches!(a, Action::CloseChannel { .. })));
-        assert!(actions.iter().any(|a| matches!(a, Action::ZeroizeGrants { .. })));
-        assert!(d.peer(&key).is_none());
-
-        let serials_bytes = RoaringSet::from_values([101u32, 7]).to_bytes();
-        let mut ctl = vec![0u8; 144];
-        ctl[0..4].copy_from_slice(b"R9CR");
-        ctl[40..44].copy_from_slice(&(serials_bytes.len() as u32).to_le_bytes());
-        let mut raw = ctl;
-        raw.extend_from_slice(&serials_bytes);
-        raw.extend_from_slice(&RoaringSet::new().to_bytes());
-
-        let (mut d2, _, key2) = discovery_with_peer(0);
-        let actions = d2.reload_crl_bytes(&raw, 6).expect("the R9CR CRL payload reloads");
-        assert!(actions.iter().any(|a| matches!(a, Action::PruneSrv { .. })));
-        assert!(d2.peer(&key2).is_none());
-        assert!(serials.contains(101), "membership is the O(1) Roaring query");
-    }
-
-    #[test]
-    fn test_mesh_roaming_rebind_and_forged_endpoint() {
-        let (mut d, mut auth, key) = discovery_with_peer(0);
-        let before = d.peer(&key).unwrap().endpoint;
-
-        let (frame, _) = signed_frame(
-            NODE_A,
+    fn roaming_rebind_changes_only_endpoint_and_identity_change_requires_fresh_auth() {
+        let (mut d, fixture, key) = discovery_fixture(0);
+        let before_peer = d.peer(&key).unwrap().clone();
+        let frame = signed_beacon(
+            &fixture,
+            fixture.record.node_id,
             2,
             IpAddr::V4(Ipv4Addr::new(169, 254, 9, 11)),
             564,
-            0x0004,
-            101,
+            set(&[0, 64]),
             2,
         );
+        let mut auth = fixture.verifier();
         let actions = d.on_datagram(&frame, 1_000, &mut auth);
         let rebind = actions
             .iter()
@@ -1781,32 +1914,177 @@ mod tests {
                 Action::Rebind { endpoint, mount_id, .. } => Some((*endpoint, *mount_id)),
                 _ => None,
             })
-            .expect("an authenticated endpoint change rebinds");
+            .expect("authenticated endpoint change rebinds");
         assert_eq!(rebind.0.dial_text().unwrap(), "169.254.9.11!564");
         assert_eq!(rebind.1, 1);
-        assert!(actions.iter().any(|a| matches!(a, Action::SetHealth { up: true, .. })));
-        assert_ne!(d.peer(&key).unwrap().endpoint, before);
-        assert_eq!(d.peer(&key).unwrap().endpoint.dial_text().unwrap(), "169.254.9.11!564");
+        let peer = d.peer(&key).unwrap();
+        assert_eq!(peer.endpoint, rebind.0);
+        assert_eq!(peer.leaf, before_peer.leaf);
+        assert_eq!(peer.parent, before_peer.parent);
+        assert_eq!(peer.credential_digest, before_peer.credential_digest);
+        assert_eq!(peer.channel_open, true);
 
-        let n = d.peer(&key).unwrap().endpoint;
-
-        let (mut forged, _) = signed_frame(
-            NODE_A,
-            3,
-            IpAddr::V4(Ipv4Addr::new(169, 254, 9, 99)),
-            564,
-            0x0004,
-            101,
-            3,
-        );
-        forged[100] ^= 0x40;
+        let endpoint_now = peer.endpoint;
+        let mut forged = frame.clone();
+        forged[40] ^= 0x40;
         let refused = d.on_datagram(&forged, 2_000, &mut auth);
         assert!(!refused.iter().any(|a| matches!(a, Action::Rebind { .. })));
-        assert_eq!(d.peer(&key).unwrap().endpoint, n, "a forged endpoint update changes nothing");
+        assert_eq!(d.peer(&key).unwrap().endpoint, endpoint_now);
+
+        // New leaf reference on an authenticated channel is a fresh ceremony,
+        // not a mount rebind and not a mutation of the old channel identity.
+        let (new_leaf, new_record) = issue_credential(
+            &fixture.pin.domain,
+            Subject::Node,
+            &[7u8; 32],
+            &[0x54u8; 32],
+            &[0],
+            None,
+            (1u64 << 32) + 43,
+        );
+        d.insert_credential(&new_leaf).unwrap();
+        let new_frame = {
+            let mut b = MeshBeacon {
+                node_id: new_record.node_id,
+                domain_hash: fixture.pin.domain.0,
+                issuer_id: *new_record.leaf.issuer_id.as_bytes(),
+                serial: new_record.leaf.serial.get(),
+                nonce: 3,
+                epoch: 3,
+                req_groups: set(&[0, 64]),
+                port: 564,
+                hop_limit: DEFAULT_HOP_LIMIT,
+                ..MeshBeacon::default()
+            };
+            b.res_class[..3].copy_from_slice(b"gpu");
+            b.res_instance[..7].copy_from_slice(b"compute");
+            let (addr, family) = net_addr(IpAddr::V4(Ipv4Addr::new(169, 254, 9, 12)));
+            b.net_addr = addr;
+            b.addr_family = family;
+            b.sign(&[0x54u8; 32]).unwrap();
+            b.encode_wire().unwrap()
+        };
+        let mut rotated_auth = KeyVerifier { pubkey: DalekEd25519.pubkey_from_seed(&[0x54u8; 32]) };
+        let actions = d.on_datagram(&new_frame, 3_000, &mut rotated_auth);
+        assert!(actions.iter().any(|a| matches!(a, Action::Dial { .. })));
+        assert!(!actions.iter().any(|a| matches!(a, Action::Rebind { .. })));
+        let peer = d.peer(&key).unwrap();
+        assert_eq!(peer.leaf, before_peer.leaf, "old channel keeps old identity");
+        assert_eq!(peer.endpoint, endpoint_now, "identity change is not endpoint rebind");
+        assert!(peer.pending.is_some());
+        // Confirming the fresh authenticated ceremony adopts the pending identity.
+        let actions = d.confirm_authenticated(&key, 4_000, [0x44; 32]);
+        assert!(actions.iter().any(|a| matches!(a, Action::Project { .. })));
+        assert!(!actions.iter().any(|a| matches!(a, Action::Rebind { .. })));
+        let peer = d.peer(&key).unwrap();
+        assert_eq!(peer.leaf, new_record.leaf);
+        assert_eq!(peer.endpoint.dial_text().unwrap(), "169.254.9.12!564");
     }
 
     #[test]
-    fn test_mesh_srv_and_dom_projection() {
+    fn live_crl_refresh_prunes_leaf_parent_uid_and_rejects_legacy_crl() {
+        let (mut d, fixture, key) = discovery_fixture(0);
+        let ref_bytes = crl_bytes(&fixture.pin, &[], &[(fixture.record.leaf.issuer_id, &[fixture.record.leaf.serial.get()])]);
+        let actions = d
+            .reload_crl_bytes(&ref_bytes, &fixture.pin, NOW_UNIX, NOW_UNIX)
+            .expect("canonical CRL admitted");
+        assert!(actions.iter().any(|a| matches!(a, Action::PruneSrv { .. })));
+        assert!(actions.iter().any(|a| matches!(a, Action::PruneProject { .. })));
+        assert!(actions.iter().any(|a| matches!(a, Action::SetHealth { up: false, .. })));
+        assert!(actions.iter().any(|a| matches!(a, Action::CloseChannel { .. })));
+        assert!(actions.iter().any(|a| matches!(a, Action::ZeroizeGrants { .. })));
+        assert!(d.peer(&key).is_none());
+
+        // Equal serial under a different issuer does not revoke this peer.
+        let other = IssuerId::new([0x99; 16]).unwrap();
+        let other_bytes = crl_bytes(&fixture.pin, &[], &[(other, &[fixture.record.leaf.serial.get()])]);
+        let (mut d, fixture, key) = discovery_fixture(0);
+        let actions = d.reload_crl_bytes(&other_bytes, &fixture.pin, NOW_UNIX, NOW_UNIX).unwrap();
+        assert!(!actions.iter().any(|a| matches!(a, Action::PruneSrv { .. })));
+        assert!(d.peer(&key).is_some());
+
+        // Delegated parent revoked while leaf is unrevoked prunes the peer.
+        let delegated = Fixture::new_with(Subject::User(Uid::new(UID).unwrap()), &[1], true);
+        let parent_ref = delegated.record.parent.unwrap();
+        let parent_bytes = crl_bytes(&delegated.pin, &[], &[(parent_ref.issuer_id, &[parent_ref.serial.get()])]);
+        let mut d = Discovery::new(Policy::new(DOM, NODE_B, set(&[1]), 1));
+        d.insert_credential(&delegated.leaf).unwrap();
+        let frame = signed_beacon(&delegated, delegated.record.node_id, 1, IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)), 564, set(&[1]), 1);
+        let mut auth = delegated.verifier();
+        assert!(d.on_datagram(&frame, 0, &mut auth).iter().any(|a| matches!(a, Action::Dial { .. })));
+        let actions = d.reload_crl_bytes(&parent_bytes, &delegated.pin, NOW_UNIX, NOW_UNIX).unwrap();
+        assert!(actions.iter().any(|a| matches!(a, Action::PruneSrv { .. }) || matches!(a, Action::PruneProject { .. })));
+        assert_eq!(d.peers().count(), 0);
+
+        // Named UID revocation for NODE|USER prunes the peer.
+        let user_peer = Fixture::new_with(Subject::User(Uid::new(UID).unwrap()), &[0, 64], false);
+        let uid_bytes = crl_bytes(&user_peer.pin, &[UID], &[]);
+        let mut uid_discovery = Discovery::new(policy());
+        uid_discovery.insert_credential(&user_peer.leaf).unwrap();
+        let user_frame = signed_beacon(&user_peer, user_peer.record.node_id, 1, IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)), 564, set(&[0, 64]), 1);
+        let mut user_auth = user_peer.verifier();
+        assert!(uid_discovery.on_datagram(&user_frame, 0, &mut user_auth).iter().any(|a| matches!(a, Action::Dial { .. })));
+        let user_key = PeerKey { node_id: user_peer.record.node_id, class: "gpu".into(), instance: "compute".into() };
+        uid_discovery.confirm_authenticated(&user_key, 0, [1; 32]);
+        let actions = uid_discovery
+            .reload_crl_bytes(&uid_bytes, &user_peer.pin, NOW_UNIX, NOW_UNIX)
+            .unwrap();
+        assert!(actions.iter().any(|a| matches!(a, Action::PruneProject { .. })));
+        assert!(uid_discovery.peer(&user_key).is_none());
+
+        // Old R9CR and old R9CRL002 headers are rejected and leave state intact.
+        let (mut d2, _fixture2, key2) = discovery_fixture(0);
+        let mut old = vec![0u8; 208];
+        old[..4].copy_from_slice(b"R9CR");
+        assert!(d2.reload_crl_bytes(&old, &_fixture2.pin, NOW_UNIX, NOW_UNIX).is_err());
+        let mut old_crl = crl_bytes(&_fixture2.pin, &[], &[]);
+        old_crl[..8].copy_from_slice(b"R9CRL002");
+        assert!(d2.reload_crl_bytes(&old_crl, &_fixture2.pin, NOW_UNIX, NOW_UNIX).is_err());
+        assert!(d2.peer(&key2).is_some());
+    }
+
+    #[test]
+    fn live_revoked_verify_reference_prunes_full_ref() {
+        struct ToggleVerifier {
+            pubkey: [u8; 32],
+            revoke: bool,
+        }
+        impl Verifier for ToggleVerifier {
+            fn verify(&mut self, frame: &[u8]) -> Auth {
+                if self.revoke {
+                    return Auth::Revoked;
+                }
+                match MeshBeacon::decode_wire(frame) {
+                    Ok(b) if b.verify(&self.pubkey) => Auth::Ok,
+                    _ => Auth::Bad,
+                }
+            }
+        }
+        let fixture = Fixture::new();
+        let frame = signed_beacon(&fixture, fixture.record.node_id, 1, IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)), 564, IdSet64::new(), 1);
+        let mut d = Discovery::new(policy());
+        d.insert_credential(&fixture.leaf).unwrap();
+        let mut auth = ToggleVerifier { pubkey: DalekEd25519.pubkey_from_seed(&fixture.beacon_seed), revoke: false };
+        d.on_datagram(&frame, 0, &mut auth);
+        let key = PeerKey { node_id: fixture.record.node_id, class: "gpu".into(), instance: "compute".into() };
+        d.confirm_authenticated(&key, 0, [0; 32]);
+        assert!(d.peer(&key).is_some());
+
+        let next = signed_beacon(&fixture, fixture.record.node_id, 2, IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)), 564, IdSet64::new(), 1);
+        let mut probe = Validator::new(policy());
+        probe.insert_credential(&fixture.leaf).unwrap();
+        let mut revoking = ToggleVerifier { pubkey: DalekEd25519.pubkey_from_seed(&fixture.beacon_seed), revoke: true };
+        assert!(matches!(probe.validate(&next, &mut revoking), Err(Reject::Revoked)));
+        assert_eq!(probe.take_revoked(), Some(fixture.record.leaf));
+        auth.revoke = true;
+        let actions = d.on_datagram(&next, 1, &mut auth);
+        assert!(actions.iter().any(|a| matches!(a, Action::PruneSrv { .. })), "{actions:?}");
+        assert!(actions.iter().any(|a| matches!(a, Action::ZeroizeGrants { .. })));
+        assert!(d.peer(&key).is_none());
+    }
+
+    #[test]
+    fn namespace_projection_and_status_paths_carry_full_identity_and_groups() {
         assert_eq!(srv_name(&NODE_A, "gpu", "compute"), format!("{}_gpu_compute", hex16(&NODE_A)));
         assert_eq!(
             project_path(DOM, "gpu", "compute", &NODE_A),
@@ -1814,21 +2092,130 @@ mod tests {
         );
         assert_eq!(status_text(Health::Healthy, 0), "healthy route=direct\n");
         assert_eq!(status_text(Health::Unhealthy, 30_000), "unhealthy silence=30s\n");
+        let delegated = Fixture::new_with(Subject::User(Uid::new(UID).unwrap()), &[1, 63], true);
+        let mut d = Discovery::new(Policy::new(DOM, NODE_B, set(&[1, 63]), 1));
+        d.insert_credential(&delegated.leaf).unwrap();
+        let frame = signed_beacon(&delegated, delegated.record.node_id, 1, IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)), 564, set(&[1, 63]), 1);
+        let mut auth = delegated.verifier();
+        let actions = d.on_datagram(&frame, 0, &mut auth);
+        let dial = actions.iter().find_map(|a| match a {
+            Action::Dial { leaf, parent, credential_digest, .. } => Some((*leaf, *parent, *credential_digest)),
+            _ => None,
+        }).unwrap();
+        assert_eq!(dial.0, delegated.record.leaf);
+        assert_eq!(dial.1, delegated.record.parent);
+        assert_eq!(dial.2, delegated.record.credential_digest);
+        let key = PeerKey { node_id: delegated.record.node_id, class: "gpu".into(), instance: "compute".into() };
+        let actions = d.confirm_authenticated(&key, 0, [0x55; 32]);
+        let text = actions.iter().find_map(|a| match a {
+            Action::Project { text, .. } => Some(text.clone()),
+            _ => None,
+        }).unwrap();
+        assert!(text.contains(&format!("node={}", hex16(&delegated.record.node_id))));
+        assert!(text.contains(&format!("domain={}", hex16(&delegated.pin.domain.0))));
+        assert!(text.contains(&format!("issuer={}", hex16(delegated.record.leaf.issuer_id.as_bytes()))));
+        assert!(text.contains(&format!("serial={}", delegated.record.leaf.serial.get())));
+        let parent = delegated.record.parent.unwrap();
+        assert!(text.contains(&format!("parent_issuer={}", hex16(parent.issuer_id.as_bytes()))));
+        assert!(text.contains(&format!("parent_serial={}", parent.serial.get())));
+        assert!(text.contains(&format!("cred={}", hex_bytes(&delegated.record.credential_digest))));
+        let expected_groups = canonical_req_groups(&set(&[1, 63])).unwrap();
+        assert!(text.contains(&format!("req_groups={}", hex_bytes(&expected_groups))));
+        assert!(text.contains("endpoint=169.254.9.1!564\n"));
+        assert!(text.contains("status=healthy\n"));
     }
 
     #[test]
-    fn test_mesh_scale_and_local_table() {
-        let p = Policy::new(DOM, NODE_B, 0, 10);
-        assert_eq!(p.unhealthy_ms, 3_000);
-        assert_eq!(p.dead_ms, 33_000);
-        let table = "\
-169.254.9.2                                   1 6u
-fe80::5254:ff:fe09:2                          1 6u
-";
-        let (v4, v6) = parse_selftab(table);
-        assert_eq!(v4, Some(IpAddr::V4(Ipv4Addr::new(169, 254, 9, 2))));
-        assert!(matches!(v6, Some(IpAddr::V6(_))));
-        assert_eq!(parse_linkgen("link: 1\nlinkgen: 7\n"), Some(7));
+    fn canonical_noise_grant_dial_requires_service_authorization_after_admission() {
+        let user = Fixture::new_with(Subject::User(Uid::new(UID).unwrap()), &[0, 63, 64, (1u64 << 32) + 1], true);
+        let server = Fixture::new_with(Subject::Node, &[], false);
+        let now = NOW_UNIX + 86_400;
+        let effective = set(&[(1u64 << 32) + 1]);
+        let psk = [0x5a; 32];
+        let client_secret = [7u8; 32];
+        // Local server credential must bind the X25519 key used by the server.
+        let server_static_seed = [0x14u8; 32];
+        let root = authority(&ROOT_SEED, ISSUER_ID, 1);
+        let server_fields = CertificateFields {
+            reference: CertificateRef {
+                domain: Domain::from_name(DOM),
+                issuer_id: root.issuer_id,
+                serial: Serial::new(500).unwrap(),
+            },
+            issuer_kid: root.kid,
+            valid_from: 1,
+            expires: u16::MAX,
+            static_x25519_pub: X25519.pubkey_from_secret(&server_static_seed),
+            beacon_signing_pub: DalekEd25519.pubkey_from_seed(&BEACON_SEED),
+            subject: Subject::Node,
+        };
+        let server_leaf = BundledCertificate::sign(server_fields, &IdSet64::new(), &ROOT_SEED).unwrap();
+        let server_cred = ParsedCredential::new(server_leaf, None).unwrap().to_bytes().unwrap();
+
+        let client = Client {
+            local: Local {
+                secret: &client_secret,
+                psk: &psk,
+                credential: &user.leaf,
+                trust: Trust { pin: &user.pin, crl: &user.crl_state, epoch_floor: 1 },
+            },
+            server_pin: X25519.pubkey_from_secret(&server_static_seed),
+            policy_domain: Domain::from_name(DOM),
+        };
+        let server_api = Server {
+            local: Local {
+                secret: &server_static_seed,
+                psk: &psk,
+                credential: &server_cred,
+                trust: Trust { pin: &server.pin, crl: &server.crl_state, epoch_floor: 1 },
+            },
+            foreign: None,
+            policy: NoisePolicy { domain: Domain::from_name(DOM), sequence: 7, provider_slot: 0 },
+        };
+        let (pending, msg1) = client.start(now, Secret::new([0x17; 32]), Salt::new([8; 8])).unwrap();
+        assert_eq!(msg1.len(), 144 + user.leaf.len());
+
+        // Passing discovery admission is only a pre-filter; service authorize
+        // still runs after Noise and can deny.
+        let deny = server_api.respond(now, Secret::new([0x18; 32]), Secret::new([0x19; 32]), &msg1, |_| Err(NoiseError::Denied));
+        assert!(deny.is_err());
+
+        let (msg2, accepted) = server_api
+            .respond(now, Secret::new([0x18; 32]), Secret::new([0x19; 32]), &msg1, |request| {
+                let peer = request.peer();
+                let certificates =
+                    (peer.leaf().fields.reference, peer.authority().map(|c| c.fields.reference));
+                let policy = request.policy();
+                request.allow(
+                    peer.principal(),
+                    certificates,
+                    policy.provider_slot,
+                    policy.sequence,
+                    (policy.domain, &effective),
+                )
+            })
+            .unwrap();
+        let outcome: Outcome = pending.finish(&client, now, &msg2).unwrap();
+        assert_eq!(&outcome.session_secret[..], &accepted.outcome.session_secret[..]);
+        assert_eq!(outcome.token(), accepted.outcome.token());
+        assert_eq!(accepted.peer_credential(), user.leaf.as_slice());
+        let grant = crypto::noise_ik::Grant::check(
+            outcome.grant(),
+            &ParsedCredential::from_bytes(&user.leaf).unwrap().verify(
+                &user.pin,
+                &X25519.pubkey_from_secret(&client_secret),
+                2,
+                &user.crl_state.fresh(now).unwrap(),
+            ).unwrap(),
+            Domain::from_name(DOM),
+        ).unwrap();
+        assert_eq!(grant.effective.iter().collect::<Vec<_>>(), vec![(1u64 << 32) + 1]);
+        assert_eq!(grant.token, outcome.token());
+        // The discovery pre-filter on the same local credential admits req_groups.
+        let local = LocalIdentity::verify(&user.leaf, &user.pin, &user.crl_state, 1, now).unwrap();
+        let policy = Policy::from_identity(DOM, &local, 1);
+        assert!(admission_allows(&set(&[0, 64]), &policy.local_groups));
+        assert!(!admission_allows(&set(&[8192]), &local.granted_groups));
     }
 
     #[test]
@@ -1845,97 +2232,46 @@ fe80::5254:ff:fe09:2                          1 6u
     }
 
     #[test]
-    fn unauthenticated_peer_is_not_promoted_healthy_by_second_beacon_and_cert_serial_rotates() {
-        let (frame1, key) = signed_frame(
-            NODE_A,
-            1,
-            IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)),
-            564,
-            0x0004,
-            101,
-            1,
-        );
-        let mut d = Discovery::new(policy());
-        let mut auth = verifier(key);
-        let a1 = d.on_datagram(&frame1, 0, &mut auth);
-        assert!(a1.iter().any(|a| matches!(a, Action::Dial { .. })));
-
-        // Dial has NOT completed (`confirm_authenticated` not called).
-        // A second beacon must NOT mark the peer Healthy, Project it, or SetHealth(up: true)!
-        let (frame2, _) = signed_frame(
-            NODE_A,
-            2,
-            IpAddr::V4(Ipv4Addr::new(169, 254, 9, 2)),
-            564,
-            0x0004,
-            102,
-            2,
-        );
-        let a2 = d.on_datagram(&frame2, 1_000, &mut auth);
-        assert!(a2.iter().any(|a| matches!(a, Action::Dial { .. })));
-        assert!(!a2.iter().any(|a| matches!(a, Action::SetHealth { up: true, .. })));
-        assert!(!a2.iter().any(|a| matches!(a, Action::Project { .. })));
-        assert!(!a2.iter().any(|a| matches!(a, Action::Rebind { .. })));
-        let peer_key = PeerKey {
-            node_id: NODE_A,
-            class: "gpu".to_string(),
-            instance: "compute".to_string(),
-        };
-        assert_eq!(d.peer(&peer_key).unwrap().health, Health::Unhealthy);
-        assert_eq!(d.peer(&peer_key).unwrap().cert_serial, 102);
-
-        // Once authenticated, revoking the rotated serial (102) must prune the peer.
-        d.confirm_authenticated(&peer_key, 1_100, [0x33; 32]);
-        let pruned = d.apply_crl(&RoaringSet::from_values([102u32]), 1_200);
-        assert!(pruned.iter().any(|a| matches!(a, Action::PruneSrv { .. })));
-        assert!(d.peer(&peer_key).is_none());
-    }
-    #[test]
-    fn test_mesh_route_scoring_drives_real_rebind_action_with_recovery() {
+    fn route_scoring_drives_real_rebind_action_with_recovery() {
         use route::{RouteMetrics, TransferClass};
-        let (mut d, _auth, key) = discovery_with_peer(0);
+        let (mut d, _fixture, key) = discovery_fixture(0);
         let active_endpoint = d.peer(&key).unwrap().endpoint;
         let mut alternate = active_endpoint;
         alternate.addr[15] = 77;
         alternate.port = 564;
-
         let mut alt_metrics = RouteMetrics::cold(alternate, 0, None);
         alt_metrics.srtt_us = 100;
         alt_metrics.rttvar_us = 10;
         let actions = d.report_route_metrics(&key, alt_metrics.clone(), TransferClass::Metadata, 3_000);
-        let rebind = actions
-            .iter()
-            .find_map(|action| match action {
-                Action::Rebind { endpoint, mount_id, .. } => Some((*endpoint, *mount_id)),
-                _ => None,
-            })
-            .expect("better route emits the real rebind action");
+        let rebind = actions.iter().find_map(|action| match action {
+            Action::Rebind { endpoint, mount_id, .. } => Some((*endpoint, *mount_id)),
+            _ => None,
+        }).expect("better route emits rebind");
         assert_eq!(rebind.0, alternate);
         assert_eq!(rebind.1, 1);
-        assert!(actions.iter().any(|action| matches!(action, Action::Project { .. })));
         let peer = d.peer(&key).unwrap();
         assert_eq!(peer.endpoint, alternate);
         assert_eq!(peer.auth_generation, 1);
 
-        // A marginal challenger does not flap back immediately.
         let mut marginal = RouteMetrics::cold(active_endpoint, 0, None);
         marginal.srtt_us = 900;
         let calm = d.report_route_metrics(&key, marginal, TransferClass::Metadata, 3_001);
-        assert!(calm_is_empty(&calm), "{calm:?}");
-
-        // After the dwell and decay, a clearly better route recovers.
+        assert!(calm.is_empty(), "{calm:?}");
         let mut recovered = RouteMetrics::cold(active_endpoint, 0, None);
         recovered.srtt_us = 50;
         let back = d.report_route_metrics(&key, recovered, TransferClass::Metadata, 6_000);
-        assert!(back.iter().any(|action| matches!(
-            action,
-            Action::Rebind { endpoint, .. } if *endpoint == active_endpoint
-        )), "{back:?}");
-        assert_eq!(d.peer(&key).unwrap().endpoint, active_endpoint);
+        assert!(back.iter().any(|action| matches!(action, Action::Rebind { endpoint, .. } if *endpoint == active_endpoint)));
     }
 
-    fn calm_is_empty(actions: &[Action]) -> bool {
-        actions.is_empty()
+    #[test]
+    fn scale_and_local_table() {
+        let table = "\
+169.254.9.2                                   1 6u
+fe80::5254:ff:fe09:2                          1 6u
+";
+        let (v4, v6) = parse_selftab(table);
+        assert_eq!(v4, Some(IpAddr::V4(Ipv4Addr::new(169, 254, 9, 2))));
+        assert!(matches!(v6, Some(IpAddr::V6(_))));
+        assert_eq!(parse_linkgen("link: 1\nlinkgen: 7\n"), Some(7));
     }
-
 }

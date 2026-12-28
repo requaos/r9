@@ -1,7 +1,7 @@
 # `gpui` suite
 
 > **Status:** Planning only; all five flows are proposed and unexecuted.
-> **Verified against:** the planning package dated 2026-12-27.
+> **Reference baseline:** canonical `R9CRED\0\0` credentials, `R9GRANT\0` grants, `R9CRL\0\0\0` revocation, and GPUI/rio source and host fixtures as of 2026-12-28.
 > **Scope:** Venus composition, remote rio, live revocation, GPUI chat privacy, and the unified desktop.
 
 The proposed subset requires Venus/GPU and graphical guests. `term01` hosts the local desktop; `cpu02` hosts remote rio/rendering and Linux/Wayland workloads. Eve is a capture/unauthorized client, not a trusted display peer.
@@ -13,7 +13,7 @@ flowchart LR
   C[cpu02<br/>remote rio and r9SL]
   L[cpu01<br/>Larry chat sender]
   M[cpu03<br/>Moe unauthorized]
-  E[term02<br/>Eve capture and legacy client]
+  E[term02<br/>Eve capture and untrusted client]
   DA --> T
   DA --> C
   C -->|Noise RRF1 and remote damage| T
@@ -52,11 +52,11 @@ sequenceDiagram
   R->>R: Stop guests and clean isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#9-gpui); [GPUI 2 rio plan](../../../r9-gpui-2-rio-plan.md), lines 2851-2865.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#9-gpui); [rio GPUI design notes](../../../r9-gpui-2-rio-plan.md), lines 2851-2865.
 
 ## `gpui.vdbar-remote-rio`
 
-**Functional oracle:** Discover/mount cpu02 rio from term01, complete Noise and clean RRF1 rendering, forward Acme cut/paste, and drop background remote frames to 0 B/s.
+**Functional oracle:** Discover/mount cpu02 rio from term01, complete canonical Noise with verified credentials and grant and clean RRF1 rendering, forward Acme cut/paste, and drop background remote frames to 0 B/s.
 
 The **proposed flow** checks discovery before mount, exercises clipboard in both application states, and measures background frame traffic only after the remote window is backgrounded.
 
@@ -70,7 +70,7 @@ sequenceDiagram
   R->>T: Start Acme and network byte counters
   Note over R,C: Proposed stimulus and messages
   C->>T: Advertise rio service for discovery
-  T->>C: Mount discovered rio and complete Noise handshake
+  T->>C: Mount discovered rio and complete canonical Noise credential and grant exchange
   C-->>T: Deliver clean RRF1 rendered frames
   T->>C: Forward Acme cut selection to remote application
   C-->>T: Return remote paste and updated rendering
@@ -86,13 +86,13 @@ sequenceDiagram
   R->>R: Unmount rio and clean isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#9-gpui); [vdbar/vdesk plan](../../../r9-gpui-2b-vdbar-vdesk-plan.md), line 1919.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#9-gpui); [vdbar/vdesk design notes](../../../r9-gpui-2b-vdbar-vdesk-plan.md), line 1919.
 
 ## `gpui.vdbar-revocation`
 
-**Functional oracle:** Reject legacy mount under `RFNOLEGACY`; after CRL push Dan becomes `remote-disc` and rose-red without wedging local rio.
+**Functional oracle:** Reject untrusted bind/mount under `RFNOLEGACY`; after a fresh canonical `R9CRL\0\0\0` push revokes Dan, Dan becomes `remote-disc` and rose-red without wedging local rio.
 
-The **proposed flow** tests legacy rejection before establishing the remote session, then verifies visual/state changes and local desktop liveness after revocation.
+The **proposed flow** tests namespace-containment rejection before establishing the remote session, then verifies visual/state changes and local desktop liveness after revocation.
 
 ```mermaid
 sequenceDiagram
@@ -100,29 +100,29 @@ sequenceDiagram
   participant DA as da01 CRL authority
   participant T as term01 local and remote rio
   participant D as Dan remote session
-  participant E as Legacy mount client
+  participant E as Untrusted mount client
   Note over R,E: Proposed setup, unexecuted
   R->>T: Enable RFNOLEGACY and start healthy local rio
   D->>T: Establish authorized remote rio session
   Note over R,E: Proposed stimulus and messages
-  E->>T: Attempt legacy mount under RFNOLEGACY
-  T-->>E: Reject legacy mount
-  R->>DA: Push CRL revoking Dan
-  DA->>T: Hot-reload revocation into remote rio state
+  E->>T: Attempt untrusted bind/mount under RFNOLEGACY
+  T-->>E: Reject untrusted mount
+  R->>DA: Publish fresh canonical R9CRL\0\0\0 revoking Dan certificate reference
+  DA->>T: Hot-reload verified revocation into remote rio state
   T->>D: Transition Dan to remote-disc
   T->>T: Render rose-red revocation badge
   D--xT: Attempt revoked remote operation
   R->>T: Operate local rio window after revocation
   T-->>R: Return responsive local rendering and input
   Note over R,E: Proposed assertions
-  R->>R: Verify legacy rejection remote-disc state and rose-red badge
+  R->>R: Verify untrusted-mount rejection remote-disc state and rose-red badge
   R->>R: Verify Dan denied and local rio remains responsive
   Note over R,E: Proposed teardown
   R->>T: Preserve CRL state badge frames and local-liveness evidence
   R->>R: Close sessions and clean isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#9-gpui); [vdbar/vdesk plan](../../../r9-gpui-2b-vdbar-vdesk-plan.md), line 1920.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#9-gpui); [vdbar/vdesk design notes](../../../r9-gpui-2b-vdbar-vdesk-plan.md), line 1920.
 
 ## `gpui.chat-privacy`
 
@@ -151,7 +151,7 @@ sequenceDiagram
   L->>E: Chat traffic crosses capture as ciphertext
   E-->>R: Confirm captured bytes do not expose rendered plaintext
   C->>T: Attempt n/linux access with RFNOLEGACY bit 18
-  T-->>C: Block legacy Linux namespace path
+  T-->>C: Block Linux namespace path under RFNOLEGACY
   Note over R,E: Proposed assertions
   R->>R: Verify both channels Curly rendering Moe Eperm and Eve ciphertext only
   R->>R: Verify n/linux blocked specifically under RFNOLEGACY bit 18
@@ -160,7 +160,7 @@ sequenceDiagram
   R->>R: Remove chat fixtures and clean isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#9-gpui); [chat/r9sl plan](../../../r9-gpui-4-chat-r9sl-plan.md), lines 2210-2213.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#9-gpui); [chat and r9SL design notes](../../../r9-gpui-4-chat-r9sl-plan.md), lines 2210-2213.
 
 ## `gpui.unified-desktop`
 
@@ -197,7 +197,7 @@ sequenceDiagram
   R->>R: Stop surfaces and clean isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#9-gpui); [chat/r9sl plan](../../../r9-gpui-4-chat-r9sl-plan.md), lines 2214-2217.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#9-gpui); [chat and r9SL design notes](../../../r9-gpui-4-chat-r9sl-plan.md), lines 2214-2217.
 
 ## Benchmarks
 

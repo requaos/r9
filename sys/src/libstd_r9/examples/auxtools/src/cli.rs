@@ -413,8 +413,11 @@ fn ninep_con(args: &[String]) -> i32 {
         eprintln!("9pcon: -n service aname required");
         return 2;
     };
-    let uname = flags.value('u').unwrap_or("");
-    let mut keyspec = flags.value('k').unwrap_or("").to_string();
+    let uname = flags
+        .value('u')
+        .map(str::to_string)
+        .unwrap_or_else(meshsession::local_user);
+    let keyspec = flags.value('k').unwrap_or("");
     if keyspec.bytes().any(|b| b.is_ascii_control()) {
         eprintln!("9pcon: keyspec contains control characters");
         return 2;
@@ -427,21 +430,13 @@ fn ninep_con(args: &[String]) -> i32 {
             .map(str::to_string)
             .unwrap_or_default(),
     };
-    let expected = match meshsession::parse_node_id_hex(&expected_text) {
+    let expected = match parse_node_id_hex(&expected_text) {
         Ok(node) => node,
         Err(error) => {
             eprintln!("9pcon: -N expected peer node id required ({error})");
             return 2;
         }
     };
-    let expected_hex = meshsession::node_id_hex(&expected);
-    if !keyspec.split_whitespace().any(|word| word.starts_with("node=")) {
-        if keyspec.is_empty() {
-            keyspec = format!("node={expected_hex}");
-        } else {
-            keyspec = format!("{keyspec} node={expected_hex}");
-        }
-    }
     let ctl = meshsession::FACTOTUM_RPC.replace("/rpc", "/ctl");
     let crl = match meshsession::LiveCrl::for_domain(domain, &ctl) {
         Ok(crl) => std::sync::Arc::new(crl),
@@ -454,7 +449,7 @@ fn ninep_con(args: &[String]) -> i32 {
         eprintln!("9pcon: current CRL refused: {error}");
         return 1;
     }
-    let stream = match TcpStream::connect(address) {
+    let mut stream = match TcpStream::connect(address) {
         Ok(stream) => stream,
         Err(error) => {
             eprintln!("9pcon: {address}: {error}");
@@ -468,18 +463,28 @@ fn ninep_con(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let mut params = meshsession::Params::new(domain, aname);
-    params.framing = meshsession::Framing::Ninep;
-    params.uname = uname;
-    params.keyspec = &keyspec;
-    params.expected_peer_node = Some(expected);
-    params.crl = Some(&crl);
-    let mut stream = stream;
-    let session = match meshsession::handshake_with(
+    let rpc = match meshsession::line_rpc(rpc, 4096) {
+        Ok(rpc) => rpc,
+        Err(error) => {
+            eprintln!("9pcon: factotum rpc: {error}");
+            return 1;
+        }
+    };
+    let profile_name = keyspec
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("profile="))
+        .unwrap_or("mesh");
+    let options = meshsession::segmented::stream::Options::timeout(
+        std::time::Duration::from_secs(60),
+    )
+    .expect_peer(expected);
+    let session = match meshsession::segmented::stream::dial_with(
         &mut stream,
         rpc,
-        meshsession::Role::Client,
-        &params,
+        profile_name,
+        aname,
+        &uname,
+        &options,
     ) {
         Ok(session) => session,
         Err(error) => {
@@ -495,18 +500,9 @@ fn ninep_con(args: &[String]) -> i32 {
         }
     };
     let msize = session.msize;
-    let duplex = session.sealed_duplex(reader, stream);
+    let duplex = session.sealed(reader, stream).into_duplex();
     let mut console = NinepCon::new_authenticated(duplex, msize);
-    let run_lines = |console: &mut NinepCon<_>, lines: &mut dyn Iterator<Item = String>| {
-        for line in lines {
-            for reply in console.execute(&line) {
-                println!("{reply}");
-            }
-            if line.trim() == "quit" || line.trim() == "q" {
-                break;
-            }
-        }
-    };
+    let run_lines = run_ninep_lines::<meshsession::sealed::SealedDuplex<std::net::TcpStream, std::net::TcpStream>>;
     if let Some(path) = flags.value('c') {
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
@@ -522,6 +518,33 @@ fn ninep_con(args: &[String]) -> i32 {
         run_lines(&mut console, &mut lines);
     }
     if console.had_error() { 1 } else { 0 }
+}
+
+fn run_ninep_lines<S: Read + Write>(
+    console: &mut NinepCon<S>,
+    lines: &mut dyn Iterator<Item = String>,
+) {
+    for line in lines {
+        for reply in console.execute(&line) {
+            println!("{reply}");
+        }
+        if line.trim() == "quit" || line.trim() == "q" {
+            break;
+        }
+    }
+}
+
+fn parse_node_id_hex(text: &str) -> Result<[u8; 16], &'static str> {
+    let text = text.trim();
+    if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("mesh node id must be 32 hex digits");
+    }
+    let mut out = [0u8; 16];
+    for (index, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
+            .map_err(|_| "mesh node id is not hex")?;
+    }
+    Ok(out)
 }
 
 fn clog_cli(args: &[String]) -> i32 {

@@ -98,8 +98,8 @@ x25519-dalek = { version = "=2.0.1", default-features = false, features = [
     "zeroize",
 ] }
 
-# Ed25519 strict verification and signing for MeshCert and the signed CRL
-# envelope (DIST-14, plan 06-04).  Exact pin, no_std; the caller supplies
+# Ed25519 strict verification and signing for canonical R9MC credentials and
+# signed R9CRL envelopes.  Exact pin, no_std; the caller supplies
 # seeds, so no rand_core or getrandom feature is enabled.
 # Provenance: 2.1.1 pinned 2026-12-10 for lib/x86_64-unknown-none-elf.json and
 # lib/aarch64-unknown-none-elf.json with exactly this feature set.

@@ -421,6 +421,20 @@ pub struct MntWriteOpts {
     pub deadline_ns: Option<u64>,
     /// Set the `SOFT_MOUNT` frame flag on the request header.
     pub soft_mount: bool,
+    /// Advisory `EXT_RESUME_SELECTOR` value (only valid on rebind `Tattach`).
+    pub resume_selector: Option<[u8; 32]>,
+}
+
+/// Extract the strict 32-byte `EXT_RESUME_SELECTOR` record preserved in an
+/// authenticated reply extension area.
+pub(crate) fn resume_selector_from_extensions(
+    exts: &chan_tlv::WireExtensions,
+) -> Result<Option<[u8; 32]>> {
+    let selector = exts.resume_selector()?;
+    if selector.is_some_and(|value| value == [0u8; 32]) {
+        return Err("devmnt: invalid resume selector");
+    }
+    Ok(selector)
 }
 
 pub trait MntIo {
@@ -1644,6 +1658,14 @@ pub trait SealedTransport: Send + Sync {
         raw_r: Arc<Lock<Box<dyn MntIo>>>,
         raw_w: Arc<Lock<Box<dyn MntIo>>>,
     ) -> Result<()>;
+    /// Fence and close the previous raw transport before a replacement is
+    /// installed.  The caller already holds the mount's reader/writer tokens.
+    fn fence(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Install the fresh capability token a replacement session must present
+    /// on subsequent certified `Tattach` requests.
+    fn set_attach_token(&self, _token: [u8; 32]) {}
     /// A sealed read half over `raw_r`.
     fn sealed_reader(&self, raw_r: Arc<Lock<Box<dyn MntIo>>>) -> Box<dyn MntIo>;
     /// A sealed write half over `raw_w`.
@@ -1788,6 +1810,10 @@ pub struct Mnt {
     burst: Lock<Option<Arc<BurstBuffer>>>,
     /// Strong drain-target handle kept alive while this mount has a journal.
     burst_target: Lock<Option<Arc<dyn BurstDrainTarget>>>,
+    /// The mapped user authenticated/claimed by a protected session.
+    session_user: Lock<Option<Vec<u8>>>,
+    /// Latest server-issued detached-session resume selector.
+    resume_selector: Lock<Option<[u8; 32]>>,
 }
 
 struct TxEntry {
@@ -2553,6 +2579,7 @@ impl Mnt {
             allow_rekey,
             request_obinary,
             false,
+            None,
         )
     }
 
@@ -2566,6 +2593,7 @@ impl Mnt {
         allow_callbacks: bool,
         request_obinary: bool,
         request_soft_mount: bool,
+        resume_selector: Option<[u8; 32]>,
     ) -> Result<Vec<u8>> {
         if allow_rekey {
             self.maybe_rekey()?;
@@ -2586,8 +2614,12 @@ impl Mnt {
                     .ok_or("devmnt: request deadline overflow")?,
             )
         };
-        let opts = MntWriteOpts { deadline_ns, soft_mount: request_soft_mount };
-        let send = if request_obinary || request_soft_mount || deadline_ns.is_some() {
+        let opts = MntWriteOpts { deadline_ns, soft_mount: request_soft_mount, resume_selector };
+        let send = if request_obinary
+            || request_soft_mount
+            || deadline_ns.is_some()
+            || resume_selector.is_some()
+        {
             self.send_lane_opts(lane_of(msg[4]), msg, request_obinary, opts)
         } else {
             self.send(msg)
@@ -2723,6 +2755,7 @@ impl Mnt {
             allow_callbacks,
             request_obinary,
             false,
+            None,
         )?;
         Self::check_reply(&reply, expect_type, expect_tag)?;
         Ok(reply)
@@ -2822,12 +2855,90 @@ impl Mnt {
             mount_flags: AtomicU32::new(0),
             burst: Lock::new("mnt-burst", None),
             burst_target: Lock::new("mnt-burst-target", None),
+            session_user: Lock::new("mnt-session-user", None),
+            resume_selector: Lock::new("mnt-resume-selector", None),
         }
     }
 
     /// The negotiated msize (a frozen set-once field — no guard).
     pub fn msize(&self) -> u32 {
         self.msize
+    }
+
+    /// Record the authenticated/claimed mapped user of a protected session.
+    pub fn set_session_user(&self, user: &[u8]) -> Result<()> {
+        if user.is_empty()
+            || matches!(user, b"none" | b"root" | b"." | b"..")
+            || user.contains(&b'/')
+            || user.contains(&0)
+        {
+            return Err("devmnt: invalid mapped session user");
+        }
+        let node = LockNode::new();
+        *self.session_user.lock(&node) = Some(user.to_vec());
+        Ok(())
+    }
+
+    /// The mapped user authenticated/claimed by this session, if protected.
+    pub fn session_user(&self) -> Option<Vec<u8>> {
+        let node = LockNode::new();
+        self.session_user.lock(&node).clone()
+    }
+
+    /// The latest server-issued detached-session resume selector.
+    pub fn resume_selector(&self) -> Option<[u8; 32]> {
+        let node = LockNode::new();
+        *self.resume_selector.lock(&node)
+    }
+
+    /// Record a server-issued detached-session resume selector.
+    pub fn set_resume_selector(&self, selector: [u8; 32]) {
+        let node = LockNode::new();
+        *self.resume_selector.lock(&node) = Some(selector);
+    }
+
+    /// Fail cleanly before any adoption side effect when a reader or writer is
+    /// active on the mount.
+    pub(crate) fn ensure_rebind_idle(&self) -> Result<()> {
+        let Some(_reader) = self.io_r.enter() else {
+            return Err("devmnt: rebind while a read is active");
+        };
+        let Some(_writer) = self.io_w.enter() else {
+            return Err("devmnt: rebind while a write is active");
+        };
+        Ok(())
+    }
+
+    /// Run the fresh handshake/adoption while the old mount is quiescent,
+    /// then fence the old transport, install the adopted session atomically,
+    /// and return the prepared follow-up state.
+    pub(crate) fn rebind_sealed_with<T, F>(&self, prepare: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<(
+            Arc<dyn SealedTransport>,
+            crate::chan::transport::Session,
+            Arc<Lock<Box<dyn MntIo>>>,
+            Arc<Lock<Box<dyn MntIo>>>,
+            T,
+        )>,
+    {
+        let Some(mut reader) = self.io_r.enter() else {
+            return Err("devmnt: rebind while a read is active");
+        };
+        let Some(mut writer) = self.io_w.enter() else {
+            return Err("devmnt: rebind while a write is active");
+        };
+        let (transport, session, raw_r, raw_w, extra) = prepare()?;
+        if session.msize() != self.msize {
+            return Err("devmnt: rebind changed negotiated msize");
+        }
+        transport.fence()?;
+        transport.swap_transport(session, Arc::clone(&raw_r), Arc::clone(&raw_w))?;
+        let sealed_r = transport.sealed_reader(raw_r);
+        let sealed_w = transport.sealed_writer(raw_w);
+        *reader = MntIoBox(sealed_r);
+        *writer = MntIoBox(sealed_w);
+        Ok(extra)
     }
 
     /// The feature mask negotiated by the version exchange.
@@ -4045,6 +4156,28 @@ impl Mnt {
 
     /// Tattach uses a fresh fid and `afid = NOFID`. Returns the fid and root qid.
     pub fn attach(&self, uname: &[u8], aname: &[u8]) -> Result<(u32, Qid)> {
+        if let Some(owner) = self.session_user()
+            && owner != uname
+        {
+            return Err("devmnt: attach user does not match the session user");
+        }
+        self.attach_with_selector(uname, aname, None)
+    }
+
+    /// `Tattach` carrying an optional advisory `EXT_RESUME_SELECTOR` (only for
+    /// a fresh authenticated rebind adoption).  Captures the server-issued
+    /// selector from the authenticated `Rattach` extensions.
+    pub fn attach_with_selector(
+        &self,
+        uname: &[u8],
+        aname: &[u8],
+        selector: Option<[u8; 32]>,
+    ) -> Result<(u32, Qid)> {
+        if let Some(owner) = self.session_user()
+            && owner != uname
+        {
+            return Err("devmnt: attach user does not match the session user");
+        }
         let fid = self.alloc_fid()?;
         let tag = self.alloc_tag();
         let mut body = Vec::new();
@@ -4053,7 +4186,31 @@ impl Mnt {
         pwstr(&mut body, uname);
         pwstr(&mut body, aname);
         let msg = tmsg(TATTACH, tag, &body);
-        let reply = self.rpc(&msg, RATTACH, tag)?;
+        let reply = self.transact_raw_inner_opts(
+            &msg,
+            tag,
+            0,
+            true,
+            true,
+            false,
+            false,
+            selector,
+        )?;
+        Self::check_reply(&reply, RATTACH, tag)?;
+        let extension = {
+            let node = LockNode::new();
+            self.reply_extensions.lock(&node).get(&tag).cloned()
+        };
+        if let Some(extension) = extension {
+            match resume_selector_from_extensions(&extension) {
+                Ok(Some(next)) => self.set_resume_selector(next),
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = self.clunk(fid);
+                    return Err(err);
+                }
+            }
+        }
         let mut cur = RepCur::new(&reply[7..]);
         let qid = cur.qid()?;
         cur.done()?;
@@ -4328,6 +4485,7 @@ impl Mnt {
                 true,
                 format.is_binary(),
                 soft_mount,
+                None,
             )?;
             Self::check_reply(&reply, RCOMPOUND, tag)?;
             reply
@@ -5261,7 +5419,7 @@ pub trait FactotumRpcChan {
     fn rpc(&mut self, request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError>;
     /// Begin the authenticated exchange for `role`; returns the first
     /// outbound message (empty for a responder).  The fixed-seam mocks
-    /// keep the default; the live adapter runs `start proto=noise_ik`.
+    /// keep the default; the live adapter runs `start proto=noise_ik role=... profile=...`.
     fn begin(&mut self, _role: crate::chan::transport::Role) -> core::result::Result<Vec<u8>, MntAuthError> {
         Ok(Vec::new())
     }
@@ -5278,11 +5436,6 @@ pub trait FactotumRpcChan {
     }
     /// The capability token the exchange produced (the `done` tail).
     fn cap_token(&mut self) -> Option<[u8; 32]> {
-        None
-    }
-    /// The authenticated server-side capability grant when the exchange
-    /// carried the extended `done` identity tail.
-    fn cap_grant(&mut self) -> Option<crypto::noise_ik::CapGrant> {
         None
     }
 }
@@ -5510,12 +5663,60 @@ pub fn poll_sessions(now_ms: u64) -> usize {
 /// sys_mount's attach (donor mntattach via bindmount): attach the session's
 /// tree root and return the mount-root chan (DEV_MNT, fresh fid, the
 /// server's root qid).  The caller sets the path (the mount target's) and
-/// inserts it into the pgrp mount table.  The fid is Arc'd.
+/// inserts it into the pgrp mount table.  The fid is Arc'd.  The mapped user
+/// is the protected session's authenticated user when present, otherwise the
+/// current process user; there is no default identity.
 pub fn attach(mnt: &Arc<Mnt>, aname: &[u8]) -> Result<Chan> {
-    attach_as(mnt, b"glenda", aname)
+    let user = attach_user(mnt)?;
+    attach_as(mnt, &user, aname)
 }
 
-pub(crate) fn attach_as(mnt: &Arc<Mnt>, user: &[u8], aname: &[u8]) -> Result<Chan> {
+/// The explicit mapped user for an attach: the protected session's bound
+/// user, or the current process user for an unprotected plain session.
+pub(crate) fn attach_user(mnt: &Arc<Mnt>) -> Result<Vec<u8>> {
+    match mnt.session_user() {
+        Some(user) => Ok(user),
+        None => current_attach_user(),
+    }
+}
+
+#[cfg(not(test))]
+fn current_attach_user() -> Result<Vec<u8>> {
+    crate::devcons::current_user()
+}
+
+#[cfg(test)]
+fn current_attach_user() -> Result<Vec<u8>> {
+    crate::devcons::tests::install_user_hooks_once();
+    let user = crate::devcons::current_user()?;
+    if !user.is_empty()
+        && user != b"none"
+        && user != b"root"
+        && user != b"."
+        && user != b".."
+        && !user.contains(&b'/')
+        && !user.contains(&0)
+    {
+        return Ok(user);
+    }
+    Ok(b"testuser".to_vec())
+}
+
+/// Attach as an explicit mapped user.  A protected session may only attach
+/// as its authenticated user.
+pub fn attach_as(mnt: &Arc<Mnt>, user: &[u8], aname: &[u8]) -> Result<Chan> {
+    if let Some(owner) = mnt.session_user()
+        && owner != user
+    {
+        return Err("devmnt: attach user does not match the session user");
+    }
+    if user.is_empty()
+        || matches!(user, b"none" | b"root" | b"." | b"..")
+        || user.contains(&b'/')
+        || user.contains(&0)
+    {
+        return Err("devmnt: invalid mapped attach user");
+    }
     #[cfg(not(test))]
     register_idle_mnt(mnt);
     let (fid, qid) = mnt.attach(user, aname)?;

@@ -8,10 +8,13 @@
 
 use std::collections::BTreeMap;
 
+use crypto::identity::Uid;
 use crypto::mac::Blake3;
-use r9_rbac::{ANON_UID, FEDERATED_UID_HIGH_BIT, PermMask};
+use r9_rbac::PermMask;
 
-pub const CAPABILITY_BRIDGE_DOMAIN: &[u8] = b"r9 infer principal capability bridge v1";
+pub const CAPABILITY_BRIDGE_DOMAIN: &[u8] = b"r9 infer principal capability bridge\0";
+pub const CAPABILITY_CLAIMS_LEN: usize = 32;
+pub const CAPABILITY_WIRE_LEN: usize = 48;
 pub const MAX_SESSION_NAME_BYTES: usize = 64;
 pub const MAX_MODEL_LABEL_BYTES: usize = 128;
 
@@ -36,18 +39,42 @@ impl InferenceScope {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum AuthTier {
+    Anonymous = 0,
+    Federated = 1,
+    DomainMember = 2,
+    SystemPool = 0xFF,
+}
+
+impl AuthTier {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Anonymous),
+            1 => Some(Self::Federated),
+            2 => Some(Self::DomainMember),
+            0xFF => Some(Self::SystemPool),
+            _ => None,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PrincipalKey {
     pub provider_slot: u16,
-    pub principal_uid: u32,
-    pub auth_tier: u8,
+    pub auth_tier: AuthTier,
+    pub principal_uid: Option<Uid>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SealedPrincipalClaims {
     pub provider_slot: u16,
-    pub principal_uid: u32,
-    pub mapped_local_uid: u32,
-    pub auth_tier: u8,
+    pub auth_tier: AuthTier,
+    pub principal_uid: Option<Uid>,
+    pub mapped_uid: Option<Uid>,
     pub policy_seq: u64,
     pub scope_id: u16,
     pub perm_mask: u16,
@@ -65,16 +92,20 @@ impl PrincipalCapability {
         self.claims.provider_slot
     }
 
-    pub fn principal_uid(&self) -> u32 {
+    pub fn principal_uid(&self) -> Option<Uid> {
         self.claims.principal_uid
     }
 
-    pub fn mapped_local_uid(&self) -> u32 {
-        self.claims.mapped_local_uid
+    pub fn mapped_uid(&self) -> Option<Uid> {
+        self.claims.mapped_uid
+    }
+
+    pub fn auth_tier_kind(&self) -> AuthTier {
+        self.claims.auth_tier
     }
 
     pub fn auth_tier(&self) -> u8 {
-        self.claims.auth_tier
+        self.claims.auth_tier.as_u8()
     }
 
     pub fn policy_seq(&self) -> u64 {
@@ -96,29 +127,29 @@ impl PrincipalCapability {
     pub fn key(&self) -> PrincipalKey {
         PrincipalKey {
             provider_slot: self.claims.provider_slot,
-            principal_uid: self.claims.principal_uid,
             auth_tier: self.claims.auth_tier,
+            principal_uid: self.claims.principal_uid,
         }
     }
 
     pub fn is_anonymous(&self) -> bool {
-        self.claims.auth_tier == 0 && self.claims.principal_uid == ANON_UID
+        self.claims.auth_tier == AuthTier::Anonymous
     }
 
     pub fn claims(&self) -> SealedPrincipalClaims {
         self.claims
     }
 
-    fn canonical_bytes(&self) -> [u8; 24] {
-        let mut out = [0u8; 24];
+    fn canonical_bytes(&self) -> [u8; CAPABILITY_CLAIMS_LEN] {
+        let mut out = [0u8; CAPABILITY_CLAIMS_LEN];
         out[0..2].copy_from_slice(&self.claims.provider_slot.to_le_bytes());
-        out[2..6].copy_from_slice(&self.claims.principal_uid.to_le_bytes());
-        out[6..10].copy_from_slice(&self.claims.mapped_local_uid.to_le_bytes());
-        out[10] = self.claims.auth_tier;
-        out[11] = self.claims.scope.as_byte();
-        out[12..14].copy_from_slice(&self.claims.scope_id.to_le_bytes());
-        out[14..16].copy_from_slice(&self.claims.perm_mask.to_le_bytes());
-        out[16..24].copy_from_slice(&self.claims.policy_seq.to_le_bytes());
+        out[2] = self.claims.auth_tier.as_u8();
+        out[3] = self.claims.scope.as_byte();
+        out[4..12].copy_from_slice(&self.claims.principal_uid.map_or(0, Uid::get).to_le_bytes());
+        out[12..20].copy_from_slice(&self.claims.mapped_uid.map_or(0, Uid::get).to_le_bytes());
+        out[20..22].copy_from_slice(&self.claims.scope_id.to_le_bytes());
+        out[22..24].copy_from_slice(&self.claims.perm_mask.to_le_bytes());
+        out[24..32].copy_from_slice(&self.claims.policy_seq.to_le_bytes());
         out
     }
 
@@ -142,29 +173,39 @@ impl PrincipalCapability {
         diff == 0
     }
 
-    /// The 40-byte wire form shared with the M4.3 sealed probe bridge:
-    /// canonical claims (24 bytes) followed by the 16-byte keyed-BLAKE3 MAC.
-    pub fn to_bytes(&self) -> [u8; 40] {
-        let mut out = [0u8; 40];
-        out[..24].copy_from_slice(&self.canonical_bytes());
-        out[24..].copy_from_slice(&self.mac);
+    /// The canonical capability wire form: 32-byte claims followed by the
+    /// 16-byte keyed-BLAKE3 MAC.
+    pub fn to_bytes(&self) -> [u8; CAPABILITY_WIRE_LEN] {
+        let mut out = [0u8; CAPABILITY_WIRE_LEN];
+        out[..CAPABILITY_CLAIMS_LEN].copy_from_slice(&self.canonical_bytes());
+        out[CAPABILITY_CLAIMS_LEN..].copy_from_slice(&self.mac);
         out
     }
 
-    pub fn from_bytes(bytes: &[u8; 40]) -> Result<Self, GuardrailError> {
+    pub fn from_bytes(bytes: &[u8; CAPABILITY_WIRE_LEN]) -> Result<Self, GuardrailError> {
+        let auth_tier = AuthTier::from_u8(bytes[2]).ok_or(GuardrailError::InvalidIdentity)?;
+        let scope = InferenceScope::from_byte(bytes[3]).ok_or(GuardrailError::ScopeDenied)?;
+        let uid = |raw: [u8; 8]| -> Result<Option<Uid>, GuardrailError> {
+            let value = u64::from_le_bytes(raw);
+            if value == 0 {
+                Ok(None)
+            } else {
+                Uid::new(value).map(Some).map_err(|_| GuardrailError::InvalidIdentity)
+            }
+        };
         let claims = SealedPrincipalClaims {
             provider_slot: u16::from_le_bytes([bytes[0], bytes[1]]),
-            principal_uid: u32::from_le_bytes(bytes[2..6].try_into().expect("4")),
-            mapped_local_uid: u32::from_le_bytes(bytes[6..10].try_into().expect("4")),
-            auth_tier: bytes[10],
-            scope: InferenceScope::from_byte(bytes[11]).ok_or(GuardrailError::ScopeDenied)?,
-            scope_id: u16::from_le_bytes([bytes[12], bytes[13]]),
-            perm_mask: u16::from_le_bytes([bytes[14], bytes[15]]),
-            policy_seq: u64::from_le_bytes(bytes[16..24].try_into().expect("8")),
+            auth_tier,
+            principal_uid: uid(bytes[4..12].try_into().expect("8"))?,
+            mapped_uid: uid(bytes[12..20].try_into().expect("8"))?,
+            scope,
+            scope_id: u16::from_le_bytes([bytes[20], bytes[21]]),
+            perm_mask: u16::from_le_bytes([bytes[22], bytes[23]]),
+            policy_seq: u64::from_le_bytes(bytes[24..32].try_into().expect("8")),
         };
         validate_claims(&claims)?;
         let mut mac = [0u8; 16];
-        mac.copy_from_slice(&bytes[24..]);
+        mac.copy_from_slice(&bytes[CAPABILITY_CLAIMS_LEN..]);
         Ok(Self { claims, mac })
     }
 }
@@ -203,11 +244,10 @@ impl SealedTransportBridge {
         Ok(capability)
     }
 
-    /// Decode and verify the compact 40-byte capability wire form exported by
-    /// the M4.3 sealed-transport bridge.
+    /// Decode and verify the canonical capability wire form.
     pub fn decode(
         &self,
-        bytes: &[u8; 40],
+        bytes: &[u8; CAPABILITY_WIRE_LEN],
     ) -> Result<PrincipalCapability, GuardrailError> {
         let capability = PrincipalCapability::from_bytes(bytes)?;
         if !capability.verify_mac(&self.bridge_key) {
@@ -218,50 +258,14 @@ impl SealedTransportBridge {
 }
 
 fn validate_identity(claims: &SealedPrincipalClaims) -> Result<(), GuardrailError> {
-    match claims.auth_tier {
-        0 => {
-            if claims.provider_slot == 0
-                && claims.principal_uid == ANON_UID
-                && claims.mapped_local_uid == ANON_UID
-            {
-                Ok(())
-            } else {
-                Err(GuardrailError::InvalidIdentity)
-            }
-        }
-        1 => {
-            let valid_uid = claims.principal_uid >= FEDERATED_UID_HIGH_BIT
-                && claims.principal_uid != ANON_UID;
-            let valid_mapped = claims.mapped_local_uid >= FEDERATED_UID_HIGH_BIT
-                && claims.mapped_local_uid != ANON_UID;
-            if valid_uid && valid_mapped {
-                Ok(())
-            } else {
-                Err(GuardrailError::InvalidIdentity)
-            }
-        }
-        2 => {
-            if claims.principal_uid < FEDERATED_UID_HIGH_BIT
-                && claims.mapped_local_uid < FEDERATED_UID_HIGH_BIT
-                && claims.mapped_local_uid != ANON_UID
-            {
-                Ok(())
-            } else {
-                Err(GuardrailError::InvalidIdentity)
-            }
-        }
-        0xFF => {
-            if claims.provider_slot == 0
-                && claims.principal_uid == 0
-                && claims.mapped_local_uid == 0
-            {
-                Ok(())
-            } else {
-                Err(GuardrailError::InvalidIdentity)
-            }
-        }
-        _ => Err(GuardrailError::InvalidIdentity),
-    }
+    let has_uids = claims.principal_uid.is_some() && claims.mapped_uid.is_some();
+    let no_uids = claims.principal_uid.is_none() && claims.mapped_uid.is_none();
+    let valid = match claims.auth_tier {
+        AuthTier::Anonymous | AuthTier::SystemPool => claims.provider_slot == 0 && no_uids,
+        AuthTier::DomainMember => claims.provider_slot == 0 && has_uids,
+        AuthTier::Federated => claims.provider_slot != 0 && has_uids,
+    };
+    if valid { Ok(()) } else { Err(GuardrailError::InvalidIdentity) }
 }
 
 fn validate_claims(claims: &SealedPrincipalClaims) -> Result<(), GuardrailError> {
@@ -355,7 +359,7 @@ pub struct InferenceTurn {
 
 #[derive(Clone, Debug)]
 struct PrincipalState {
-    mapped_local_uid: u32,
+    mapped_uid: Option<Uid>,
     policy_seq: u64,
     tokens_used: u64,
     sessions: BTreeMap<String, GuardedSession>,
@@ -461,7 +465,7 @@ impl GuardedInference {
             self.principals.insert(
                 key,
                 PrincipalState {
-                    mapped_local_uid: cap.mapped_local_uid(),
+                    mapped_uid: cap.mapped_uid(),
                     policy_seq: cap.policy_seq(),
                     tokens_used: 0,
                     sessions: BTreeMap::new(),
@@ -475,7 +479,7 @@ impl GuardedInference {
         if cap.policy_seq() > state.policy_seq {
             state.policy_seq = cap.policy_seq();
         }
-        state.mapped_local_uid = cap.mapped_local_uid();
+        state.mapped_uid = cap.mapped_uid();
         Ok(state)
     }
 

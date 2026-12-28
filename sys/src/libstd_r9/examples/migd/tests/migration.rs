@@ -13,6 +13,7 @@ use crypto::identity::{
     ParsedCredential, Serial, Subject, Uid,
 };
 use crypto::mac::blake3_hash;
+use crypto::key::{DalekEd25519, Ed25519Signer};
 use ds::idset64::IdSet64;
 use migd::engine::{
     BeginRequest, DirtyHarvest, MigError, MigrationConfig, ProcSnapshot, SessionState,
@@ -20,7 +21,7 @@ use migd::engine::{
 };
 use migd::migration_wire::{
     DIRTY_FLAG_FROZEN_FINAL, DirtyDomain, DirtyMapHeader, DirtySegmentDesc, MigArch,
-    PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, PSNAP_WIRE_V3, RECLAIM_STATUS_ABORTED_CONFLICT,
+    PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, RECLAIM_STATUS_ABORTED_CONFLICT,
     RECLAIM_STATUS_COMMITTED, ReclaimSwapEntry, RreclaimBatchHdr, RoaringContainerHdr,
     RoaringContainerKind, SEG_FLAG_EXEC, SEG_FLAG_READ, SEG_FLAG_WRITE,
     SnapFdPayload, SnapFdRecord, StatefulHandle, TreclaimBatchHdr, VolatilityClass,
@@ -243,6 +244,7 @@ fn login_block() -> Vec<u8> {
         valid_from: 1,
         expires: 12,
         static_x25519_pub: [11; 32],
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[55; 32]),
     };
     let groups = IdSet64::from_sorted_unique(&[0, 63, 64, 4294967297]).unwrap();
     let leaf = BundledCertificate::sign(fields, &groups, &[33; 32]).unwrap();
@@ -433,7 +435,7 @@ impl TestSource {
         };
         let block = login_block();
         let principal = ParsedLogin::decode(&block).unwrap().login;
-        let raw_snapshot = encode_identified(&data, PSNAP_WIRE_V3, Some(principal)).unwrap();
+        let raw_snapshot = encode_identified(&data, principal).unwrap();
         let mut ns_blob = Vec::new();
         mount.encode(&mut ns_blob).unwrap();
         let thread = &data.threads[0];
@@ -458,6 +460,7 @@ impl TestSource {
             ns_blob,
             gpu: None,
             vm: None,
+            identity: block,
         };
         Self {
             pid: 0x1234,
@@ -650,7 +653,7 @@ fn fail_before_commit_aborts_target_and_thaws_source() {
 }
 
 #[test]
-fn remote_target_loopback_migrates_segments_v3_snapshot_text_pages_and_reclaims() {
+fn remote_target_loopback_migrates_segments_identity_snapshot_text_pages_and_reclaims() {
     let mut source = TestSource::new();
     let cfg = MigrationConfig { handoff_key: [0x5a; 32], ..MigrationConfig::default() };
     let (addr, handle) = spawn_migfs(MigArch::X86_64, cfg.handoff_key);
@@ -702,7 +705,7 @@ fn remote_target_loopback_fail_before_commit_rolls_back_and_reaps() {
 }
 
 #[test]
-fn remote_target_loopback_encodes_sim_process_v2_snapshot() {
+fn remote_target_loopback_encodes_sim_process_identity_snapshot() {
     let mut source = SimProcess::new(0x1234, MigArch::X86_64, 8);
     let cfg = MigrationConfig::default();
     let (addr, handle) = spawn_migfs(MigArch::X86_64, cfg.handoff_key);
@@ -883,21 +886,25 @@ fn os_source_reads_fake_proc_and_thaw_disarms_dirtylog_before_thaw() {
     }
     fs::write(dir.join("mem"), &mem).unwrap();
 
-    let snap = encode_proc_snap(&ProcSnapData {
-        arch: MigArch::X86_64,
-        pid,
-        sec_flags: 0,
-        frozen: true,
-        threads: vec![ProcSnapThread { slot: 0, regs: vec![1; 16], stack: vec![2; 8] }],
-        fds: Vec::new(),
-        ns_mounts: vec![NsMountEntry {
-            mount_slot: 1,
-            flags: 0,
-            spec: b"/n/local".to_vec(),
-            mount_point: b"/n".to_vec(),
-        }],
-        ext: None,
-    })
+    let snap_block = login_block();
+    let snap = encode_proc_snap(
+        &ProcSnapData {
+            arch: MigArch::X86_64,
+            pid,
+            sec_flags: 0,
+            frozen: true,
+            threads: vec![ProcSnapThread { slot: 0, regs: vec![1; 16], stack: vec![2; 8] }],
+            fds: Vec::new(),
+            ns_mounts: vec![NsMountEntry {
+                mount_slot: 1,
+                flags: 0,
+                spec: b"/n/local".to_vec(),
+                mount_point: b"/n".to_vec(),
+            }],
+            ext: None,
+        },
+        &snap_block,
+    )
     .unwrap();
     fs::write(dir.join("snap"), &snap).unwrap();
     fs::write(dir.join("ctl"), b"").unwrap();
@@ -934,4 +941,17 @@ fn os_source_reads_fake_proc_and_thaw_disarms_dirtylog_before_thaw() {
     let ctl = fs::read_to_string(dir.join("ctl")).unwrap();
     assert!(ctl.trim_end().ends_with("reap"), "ctl log: {ctl:?}");
     fs::remove_dir_all(&root).ok();
+}
+
+
+#[test]
+fn anonymous_sim_source_is_rejected() {
+    let mut source = SimProcess::new(0x1234, MigArch::X86_64, 8);
+    source.clear_identity();
+    let mut target = SimTarget::new(MigArch::X86_64, 4096);
+    let err = migrate(&mut source, &mut target, &MigrationConfig::default())
+        .expect_err("anonymous capture must be refused");
+    assert!(matches!(err, MigError::Source(_)), "unexpected error: {err}");
+    assert!(!source.reaped);
+    assert!(!source.frozen);
 }

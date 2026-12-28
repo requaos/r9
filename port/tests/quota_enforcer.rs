@@ -1,11 +1,21 @@
 #![forbid(unsafe_code)]
 
+use crypto::identity::Uid;
 use ds::gcra::{ClassFeedbackScales, CongestionRegime};
+use ds::idset64::IdSet64;
 use port::quota_enforcer::{
     PrincipalMeterTable, QuotaRejectReason, QuotaVerdict, RequestKind, TOTAL_SLOTS,
     VerifiedIdentity,
 };
 use r9_rbac::{QuotaProfile, QuotaProfileId};
+
+fn uid(value: u64) -> Uid {
+    Uid::new(value).unwrap()
+}
+
+fn set(ids: &[u64]) -> IdSet64 {
+    IdSet64::from_sorted_unique(ids).unwrap()
+}
 
 fn profile(
     sustained_bps: u64,
@@ -50,10 +60,14 @@ fn receipt_of(v: &QuotaVerdict) -> port::quota_enforcer::ChargeReceipt {
 }
 
 #[test]
-fn identity_sentinels_are_validated_without_collisions() {
-    assert_eq!(VerifiedIdentity::domain_member(0, 1000, 1000, 1).validate(), Ok(()));
+fn identity_kinds_and_full_width_values_are_validated() {
+    assert_eq!(VerifiedIdentity::domain_member(0, uid(1000), uid(1000), 1).validate(), Ok(()));
     assert_eq!(
-        VerifiedIdentity::federated(3, 0x8000_0001, 0x8000_0001, 1).validate(),
+        VerifiedIdentity::federated(3, uid(0x8000_0001), uid(0x8000_0001), 1).validate(),
+        Ok(())
+    );
+    assert_eq!(
+        VerifiedIdentity::domain_member(0, uid(u64::MAX), uid(u64::MAX), 1).validate(),
         Ok(())
     );
     assert_eq!(VerifiedIdentity::anonymous(7, 1).validate(), Ok(()));
@@ -61,25 +75,29 @@ fn identity_sentinels_are_validated_without_collisions() {
 
     let bad_tier = VerifiedIdentity {
         auth_tier: 3,
-        ..VerifiedIdentity::domain_member(0, 1000, 1000, 1)
+        ..VerifiedIdentity::domain_member(0, uid(1000), uid(1000), 1)
     };
     assert_eq!(bad_tier.validate(), Err(QuotaRejectReason::InvalidIdentity));
     let anon_as_member =
-        VerifiedIdentity::domain_member(0, r9_rbac::ANON_UID, 5, 1);
-    assert_eq!(anon_as_member.validate(), Err(QuotaRejectReason::InvalidIdentity));
-    let member_high = VerifiedIdentity::domain_member(0, 0x8000_0000, 5, 1);
-    assert_eq!(member_high.validate(), Err(QuotaRejectReason::InvalidIdentity));
-    let fed_low = VerifiedIdentity::federated(1, 42, 0x8000_0001, 1);
+        VerifiedIdentity::domain_member(0, uid(1), uid(1), 1);
+    let mut anon_mismatch = anon_as_member;
+    anon_mismatch.mapped_uid = Some(uid(5));
+    assert_eq!(anon_mismatch.validate(), Err(QuotaRejectReason::InvalidIdentity));
+    let member_slot = VerifiedIdentity::domain_member(2, uid(1000), uid(1000), 1);
+    assert_eq!(member_slot.validate(), Err(QuotaRejectReason::InvalidIdentity));
+    let fed_low = VerifiedIdentity::federated(0, uid(42), uid(0x8000_0001), 1);
     assert_eq!(fed_low.validate(), Err(QuotaRejectReason::InvalidIdentity));
-    let fed_anon = VerifiedIdentity::federated(1, r9_rbac::ANON_UID, r9_rbac::ANON_UID, 1);
-    assert_eq!(fed_anon.validate(), Err(QuotaRejectReason::InvalidIdentity));
+    let fed_valid = VerifiedIdentity::federated(1, uid(42), uid(0x8000_0001), 1);
+    assert_eq!(fed_valid.validate(), Ok(()));
+    let fed_groups = fed_valid.with_granted_groups(set(&[64]));
+    assert_eq!(fed_groups.validate(), Ok(()));
     let anonymous_wrong_uid = VerifiedIdentity {
-        principal_uid: 1000,
+        principal_uid: Some(uid(1000)),
         ..VerifiedIdentity::anonymous(0, 1)
     };
     assert_eq!(anonymous_wrong_uid.validate(), Err(QuotaRejectReason::InvalidIdentity));
     let system_nonzero = VerifiedIdentity {
-        principal_uid: 1,
+        principal_uid: Some(uid(1)),
         ..VerifiedIdentity::system_pool(1)
     };
     assert_eq!(system_nonzero.validate(), Err(QuotaRejectReason::InvalidIdentity));
@@ -88,9 +106,9 @@ fn identity_sentinels_are_validated_without_collisions() {
 #[test]
 fn bytes_charge_pace_throttle_rollback_and_short_read() {
     let table = PrincipalMeterTable::new();
-    let id = VerifiedIdentity::domain_member(0, 1000, 1000, 7);
+    let id = VerifiedIdentity::domain_member(0, uid(1000), uid(1000), 7);
     let prof = profile(1_000_000, 100_000, 100, 10, 1, 0);
-    let qid = QuotaProfileId(2);
+    let qid = Some(QuotaProfileId(2));
     let now = 1_000_000_000u64;
     let now_ms = 1_000;
 
@@ -171,7 +189,7 @@ fn bytes_charge_pace_throttle_rollback_and_short_read() {
 
     // Oversize, zero rate, zero burst rejected; unlimited allowed.
     let fresh = PrincipalMeterTable::new();
-    let big_id = VerifiedIdentity::domain_member(0, 2000, 2000, 7);
+    let big_id = VerifiedIdentity::domain_member(0, uid(2000), uid(2000), 7);
     let big = table.charge_request(
         &big_id,
         &prof,
@@ -219,7 +237,7 @@ fn bytes_charge_pace_throttle_rollback_and_short_read() {
         fresh.charge_request(
             &big_id,
             &unlimited,
-            QuotaProfileId::UNLIMITED,
+            Some(QuotaProfileId::UNLIMITED),
             &nominal(),
             RequestKind::Data { bytes: u32::MAX, is_bulk_stream_open: false },
             1,
@@ -232,7 +250,7 @@ fn bytes_charge_pace_throttle_rollback_and_short_read() {
 
     // Short read reconciliation refunds unused reserved bytes exactly once.
     let short = PrincipalMeterTable::new();
-    let sid = VerifiedIdentity::domain_member(0, 3000, 3000, 7);
+    let sid = VerifiedIdentity::domain_member(0, uid(3000), uid(3000), 7);
     let (receipt, _) = allow(short.charge_request(
         &sid,
         &prof,
@@ -258,9 +276,9 @@ fn bytes_charge_pace_throttle_rollback_and_short_read() {
 #[test]
 fn fid_acquisition_rollback_release_and_metadata_profiles() {
     let table = PrincipalMeterTable::new();
-    let id = VerifiedIdentity::domain_member(0, 4000, 4000, 1);
+    let id = VerifiedIdentity::domain_member(0, uid(4000), uid(4000), 1);
     let prof = profile(1_000_000, 100_000, 1000, 1, 1, 0);
-    let qid = QuotaProfileId(2);
+    let qid = Some(QuotaProfileId(2));
     let now = 1_000_000_000u64;
     let now_ms = 1_000;
 
@@ -371,11 +389,11 @@ fn fid_acquisition_rollback_release_and_metadata_profiles() {
 
 #[test]
 fn metadata_member_immunity_and_annotated_scaling() {
-    let member = VerifiedIdentity::domain_member(0, 5000, 5000, 1);
-    let roads = VerifiedIdentity::federated(3, 0x8000_0002, 0x8000_0002, 1);
+    let member = VerifiedIdentity::domain_member(0, uid(5000), uid(5000), 1);
+    let roads = VerifiedIdentity::federated(3, uid(0x8000_0002), uid(0x8000_0002), 1);
     let member_prof = profile(1_000_000, 100_000, 1000, 10, 1, 0);
     let roads_prof = profile(1_000_000, 100_000, 1000, 10, 2, 0);
-    let qid = QuotaProfileId(2);
+    let qid = Some(QuotaProfileId(2));
 
     let t1 = PrincipalMeterTable::new();
     let _ = allow(t1.charge_request(
@@ -414,7 +432,7 @@ fn metadata_member_immunity_and_annotated_scaling() {
         t3.charge_request(
             &anon,
             &QuotaProfile::default_anon(),
-            QuotaProfileId::DEFAULT_ANON,
+            Some(QuotaProfileId::DEFAULT_ANON),
             &heavy(),
             RequestKind::Data { bytes: 1, is_bulk_stream_open: true },
             0,
@@ -428,7 +446,7 @@ fn metadata_member_immunity_and_annotated_scaling() {
         t3.charge_request(
             &anon,
             &QuotaProfile::default_anon(),
-            QuotaProfileId::DEFAULT_ANON,
+            Some(QuotaProfileId::DEFAULT_ANON),
             &heavy(),
             RequestKind::Data { bytes: 1, is_bulk_stream_open: false },
             0,
@@ -444,7 +462,7 @@ fn metadata_member_immunity_and_annotated_scaling() {
 fn anonymous_children_share_one_aggregate_parent() {
     let table = PrincipalMeterTable::new();
     let prof = profile(1_000_000, 100_000, u32::MAX, 2, 3, 0);
-    let qid = QuotaProfileId(2);
+    let qid = Some(QuotaProfileId(2));
     let child0 = VerifiedIdentity::anonymous(0, 1);
     let child1 = VerifiedIdentity::anonymous(1, 1);
     let child2 = VerifiedIdentity::anonymous(2, 1);
@@ -555,13 +573,13 @@ fn anonymous_children_share_one_aggregate_parent() {
 #[test]
 fn debt_persists_and_rebases_across_quota_changes() {
     let table = PrincipalMeterTable::new();
-    let id = VerifiedIdentity::domain_member(0, 6000, 6000, 1);
+    let id = VerifiedIdentity::domain_member(0, uid(6000), uid(6000), 1);
     let prof_a = profile(1_000_000, 1_000_000, u32::MAX, u16::MAX, 1, 0);
     let prof_b = profile(2_000_000, 1_000_000, u32::MAX, u16::MAX, 1, 0);
     let verdict = table.charge_request(
         &id,
         &prof_a,
-        QuotaProfileId(2),
+        Some(QuotaProfileId(2)),
         &nominal(),
         RequestKind::Data { bytes: 1_000_000, is_bulk_stream_open: false },
         0,
@@ -572,12 +590,12 @@ fn debt_persists_and_rebases_across_quota_changes() {
     assert!(matches!(verdict, QuotaVerdict::Allow { .. }));
     let snap = table.snapshot(&id, &nominal(), 0).unwrap();
     assert_eq!(snap.byte_tat_ns, 1_000_000_000);
-    assert_eq!(snap.quota_id, 2);
+    assert_eq!(snap.quota_id, Some(QuotaProfileId(2)));
 
     let paced = table.charge_request(
         &id,
         &prof_b,
-        QuotaProfileId(5),
+        Some(QuotaProfileId(5)),
         &nominal(),
         RequestKind::Data { bytes: 1, is_bulk_stream_open: false },
         0,
@@ -592,16 +610,16 @@ fn debt_persists_and_rebases_across_quota_changes() {
     let snap = table.snapshot(&id, &nominal(), 0).unwrap();
     // Debt halved in time while preserving byte debt; not reset to 0.
     assert_eq!(snap.byte_tat_ns, 500_000_500);
-    assert_eq!(snap.quota_id, 5);
+    assert_eq!(snap.quota_id, Some(QuotaProfileId(5)));
     assert_eq!(table.active_slots(), 1);
 }
 
 #[test]
 fn throttle_window_snapshots_and_idle_reclaim() {
     let table = PrincipalMeterTable::new();
-    let id = VerifiedIdentity::domain_member(0, 7000, 7000, 1);
+    let id = VerifiedIdentity::domain_member(0, uid(7000), uid(7000), 1);
     let prof = profile(1_000_000, 100_000, u32::MAX, u16::MAX, 1, 0);
-    let qid = QuotaProfileId(2);
+    let qid = Some(QuotaProfileId(2));
     assert_eq!(
         table.charge_request(
             &id,
@@ -648,12 +666,12 @@ fn throttle_window_snapshots_and_idle_reclaim() {
     let holding = profile(1_000_000, 100_000, u32::MAX, 1, 1, 0);
     let mut tokens = Vec::new();
     let mut hit_full = false;
-    for uid in 1..=(TOTAL_SLOTS as u32 * 4) {
-        let member = VerifiedIdentity::domain_member(0, uid, uid, 1);
+    for value in 1..=(TOTAL_SLOTS as u32 * 4) {
+        let member = VerifiedIdentity::domain_member(0, uid(u64::from(value)), uid(u64::from(value)), 1);
         let verdict = full.charge_request(
             &member,
             &holding,
-            QuotaProfileId(2),
+            Some(QuotaProfileId(2)),
             &nominal(),
             RequestKind::Metadata { mints_stateful_fid: true },
             1,

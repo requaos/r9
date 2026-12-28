@@ -15,7 +15,7 @@ use port::Result;
 use port::chan::EXT_OBINARY;
 use port::dat::{Chan, ORDWR, OREAD, OWRITE};
 use port::devgpu::{
-    self, BlobInfo, BlobUsage, CapsetInfo, GpuBackend, GpuCtxMigTracker, GpuDevice, GpuRect,
+    self, BlobInfo, BlobMap, BlobUsage, CapsetInfo, GpuBackend, GpuCtxMigTracker, GpuDevice, GpuRect,
     VIRTIO_GPU_CAPSET_VENUS,
 };
 use port::migration_wire::{
@@ -119,20 +119,15 @@ impl GpuBackend for MockGpu {
         Ok(self.state.borrow().completed.contains(&(ctx_id, fence_id)))
     }
 
-    fn host_blit(
-        &mut self,
-        ctx_id: u32,
-        src: u32,
-        dst: u32,
-        src_rect: GpuRect,
-        dst_rect: GpuRect,
-    ) -> Result<()> {
-        let mut state = self.state.borrow_mut();
-        let owned = state.contexts.get(&ctx_id).cloned().unwrap_or_default();
-        if !owned.contains(&src) || !owned.contains(&dst) {
-            return Err("mockgpu: blit names a resource this context does not own");
-        }
-        state.blits.push((ctx_id, src, dst, src_rect, dst_rect));
+    fn hostmem_size(&self) -> Option<u64> {
+        Some(64 * 1024 * 1024)
+    }
+
+    fn map_blob(&mut self, _resource_id: u32, offset: u64, len: u64) -> Result<BlobMap> {
+        Ok(BlobMap { offset, len, cache: 0 })
+    }
+
+    fn unmap_blob(&mut self, _resource_id: u32) -> Result<()> {
         Ok(())
     }
 }

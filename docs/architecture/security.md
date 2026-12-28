@@ -1,21 +1,22 @@
 # Security architecture
 
-> **Status:** Current implementation with explicit trust and verification boundaries; not a claim of whole-system assurance.
-> **Verified against:** `5e2d25a57f0a45b2946e61298e87039cd68fdf5c`.
-> **Scope:** Threat model, authenticated transport, `RFNOLEGACY` and legacy containment, certified sessions, migration identity, and the unsafe-code boundary. The older [threat-model draft](../threat-model.md) contains historical status; current code and the ledgers linked here take precedence.
+> **Status:** Current implementation with explicit trust, custody, and verification boundaries; not a claim of whole-system assurance.
+> **Verified against:** 2026-12-28 canonical source check.
+> **Scope:** Threat model, authenticated transport, canonical credential and CRL checks, trust roots and key custody, `RFNOLEGACY` and cleartext containment, certified mount/export/CPU sessions, RBAC and quotas, migration identity, and the unsafe-code boundary. The older [threat-model draft](../threat-model.md) contains historical status; current code and the ledgers linked here take precedence.
 
 ## Threat model
 
 ### Assets and attackers
 
-The primary assets are process memory, authenticated session secrets and channel keys, capability tokens, file/lease state, principal identity, and the integrity of data crossing node boundaries. The main attacker classes are:
+The primary assets are process memory, authenticated session secrets and channel keys, capability tokens, file and lease state, principal identity, long-lived static and signing seeds, domain authority and witness keys, revocation state, and the integrity of data crossing node boundaries. The main attacker classes are:
 
 - an on-path adversary that reads, injects, replays, splices, drops, delays, or reorders packets;
-- a malicious local process probing MMU, namespace, device, snapshot, or legacy-channel boundaries;
-- an authenticated principal attempting to exceed its capability, group, RBAC, or lease authority;
-- a cleartext legacy peer and anyone on its path;
+- a malicious local process probing MMU, namespace, device, snapshot, or cleartext-channel boundaries;
+- an authenticated principal attempting to exceed its capability, group, RBAC, or lease authority, or to continue after revocation or expiry;
+- a cleartext 9P peer and anyone on its path;
+- a stale, forged, or rolled-back credential, revocation list, directory, or RBAC policy;
 - a malicious or unresponsive lease holder attempting to stall other clients;
-- forged discovery/route sources attempting to move a peer or publish unauthorized service state.
+- forged discovery, route, or migration sources attempting to move a peer, publish unauthorized service state, or restore a process without identity.
 
 The memory boundary is hardware MMU isolation (`CR3`, `TTBR0`, or `satp`) with user/kernel separation and read-only executable mappings. It is not a software key-per-process boundary.
 
@@ -24,39 +25,39 @@ flowchart LR
     subgraph U[Untrusted inputs]
         NET[Network frames and route hints]
         PROC[User syscalls and device writes]
-        LEGACY[Cleartext legacy peers]
+        CLEAR[Cleartext 9P peers]
         SNAP[Migration snapshots]
     end
 
     subgraph B[Enforcement boundaries]
         AEAD[Authenticated transport + replay checks]
         MMU[MMU + closed syscall surface]
-        GATE[RFNOLEGACY + legacy gateway]
-        DECODE[Bounds-checked wire + principal/policy checks]
+        GATE[RFNOLEGACY + cleartext gateway]
+        DECODE[Bounds-checked wire + identity/policy/CRL checks]
     end
 
     subgraph T[Trusted state]
         MEM[Process memory]
-        KEYS[Factotum and channel keys]
+        KEYS[Factotum keys and channel keys]
         FILES[Files, capabilities, leases]
-        ID[Principal and certified sessions]
+        ID[Principal, credentials, CRL, sessions]
     end
 
     NET --> AEAD --> KEYS
     NET --> AEAD --> FILES
     PROC --> MMU --> MEM
-    LEGACY --> GATE --> FILES
+    CLEAR --> GATE --> FILES
     SNAP --> DECODE --> ID
     SNAP --> DECODE --> MEM
 ```
 
-**Direction and status:** untrusted inputs cross left-to-right only after their respective checks. These are independent boundaries; a valid network session does not make a snapshot trustworthy, and a valid principal does not make a legacy channel safe.
+**Direction and status:** untrusted inputs cross left-to-right only after their respective checks. These are independent boundaries; a valid network session does not make a snapshot trustworthy, a valid principal does not make a cleartext channel safe, and a valid signature does not by itself authorize a service.
 
 ### Explicitly out of scope or not solved
 
 - Physical DRAM bus probing, cold-boot attacks, and arbitrary code execution in kernel context.
-- Software encryption of all pages at rest. The v3.0 rescope removed the older software-RAM-encryption baseline; sealed pager/migration frames are a specific mechanism, not a general memory-encryption guarantee.
-- Compromise of `factotum`, the domain authority, or a replica holding the cluster signing secret.
+- Software encryption of all pages at rest. Sealed pager and migration frames are specific mechanisms, not a general memory-encryption guarantee.
+- Compromise of `factotum`, the domain authority, a witness signing key, or a replica holding cluster signing material. Factotum is the local key-custody boundary.
 - All denial-of-service forms, timing/cache/speculative side channels, and traffic analysis. AEAD authenticates but does not hide control headers, message types, sizes, handles, or timing.
 - Treating a performance target, host mock, or successful unit test as a hardware security proof.
 
@@ -64,24 +65,96 @@ flowchart LR
 
 The `9P2000.aead` implementation uses ChaCha20 payload protection and keyed BLAKE3 authentication. Control headers remain visible but are authenticated; replay windows, sequence validation, rekey handling, and fail-closed MAC checks protect against injection, splicing, and replay. Authenticated identity and capabilities are required for pooled connections and privileged operations.
 
+The transport uses one canonical certified Noise profile: `Noise_IKpsk2_25519_ChaChaBLAKE3_BLAKE3` with prologue `9P2000.aead/factotum`. Msg1 carries one canonical `R9CRED\0\0` credential in `144 + credential` bytes; Msg2 carries one canonical `R9GRANT\0` grant in `64 + grant` bytes. The grant binds the origin principal, full issuer-qualified leaf reference, serving domain, server epoch, effective group commitment, and a nonzero capability token. Factotum verifies the peer's chain, pinned root, fresh complete CRL, key possession, policy binding, and effective-group subset before returning the grant and exact peer credential (`ServerDone`). See [9P2000.aead protocol reference](../protocols/9p2000-aead.md).
+
 Optional feature families exist in source for reliable BulkPage, multipath, RAS callbacks, page manifests, and fenced burst writes. The current default registry is deliberately conservative: [`port/src/features.rs`](../../port/src/features.rs) keeps `IMPLEMENTED_FEATURES = 0`, and default offer/requirement/server policies are zero. Do not assume an optional feature is enabled merely because its implementation and tests exist.
 
-Current live evidence is narrower than the whole protocol surface:
+## Trust, custody, and revocation
 
-- The [mesh telemetry ledger](../mesh-telemetry/VERIFICATION.md) records two passing aarch64 HVF QEMU runs for sealed transport, owner/auditor/denied identities, and signed policy sequence reload on one held session.
-- A follow-up aarch64 QEMU discovery/roaming/rebind gate passed twice, including fresh Noise reclaim-token refresh and a single mount control write.
-- Symmetric x86_64 QEMU execution needs an x86_64-linux venue. Physical network/fleet evidence and the unified minimega migration matrix remain pending.
+### Trust roots and publication
 
-## `RFNOLEGACY` and legacy containment
+Every mesh domain has an independently pinned `RootPin` containing the domain, issuer ID, key ID, and Ed25519 public key. A presented certificate or key never replaces a pin. Authority rotation is accepted only through the authenticated pin-history and witnessed publication rules; publication streams use canonical `R9PAIR\0\0`, `R9LIST\0\0`, and `R9WIT\0\0\0` envelopes, and witness receipts are fixed-width `R9ACK\0\0\0` records signed by a witness key distinct from the CRL and pair signing keys. Missing, corrupt, or rolled-back publication state refuses service rather than resetting to empty.
 
-`RFNOLEGACY` is `rfork` bit 18. A channel marked `untrusted_wire` is refused to a flagged process across name resolution, open/create, bind/mount, and inheritance paths. `legacy_mount_fd` treats an already marked channel, a `#D` SSL session, or a `#I` network conversation as legacy unless the mount completes the sealed protocol. A local `#|` pipe is not itself a legacy wire.
+Credentials are canonical `R9CRED\0\0` envelopes carrying 256-byte `R9MC` certificates and canonical `R9IDSET\0` group frames. Verification checks the independently pinned root, chain signatures, certificate validity, epoch floor, the complete leaf and parent `(domain, issuer_id, serial)` references, and named UID revocation. A fixed-size certificate carried inside a variable-size credential is still one identity namespace; the RBAC policy, membership view, CPU session, migration identity, beacon, and telemetry namespaces are separate.
+
+Discovery beacons (`MeshBeacon` / `R9BEACON`) carry a complete leaf certificate reference, node ID, and signed service metadata. The beacon signing key is an issuer-signed Ed25519 key in the leaf certificate, not an unsigned field in the beacon. Verifiers require an independently trusted domain, root pin/history, fresh complete CRL, exact stored canonical credential matching the beacon's full reference and node ID, and separately resolved policy. Beacon authentication is not service authorization; service authorization happens only after canonical Noise and RBAC/grant evaluation.
+
+### Fresh CRL and live revocation
+
+Revocation uses the canonical complete `R9CRL\0\0\0` list: one domain-wide UID set and an issuer-ID-ordered directory of `(issuer_id, serial set)` entries. The signed header carries a monotonic `seq`, minimum valid-from epoch, and domain `current_epoch`; one epoch is one day. The epoch comes from the signed CRL and never from the wall clock. The wall clock only sanity-checks the trusted publication time: a list dated more than one epoch in the future or older than two epochs is stale.
+
+There is one freshness rule in [`crypto/src/crl.rs`](../../crypto/src/crl.rs). A list with no verified CRL, a zero epoch, an epoch behind one already seen (rollback), a future publication time, or age over two epochs is stale. Stale or missing CRL state refuses new mesh sessions and new operations that require a fresh view. A live session watcher or supervisor re-reads the CRL: revocation of the leaf reference, its parent reference, or the named UID ends the session; the login supervisor drops the user's keys, posts `hangup`, waits a short grace period, and then kills remaining processes. For live-swap `Treclaim` batches, a fresh CRL gate checks the full source and destination leaf/parent references and the named UID before any mutation; a missing or stale CRL aborts the batch with zero changes.
+
+### Key custody and the Factotum vault
+
+Factotum keeps long-lived keys local. The canonical vault is `R9VAULT\0` with a 53-byte header, Argon2id (KDF id 1, default 19 MiB / 2 passes / 1 lane, bounded open limits), HKDF-SHA256 labels `r9 vault\0`, `r9 vault encryption\0`, and `r9 vault authentication\0`, ChaCha20 encryption, and a 32-byte encrypt-then-MAC keyed-BLAKE3 tag over all preceding bytes. The plaintext cap is 65,536 bytes. The protected `key proto=mesh_id` line holds public attributes (`dom`, `uid`, `issuer`, `serial`, `cred` digest) and local `!priv` (X25519 static seed) and `!sign` (Ed25519 beacon seed). The companion file is named by the lowercase hex BLAKE3 digest of the exact canonical `R9CRED\0\0` bytes; unlock verifies the digest, chain, pinned root, fresh CRL, epoch, principal/leaf reference, and signed user directory before replacing the resident identity. Publishing writes the companion to a temporary mode-0400 file, verifies it, seals the vault to a mode-0600 temporary file, and renames the vault last so cancellation or mismatch leaves the existing identity intact.
+
+Seeds and passphrases never enter Nix expressions, process arguments, logs, public companions, enrollment files, or RPC replies; secret buffers are zeroized. Old vault bytes, old protected payloads, and mismatched companions are rejected without conversion.
+
+Desktop enrolled profiles keep a local `client.key` (raw 32-byte X25519 secret, mode `0600`), an `enrollment` text file with canonical fields, and digest-named binary credential companions in private mode-`0700` directories; writes are atomic and reconnects do not rotate the key. Android seals the local private key with a non-exportable Android Keystore AES-256-GCM key bound to the domain and stores canonical credentials in app-private files named by digest. Neither client places private keys in QR codes, URIs, command lines, or debug output.
+
+## Certified sessions, RBAC, and quotas
+
+Canonical Noise plus Factotum produces the authenticated grant and credential used by certified mount, export, and CPU/import sessions. Server admission requires an explicitly configured protected profile, independently trusted root pin and witness receipt, fresh complete CRL, checked credential chain, matching Noise peer key, policy domain, server epoch, and service membership. The CPU service requires the `cpu_access` group; `import` requires the `import` group and an exact configured export root under `/mnt/export`. There is no anonymous or empty-certificate downgrade.
+
+The canonical policy and export path uses the unified `R9RBAC\0\0` image with full-width principals, UIDs, GIDs, `SetRef` group sets, roles, scopes, and quotas. A policy change advances the full-width sequence without reconnecting the transport; open handles are re-evaluated on their next protected operation, deferred operations are cancelled, and debt remains keyed to the verified full-width owner rather than a quota ID. Certified `#m/ctl export`/`mount` sessions bind the grant, both certificate references, the effective group frame, unified policy handle, and quota table before accepting any FID; each protected transaction rechecks the witnessed receipt/publication and fresh CRL so revocation closes the session.
+
+**Dated owner direction (2026-12-28).** The owner approved full mount/export and remote-execution parity on 2026-12-28: explicit arbitrary writable export roots, persistent multi-client export listening, writable FID/stream/lease continuity across rebind, and canonical protected-profile `rx`/`rexexec`. This direction was recorded after the earlier legacy deletion and execution record; it is a later dated owner decision, not retroactive authorization for that deletion and does not rewrite that history.
+
+### Export root confinement, custody, and FID state
+
+`#m/ctl export` requires an explicit absolute `root=<absolute-path>` (including the explicit whole-root case `root=/`), with optional `mode=ro|rw` defaulting to `ro` and `telemetry=none|mesh` defaulting to `none`. Missing, duplicate, misplaced, unknown, versioned, or extra operands are rejected before announce or listener side effects. Root text is never authority by itself: `certified::control` validates syntax and configuration under `iseve`, captures an immutable `NamespaceBlueprint` describing the caller-visible mount topology and each mount's reattachment provenance, then dispatches a mapped-user worker. The blueprint never contains or copies a backend `Mnt`, `FID`, or `Chan` and is never built with `Pgrp::deep_copy`.
+
+The mapped-user worker enters mapped-user custody before any namespace attachment. It creates fresh `slash`, `dot`, and `Pgrp` objects and replays each blueprint mount in order by freshly binding reproducible local binds or device attaches. Unproven hostowner-only or `DEV_MNT` mounts without canonical reauthentication are rejected rather than reused. It resolves the export root through namespace-aware `namec(..., Open)` in the reconstructed namespace, requires a directory and a mapped-user open check, and retains the reconstructed namespace and root for the export lifetime. Later live binds or unmounts do not expand or redirect an existing export. A root that is itself a mount point keeps the namespace-aware mount chain rather than bypassing nested mounts or unions.
+
+For every client operation the kernel export uses a FID-aware namespace VFS (`ChanVfs`): per-export-FID backend `Chan`, open mode, format, offset, ORCLOSE, and lease state, with namespace-aware union/mount walk, create, remove, stat, wstat, sync, volatility, and stream operations. Mutable open/walk state is keyed by export FID, never by QID: same-QID FIDs retain independent modes, formats, offsets, and leases. Backend object identity is `(dev, devno, qid.path)`; `qid.vers` is an object version and is excluded from stable lease and object identity. Root removal or rename, writes to the root as a regular file, path escapes, and malformed stat records fail before mutation.
+
+`iseve` authorizes syntax and control configuration only. All export root, mount, and backend attachment and all client operations execute under the configured mapped-user authority with normal kernel filesystem DAC and ownership checks; `iseve` is never an ambient read or write bypass for exported data. Changing a file's owner or mode does not change the authenticated principal or quota owner.
+
+`telemetry` is an explicit optional read-only projection, not part of the mutable backend. `telemetry=none` inserts no artificial nodes and never shadows a real `/net/mesh`. `telemetry=mesh` installs a separately policy-gated `MeshNamespaceVfs` decorator with reserved synthetic QIDs, the exporter's verified caller/owner and stats registration, and only walk/open/read/stat/clunk behavior. Create, write, remove, wstat, truncate, and sync attempts against synthetic or reserved mesh paths are refused without touching backend storage, and no synthetic `#m/ctl` exists.
+
+The persistent listener caps active connections at 32 with backpressure. Every connection has its own Factotum RPC, credential binding, `ExportSession`, sealed transport, and FID/VFS state; only publication/policy, quota, lease-domain, listener registry, and bounded coordination metadata are shared. The bounded listener-wide `NamespaceIndex` maps `(connection_id, fid)` to export-relative path, scope, backend object, lease, and open metadata (32,768 entries maximum); `RenameGate` admits ordinary operations on its shared side and rename or successor metadata installation on its exclusive side with a bounded wait. A backend rename whose metadata installation fails is fatal, never an ordinary success.
+
+Quota meters are one bounded process-wide registry keyed by serving authority `(domain[16], issuer_id[16])`: every export and connection under the same authority shares one `PrincipalMeterTable`, and every owner key retains complete origin identity. Different authorities never share a table, and a table is never reset on reconnect or rebind. Lease conflict and fencing use one deliberately retained `LeaseHub` per lease domain `(domain[16], issuer_id[16])` rather than a fresh hub per call; lease object identity is `LeaseObjectId { dev, devno, qid_path }`, excluding `qid.vers`. The shared table preserves anonymous fairness and aggregate debt under the canonical quota lattice.
+
+A changed publication receipt is validated by listener-wide `PublicationState` before any install: witness signature, `check_successor(previous)`, bounded directory/policy/CRL verification, unified policy decode, and an unchanged-receipt recheck after loading. The listener then enters a `Reloading` admission gate, stops admitting new operations, and drains already-admitted operations; their completion is the revocation linearization point. It recomputes every surviving FID's effective permissions and open-handle demotion under the staged policy, cancels deferred work, prepares a policy-driven write-to-read lease downgrade (`request_downgrade_object`, 5 s acknowledgement bound; timeout fences only the silent writer), atomically installs checkpoint, CRL, policy contents, and surviving generations, closes affected sessions, and releases the gate. Sessions whose credential, origin or mapped principal, user, membership, leaf or parent reference, or effective-group bytes changed are closed; a policy that would widen an existing grant also closes rather than broadening it. CRL-only and quota-only successors preserve lease generations, debt, and unaffected sessions. Missing, stale, rollback, mixed, or invalid successor state is fatal and closes everything rather than continuing with old authority.
+
+### Detached sessions and rebind
+
+Certified export rebind uses the advisory 32-byte `EXT_RESUME_SELECTOR` extension (bit 10). The server generates an opaque nonzero selector distinct from the capability token, emits it on authenticated `Rattach`, and accepts it only in a fresh canonical authenticated rebind `Tattach`; it is rotated on every adoption and is single-use. Validation requires the same export and fresh binding identity (origin, mapped user, effective-set digest, leaf and parent references, peer, and non-rollback epoch/sequence); active, ambiguous, wrong-export, wrong-identity, wrong-leaf/parent/peer, expired, or raw-old-token selectors fail before any VFS or stream effect. The detached registry is bounded to 32 entries with a 300,000 ms monotonic retention window; expiry clunks FIDs and releases quota, lease, telemetry, and VFS resources. A valid adoption preserves the same `ExportSession`, VFS, open writable FIDs, streams, leases, and quota debt while the old transport is fenced and closed before new writes or streams. `TRECLAIM(LIVE_SWAP)` remains rejected on certified export sessions unless a separate migration contract is approved.
+
+CPU and import sessions are certified through `cpusrv serve`/`session` under a dedicated non-hostowner service account and isolated namespace. Admission checks the protected profile, witness receipt, fresh complete CRL, canonical credential chain, server epoch, and configured service membership: `cpu_access` for CPU sessions and `import` for imports, where the attach name must resolve to the exact configured export tree. The registry rechecks bindings and publication on updates and clock ticks, dispatches effects only after a fresh check, and hangs up on revocation. `cpusrv` does not itself run the quota meter; quota enforcement is part of the canonical `port::exportfs` certified session path.
+
+`rx` and `rexexec` are canonical protected-profile services on TCP 17009, with per-call `rexexec` on fds 0/1 under the existing `listen` mechanism. `rexexec` uses the canonical raw exchange with service and aname `rexec` (`Service::Rexec`), one fixed configured mapped account per listener, and required `cpu_access` group membership; `import` alone never authorizes shell execution. `rx -l` only asserts a claimed name, which must equal the resolved directory login and the configured account; no flag selects another account, `capuse` is never called, and Factotum is never remounted from a peer claim. Before namespace creation or spawn, admission requires the configured account, current process user, mapped `User(dom,uid)`, resolved witnessed `R9US` directory user, leaf/parent/effective-group binding under the unified RBAC policy, and fresh witnessed publication to agree. The sealed application protocol keeps the six record kinds CMD, STDIN, STDIN_EOF, STDOUT, STDERR, and EXIT with an individual record body at most 65,536 bytes, one valid UTF-8 CMD per connection, separated stdout/stderr, exact four-byte exit status, and no automatic reconnect or replay. The server performs `newns(mapped_user)` and applies `RFNOLEGACY` before running `/bin/rc -lc` with per-call child ownership and targeted hangup. Per-packet and idle witnessed-publication/CRL/policy guards recompute the unified admission binding; revocation closes the transport and kills the exact child, suppressing further output and EXIT. The `listen` supervisor caps active children at 32 with reaping and backpressure, enforces a per-call handshake watchdog, and redirects process fd 2 to a restricted append-only log or sink before diagnostics or authentication so server and `newns` diagnostics never reach the sealed stream; child stderr is carried only as STDERR records. The `rx` CLI has no independent trusted publication inputs and therefore claims no independent client CRL guard: revocation completion relies on the server's mandatory guard closing the sealed channel (plus any guard actually returned by the protected-profile handoff), not on client-side CRL verification. No anonymous, node-only, empty-credential, legacy trust-selector, or fallback path exists, and no command-process quota is fabricated from FID, byte-I/O, or stream meters.
+
+Certified sessions bind a verified login to a fresh 128-bit session ID (SID). `factotum login` receives protected profile material over a private pipe; `#c/principal` is read-only and identity propagates across fork and exec. A name or SID alone grants nothing: the signed leaf/parent references, UID, policy domain, membership, and current revocation state determine authority. Administrative revocation selects either the full `(domain, uid)` or the `(domain, issuer_id, serial)` certificate reference, and matching includes the leaf and its parent reference.
+
+### General-purpose migration identity
+
+Every canonical process migration snapshot is `R9PSNAP\0` with a mandatory trailing canonical `R9LOGIN\0` block. `/proc/<pid>/snap` capture fails closed with `EANONYMOUS` when the process has no verified principal, and restore rejects missing, zero, old-format, anonymous, closed-SID, revoked, or mismatched login blocks. `principal::bind_migrated` validates the login, requires an open SID, rejoins a matching active session, refuses a closed/revoked/mismatched one, and never transfers a display reservation. The general `migd` target path uses this structural binding; a `check_target` helper exists for checking a snapshot login against a current witnessed publication and `cpu_access` membership, but general `migd --serve` does not call it. The certified ARM64 handoff additionally verifies the job image digest, current policy, live login, and a one-use Factotum destination grant that is burned on every attempt.
+
+The general-purpose `migd --serve` / `--migrate` implementation supports frozen containers and full process state, but it is a different path with classic `9P2000` transport over TCP, plaintext page writes, and different evidence. It must not inherit the certified handoff's confidentiality or admission claims. See [live process migration](live-process-migration.md) and the [certified handoff record](../../.planning/desktop-milestone/IS5-HANDOFF.md).
+
+Operator commands are in [certified sessions](../certified-sessions.md):
+
+```text
+session list
+session attach -w SID
+session attach -f SID
+session detach
+session logout
+```
+
+## `RFNOLEGACY` and cleartext containment
+
+`RFNOLEGACY` is `rfork` bit 18. A channel marked `untrusted_wire` is refused to a flagged process across name resolution, open/create, bind/mount, and inheritance paths. `legacy_mount_fd` treats an already marked channel, a `#D` SSL session, or a `#I` network conversation as cleartext unless the mount completes the sealed protocol. A local `#|` pipe is not itself a cleartext wire.
 
 The cleartext gateway accepts `9P2000`, `9P2000.u`, `9P2000.e`, and `9P2000.L`. Each `LegacySession` owns ingress and egress bounce frames. Frames are decoded and encoded there, then the whole frame is zeroized and the architecture cache-clean hook runs. The kernel heap is non-pageable in this implementation; the gateway does not claim that cleartext never exists anywhere else.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant P as Cleartext legacy peer
+    participant P as Cleartext 9P peer
     participant G as LegacySession gateway
     participant C as Chan / namec
     participant U as User process
@@ -96,59 +169,18 @@ sequenceDiagram
         U->>C: walk / open / create / bind / mount / inherit
         C-->>U: Eperm: permission denied: RFNOLEGACY
     else Process has no RFNOLEGACY and operation is permitted
-        U->>C: Use legacy channel
+        U->>C: Use cleartext channel
     end
 ```
 
 **Boundary caveats:**
 
-- `RFNOLEGACY` is containment, not encryption. Cleartext on the legacy link is visible and modifiable by its peer and on-path attackers.
+- `RFNOLEGACY` is containment, not encryption. Cleartext on the channel is visible and modifiable by its peer and on-path attackers.
 - A userspace process that pumps cleartext network data into a local pipe can hide that fact from the kernel's channel marker. The kernel cannot police semantics it cannot observe.
 - Migration restore latches `RFNOLEGACY` before namespace and descriptor replay, so a snapshot cannot silently attach an untrusted channel to a flagged target.
-- `private` marks a process non-migratable and sets both `PRIVATE` and `NOSWAP` wire bits. The standalone `noswap` ctl verb is currently a compatibility no-op.
+- `private` marks a process non-migratable and sets both privacy and noswap wire bits. The standalone `noswap` ctl verb is a compatibility no-op.
 
 Sources: [`port/src/legacy_9p.rs`](../../port/src/legacy_9p.rs), [`port/src/namec.rs`](../../port/src/namec.rs), [`port/src/rfork.rs`](../../port/src/rfork.rs), and [`port/src/devproc.rs`](../../port/src/devproc.rs).
-
-## Certified sessions and migration identity
-
-Certified sessions bind a verified login bundle to a fresh 128-bit SID. `factotum login-v3` receives protected profile material over a private pipe; `#c/principal` is read-only and identity propagates across fork and exec. A name or SID alone grants nothing: the signed issuer/serial, UID, policy domain, membership, and current revocation state matter.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant L as Login / viewer
-    participant F as Factotum + policy
-    participant R as rio persistent + seat
-    participant J as Register-only migration job
-
-    L->>F: login-v3 over protected private pipe
-    F->>F: Verify key, witness, mapping, CPU membership, mint SID
-    F-->>L: Bind #c/principal across process tree
-    L->>R: Start persistent compositor and separate seat
-    R-->>L: session list / attach / detach / logout
-    opt ARM64 migsum handoff only
-        J->>F: Request migration with migration profile
-        F->>F: Check migrate + cpu_access, image, policy, one-use grant
-        J->>J: Freeze, export v3 snapshot, source reaps before commit
-        F->>J: Restore only validated migsum continuation
-        J-->>F: Sealed progress + original SID
-        F->>J: Stop on logout, revocation, or 5 s heartbeat loss
-    end
-```
-
-The certified migration backend is intentionally narrow: one single-threaded ARM64 `migsum` job whose live state fits in validated registers. It does not install a remote stack pointer, exception level, or arbitrary return address. The destination verifies image digest, nested signatures, current policy, SID, membership, and a one-use grant. It favors no double execution over automatic recovery after the source retires.
-
-The general-purpose `migd --serve` / `--migrate` implementation now supports frozen containers and full process state, but it is a different path with classic 9P2000 transport and different evidence. It must not inherit the certified protocol's security claims. See [live process migration](live-process-migration.md) and the [IS-5 handoff record](../../.planning/desktop-milestone/IS5-HANDOFF.md).
-
-Operator commands are in [certified sessions](../certified-sessions.md):
-
-```text
-session list
-session attach -w SID
-session attach -f SID
-session detach
-session logout
-```
 
 ## Unsafe-code boundary
 
@@ -158,7 +190,7 @@ The project does **not** have a single blanket “all Rust is unsafe-free” bou
 |---|---|
 | `crypto/` | Crate-wide `#![forbid(unsafe_code)]`. |
 | `drivers/` | Crate-wide `#![forbid(unsafe_code)]`; dependency direction is `arch -> drivers -> port`. |
-| Most portable `port/` modules | Module-level `#![forbid(unsafe_code)]`, including migration wire codecs, `devproc`, `devaudio`, `devvm`, and the legacy gateway. |
+| Most portable `port/` modules | Module-level `#![forbid(unsafe_code)]`, including migration wire codecs, `devproc`, `devaudio`, `devvm`, and the cleartext gateway. |
 | Named `port/` exceptions | `globalalloc`, `mcslock`, `framestore`, and `devip_waker` contain production unsafe sites; `port/src/lib.rs` documents them. |
 | `ds/` | Unsafe is confined to named TPHT pointer and SIMD modules; many other modules explicitly forbid it. |
 | Architecture crates | Privileged instructions, raw page-table access, context switching, MMIO, and selected SIMD operations use audited unsafe blocks behind safe interfaces. |
@@ -170,12 +202,16 @@ Wire parsers prefer explicit little-endian byte codecs, checked lengths, canonic
 
 ## Evidence and remaining assurance work
 
-| Protection | Implementation | Host evidence | QEMU / physical boundary | Remaining work |
-|---|---|---|---|---|
-| MMU process isolation | Architecture page tables and W^X user mappings | Kernel and migration restore tests | No physical-adversary claim | Booted negative tests and continuous architecture coverage |
-| AEAD transport | Sealed sessions, replay checks, capabilities, rekey | Protocol, packet, RBAC, and identity suites | Named aarch64 HVF sealed-session runs; x86_64 and physical pending | Full feature/venue matrix, fleet and physical evidence |
-| Legacy containment | Bounce scrub/cache hook, untrusted markers, `RFNOLEGACY` refusals | Legacy gateway and namec tests | No universal userspace-proxy containment claim | Live cleartext interop and migration restore adversarial cases |
-| Certified sessions | Signed identity, SID lifecycle, policy and one-use migration grant | Identity/admission suites | Historical named ARM64 HVF acceptance; not x86_64 or arbitrary processes | Preserve separation from general-purpose migration and expand only with new evidence |
-| Unsafe boundary | Module forbids plus audited exceptions | Lint/audit and unit tests | No proof of absence of memory-safety bugs | Keep audit synchronized with every new unsafe site |
+This page was checked against the current canonical full-parity source. Host tests passed for the canonical export/multi-client/rebind/successor and rexec paths and the related port, cpusrv, meshsession, and nettools suites. QEMU, minimega, and physical venues were not run for this update; recorded guest runs remain attributed to their dated records. No independent client CRL guard is claimed for `rx`; revocation closure in that client is provided by the server's mandatory per-packet/idle guard closing the sealed channel, not by a fabricated client publication check.
 
-The correct assurance statement is therefore scoped: r9 has substantial safe-Rust boundaries and host-tested security mechanisms, with selected aarch64 QEMU evidence. It does not yet have comprehensive x86_64, physical, fleet, or whole-system security verification.
+| Protection | Implementation | Host evidence boundary | QEMU / minimega / physical boundary | Remaining work |
+|---|---|---|---|---|
+| MMU process isolation | Architecture page tables and W^X user mappings | Kernel and migration restore tests passed in the canonical worktree | No physical-adversary claim | Booted negative tests and continuous architecture coverage |
+| AEAD transport and canonical Noise | Sealed sessions, replay checks, canonical credential/grant checks, rekey | Protocol, packet, RBAC, identity, and transport suites passed | Recorded aarch64 HVF sealed-session runs; x86_64 and physical pending | Full feature/venue matrix, fleet and physical evidence |
+| Trust roots, CRL, and revocation | Independent root pins, witnessed publication, fresh canonical CRL, live watchers, supervisor hangup/kill | CRL, freshness, witness, publication, supervision, reclaim, and admission suites passed | No x86_64 QEMU, minimega, or physical steady-state claim | Fleet propagation, physical clock/power scenarios |
+| Key custody | Factotum vault and protected `mesh_id` profiles; digest-bound companions; desktop/Android local key storage | Vault, profile, enrollment, desktop, and FFI suites passed | No physical Android or hardware-backed keystore run recorded | Device provisioning and operational custody review |
+| Cleartext containment | Bounce scrub/cache hook, untrusted markers, `RFNOLEGACY` refusals | Cleartext gateway and namec tests passed | No universal userspace-proxy containment claim | Live cleartext interop and migration restore adversarial cases |
+| Certified sessions, RBAC, and quotas | Signed identity, SID lifecycle, full-width policy/quota binding, one-use migration grants, root/NamespaceBlueprint confinement, FID-aware VFS, shared domain quota/lease state, Reloading successor linearization, detached resume selector, canonical rexec admission/process bounds | Full-parity export, multi-client successor/quota/lease/rebind, telemetry isolation, and rexec transport/admission/record/process host suites passed | Recorded ARM64 HVF certified-session evidence; x86_64 QEMU, minimega, and physical venues unrun for these paths | Preserve separation from general-purpose migration and expand only with new venue evidence |
+| Unsafe boundary | Module forbids plus audited exceptions | Lint/audit and unit tests passed | No proof of absence of memory-safety bugs | Keep audit synchronized with every new unsafe site |
+
+Unverified venues for this page remain explicit: x86_64 QEMU canonical mesh/CPU/export/rexec scenarios, native minimega clusters, physical Raspberry Pi/desktop/mobile boards, and any venue without a dated run record. The correct assurance statement is scoped: r9 has substantial safe-Rust boundaries and host-tested security mechanisms (including the canonical full-parity export, multi-client successor/lease/quota/rebind, and rexec paths), with selected recorded aarch64 QEMU evidence. It does not yet have comprehensive x86_64, physical, fleet, or whole-system security verification, and no independent client CRL guard is claimed for `rx`.

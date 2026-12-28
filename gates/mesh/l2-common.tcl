@@ -49,6 +49,14 @@ proc load_feed {who feed tag} {
             incr expected
         }
     }
+    # Disable console echo while private feed lines cross the UART so the
+    # generated seeds never appear in capture logs or transcripts.
+    send "echo rawon > /dev/consctl\r"
+    expect {
+        -re {\n% } {}
+        timeout { puts stderr "$who: rawon prompt timeout"; exit 1 }
+        eof { puts stderr "$who: rawon EOF"; exit 1 }
+    }
     set n 0
     foreach line $lines {
         if {[string trim $line] eq ""} {
@@ -60,10 +68,10 @@ proc load_feed {who feed tag} {
         while {$i < $len} {
             set chunk [string range $line $i [expr {$i + 90}]]
             if {$first} {
-                send "echo -n '$chunk' > /tmp/k\r"
+                send "echo -n '$chunk' > /tmp/k\n"
                 set first 0
             } else {
-                send "echo -n '$chunk' >> /tmp/k\r"
+                send "echo -n '$chunk' >> /tmp/k\n"
             }
             startup_progress "waiting for feed $n chunk [expr {$i / 91}] prompt"
             expect {
@@ -83,7 +91,7 @@ proc load_feed {who feed tag} {
             }
             incr i 91
         }
-        send "cat /tmp/k > /mnt/factotum/ctl && echo $tag-$n\r"
+        send "cat /tmp/k > /mnt/factotum/ctl && echo $tag-$n\n"
         startup_progress "waiting for feed $n acknowledgement"
         expect {
             -re "\n$tag-$n\r" {}
@@ -117,6 +125,12 @@ proc load_feed {who feed tag} {
             }
         }
         incr n
+    }
+    send "echo rawoff > /dev/consctl\n"
+    expect {
+        -re {\n% } {}
+        timeout { puts stderr "$who: rawoff prompt timeout"; exit 1 }
+        eof { puts stderr "$who: rawoff EOF"; exit 1 }
     }
     send "cat /mnt/factotum/ctl\r"
     startup_progress "waiting for feed readback"

@@ -1,28 +1,23 @@
-//! IS-3 membership view of a signed R9RBAC02 policy. No role or scope grants.
+//! Membership view of a signed canonical `R9RBAC\0\0` policy.
 //!
-//! [`GroupPolicy::verify`] authenticates the serving domain's policy and requires
-//! agreement with its verified R9US v2 directory. [`GroupPolicy::resolve`] requires the
-//! origin's verified credential, including its delegated ceiling and revocation checks.
-//! Re-evaluate after policy changes and recheck both origin certificate references
-//! against current revocation state. This snapshot is not a portable capability.
-//!
-//! **Provisional directory layout:** IDENTITY-WIRE §7 does not yet assign bytes for
-//! names and projections. This profile starts the signed arena with `R9GROUP1`,
-//! group and projection counts (two LE u32), directory sequence (LE u64) and
-//! BLAKE3 body digest (32 bytes), then one user name per principal in
-//! table order, groups `(gid:u64, name)` ordered by GID and foreign projections
-//! `(slot:u16, origin_gid:u64, serving_gid:u64)` ordered by `(slot, origin_gid)`.
-//! Names are u8 byte length + Plan 9 name bytes. All arena offsets are absolute
-//! within the arena and must follow this prefix. [`writer`] builds membership-only
-//! images. Publication and role/scope evaluation remain IS-4 work.
+//! [`GroupPolicy::verify`] authenticates the serving domain's policy through the
+//! unified decoder and requires exact agreement with its verified `R9US`
+//! directory. [`GroupPolicy::resolve`] requires the origin's verified
+//! credential, explicit mapping, provider ceiling, projected allowlist, and
+//! full-width projections. Re-evaluate after policy changes and recheck both
+//! certificate references against current revocation state.
 
-use alloc::vec::Vec;
+use core::marker::PhantomData;
+
+use crypto::key::DalekEd25519;
+use crypto::identity::directory::VerifiedDirectory;
 use crypto::identity::{
     CertificateRef, Domain, GROUP_LIMITS, Gid, Principal, Uid, VerifiedCredential,
 };
 use ds::idset64::{self, IdSet64, Limits};
 
-mod wire;
+use crate::{DecodedPolicy, RbacError};
+
 pub mod writer;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,51 +51,98 @@ pub struct PolicyLimits {
     pub sets: Limits,
 }
 
-struct Provider {
-    slot: u16,
-    origin: Domain,
-    enabled: bool,
-    ceiling: IdSet64,
+fn map_rbac_error(error: RbacError) -> Error {
+    match error {
+        RbacError::TruncatedHeader | RbacError::SectionOutOfBounds => Error::Bounds,
+        RbacError::BadMagicOrVersion => Error::Unsupported,
+        RbacError::ReservedBitsSet | RbacError::InvalidRecord | RbacError::InvalidQuotaRecord => {
+            Error::InvalidRecord
+        }
+        RbacError::DomainHashMismatch
+        | RbacError::IssuerMismatch
+        | RbacError::InvalidSignature
+        | RbacError::BodyDigestMismatch => Error::UntrustedPolicy,
+        RbacError::StalePolicySequence | RbacError::StalePolicyEpoch => Error::StalePolicy,
+        RbacError::InvalidDirectory => Error::InvalidDirectory,
+        RbacError::Collision => Error::Collision,
+        RbacError::Limit => Error::Limit,
+        RbacError::Allocation => Error::Allocation,
+        RbacError::Set(error) => Error::Set(error),
+        RbacError::UntrustedOrDisabledProvider => Error::ProviderDenied,
+    }
 }
 
-struct Mapping<'a> {
-    slot: u16,
-    uid: Uid,
-    mapped_uid: Uid,
-    name: &'a str,
-    projected: IdSet64,
+/// Compiler helper: canonical unsigned decimal GID token or exact directory
+/// group label. A user row named `import` never resolves as a group.
+pub fn resolve_group_token(directory: &VerifiedDirectory<'_>, token: &str) -> Result<Gid, Error> {
+    if let Ok(gid) = token.parse::<Gid>() {
+        return Ok(gid);
+    }
+    directory
+        .groups()
+        .iter()
+        .find_map(|(gid, name)| (*name == token).then_some(*gid))
+        .ok_or(Error::Unmapped)
 }
 
-struct Projection {
-    slot: u16,
-    origin: Gid,
-    serving: Gid,
-}
-
+/// Verified membership view backed by the unified decoded policy.
 pub struct GroupPolicy<'a> {
-    domain: Domain,
-    sequence: u64,
-    providers: Vec<Provider>,
-    mappings: Vec<Mapping<'a>>,
-    labels: Vec<(&'a str, Gid)>,
-    projections: Vec<Projection>,
+    inner: DecodedPolicy,
+    _bytes: PhantomData<&'a [u8]>,
 }
 
-impl GroupPolicy<'_> {
+impl<'a> GroupPolicy<'a> {
+    /// Require the same serving root as the verified directory, current epoch,
+    /// durable policy sequence floor and bounded image.
+    pub fn verify(
+        image: &'a [u8],
+        directory: &VerifiedDirectory<'_>,
+        epoch: u16,
+        min_sequence: u64,
+        limits: PolicyLimits,
+    ) -> Result<Self, Error> {
+        let pin = *directory.root();
+        let config = crate::codec::LimitsConfig::with_policy_limits(limits);
+        let inner = crate::codec::decode_with_limits(
+            &DalekEd25519,
+            image,
+            &pin.domain.0,
+            min_sequence,
+            Some(epoch),
+            &pin,
+            directory,
+            config,
+        )
+        .map_err(map_rbac_error)?;
+        Ok(Self { inner, _bytes: PhantomData })
+    }
+
+    pub fn decoded(&self) -> &DecodedPolicy {
+        &self.inner
+    }
+
     pub fn domain(&self) -> Domain {
-        self.domain
+        self.inner.domain()
     }
 
     pub fn sequence(&self) -> u64 {
-        self.sequence
+        self.inner.sequence()
     }
 
     pub fn group_id(&self, domain: Domain, name: &str) -> Option<Gid> {
-        if domain != self.domain {
-            return None;
+        self.inner.group_id(domain, name)
+    }
+
+    pub fn resolve_group_token(&self, token: &str) -> Result<Gid, Error> {
+        if let Ok(gid) = token.parse::<Gid>() {
+            return Ok(gid);
         }
-        let i = self.labels.binary_search_by(|row| row.0.cmp(name)).ok()?;
-        Some(self.labels[i].1)
+        self.inner
+            .directory
+            .group_labels
+            .iter()
+            .find_map(|(gid, name)| (name == token).then_some(*gid))
+            .ok_or(Error::Unmapped)
     }
 
     /// The Roads slot must match the credential domain, including for local slot 0.
@@ -113,38 +155,18 @@ impl GroupPolicy<'_> {
         let Principal::User(origin, uid) = credential.principal() else {
             return Err(Error::NotUser);
         };
-        let provider = provider(&self.providers, slot)?;
-        if !provider.enabled || provider.origin != origin {
-            return Err(Error::ProviderDenied);
-        }
-        let i = self
-            .mappings
-            .binary_search_by_key(&(slot, uid), |m| (m.slot, m.uid))
-            .map_err(|_| Error::Unmapped)?;
-        let mapping = &self.mappings[i];
-        let allowed = mapping.projected.intersection(&provider.ceiling);
-        let groups = if origin == self.domain {
-            credential.granted_groups().intersection(&allowed)
-        } else {
-            let start = self.projections.partition_point(|p| p.slot < slot);
-            let mut ids = Vec::new();
-            for p in self.projections[start..].iter().take_while(|p| p.slot == slot) {
-                if credential.grants_group(origin, p.origin) && allowed.contains(p.serving.0) {
-                    ids.try_reserve(1).map_err(|_| Error::Allocation)?;
-                    ids.push(p.serving.0);
-                }
-            }
-            ids.sort_unstable();
-            ids.dedup();
-            IdSet64::from_sorted_unique(&ids)?
-        };
-        // A subset cannot add buckets or containers, but can fragment runs.
+        let (mapped_uid, groups) = self
+            .inner
+            .resolve_user_groups(slot, origin, uid, credential.granted_groups())?;
         if groups.encoded_len()? > GROUP_LIMITS.bytes {
             return Err(Error::Limit);
         }
         Ok(EffectiveGroups {
             policy: self,
-            mapping,
+            origin_domain: origin,
+            uid,
+            mapped_uid,
+            slot,
             leaf: credential.leaf().fields.reference,
             authority: credential.authority().map(|c| c.fields.reference),
             groups,
@@ -152,15 +174,13 @@ impl GroupPolicy<'_> {
     }
 }
 
-fn provider(providers: &[Provider], slot: u16) -> Result<&Provider, Error> {
-    let i = providers.binary_search_by_key(&slot, |p| p.slot).map_err(|_| Error::ProviderDenied)?;
-    Ok(&providers[i])
-}
-
 /// Immutable decision bound to the exact signed directory that produced it.
 pub struct EffectiveGroups<'a> {
     policy: &'a GroupPolicy<'a>,
-    mapping: &'a Mapping<'a>,
+    origin_domain: Domain,
+    uid: Uid,
+    mapped_uid: Uid,
+    slot: u16,
     leaf: CertificateRef,
     authority: Option<CertificateRef>,
     groups: IdSet64,
@@ -168,19 +188,19 @@ pub struct EffectiveGroups<'a> {
 
 impl EffectiveGroups<'_> {
     pub fn origin(&self) -> Principal {
-        Principal::User(self.leaf.domain, self.mapping.uid)
+        Principal::User(self.origin_domain, self.uid)
     }
 
     pub fn mapped(&self) -> Principal {
-        Principal::User(self.policy.domain, self.mapping.mapped_uid)
+        Principal::User(self.policy.domain(), self.mapped_uid)
     }
 
     pub fn user_name(&self) -> &str {
-        self.mapping.name
+        self.policy.inner.user_name(self.mapped_uid).unwrap_or("")
     }
 
     pub fn provider_slot(&self) -> u16 {
-        self.mapping.slot
+        self.slot
     }
 
     pub fn certificates(&self) -> (CertificateRef, Option<CertificateRef>) {
@@ -188,15 +208,15 @@ impl EffectiveGroups<'_> {
     }
 
     pub fn policy_sequence(&self) -> u64 {
-        self.policy.sequence
+        self.policy.sequence()
     }
 
     pub fn effective(&self) -> (Domain, &IdSet64) {
-        (self.policy.domain, &self.groups)
+        (self.policy.domain(), &self.groups)
     }
 
     pub fn contains(&self, domain: Domain, gid: Gid) -> bool {
-        self.policy.domain == domain && self.groups.contains(gid.0)
+        self.policy.domain() == domain && self.groups.contains(gid.0)
     }
 
     pub fn allows_named(&self, domain: Domain, name: &str) -> bool {

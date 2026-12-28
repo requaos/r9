@@ -43,6 +43,7 @@
       "dev/platformseed" = "0123456789abcdef0123456789abcdef";
       "dev/random" = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
       "cfg/r9/join.r9join" = ./r9pkgs-switch/join.r9join;
+      "cfg/r9/join.r9qr" = ./r9pkgs-switch/join.r9qr;
       "cfg/r9/r9nvram" = { size = 4194304; };
     };
   };

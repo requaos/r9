@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crypto::identity::Uid;
 use ds::gcra::encode_anon_q8;
 use meshviz::collector::{
     CancellationLog, Collector, CollectorError, CollectorOutcome, FixtureScript, FixtureTransport,
@@ -32,7 +33,7 @@ fn row(conv: u32, peer_tag: u8, drop_count: u32, policy_seq: u64) -> MeshEdgeSta
     MeshEdgeStatWire {
         conv_id: conv,
         peer_node_id: [peer_tag; 16],
-        owner: OwnerKind::DomainMember { uid: 1000 },
+        owner: OwnerKind::DomainMemberUid { uid: Uid::new(1000).unwrap() },
         active_lanes: 0x07,
         state_flags: EdgeFlags::RBAC_SHAPING,
         window_ms: 960,
@@ -179,7 +180,7 @@ fn collector_first_probe_and_resume_budget_compliance() {
         0,
     );
     let worst = meshviz::collector::worst_case_probe_bytes(RecordFormat::R9ms, 80);
-    assert_eq!(worst, REQUEST_WIRE_BYTES + FRAMING_WIRE_BYTES + 80 * 96);
+    assert_eq!(worst, REQUEST_WIRE_BYTES + FRAMING_WIRE_BYTES + 80 * 104);
     for now in [0u64, 1000, 2000, 3000, 4000] {
         collector.step(&mut transport, now);
     }
@@ -210,8 +211,8 @@ fn collector_first_probe_and_resume_budget_compliance() {
     assert_eq!(collector.budget().reserved_outstanding_bytes(), worst);
 
     // Collector-level pause/resume: hidden time cannot refill a burst.
-    let budget = TelemetryBudget::with_active_rate(4_097_000);
-    assert_eq!(budget.allowance_bytes(), 8194);
+    let budget = TelemetryBudget::with_active_rate(4_314_000);
+    assert_eq!(budget.allowance_bytes(), 8628);
     let mut collector = Collector::with_budget(budget);
     let mut transport = FixtureTransport::new();
     let peer = target(3, 1, (3, 4));
@@ -222,7 +223,7 @@ fn collector_first_probe_and_resume_budget_compliance() {
         FixtureScript::r9ms(&[row(1, 4, 0, 1)]),
         0,
     );
-    collector.budget_mut().reserve(0, 8194).expect("reserve whole interval");
+    collector.budget_mut().reserve(0, 8628).expect("reserve whole interval");
     collector.set_manual_pause(&mut transport, 0, true);
     collector.step(&mut transport, 50_000);
     assert_eq!(collector.stats.probes_submitted, 0);
@@ -361,10 +362,10 @@ fn pagination_over_80_rows_completes_and_stale_generation_restarts() {
     assert_eq!(collector.budget().reserved_outstanding_bytes(), 0);
     let expected_wire = REQUEST_WIRE_BYTES
         + FRAMING_WIRE_BYTES
-        + 80 * 96
+        + 80 * 104
         + REQUEST_WIRE_BYTES
         + FRAMING_WIRE_BYTES
-        + 10 * 96
+        + 10 * 104
         + REQUEST_WIRE_BYTES
         + FRAMING_WIRE_BYTES;
     assert_eq!(collector.budget().total_actual_bytes(), expected_wire);
@@ -806,7 +807,7 @@ fn r9cf_pagination_generation_discard_and_equivalent_q8_anchor() {
         conv_id: 1,
         window_ms: 960,
         peer_node_id: [9; 16],
-        owner: OwnerKind::DomainMember { uid: 1000 },
+        owner: OwnerKind::DomainMemberUid { uid: Uid::new(1000).unwrap() },
         active_lanes: 0x07,
         policy_seq: 4_294_967_300,
         feedback_tick: 1000,

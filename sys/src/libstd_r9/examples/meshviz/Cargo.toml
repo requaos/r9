@@ -7,6 +7,13 @@ publish = false
 # Standalone userland workspace, never a member of the kernel workspace.
 [workspace]
 
+[lib]
+test = false
+
+[[bin]]
+name = "meshviz"
+test = false
+
 [dependencies]
 crypto = { path = "../../../../../crypto" }
 ds = { path = "../../../../../ds" }

@@ -3,6 +3,7 @@
 //! Each login binds a fresh session ID to a verified certificate tuple.
 //! Display ownership can change without changing process membership.
 
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use alloc::sync::Arc;
@@ -136,11 +137,16 @@ fn capability_gid(capability: &str) -> Option<u64> {
 struct Table {
     instances: ChunkedSlab<Instance, 8>,
     members: RoaringBitmap,
+    closed_sids: BTreeSet<[u8; 16]>,
 }
 
 impl Table {
     const fn new() -> Self {
-        Self { instances: ChunkedSlab::new(), members: RoaringBitmap::new() }
+        Self {
+            instances: ChunkedSlab::new(),
+            members: RoaringBitmap::new(),
+            closed_sids: BTreeSet::new(),
+        }
     }
 
     fn find(&self, pid: u32) -> Option<usize> {
@@ -165,7 +171,11 @@ impl Table {
         block: Arc<[u8]>,
         effective: IdSet64,
         resume: Option<ChecksumResume>,
+        display: Option<DisplayMode>,
     ) -> Result<()> {
+        if self.closed_sids.contains(&p.sid.0) {
+            return Err(EREVOKED);
+        }
         if self.instances.iter().any(|(_, inst)| inst.principal.sid == p.sid) {
             return Err(EDUPSESSION);
         }
@@ -180,7 +190,7 @@ impl Table {
             effective,
             pids,
             revoked: false,
-            display: resume.is_none().then_some(DisplayMode::Fullscreen),
+            display,
             resume,
             viewer: None,
             generation: 1,
@@ -224,6 +234,7 @@ impl Table {
         if let Some(sid)=lost {self.detach_tree(sid);}
         if empty {
             let inst = self.instances.take(i).expect("last session member");
+            self.closed_sids.insert(inst.principal.sid.0);
             self.detach_tree(inst.principal.sid);
         }
     }
@@ -267,7 +278,7 @@ pub(crate) fn current_allows(pid: u64, capability: &str) -> Option<bool> {
 pub(crate) fn grant(pid: u64, block: Arc<[u8]>, text: &[u8]) -> Result<()> {
     let (p, resume) = posted(&block)?;
     let block = if resume.is_some() {
-        Arc::from(crate::proc_mig::snapshot_login(&block)?.ok_or(EANONYMOUS)?)
+        Arc::from(crate::proc_mig::snapshot_login(&block)?)
     } else { block };
     let effective = ParsedLogin::decode(&block).map_err(|_| EBADTEXT)?.effective;
     if p.to_text() != text {
@@ -279,7 +290,31 @@ pub(crate) fn grant(pid: u64, block: Arc<[u8]>, text: &[u8]) -> Result<()> {
     if t.members.contains(pid) {
         return Err(EALREADY);
     }
-    t.login(pid, p, block, effective, resume)
+    let display = resume.is_none().then_some(DisplayMode::Fullscreen);
+    t.login(pid, p, block, effective, resume, display)
+}
+
+/// The SID must be open and any active target session with it must carry the
+/// exact authenticated login tuple.
+pub(crate) fn ensure_sid_usable(login: &Principal) -> Result<()> {
+    let node = LockNode::new();
+    let t = TABLE.lock(&node);
+    ensure_sid_open_locked(&t, login.sid)?;
+    if let Some((_, inst)) = t.instances.iter().find(|(_, inst)| inst.principal.sid == login.sid)
+        && inst.principal != *login
+    {
+        return Err(EUNVERIFIED);
+    }
+    Ok(())
+}
+
+fn ensure_sid_open_locked(t: &Table, sid: SessionId) -> Result<()> {
+    if t.closed_sids.contains(&sid.0)
+        || t.instances.iter().any(|(_, inst)| inst.principal.sid == sid && inst.revoked)
+    {
+        return Err(EREVOKED);
+    }
+    Ok(())
 }
 
 fn caller() -> Result<u32> {
@@ -423,9 +458,10 @@ pub fn for_snapshot(pid: u64) -> Result<Option<Principal>> {
     }
 }
 
-/// Decode an `R9LOGIN3` block and bind `pid` to its principal on restore.
-/// Rejoins an existing active session for that login, refuses a revoked or
-/// mismatched one, and `principal::exit(pid)` removes the restored member.
+/// Decode a canonical `R9LOGIN\0` block and bind `pid` to its principal on
+/// restore. Rejoins an existing active session for that login, refuses a
+/// closed/revoked or mismatched one, never transfers a display reservation,
+/// and `principal::exit(pid)` removes the restored member.
 pub fn bind_migrated(pid: u64, login_block: &[u8]) -> Result<Principal> {
     let decoded = ParsedLogin::decode(login_block).map_err(|_| EBADTEXT)?;
     let p = decoded.login;
@@ -437,6 +473,7 @@ pub fn bind_migrated(pid: u64, login_block: &[u8]) -> Result<Principal> {
     if t.members.contains(pid) {
         return Err(EALREADY);
     }
+    ensure_sid_open_locked(&t, p.sid)?;
     let existing = t.instances.iter().find(|(_, inst)| inst.principal.sid == p.sid).map(|(i, _)| i);
     if let Some(i) = existing {
         let inst = t.instances.get_mut(i).ok_or(ENOSESSION)?;
@@ -450,13 +487,18 @@ pub fn bind_migrated(pid: u64, login_block: &[u8]) -> Result<Principal> {
         t.members.insert(pid);
         return Ok(p);
     }
-    t.login(pid, p, Arc::from(login_block), effective, None)?;
+    t.login(pid, p, Arc::from(login_block), effective, None, None)?;
     Ok(p)
 }
 
-/// A single trailer cannot describe a mixed family or a drop to `none`.
+/// A single trailer cannot describe a mixed family, an anonymous capture, or
+/// a drop to `none`.
 pub fn check_member(identity: Option<Principal>, pid: u64, user: &[u8]) -> Result<()> {
-    if for_snapshot(pid)? != identity || (identity.is_some() && user == b"none") {
+    let Some(identity) = identity else { return Err(EANONYMOUS) };
+    if user.is_empty()
+        || user == b"none"
+        || for_snapshot(pid)? != Some(identity)
+    {
         return Err("principal: unrepresentable snapshot identity");
     }
     Ok(())
@@ -480,6 +522,7 @@ pub(crate) fn revoke(sel: &Selector, mut kill: impl FnMut(u64) -> Result<()>) ->
             }
         }
         for sid in closed {
+            t.closed_sids.insert(sid.0);
             t.detach_tree(sid);
         }
     }
@@ -508,10 +551,14 @@ pub fn check_target(
     peer: &[u8; 32],
     floor: u16,
 ) -> Result<Vec<u8>> {
-    let block = crate::proc_mig::snapshot_login(stream)?.ok_or(EANONYMOUS)?;
+    let block = crate::proc_mig::snapshot_login(stream)?;
     let live = live.ok_or(ENOSESSION)?;
+    live.validate().map_err(|_| EUNVERIFIED)?;
+    ensure_sid_usable(&live)?;
     let groups = current.verify_login(block, &live, peer, floor).map_err(|_| EUNVERIFIED)?;
-    if !groups.allows_named(live.policy_domain, "cpu_access") {
+    if matches!(groups.user_name(), "" | "none" | "root")
+        || !groups.allows_named(live.policy_domain, "cpu_access")
+    {
         return Err(EUNVERIFIED);
     }
     Ok(groups.user_name().as_bytes().to_vec())
@@ -533,6 +580,7 @@ pub(crate) fn reset() {
     let mut t = TABLE.lock(&node);
     t.instances.take_all();
     t.members = RoaringBitmap::new();
+    t.closed_sids.clear();
 }
 
 #[cfg(any(test, feature = "test-support"))]

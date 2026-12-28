@@ -12,13 +12,13 @@ use r9_nixcfg::schema::DesktopBarSpec;
 use crate::secret::{SecretString, WizardSecrets};
 
 pub const DEFAULT_USERNAME: &str = "glenda";
-pub const DEFAULT_USER_UID: u32 = 1000;
+pub const DEFAULT_USER_UID: &str = "1000";
 
 /// The first console user.  Passwords live in `WizardSecrets`, never here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FirstUserConfig {
     pub username: String,
-    pub uid: u32,
+    pub uid: String,
     pub groups: Vec<String>,
     pub home: String,
     pub shell: String,
@@ -29,7 +29,7 @@ impl Default for FirstUserConfig {
     fn default() -> Self {
         Self {
             username: DEFAULT_USERNAME.to_owned(),
-            uid: DEFAULT_USER_UID,
+            uid: DEFAULT_USER_UID.to_owned(),
             groups: vec!["wheel".to_owned(), "compute".to_owned()],
             home: format!("/usr/{DEFAULT_USERNAME}"),
             shell: "/bin/rc".to_owned(),

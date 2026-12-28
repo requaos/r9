@@ -51,7 +51,7 @@ pub struct ScreenRect {
 pub enum RemoteLinkState {
     /// The `9P2000.aead` session is mounted and answering.
     Connected,
-    /// `MeshBeaconV1` reports the peer unhealthy.
+    /// Canonical `MeshBeacon` discovery reports the peer unhealthy.
     Stale,
     /// The transport closed.
     Disconnected,

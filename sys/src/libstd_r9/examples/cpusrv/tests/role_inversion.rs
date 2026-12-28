@@ -1,4 +1,4 @@
-//! The full in-process `r9cpu` reverse-mount: plain bootstrap, sealed
+//! The full in-process `r9cpu` reverse-mount: canonical raw bootstrap, sealed
 //! `/mnt/cpu` clone, generation-1 role inversion and a live `/mnt/term`
 //! device session driven through the `#|` bridge.
 
@@ -8,34 +8,38 @@ use std::fs::File;
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use cpusrv::bootstrap_srv::{
-    AuthenticatedClientIdentity, FactotumPeer, FactotumRpc, run_responder_phase1,
+use cpusrv::gen1_bridge::{
+    ActiveCapEntry, Gen1TermBridge, StreamTermPipe, verify_active_cap_entry,
 };
-use cpusrv::gen1_bridge::{ActiveCapEntry, Gen1TermBridge, StreamTermPipe};
 use cpusrv::sealed_session::{SealedCpuSession, SessionError};
-use crypto::cert::{
-    CertError, CertFlags, CrlChecker, DalekEd25519, Ed25519Signer, InlineAuthorityDir,
-    MESH_CERT_VERSION, MeshCert, NoRevocations, RoaringCrl, RoaringSet, authority_binding_id,
-    hash_auth_domain,
+use crypto::identity::{
+    AuthorityKey, BundledCertificate, CertificateFields, CertificateRef, CredentialError,
+    CrlFields, CrlState, Domain, FreshCrl, IssuerId, KeyId, ParsedCredential, Principal, RootPin,
+    Serial, Subject, Uid, VerifiedCrl,
 };
+use crypto::key::{DalekEd25519, Ed25519Signer};
 use crypto::lane::{Direction, MeshLane};
-use crypto::noise_ik::{
-    AUTH_FLAG_HAS_CERT, CapGrant, ClientAuthPayload, Dh25519 as _, InitiatorHandshake, MSG1_LEN,
-    ResponderHandshake, X25519, node_id_from_pubkey,
-};
+use crypto::noise_ik::{self, Dh25519, Local, Policy, Secret, Trust, X25519};
+use ds::idset64::IdSet64;
+use meshsession::segmented::{Body, Exchange, Kind, user_result};
+use meshsession::AuthenticatedClientIdentity;
 use r9_9p::{Msg, NOFID, NOTAG, ORDWR, read_message, write_message};
 use r9term_draw::Point;
 use r9term_draw::chord::InlinePacketBatch;
 use r9term_proto::handshake::{
-    NOISE_PROLOGUE, R9CpuBootstrapDriver, TerminalDialCredentials, verify_dial_credentials,
+    EnrolledCredentials, TerminalIdentity, complete_sealed_bootstrap_ctl, reverse_ctl,
+    run_enrolled_phase1,
 };
 use r9term_proto::mux::{MuxError, SealedAeadMux, read_lane_frame, write_lane_frame};
 use r9term_vfs::devs::{PlatformHost, SafEntryMeta, SensorSnapshot};
 use r9term_vfs::server::Term9pServer;
 use r9term_vfs::session::TermSession;
+use zeroize::Zeroizing;
 
 const ROOT_SEED: [u8; 32] = [0x11; 32];
 const SUB_SEED: [u8; 32] = [0x12; 32];
@@ -44,216 +48,209 @@ const CLIENT_STATIC: [u8; 32] = [0x01; 32];
 const CLIENT_EPHEM: [u8; 32] = [0x02; 32];
 const SERVER_STATIC: [u8; 32] = [0x03; 32];
 const SERVER_EPHEM: [u8; 32] = [0x04; 32];
+const TOKEN_KEY: [u8; 32] = [0x05; 32];
 const PSK: [u8; 32] = [0x09; 32];
 const DOMAIN: &str = "lab.r9";
 const EPOCH: u16 = 4;
-const LEAF_SERIAL: u32 = 701;
-const PARENT_SERIAL: u32 = 501;
-const PARENT_UID: u32 = 1006;
-const USER_UID: u32 = 1001;
+const NOW: u64 = 1_000_000;
+const LEAF_SERIAL: u64 = 701;
+const PARENT_SERIAL: u64 = 501;
+const USER_UID: u64 = 1001;
 const CAP_TOKEN: [u8; 32] = [0x33; 32];
 
-#[derive(Clone)]
-struct Fixtures {
-    dir: InlineAuthorityDir,
-    user_cert: MeshCert,
-    edge_cert: MeshCert,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn mint(
-    issuer_seed: &[u8; 32],
-    issuer_kid: u16,
-    serial: u32,
-    uid: u32,
-    flags: u8,
-    groups: u64,
-    public: [u8; 32],
-    binding: Option<&[u8; 32]>,
-) -> MeshCert {
-    let mut cert = MeshCert::empty();
-    cert.version = MESH_CERT_VERSION;
-    cert.cert_flags = flags;
-    cert.valid_from_epoch_le = 1u16.to_le_bytes();
-    cert.expires_epoch_le = 100u16.to_le_bytes();
-    cert.issuer_key_id_le = issuer_kid.to_le_bytes();
-    cert.serial_id_le = serial.to_le_bytes();
-    cert.principal_uid_le = uid.to_le_bytes();
-    cert.groups_mask_le = groups.to_le_bytes();
-    cert.domain_hash = hash_auth_domain(DOMAIN);
-    cert.node_id = match binding {
-        Some(sign_pub) => authority_binding_id(&public, sign_pub),
-        None => node_id_from_pubkey(&public),
-    };
-    cert.static_x25519_pub = public;
-    cert.sign_in_place(&DalekEd25519, issuer_seed);
-    cert
-}
-
-fn fixtures() -> Fixtures {
-    let root_pub = DalekEd25519.pubkey_from_seed(&ROOT_SEED);
-    let sub_ed_pub = DalekEd25519.pubkey_from_seed(&SUB_SEED);
-    let sub_static_pub = X25519.pubkey_from_secret(&SUB_STATIC);
-    let sub_cert = mint(
-        &ROOT_SEED,
-        1,
-        PARENT_SERIAL,
-        PARENT_UID,
-        CertFlags::AUTHORITY,
-        u64::MAX,
-        sub_static_pub,
-        Some(&sub_ed_pub),
-    );
-    let client_pub = X25519.pubkey_from_secret(&CLIENT_STATIC);
-    let server_pub = X25519.pubkey_from_secret(&SERVER_STATIC);
-    let user_cert = mint(
-        &SUB_SEED,
-        2,
-        LEAF_SERIAL,
-        USER_UID,
-        CertFlags::NODE | CertFlags::USER,
-        0x05,
-        client_pub,
-        None,
-    );
-    let edge_cert = mint(&ROOT_SEED, 1, 7, 0, CertFlags::NODE, 0, server_pub, None);
-    Fixtures {
-        dir: InlineAuthorityDir {
-            root_kid: 1,
-            root_ed25519_pub: root_pub,
-            delegated: Some((2, sub_cert, sub_ed_pub)),
-        },
-        user_cert,
-        edge_cert,
+fn root_key() -> AuthorityKey {
+    AuthorityKey {
+        issuer_id: IssuerId::new([0x11; 16]).unwrap(),
+        kid: KeyId::new(1).unwrap(),
+        ed25519_pub: DalekEd25519.pubkey_from_seed(&ROOT_SEED),
     }
 }
 
-fn creds(fx: &Fixtures) -> TerminalDialCredentials {
-    TerminalDialCredentials {
+fn sub_key() -> AuthorityKey {
+    AuthorityKey {
+        issuer_id: IssuerId::new([0x22; 16]).unwrap(),
+        kid: KeyId::new(2).unwrap(),
+        ed25519_pub: DalekEd25519.pubkey_from_seed(&SUB_SEED),
+    }
+}
+
+fn pin() -> RootPin {
+    RootPin { domain: Domain::from_name(DOMAIN), key: root_key() }
+}
+
+fn groups(ids: &[u64]) -> IdSet64 {
+    IdSet64::from_sorted_unique(ids).unwrap()
+}
+
+const GRANTS: [u64; 4] = [0, 1, 63, u64::MAX];
+
+#[derive(Clone)]
+struct Fixtures {
+    user_cred: Vec<u8>,
+    gateway_cred: Vec<u8>,
+    leaf: CertificateRef,
+    parent: CertificateRef,
+}
+
+fn fixtures() -> Fixtures {
+    let domain = pin().domain;
+    let parent_key = sub_key();
+    let parent_fields = CertificateFields {
+        reference: CertificateRef {
+            domain,
+            issuer_id: root_key().issuer_id,
+            serial: Serial::new(PARENT_SERIAL).unwrap(),
+        },
+        issuer_kid: root_key().kid,
+        valid_from: 1,
+        expires: 100,
+        static_x25519_pub: X25519.pubkey_from_secret(&SUB_STATIC),
+        beacon_signing_pub: [0; 32],
+        subject: Subject::Authority(parent_key),
+    };
+    let parent =
+        BundledCertificate::sign(parent_fields, &groups(&GRANTS), &ROOT_SEED).unwrap();
+    let parent_ref = parent.certificate().fields.reference;
+
+    let leaf_fields = CertificateFields {
+        reference: CertificateRef {
+            domain,
+            issuer_id: parent_key.issuer_id,
+            serial: Serial::new(LEAF_SERIAL).unwrap(),
+        },
+        issuer_kid: parent_key.kid,
+        valid_from: 1,
+        expires: 100,
+        static_x25519_pub: X25519.pubkey_from_secret(&CLIENT_STATIC),
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[0x77; 32]),
+        subject: Subject::User(Uid::new(USER_UID).unwrap()),
+    };
+    let leaf = BundledCertificate::sign(leaf_fields, &groups(&GRANTS), &SUB_SEED).expect("leaf");
+    let leaf_ref = leaf.certificate().fields.reference;
+    let user_cred =
+        ParsedCredential::new(leaf, Some(parent)).unwrap().to_bytes().unwrap();
+
+    let gateway_fields = CertificateFields {
+        reference: CertificateRef {
+            domain,
+            issuer_id: root_key().issuer_id,
+            serial: Serial::new(7).unwrap(),
+        },
+        issuer_kid: root_key().kid,
+        valid_from: 1,
+        expires: 100,
+        static_x25519_pub: X25519.pubkey_from_secret(&SERVER_STATIC),
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[0x88; 32]),
+        subject: Subject::Node,
+    };
+    let gateway = BundledCertificate::sign(gateway_fields, &groups(&[]), &ROOT_SEED).unwrap();
+    let gateway_cred = ParsedCredential::new(gateway, None).unwrap().to_bytes().unwrap();
+    Fixtures { user_cred, gateway_cred, leaf: leaf_ref, parent: parent_ref }
+}
+
+fn creds(fx: &Fixtures) -> EnrolledCredentials {
+    EnrolledCredentials {
         domain: DOMAIN.to_string(),
         uname: USER_UID.to_string(),
-        remote_cmd: "rio".to_string(),
         local_static_priv: CLIENT_STATIC,
         psk: PSK,
         ephemeral_secret: CLIENT_EPHEM,
         nonce_salt: [0x0A; 8],
-        user_cert: fx.user_cert,
-        edge_cert: fx.edge_cert,
-        trust_dir: fx.dir,
+        user_cred: fx.user_cred.clone(),
+        gateway_cred: fx.gateway_cred.clone(),
+        root: pin(),
+        server_pub: X25519.pubkey_from_secret(&SERVER_STATIC),
         observed_epoch: EPOCH,
         requested_msize: 65_536,
     }
 }
 
-#[derive(Clone, Default)]
-struct CrlHandle {
-    serials: Arc<Mutex<Vec<u32>>>,
-    uids: Arc<Mutex<Vec<u32>>>,
-    floor: u16,
+struct TestCrl {
+    state: CrlState,
 }
 
-impl CrlHandle {
-    fn revoke_serial(&self, serial: u32) {
-        self.serials.lock().expect("crl").push(serial);
-    }
-}
-
-impl CrlChecker for CrlHandle {
-    fn min_valid_epoch(&self) -> u16 {
-        self.floor
-    }
-
-    fn is_serial_revoked(&self, serial_id: u32) -> bool {
-        self.serials.lock().expect("crl").contains(&serial_id)
-    }
-
-    fn is_principal_revoked(&self, principal_uid: u32) -> bool {
-        self.uids.lock().expect("crl").contains(&principal_uid)
-    }
-}
-
-struct MockFactotum<C: CrlChecker> {
-    responder: Option<ResponderHandshake>,
-    dir: InlineAuthorityDir,
-    crl: Arc<C>,
-    done: Option<([u8; 32], AuthenticatedClientIdentity)>,
-    uid: Option<u32>,
-}
-
-impl<C: CrlChecker> MockFactotum<C> {
-    fn new(dir: InlineAuthorityDir, crl: Arc<C>) -> Self {
-        Self { responder: None, dir, crl, done: None, uid: None }
-    }
-}
-
-impl<C: CrlChecker> FactotumRpc for MockFactotum<C> {
-    fn start_server(&mut self, domain: &str) -> Result<(), String> {
-        if domain != DOMAIN {
-            return Err("wrong domain".into());
+impl TestCrl {
+    fn new(revoked: &[CertificateRef], uids: &[u64]) -> Self {
+        let mut by_issuer = std::collections::BTreeMap::<IssuerId, Vec<u64>>::new();
+        for reference in revoked {
+            by_issuer.entry(reference.issuer_id).or_default().push(reference.serial.get());
         }
-        self.responder = Some(ResponderHandshake::new(
-            &X25519,
-            NOISE_PROLOGUE,
-            SERVER_STATIC,
-            SERVER_EPHEM,
-            PSK,
-        ));
-        Ok(())
+        let mut owners = Vec::new();
+        let mut sets = Vec::new();
+        for (issuer, mut serials) in by_issuer {
+            serials.sort_unstable();
+            serials.dedup();
+            owners.push(issuer);
+            sets.push(IdSet64::from_sorted_unique(&serials).unwrap());
+        }
+        let issuers: Vec<_> = owners.iter().copied().zip(sets.iter()).collect();
+        let uid_set = IdSet64::from_sorted_unique(uids).unwrap();
+        let raw = CrlFields { seq: 1, current_epoch: EPOCH, min_valid_epoch: 1 }
+            .sign(&pin(), &uid_set, &issuers, &ROOT_SEED)
+            .unwrap();
+        let verified = VerifiedCrl::verify(&raw, &pin(), NOW).unwrap();
+        Self { state: CrlState::restore(verified) }
     }
 
-    fn write_msg1(&mut self, msg1: &[u8]) -> Result<[u8; 112], String> {
-        let responder = self.responder.as_mut().ok_or("not started")?;
-        let (peer, auth, _) =
-            responder.read_msg1_chained(&X25519, msg1).map_err(|e| format!("{e:?}"))?;
-        let user = auth
-            .cert
-            .verify_chain(
-                &DalekEd25519,
-                &*self.crl,
-                &self.dir,
-                &hash_auth_domain(DOMAIN),
-                CertFlags::NODE | CertFlags::USER,
-                EPOCH,
-                Some(&peer),
-            )
-            .map_err(|e| format!("{e:?}"))?;
-        let grant = CapGrant {
-            cap_token: CAP_TOKEN,
-            principal_uid_le: user.principal_uid.to_le_bytes(),
-            cert_serial_le: user.leaf_serial.to_le_bytes(),
-            groups_mask_le: user.effective_groups_mask.to_le_bytes(),
-        };
-        let mut msg2 = [0u8; 112];
-        let responder = self.responder.take().expect("started");
-        let outcome =
-            responder.write_msg2(&X25519, &grant, &mut msg2).map_err(|e| format!("{e:?}"))?;
-        self.done = Some((
-            *outcome.session_secret,
-            AuthenticatedClientIdentity {
-                cap_token: grant.cap_token,
-                peer_node_id: node_id_from_pubkey(&peer),
-                principal_uid: user.principal_uid,
-                leaf_serial: user.leaf_serial,
-                delegated_parent_serial: user.delegated_parent_serial,
-                delegated_parent_uid: user.delegated_parent_uid,
-                groups_mask: user.effective_groups_mask,
-                server_epoch: EPOCH,
-                cert_flags: auth.cert.cert_flags,
+    fn fresh(&self) -> FreshCrl<'_> {
+        self.state.fresh(NOW).unwrap()
+    }
+}
+
+fn server_phase1(
+    conn: &mut TcpStream,
+    fx: &Fixtures,
+    crl: &TestCrl,
+) -> Result<(AuthenticatedClientIdentity, Zeroizing<[u8; 32]>, [u8; 32], String), String> {
+    let stop = AtomicBool::new(false);
+    let exchange = Exchange::new(conn, Instant::now() + Duration::from_secs(15), &stop);
+    let (result, h0) = exchange.raw_server(|service, user, msg1| {
+        if service != "/mnt/cpu" {
+            return Err("wrong service".into());
+        }
+        let server = noise_ik::Server {
+            local: Local {
+                secret: &SERVER_STATIC,
+                psk: &PSK,
+                credential: &fx.gateway_cred,
+                trust: Trust { pin: &pin(), crl: &crl.state, epoch_floor: 1 },
             },
-        ));
-        Ok(msg2)
-    }
-
-    fn read_done(&mut self) -> Result<([u8; 32], AuthenticatedClientIdentity), String> {
-        let done = self.done.take().ok_or_else(|| "no done grant".to_string())?;
-        self.uid = Some(done.1.principal_uid);
-        Ok(done)
-    }
-
-    fn peer(&mut self) -> Result<FactotumPeer, String> {
-        let name = self.uid.map(|u| u.to_string());
-        Ok(FactotumPeer { name, ..FactotumPeer::default() })
-    }
+            foreign: None,
+            policy: Policy { domain: pin().domain, sequence: 1, provider_slot: 0 },
+        };
+        let (msg2, done) = server
+            .respond(
+                NOW,
+                Secret::new(SERVER_EPHEM),
+                Secret::new(TOKEN_KEY),
+                msg1,
+                |request| {
+                    let peer = request.peer();
+                    let origin = peer.principal();
+                    let certs = (
+                        peer.leaf().fields.reference,
+                        peer.authority().map(|c| c.fields.reference),
+                    );
+                    let granted = peer.granted_groups();
+                    let effective = granted.clone();
+                    request.allow(origin, certs, 0, 1, (pin().domain, &effective))
+                },
+            )
+            .map_err(|e| format!("noise: {e:?}"))?;
+        let mut done_body = Vec::new();
+        done_body.extend_from_slice(&*done.outcome.session_secret);
+        done_body.extend_from_slice(done.outcome.token());
+        done_body.extend_from_slice(&done.outcome.peer_node_id());
+        done_body.extend_from_slice(done.outcome.grant());
+        done_body.extend_from_slice(done.peer_credential());
+        let done_body = Body::new(Kind::ServerDone, done_body)?;
+        let parsed = user_result(&done_body)?;
+        let identity = parsed.identity.clone();
+        let secret = Zeroizing::new(*parsed.session_secret);
+        Ok((Body::new(Kind::Msg2, msg2)?, (identity, secret, user.to_string())))
+    })?;
+    let (identity, secret, uname) = result;
+    Ok((identity, secret, h0, uname))
 }
 
 struct FakeHost {
@@ -319,7 +316,7 @@ struct ServerReport {
     tx_direction: Direction,
     rx_direction: Direction,
     expected_term_cap: [u8; 32],
-    parent_serial: u32,
+    parent_serial: u64,
     frames: (u64, u64),
 }
 
@@ -333,21 +330,20 @@ fn run_server(
     listener: TcpListener,
     pipe: UnixStream,
     fx: Fixtures,
-    crl: RoaringCrl,
 ) -> Result<ServerReport, String> {
     let (mut conn, _) = listener.accept().map_err(|e| format!("accept: {e}"))?;
-    let mut factotum = MockFactotum::new(fx.dir, Arc::new(crl.clone()));
-    let outcome = run_responder_phase1(&mut conn, &mut factotum, DOMAIN, 65_536, 0x05, EPOCH)
-        .map_err(|e| format!("phase1: {e}"))?;
-    let session = SealedCpuSession::new(outcome);
+    let crl = TestCrl::new(&[], &[]);
+    let (identity, secret, h0, uname) = server_phase1(&mut conn, &fx, &crl)?;
+    let session = SealedCpuSession::new(secret, h0, 65_536, uname, identity);
+    let fresh = crl.fresh();
     let cutover =
-        session.run_phase2(&mut conn, &crl, 1_000).map_err(|e| format!("phase2: {e:?}"))?;
+        session.run_phase2(&mut conn, &fresh, NOW).map_err(|e| format!("phase2: {e:?}"))?;
     let report = ServerReport {
         generation: cutover.mux.generation(),
         tx_direction: cutover.mux.tx_direction(),
         rx_direction: cutover.mux.rx_direction(),
         expected_term_cap: cutover.expected_term_cap,
-        parent_serial: cutover.cap.delegated_parent_serial,
+        parent_serial: cutover.cap.parent.map_or(0, |p| p.serial.get()),
         frames: (0, 0),
     };
     let mut bridge = Gen1TermBridge::new(
@@ -357,7 +353,7 @@ fn run_server(
         StreamTermPipe::new(pipe),
         0,
     );
-    bridge.serve_loop(&mut conn, &crl).map_err(|e| format!("bridge: {e:?}"))?;
+    bridge.serve_loop(&mut conn, &fresh).map_err(|e| format!("bridge: {e:?}"))?;
     Ok(ServerReport { frames: bridge.frames(), ..report })
 }
 
@@ -420,7 +416,6 @@ fn load_packet(id: u32) -> Vec<u8> {
     packet[13..17].copy_from_slice(&16i32.to_le_bytes());
     packet[17..21].copy_from_slice(&16i32.to_le_bytes());
     for pixel in packet[21..].chunks_exact_mut(4) {
-        // r8g8b8a8 in Plan 9 memory order: A,B,G,R.
         pixel.copy_from_slice(&[0xFF, 0x30, 0x20, 0x10]);
     }
     packet
@@ -443,25 +438,28 @@ fn draw_packet(dst: u32, src: u32) -> Vec<u8> {
 #[test]
 fn full_reverse_mount_rasterizes_draw_serves_mouse_cons_and_snarf() {
     let fx = fixtures();
-    let crl = RoaringCrl::default();
     let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
     let addr = listener.local_addr().expect("addr");
     let (bridge_pipe, mut child_pipe) = UnixStream::pair().expect("pipe pair");
     let server_fx = fx.clone();
-    let server_crl = crl.clone();
-    let server = thread::spawn(move || run_server(listener, bridge_pipe, server_fx, server_crl));
+    let server = thread::spawn(move || run_server(listener, bridge_pipe, server_fx));
 
     let mut conn = TcpStream::connect(addr).expect("connect");
-    let session = R9CpuBootstrapDriver::run(creds(&fx), &crl, &mut conn).expect("driver");
+    let secrets = run_enrolled_phase1(&creds(&fx), &mut conn).expect("phase1");
+    assert_eq!(secrets.server_epoch, EPOCH);
+    assert_eq!(secrets.uid, USER_UID);
+    assert_eq!(secrets.serial, LEAF_SERIAL);
+    assert_eq!(secrets.effective_groups, GRANTS.to_vec());
+    let ctl = reverse_ctl(secrets.negotiated_msize, "rio").expect("ctl");
+    let session =
+        complete_sealed_bootstrap_ctl(&secrets, &USER_UID.to_string(), &ctl, &mut conn)
+            .expect("bootstrap");
     assert_eq!(session.mux.generation(), 1);
     assert_eq!(session.mux.tx_direction(), Direction::ClientToServer);
     assert_eq!(session.mux.rx_direction(), Direction::ServerToClient);
     assert_eq!(session.cpu_session_id, 1);
     assert_eq!(session.server_epoch, EPOCH);
-    assert!(matches!(
-        session.identity,
-        r9term_proto::handshake::TerminalIdentity::Legacy { uid: USER_UID, .. }
-    ));
+    assert!(matches!(session.identity, TerminalIdentity::Certified));
     let expected_cap = session.expected_term_cap;
 
     let clipboard = Arc::new(Mutex::new(String::new()));
@@ -552,67 +550,39 @@ fn full_reverse_mount_rasterizes_draw_serves_mouse_cons_and_snarf() {
 
 #[test]
 fn revoked_leaf_and_parent_are_refused_at_the_chain() {
-    for revoked in [LEAF_SERIAL, PARENT_SERIAL] {
-        let fx = fixtures();
-        let crl = RoaringCrl {
-            serials: RoaringSet::from_values([revoked]),
-            uids: RoaringSet::new(),
-            min_valid_epoch: 1,
-        };
-        let mut initiator = InitiatorHandshake::new(
-            &X25519,
-            NOISE_PROLOGUE,
-            CLIENT_STATIC,
-            CLIENT_EPHEM,
-            fx.edge_cert.static_x25519_pub,
-            PSK,
-        );
-        let auth = ClientAuthPayload {
-            auth_flags: AUTH_FLAG_HAS_CERT,
-            reserved: [0; 3],
-            client_epoch_le: EPOCH.to_le_bytes(),
-            mount_flags_le: [0; 2],
-            nonce_salt: [0x0A; 8],
-            cert: fx.user_cert,
-        };
-        let mut msg1 = [0u8; MSG1_LEN];
-        initiator.write_msg1(&X25519, &auth, &mut msg1).expect("msg1");
-        let mut responder =
-            ResponderHandshake::new(&X25519, NOISE_PROLOGUE, SERVER_STATIC, SERVER_EPHEM, PSK);
-        let (peer, received) = responder.read_msg1(&X25519, &msg1).expect("read msg1");
-        let error = received
-            .cert
-            .verify_chain(
-                &DalekEd25519,
-                &crl,
-                &fx.dir,
-                &hash_auth_domain(DOMAIN),
-                CertFlags::NODE | CertFlags::USER,
-                EPOCH,
-                Some(&peer),
-            )
-            .expect_err("revoked chain");
-        assert_eq!(error, CertError::RevokedSerial(revoked));
-        assert!(verify_dial_credentials(&creds(&fx), &crl, EPOCH).is_err());
+    let fx = fixtures();
+    let public = X25519.pubkey_from_secret(&CLIENT_STATIC);
+    for revoked in [fx.leaf, fx.parent] {
+        let crl = TestCrl::new(&[revoked], &[]);
+        let fresh = crl.fresh();
+        let credential = ParsedCredential::from_bytes(&fx.user_cred).unwrap();
+        let error = credential
+            .verify(&pin(), &public, EPOCH, &fresh)
+            .err()
+            .expect("revoked chain");
+        assert_eq!(error, CredentialError::RevokedCertificate(revoked));
     }
+    let crl = TestCrl::new(&[], &[USER_UID]);
+    let fresh = crl.fresh();
+    let credential = ParsedCredential::from_bytes(&fx.user_cred).unwrap();
+    let error = credential.verify(&pin(), &public, EPOCH, &fresh).err().expect("revoked uid");
+    assert_eq!(error, CredentialError::RevokedUser(pin().domain, Uid::new(USER_UID).unwrap()));
 }
 
 #[test]
 fn revoking_the_parent_at_cutover_aborts_phase2() {
     let fx = fixtures();
-    let crl = Arc::new(CrlHandle::default());
     let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
     let addr = listener.local_addr().expect("addr");
     let server_fx = fx.clone();
-    let server_crl = Arc::clone(&crl);
     let server = thread::spawn(move || -> Result<(), String> {
         let (mut conn, _) = listener.accept().map_err(|e| format!("accept: {e}"))?;
-        let mut factotum = MockFactotum::new(server_fx.dir, Arc::clone(&server_crl));
-        let outcome = run_responder_phase1(&mut conn, &mut factotum, DOMAIN, 65_536, 0x05, EPOCH)
-            .map_err(|e| format!("phase1: {e}"))?;
-        server_crl.revoke_serial(PARENT_SERIAL);
-        let session = SealedCpuSession::new(outcome);
-        match session.run_phase2(&mut conn, &*server_crl, 1_000) {
+        let initial = TestCrl::new(&[], &[]);
+        let (identity, secret, h0, uname) = server_phase1(&mut conn, &server_fx, &initial)?;
+        let revoked = TestCrl::new(&[server_fx.parent], &[]);
+        let session = SealedCpuSession::new(secret, h0, 65_536, uname, identity);
+        let fresh = revoked.fresh();
+        match session.run_phase2(&mut conn, &fresh, NOW) {
             Err(SessionError::Revoked) => Ok(()),
             Ok(_) => Err("phase2 survived a revoked parent".to_string()),
             Err(other) => Err(format!("phase2 refused with {other:?}")),
@@ -620,7 +590,10 @@ fn revoking_the_parent_at_cutover_aborts_phase2() {
     });
 
     let mut conn = TcpStream::connect(addr).expect("connect");
-    let session = R9CpuBootstrapDriver::run(creds(&fx), &*crl, &mut conn);
+    let secrets = run_enrolled_phase1(&creds(&fx), &mut conn).expect("phase1");
+    let ctl = reverse_ctl(secrets.negotiated_msize, "rio").expect("ctl");
+    let session =
+        complete_sealed_bootstrap_ctl(&secrets, &USER_UID.to_string(), &ctl, &mut conn);
     assert!(session.is_ok(), "the client completes its own cutover before the server's check");
     drop(conn);
     drop(session);
@@ -630,16 +603,35 @@ fn revoking_the_parent_at_cutover_aborts_phase2() {
 #[test]
 fn active_capability_carries_the_delegated_ancestry() {
     let fx = fixtures();
-    let cap = ActiveCapEntry {
+    let domain = pin().domain;
+    let uid = Uid::new(USER_UID).unwrap();
+    let id = AuthenticatedClientIdentity {
         cap_token: CAP_TOKEN,
+        domain,
+        issuer_id: sub_key().issuer_id,
+        issuer_kid: sub_key().kid,
+        serial: Serial::new(LEAF_SERIAL).unwrap(),
+        leaf_serial: LEAF_SERIAL,
+        uid: Some(uid),
         principal_uid: USER_UID,
-        cert_serial: LEAF_SERIAL,
+        node_id: crypto::identity::NodeId([2; 16]),
+        peer_node_id: crypto::identity::NodeId([2; 16]),
+        principal: Principal::User(domain, uid),
+        parent: Some(fx.parent),
         delegated_parent_serial: PARENT_SERIAL,
-        delegated_parent_uid: PARENT_UID,
-        groups_mask: 0x05,
+        serving_domain: domain,
+        server_epoch: EPOCH,
+        effective: groups(&GRANTS),
+        effective_frame: Vec::new(),
+        credential: fx.user_cred,
+        cert_flags: 3,
     };
-    assert!(cpusrv::gen1_bridge::verify_active_cap_entry(&NoRevocations, &cap).is_some());
-    assert!(fx.dir.delegated.is_some());
+    let cap = ActiveCapEntry::from(&id);
+    assert_eq!(cap.parent, Some(fx.parent));
+    let empty = TestCrl::new(&[], &[]);
+    assert!(verify_active_cap_entry(&empty.fresh(), &cap).is_some());
+    let revoked = TestCrl::new(&[fx.parent], &[]);
+    assert!(verify_active_cap_entry(&revoked.fresh(), &cap).is_none());
 }
 
 const MUX_SECRET: [u8; 32] = [0x44; 32];
@@ -694,7 +686,6 @@ fn expect_open_error(
 fn tampered_macs_and_replayed_nonces_fail_closed_over_a_stream() {
     let (mut client_side, mut server_side) = UnixStream::pair().expect("pair");
 
-    // A tampered Header MAC is refused.
     let (mut client, mut server) = mux_pair();
     let mut packet = seal_frame(&mut client, MeshLane::Metadata, 116, &[1, 0, 0, 0]);
     packet[6] ^= 1;
@@ -703,7 +694,6 @@ fn tampered_macs_and_replayed_nonces_fail_closed_over_a_stream() {
     expect_open_error(server.open(lane, &mut received), MuxError::HeaderMacMismatch);
     assert!(server.is_closed());
 
-    // A tampered Payload MAC is refused.
     let (mut client, mut server) = mux_pair();
     let mut body = [7; 64];
     body[12..16].copy_from_slice(&48u32.to_le_bytes());
@@ -714,7 +704,6 @@ fn tampered_macs_and_replayed_nonces_fail_closed_over_a_stream() {
     expect_open_error(server.open(lane, &mut received), MuxError::PayloadMacMismatch);
     assert!(server.is_closed());
 
-    // A replayed sequence number is refused.
     let (mut client, mut server) = mux_pair();
     let packet = seal_frame(&mut client, MeshLane::Control, 108, &[3, 0]);
     write_lane_frame(&mut client_side, MeshLane::Control, &packet).expect("write");

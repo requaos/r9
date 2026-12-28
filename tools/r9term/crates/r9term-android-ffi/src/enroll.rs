@@ -1,12 +1,18 @@
-//! Enrollment: phone key generation, `R9QR1` claim bodies, and `R9EB1`
-//! bundle verification.  Everything here is pure host-testable Rust.
+//! Canonical enrollment: local X25519 key generation, `R9QR\0` URI
+//! decode/preview, 80-byte claim bodies, and `R9ENROL\0` verification.
+//! Everything here is pure host-testable Rust.
 
-use crypto::cert::{CertFlags, CrlChecker, InlineAuthorityDir, MeshCert, NoRevocations};
+use std::sync::Mutex;
+
+use crypto::identity::{CertificateRef, Domain, Principal, Revocations, Uid};
+use crypto::mac::blake3_hash;
 use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
-use r9term_proto::qr_enroll::{
-    self, EnrollBundle, QrEnrollmentInvite, QrError, build_claim_request, parse_qr_uri,
+use r9term_proto::enrollment::{
+    EnrollmentQr, Error as EnrollmentError, ParsedBundle, QrKind, build_claim_request,
 };
 use zeroize::Zeroizing;
+
+static PENDING_PUBLIC: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 
 /// A freshly generated domain-scoped X25519 identity.
 pub struct DomainKeypair {
@@ -34,24 +40,32 @@ impl DomainKeypair {
 /// An enrollment refusal.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum EnrollError {
-    /// The QR or its certificates were refused.
-    Qr(QrError),
+    /// The QR, bundle or certificate chain was refused.
+    Qr(EnrollmentError),
     /// The platform RNG failed.
     Random,
-    /// An online claim needs a 32-byte public key.
+    /// An online claim needs a nonzero 32-byte public key.
     BadPublicKey,
+    /// The caller has not generated the local pending key for this enrollment.
+    MissingPendingKey,
 }
 
-impl From<QrError> for EnrollError {
-    fn from(error: QrError) -> Self {
+impl From<EnrollmentError> for EnrollError {
+    fn from(error: EnrollmentError) -> Self {
         Self::Qr(error)
     }
 }
 
-/// Generate a fresh domain-unique X25519 identity.
+fn pending_public() -> Option<[u8; 32]> {
+    PENDING_PUBLIC.lock().unwrap_or_else(|e| e.into_inner()).as_ref().copied()
+}
+
+/// Generate a fresh domain-unique X25519 identity and remember its public half
+/// for the matching verification call.
 pub fn generate_domain_keypair() -> Result<DomainKeypair, EnrollError> {
     let private = Zeroizing::new(random_32()?);
     let public = X25519.pubkey_from_secret(&private);
+    *PENDING_PUBLIC.lock().unwrap_or_else(|e| e.into_inner()) = Some(public);
     Ok(DomainKeypair { private, public })
 }
 
@@ -61,142 +75,27 @@ fn random_32() -> Result<[u8; 32], EnrollError> {
     Ok(out)
 }
 
-/// A JSON enrollment preview for the Compose confirmation card.
-pub fn preview_json(uri: &str) -> Result<String, EnrollError> {
-    let invite = parse_qr_uri(uri)?;
-    let mut out = String::with_capacity(512);
-    out.push('{');
-    out.push_str("\"kind\":\"");
-    out.push_str(match &invite {
-        QrEnrollmentInvite::OnlineTicket { .. } => "online-ticket",
-        QrEnrollmentInvite::OfflineBundle { .. } => "offline-bundle",
-    });
-    out.push_str("\",\"domain\":");
-    push_json_string(&mut out, invite.domain());
-    out.push_str(",\"ca_kid\":");
-    out.push_str(&invite.ca_kid().to_string());
-    out.push_str(",\"ca_ed25519_pub\":\"");
-    out.push_str(&hex(invite.ca_ed25519_pub()));
-    out.push_str("\",\"edge_dial\":");
-    push_json_string(&mut out, invite.edge_dial());
-    out.push_str(",\"sas\":");
-    out.push_str(&invite.sas_digits().to_string());
-    if let QrEnrollmentInvite::OnlineTicket { enroll_endpoint, .. } = &invite {
-        out.push_str(",\"enroll_endpoint\":");
-        push_json_string(&mut out, enroll_endpoint);
-    }
-    out.push('}');
-    Ok(out)
-}
-
-/// Build the 80-byte `/mnt/enroll/claim` request for an online ticket.
-///
-/// The returned endpoint is the QR's length-prefixed enrollment URL.
-pub fn build_claim(
-    uri: &str,
-    phone_static_x25519_pub: &[u8; 32],
-) -> Result<(String, [u8; 80]), EnrollError> {
-    let invite = parse_qr_uri(uri)?;
-    let QrEnrollmentInvite::OnlineTicket { one_time_token, enroll_endpoint, .. } = invite else {
-        return Err(EnrollError::Qr(QrError::UnsupportedKind));
-    };
-    Ok((enroll_endpoint, build_claim_request(&one_time_token, phone_static_x25519_pub)))
-}
-
-/// Verify an `R9EB1` response against the QR's pinned root authority.
-pub fn verify_bundle_json(
-    uri: &str,
-    bundle_bytes: &[u8],
-    current_epoch: u16,
-) -> Result<String, EnrollError> {
-    verify_bundle_with(uri, bundle_bytes, current_epoch, &NoRevocations)
-}
-
-/// Verify an air-gapped `QR_KIND_OFFLINE_BUNDLE` against its own anchor.
-pub fn verify_offline_json(uri: &str, current_epoch: u16) -> Result<String, EnrollError> {
-    verify_offline_with(uri, current_epoch, &NoRevocations)
-}
-
-/// Verify an online bundle with an explicit CRL.
-pub fn verify_bundle_with(
-    uri: &str,
-    bundle_bytes: &[u8],
-    current_epoch: u16,
-    crl: &impl CrlChecker,
-) -> Result<String, EnrollError> {
-    let invite = parse_qr_uri(uri)?;
-    let bundle = EnrollBundle::from_bytes(bundle_bytes)?;
-    let verified = qr_enroll::verify_enroll_bundle(
-        &bundle,
-        invite.domain(),
-        invite.ca_kid(),
-        invite.ca_ed25519_pub(),
-        crl,
-        current_epoch,
-        None,
-    )?;
-    Ok(verified_json(invite.domain(), invite.sas_digits(), &verified))
-}
-
-/// Verify an offline QR with an explicit CRL.
-pub fn verify_offline_with(
-    uri: &str,
-    current_epoch: u16,
-    crl: &impl CrlChecker,
-) -> Result<String, EnrollError> {
-    let invite = parse_qr_uri(uri)?;
-    let verified = qr_enroll::verify_offline_invite(&invite, crl, current_epoch)?;
-    Ok(verified_json(invite.domain(), invite.sas_digits(), &verified))
-}
-
-fn verified_json(domain: &str, sas: u32, verified: &qr_enroll::VerifiedEnrollment) -> String {
-    let mut out = String::with_capacity(512);
-    out.push_str("{\"domain\":");
-    push_json_string(&mut out, domain);
-    out.push_str(",\"sas\":");
-    out.push_str(&sas.to_string());
-    out.push_str(",\"uid\":");
-    out.push_str(&verified.user.principal_uid.to_string());
-    out.push_str(",\"serial\":");
-    out.push_str(&verified.user.leaf_serial.to_string());
-    out.push_str(",\"groups\":");
-    out.push_str(&verified.user.effective_groups_mask.to_string());
-    out.push_str(",\"user_cert\":\"");
-    out.push_str(&hex(&verified.user_cert.to_bytes()));
-    out.push_str("\",\"edge_cert\":\"");
-    out.push_str(&hex(&verified.edge_cert.to_bytes()));
-    out.push_str("\"}");
-    out
-}
-
-/// The node id a public key derives, exposed for JNI previews.
-pub fn node_id(pubkey: &[u8; 32]) -> [u8; 16] {
-    node_id_from_pubkey(pubkey)
-}
-
-/// The certificate role bits an enrolled terminal needs.
-pub const ENROLLED_ROLES: u8 = CertFlags::NODE | CertFlags::USER;
-
-/// The trust directory an enrolled QR pins.
-pub fn trust_dir(invite: &QrEnrollmentInvite) -> InlineAuthorityDir {
-    InlineAuthorityDir {
-        root_kid: invite.ca_kid(),
-        root_ed25519_pub: *invite.ca_ed25519_pub(),
-        delegated: None,
-    }
-}
-
-/// A `MeshCert` from 152 wire bytes.
-pub fn cert_from_bytes(bytes: &[u8]) -> Result<MeshCert, EnrollError> {
-    MeshCert::from_bytes(bytes).map_err(|error| EnrollError::Qr(QrError::Cert(error)))
-}
-
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {
         out.push(DIGITS[(byte >> 4) as usize] as char);
         out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { ALPHABET[((n >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { ALPHABET[(n & 0x3f) as usize] as char } else { '=' });
     }
     out
 }
@@ -210,88 +109,290 @@ fn push_json_string(out: &mut String, value: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }
     out.push('"');
 }
 
+fn push_root_fields(out: &mut String, qr: &EnrollmentQr) {
+    let anchor = qr.anchor();
+    out.push_str(",\"root_kid\":");
+    out.push_str(&anchor.key.kid.get().to_string());
+    out.push_str(",\"root_issuer\":\"");
+    out.push_str(&anchor.key.issuer_id.to_string());
+    out.push_str("\",\"root_ed25519_pub\":\"");
+    out.push_str(&hex(&anchor.key.ed25519_pub));
+    out.push('"');
+}
+
+/// A JSON enrollment preview for the Compose confirmation card. No token or
+/// private material is included.
+pub fn preview_json(uri: &str) -> Result<String, EnrollError> {
+    let qr = EnrollmentQr::from_uri(uri)?;
+    let mut out = String::with_capacity(512);
+    out.push_str("{\"kind\":\"");
+    out.push_str(match &qr.kind() {
+        QrKind::OnlineTicket { .. } => "online-ticket",
+        QrKind::OfflineFile { .. } => "offline-file",
+    });
+    out.push_str("\",\"domain\":");
+    push_json_string(&mut out, qr.domain());
+    push_root_fields(&mut out, &qr);
+    out.push_str(",\"gateway\":");
+    push_json_string(&mut out, qr.gateway());
+    out.push_str(",\"sas\":");
+    out.push_str(&qr.sas_digits().to_string());
+    if let QrKind::OnlineTicket { enroll_endpoint, .. } = qr.kind() {
+        out.push_str(",\"enroll_endpoint\":");
+        push_json_string(&mut out, enroll_endpoint);
+    }
+    if let QrKind::OfflineFile { file_bytes, digest } = qr.kind() {
+        out.push_str(",\"file_bytes\":");
+        out.push_str(&file_bytes.to_string());
+        out.push_str(",\"digest\":\"");
+        out.push_str(&hex(digest));
+        out.push('"');
+    }
+    out.push('}');
+    Ok(out)
+}
+
+/// Build the 80-byte claim request for a canonical online ticket.
+///
+/// The returned endpoint is the QR's enrollment endpoint.
+pub fn build_claim(
+    uri: &str,
+    phone_static_x25519_pub: &[u8; 32],
+) -> Result<(String, [u8; 80]), EnrollError> {
+    if *phone_static_x25519_pub == [0; 32] {
+        return Err(EnrollError::BadPublicKey);
+    }
+    let qr = EnrollmentQr::from_uri(uri)?;
+    let QrKind::OnlineTicket { one_time_token, enroll_endpoint, .. } = qr.kind() else {
+        return Err(EnrollError::Qr(EnrollmentError::WrongKind));
+    };
+    Ok((enroll_endpoint.clone(), build_claim_request(one_time_token, phone_static_x25519_pub)))
+}
+
+/// A domain-scoped view used only where the caller has no CRL distribution
+/// channel (Android's enrollment RPC surface). It still checks the signed
+/// credential chains, roles, bindings, validity and ceilings.
+struct Unrevoked {
+    domain: Domain,
+}
+
+impl Revocations for Unrevoked {
+    fn domain(&self) -> Domain {
+        self.domain
+    }
+
+    fn min_valid_epoch(&self) -> u16 {
+        0
+    }
+
+    fn is_certificate_revoked(&self, _reference: CertificateRef) -> bool {
+        false
+    }
+
+    fn is_user_revoked(&self, _domain: Domain, _uid: Uid) -> bool {
+        false
+    }
+}
+
+struct VerifiedParts<'a> {
+    qr: EnrollmentQr,
+    bundle: ParsedBundle<'a>,
+    user_uid: u64,
+    user_serial: u64,
+    epoch: u16,
+}
+
+fn verify_canonical<'a>(
+    uri: &str,
+    bundle_bytes: &'a [u8],
+    current_epoch: u16,
+    pending_public: &[u8; 32],
+) -> Result<VerifiedParts<'a>, EnrollError> {
+    let qr = EnrollmentQr::from_uri(uri)?;
+    let bundle = ParsedBundle::from_bytes(bundle_bytes)?;
+    if current_epoch == 0 {
+        return Err(EnrollmentError::InvalidField.into());
+    }
+    if qr.anchor() != bundle.root() {
+        return Err(EnrollmentError::AnchorMismatch.into());
+    }
+    if bundle.epoch() > current_epoch {
+        return Err(EnrollmentError::FutureEpoch.into());
+    }
+    let gateway_key = match qr.kind() {
+        QrKind::OnlineTicket { gateway_x25519_pub, .. } => *gateway_x25519_pub,
+        QrKind::OfflineFile { .. } => {
+            qr.check_file_commitment(bundle_bytes)?;
+            bundle.gateway_credential().leaf().fields.static_x25519_pub
+        }
+    };
+    let view = Unrevoked { domain: qr.anchor().domain };
+    let user = bundle
+        .user_credential()
+        .verify(qr.anchor(), pending_public, current_epoch, &view)
+        .map_err(EnrollmentError::Credential)?;
+    let Principal::User(_, uid) = user.principal() else {
+        return Err(EnrollmentError::WrongRole.into());
+    };
+    let user_uid = uid.get();
+    let user_serial = user.leaf().fields.reference.serial.get();
+    bundle
+        .gateway_credential()
+        .verify(qr.anchor(), &gateway_key, current_epoch, &view)
+        .map_err(EnrollmentError::Credential)?;
+    Ok(VerifiedParts { qr, bundle, user_uid, user_serial, epoch: current_epoch })
+}
+
+fn verified_json(parts: &VerifiedParts<'_>) -> String {
+    let (user_cred, gateway_cred) = parts.bundle.credential_bytes();
+    let mut out =
+        String::with_capacity(1024 + base64(user_cred).len() + base64(gateway_cred).len());
+    out.push_str("{\"domain\":");
+    push_json_string(&mut out, parts.qr.domain());
+    out.push_str(",\"endpoint\":");
+    push_json_string(&mut out, parts.qr.gateway());
+    push_root_fields(&mut out, &parts.qr);
+    out.push_str(",\"observed_epoch\":");
+    out.push_str(&parts.bundle.epoch().to_string());
+    out.push_str(",\"epoch\":");
+    out.push_str(&parts.epoch.to_string());
+    out.push_str(",\"sas\":");
+    out.push_str(&parts.qr.sas_digits().to_string());
+    out.push_str(",\"uid\":\"");
+    out.push_str(&parts.user_uid.to_string());
+    out.push_str("\",\"serial\":\"");
+    out.push_str(&parts.user_serial.to_string());
+    out.push_str("\",\"user_cred_digest\":\"");
+    out.push_str(&hex(&blake3_hash(user_cred)));
+    out.push_str("\",\"gateway_cred_digest\":\"");
+    out.push_str(&hex(&blake3_hash(gateway_cred)));
+    out.push_str("\",\"user_cred\":\"");
+    out.push_str(&base64(user_cred));
+    out.push_str("\",\"gateway_cred\":\"");
+    out.push_str(&base64(gateway_cred));
+    out.push_str("\"}");
+    out
+}
+
+/// Verify a canonical online or offline bundle using the pending key generated
+/// by [`generate_domain_keypair`].
+pub fn verify_bundle_json(
+    uri: &str,
+    bundle_bytes: &[u8],
+    current_epoch: u16,
+) -> Result<String, EnrollError> {
+    let pending = pending_public().ok_or(EnrollError::MissingPendingKey)?;
+    verify_bundle_json_with_key(uri, bundle_bytes, current_epoch, &pending)
+}
+
+/// Verify a canonical online or offline bundle against an explicit local key.
+pub fn verify_bundle_json_with_key(
+    uri: &str,
+    bundle_bytes: &[u8],
+    current_epoch: u16,
+    pending_public: &[u8; 32],
+) -> Result<String, EnrollError> {
+    let parts = verify_canonical(uri, bundle_bytes, current_epoch, pending_public)?;
+    Ok(verified_json(&parts))
+}
+
+/// Verify a canonical offline file bundle using the pending local key.
+pub fn verify_offline_json(
+    uri: &str,
+    bundle_bytes: &[u8],
+    current_epoch: u16,
+) -> Result<String, EnrollError> {
+    let qr = EnrollmentQr::from_uri(uri)?;
+    if !matches!(qr.kind(), QrKind::OfflineFile { .. }) {
+        return Err(EnrollmentError::WrongKind.into());
+    }
+    verify_bundle_json(uri, bundle_bytes, current_epoch)
+}
+
+/// The node id a public key derives, exposed for JNI previews.
+pub fn node_id(pubkey: &[u8; 32]) -> [u8; 16] {
+    node_id_from_pubkey(pubkey)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crypto::cert::{DalekEd25519, Ed25519Signer, hash_auth_domain};
-    use r9term_proto::qr_enroll::R9_QR_URI_PREFIX;
+    use crypto::key::{DalekEd25519, Ed25519Signer};
+    use crypto::identity::*;
+    use ds::idset64::IdSet64;
+    use r9term_proto::enrollment::{URI_PREFIX, encode_bundle};
 
     const ROOT_SEED: [u8; 32] = [0x11; 32];
     const DOMAIN: &str = "lab.r9";
+    const GATEWAY: &str = "tcp!edge.test!17010";
+    const ENDPOINT: &str = "tcp!enroll.test!17011";
 
-    fn root_pub() -> [u8; 32] {
-        DalekEd25519.pubkey_from_seed(&ROOT_SEED)
+    fn root() -> RootPin {
+        RootPin {
+            domain: Domain::from_name(DOMAIN),
+            key: AuthorityKey {
+                issuer_id: IssuerId::new([0x11; 16]).unwrap(),
+                kid: KeyId::new(7).unwrap(),
+                ed25519_pub: DalekEd25519.pubkey_from_seed(&ROOT_SEED),
+            },
+        }
     }
 
     fn x25519(seed: u8) -> [u8; 32] {
         X25519.pubkey_from_secret(&[seed; 32])
     }
 
-    fn mint(serial: u32, uid: u32, flags: u8, groups: u64, subject: [u8; 32]) -> MeshCert {
-        let mut cert = MeshCert::empty();
-        cert.version = crypto::cert::MESH_CERT_VERSION;
-        cert.cert_flags = flags;
-        cert.valid_from_epoch_le = 1u16.to_le_bytes();
-        cert.expires_epoch_le = 100u16.to_le_bytes();
-        cert.issuer_key_id_le = 1u16.to_le_bytes();
-        cert.serial_id_le = serial.to_le_bytes();
-        cert.principal_uid_le = uid.to_le_bytes();
-        cert.groups_mask_le = groups.to_le_bytes();
-        cert.domain_hash = hash_auth_domain(DOMAIN);
-        cert.node_id = node_id_from_pubkey(&subject);
-        cert.static_x25519_pub = subject;
-        cert.sign_in_place(&DalekEd25519, &ROOT_SEED);
-        cert
+    fn credential(subject: Subject, serial: u64, public: [u8; 32]) -> ParsedCredential {
+        let fields = CertificateFields {
+            reference: CertificateRef {
+                domain: root().domain,
+                issuer_id: root().key.issuer_id,
+                serial: Serial::new(serial).unwrap(),
+            },
+            issuer_kid: root().key.kid,
+            valid_from: 1,
+            expires: 100,
+            static_x25519_pub: public,
+            beacon_signing_pub: match subject {
+                Subject::Authority(_) => [0; 32],
+                _ => DalekEd25519.pubkey_from_seed(&[0x66; 32]),
+            },
+            subject,
+        };
+        let leaf = BundledCertificate::sign(fields, &IdSet64::new(), &ROOT_SEED).unwrap();
+        ParsedCredential::new(leaf, None).unwrap()
     }
 
-    fn b64(data: &[u8]) -> String {
-        const ALPHABET: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut out = String::new();
-        for chunk in data.chunks(3) {
-            let n = (u32::from(chunk[0]) << 16)
-                | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-                | u32::from(*chunk.get(2).unwrap_or(&0));
-            out.push(ALPHABET[((n >> 18) & 0x3F) as usize] as char);
-            out.push(ALPHABET[((n >> 12) & 0x3F) as usize] as char);
-            if chunk.len() > 1 {
-                out.push(ALPHABET[((n >> 6) & 0x3F) as usize] as char);
-            }
-            if chunk.len() > 2 {
-                out.push(ALPHABET[(n & 0x3F) as usize] as char);
-            }
-        }
-        out
-    }
-
-    fn lp(out: &mut Vec<u8>, text: &str) {
-        out.push(text.len() as u8);
-        out.extend_from_slice(text.as_bytes());
+    fn canonical_credentials(user_public: [u8; 32]) -> (ParsedCredential, ParsedCredential) {
+        (
+            credential(Subject::User(Uid::new(1001).unwrap()), 7, user_public),
+            credential(Subject::Node, 8, x25519(0x42)),
+        )
     }
 
     fn ticket_uri(token: &[u8; 32]) -> String {
-        let edge = x25519(0x31);
-        let mut raw = Vec::new();
-        raw.extend_from_slice(b"R9QR1");
-        raw.push(0x01);
-        raw.extend_from_slice(&1u16.to_le_bytes());
-        raw.extend_from_slice(&root_pub());
-        lp(&mut raw, DOMAIN);
-        raw.extend_from_slice(&node_id_from_pubkey(&edge));
-        raw.extend_from_slice(&edge);
-        raw.extend_from_slice(token);
-        lp(&mut raw, "tcp!10.0.0.1!564");
-        lp(&mut raw, "https://enroll.lab.r9/v1/claim");
-        format!("{R9_QR_URI_PREFIX}{}", b64(&raw))
+        EnrollmentQr::online(root(), DOMAIN, GATEWAY, x25519(0x42), *token, ENDPOINT)
+            .unwrap()
+            .to_uri()
+            .as_str()
+            .to_owned()
+    }
+
+    fn bundle_uri_and_bytes(
+        user_public: [u8; 32],
+    ) -> (String, Vec<u8>, ParsedCredential, ParsedCredential) {
+        let (user, gateway) = canonical_credentials(user_public);
+        let bytes = encode_bundle(&root(), 5, 120, &user, &gateway, None).unwrap();
+        let parsed = ParsedBundle::from_bytes(&bytes).unwrap();
+        let qr = EnrollmentQr::offline(root(), DOMAIN, GATEWAY, &parsed).unwrap();
+        (qr.to_uri().as_str().to_owned(), bytes, user, gateway)
     }
 
     #[test]
@@ -305,56 +406,89 @@ mod tests {
     }
 
     #[test]
-    fn preview_and_claim_expose_the_scanned_ticket() {
+    fn preview_and_claim_expose_the_scanned_ticket_without_the_token() {
         let token = [0xA5; 32];
         let uri = ticket_uri(&token);
         let preview = preview_json(&uri).expect("preview");
         assert!(preview.contains("\"kind\":\"online-ticket\""));
         assert!(preview.contains("\"domain\":\"lab.r9\""));
-        assert!(preview.contains("https://enroll.lab.r9/v1/claim"));
+        assert!(preview.contains("\"root_kid\":7"));
+        assert!(preview.contains("\"gateway\":\"tcp!edge.test!17010\""));
+        assert!(preview.contains("\"enroll_endpoint\":\"tcp!enroll.test!17011\""));
+        assert!(!preview.contains("a5a5"));
+        assert!(!preview.contains("token"));
 
         let public = x25519(0x42);
         let (endpoint, claim) = build_claim(&uri, &public).expect("claim");
-        assert_eq!(endpoint, "https://enroll.lab.r9/v1/claim");
+        assert_eq!(endpoint, ENDPOINT);
         assert_eq!(&claim[16..48], &public);
         assert_eq!(&claim[48..80], &crypto::mac::blake3_keyed(&token, &public));
+        let mut id = crypto::mac::Blake3::new();
+        id.update(b"r9 invite id");
+        id.update(&token);
+        assert_eq!(&claim[..16], &id.finalize()[..16]);
     }
 
     #[test]
-    fn r9eb1_bundle_verifies_against_the_qr_anchor() {
-        let user = mint(7, 1001, ENROLLED_ROLES, 0x05, x25519(0x41));
-        let edge = mint(8, 0, CertFlags::NODE, 0, x25519(0x42));
-        let bundle = EnrollBundle {
-            has_subca: false,
-            ca_kid: 1,
-            current_epoch: 2,
-            pop_ttl_secs: 120,
-            ca_ed25519_pub: root_pub(),
-            user_cert: user,
-            subca_cert: MeshCert::empty(),
-            subca_ed25519_pub: [0u8; 32],
-            edge_cert: edge,
-            wrapped_psk: None,
-        };
-        let uri = ticket_uri(&[0xA5; 32]);
-        let json = verify_bundle_json(&uri, &bundle.to_bytes(), 2).expect("verify");
-        assert!(json.contains("\"uid\":1001"));
-        assert!(json.contains(&hex(&user.to_bytes())));
+    fn canonical_bundle_verifies_for_online_and_offline_flows() {
+        let key = generate_domain_keypair().expect("rng");
+        let public = *key.public();
+        let (offline_uri, bytes, _user, _gateway) = bundle_uri_and_bytes(public);
+        let offline = verify_bundle_json_with_key(&offline_uri, &bytes, 5, &public).unwrap();
+        assert!(offline.contains("\"domain\":\"lab.r9\""));
+        assert!(offline.contains("\"endpoint\":\"tcp!edge.test!17010\""));
+        assert!(offline.contains("\"root_issuer\":\"11111111111111111111111111111111\""));
+        assert!(offline.contains("\"observed_epoch\":5"));
+        assert!(offline.contains("\"epoch\":5"));
+        assert!(offline.contains("\"uid\":\"1001\""));
+        assert!(offline.contains("\"serial\":\"7\""));
+        assert!(offline.contains("\"user_cred_digest\":\""));
+        assert!(offline.contains("\"user_cred\":\""));
+        let token = [0xaf; 32];
+        let online_uri = ticket_uri(&token);
+        let online = verify_bundle_json_with_key(&online_uri, &bytes, 5, &public).unwrap();
+        assert!(online.contains("\"domain\":\"lab.r9\""));
+        assert!(online.contains("\"user_cred_digest\":\""));
+        assert!(online.contains("\"root_issuer\":\"11111111111111111111111111111111\""));
 
-        let mut tampered = bundle.to_bytes();
-        tampered[44 + 130] ^= 1;
-        assert!(verify_bundle_json(&uri, &tampered, 2).is_err());
-    }
+        let token_preview = preview_json(&offline_uri).unwrap();
+        assert!(token_preview.contains("\"kind\":\"offline-file\""));
+        assert!(token_preview.contains("\"file_bytes\":"));
+        assert!(!token_preview.contains("\"enroll_endpoint\""));
 
-    #[test]
-    fn malformed_uris_and_wrong_kinds_are_refused() {
-        assert_eq!(
-            preview_json("https://example.com"),
-            Err(EnrollError::Qr(QrError::BadUriScheme))
+        let mut tampered = bytes.clone();
+        tampered[96 + 16 + 192] ^= 1;
+        assert!(verify_bundle_json_with_key(&offline_uri, &tampered, 5, &public).is_err());
+        assert!(
+            verify_bundle_json_with_key(&online_uri, &bytes[..bytes.len() - 1], 5, &public)
+                .is_err()
         );
+        assert!(verify_bundle_json_with_key(&online_uri, &bytes, 4, &public).is_err());
+        let other = generate_domain_keypair().expect("rng");
+        assert!(verify_bundle_json_with_key(&offline_uri, &bytes, 5, other.public()).is_err());
+    }
+
+    #[test]
+    fn rejects_legacy_formats_and_wrong_kinds() {
+        let key = generate_domain_keypair().expect("rng");
+        let (offline_uri, mut bytes, _user, _gateway) = bundle_uri_and_bytes(*key.public());
+        for uri in ["https://example.com", "r9enroll://v1/AAAA", "r9enroll://v2/AAAA"] {
+            assert!(preview_json(uri).is_err(), "{uri}");
+        }
+        assert!(build_claim("r9enroll://v1/AAAA", &x25519(0x42)).is_err());
+        bytes[..8].copy_from_slice(b"R9ENROL2");
+        assert_eq!(ParsedBundle::from_bytes(&bytes).err(), Some(EnrollmentError::Unsupported));
+        let mut old = bytes.clone();
+        old[..8].copy_from_slice(b"R9EB1\0\0\0");
+        assert_eq!(ParsedBundle::from_bytes(&old).err(), Some(EnrollmentError::Unsupported));
+        let qr = EnrollmentQr::from_uri(&offline_uri).unwrap();
+        let mut raw = qr.to_bytes().to_vec();
+        raw[..5].copy_from_slice(b"R9QR2");
+        assert_eq!(EnrollmentQr::from_bytes(&raw).err(), Some(EnrollmentError::Unsupported));
+        assert!(offline_uri.starts_with(URI_PREFIX));
         assert_eq!(
-            build_claim("r9enroll://v1/AAAA", &[0u8; 32]),
-            Err(EnrollError::Qr(QrError::BadMagic))
+            build_claim(&offline_uri, &x25519(0x42)).err(),
+            Some(EnrollError::Qr(EnrollmentError::WrongKind))
         );
     }
 }

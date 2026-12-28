@@ -1,0 +1,18 @@
+[package]
+name = "canonical-export-rexec-fixtures"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+crypto = { path = "../../../crypto" }
+ds = { path = "../../../ds" }
+r9-identity-store = { path = "../../../sys/src/lib/r9-identity-store" }
+r9-rbac = { path = "../../../sys/src/lib/r9-rbac" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0

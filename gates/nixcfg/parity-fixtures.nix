@@ -68,6 +68,7 @@ let
     "valid-desktop-ornaments-bounds.nix"
     "valid-desktop-ornaments-dormant.nix"
     "valid-mesh-rbac-quotas.nix"
+    "valid-rexec.nix"
   ];
 
   negative = {
@@ -454,14 +455,6 @@ let
         b = withJoinPin caB (join "node02");
       };
       expected = "E_FLEET_CA_PIN_MISMATCH";
-    };
-
-    "unknown-group" = {
-      nodes = {
-        a = authority "da01";
-        b = withRequestedGroups [ "nope" ] (join "node02");
-      };
-      expected = "E_FLEET_UNKNOWN_GROUP";
     };
 
     "orphan-fossil" = {

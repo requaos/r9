@@ -3,11 +3,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crypto::cert::{
-    CertFlags, DalekEd25519, Ed25519Signer, MESH_CERT_VERSION, MeshCert, RoaringCrl,
-    SignedCrlHeader, hash_auth_domain,
+use crypto::identity::{
+    AuthorityKey, BundledCertificate, CertificateFields, CertificateRef, CrlFields, Domain,
+    IssuerId, KeyId, ParsedCredential, RootPin, Serial, Subject,
 };
-use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
+use crypto::key::{DalekEd25519, Dh25519, Ed25519Signer, X25519};
+use crypto::mac::node_id_from_pubkey;
 use r9_nixcfg::{MemoryLoader, evaluate_node_config};
 use r9_nixcfg::schema::UnlockPolicy;
 use r9_rebuild::bootstrap::{
@@ -352,12 +353,30 @@ fn config_1b(device: &str) -> String {
 }
 
 #[test]
-fn genesis_1a_mints_dual_authority_seals_vaults_patches_config_and_starts_crl_seq_1() {
+fn genesis_1a_seals_canonical_staged_authority_and_records_recovery() {
     let dir = temp_dir("gen1a");
     let root = dir.join("root");
     fs::create_dir_all(&root).unwrap();
     let device = dir.join("r9nvram");
     nvram_file(&device);
+    let ca_seed = [0x66u8; 32];
+    let issuer_id = [0x44u8; 16];
+    let server_seed = [0x77u8; 32];
+    let beacon_seed = [0x88u8; 32];
+    let psk = [0xaau8; 32];
+    let (ca_pub, server_pub, server_node, cred_hex) = write_canonical_staged_state(
+        &root,
+        "acme.r9",
+        "authority",
+        &ca_seed,
+        issuer_id,
+        1,
+        1,
+        &psk,
+        &server_seed,
+        &beacon_seed,
+        7,
+    );
     let config = dir.join("configuration.nix");
     fs::write(&config, config_1a(device.to_str().unwrap())).unwrap();
     let evaluated = evaluate(&config_1a(device.to_str().unwrap()));
@@ -387,15 +406,14 @@ fn genesis_1a_mints_dual_authority_seals_vaults_patches_config_and_starts_crl_se
     .unwrap();
     assert_eq!(report.scenario, "1A");
     assert_eq!(report.primary_seq, 1);
-    assert_eq!(report.operator_seq, Some(1));
-    assert_eq!(report.root_ca_pub.len(), 64);
+    assert_eq!(report.operator_seq, None);
+    assert_eq!(report.cert_serial, Some(7));
+    assert_eq!(report.root_ca_pub, hex(&ca_pub));
 
-    // rootCaPub is patched losslessly into the config.
     let patched = fs::read_to_string(&config).unwrap();
     assert!(patched.contains(&format!("rootCaPub = \"{}\"", report.root_ca_pub)), "{patched}");
     assert!(patched.contains("mode = \"company-seed\""));
 
-    // Primary vault: canonical factotum lines, root private seed absent.
     let mut store = r9_rebuild::nvram::FileBlockStore::open(device.to_str().unwrap()).unwrap();
     let (seq, plain) =
         read_latest_vault_record_with_params(&mut store, VaultKind::PrimaryNodeKeys, &[0x11; 32], &params)
@@ -403,48 +421,28 @@ fn genesis_1a_mints_dual_authority_seals_vaults_patches_config_and_starts_crl_se
     assert_eq!(seq, 1);
     let text = String::from_utf8(plain.to_vec()).unwrap();
     assert!(text.contains(&format!(
-        "key proto=mesh_ca dom=acme.r9 kid=1 epoch=1 pub={}",
-        report.root_ca_pub
-    )));
-    assert!(text.contains("key proto=mesh_peer dom=acme.r9 !psk="));
-    assert!(text.contains("key proto=mesh_id dom=acme.r9"));
-    assert!(text.contains("cert="));
-    // kid=1 !signpriv never appears in the primary vault or on disk in clear.
-    assert!(!text.contains("!signpriv="));
+        "key proto=mesh_ca dom=acme.r9 kid=1 epoch=1 pub={} issuer={}",
+        hex(&ca_pub),
+        hex(&issuer_id)
+    )), "{text}");
+    assert!(text.contains(&format!("!psk={}", hex(&psk))), "{text}");
+    assert!(text.contains(&format!(
+        "key proto=mesh_id role=server dom=acme.r9 issuer={} kid=1 serial=7 cred={cred_hex} !priv={} !sign={}",
+        hex(&issuer_id),
+        hex(&server_seed),
+        hex(&beacon_seed)
+    )), "{text}");
+    assert!(text.contains(&format!("node={}", hex(&server_node))), "{text}");
+    assert!(text.contains(&format!("rs={}", hex(&server_pub))), "{text}");
+    assert!(!text.contains(" cert="), "legacy certificate ctl line rejected");
 
-    // Operator sub-vault: kid=2 !signpriv.
-    let (oseq, oplain) = read_latest_vault_record_with_params(
-        &mut store,
-        VaultKind::OperatorAuthorityKeys,
-        b"operator-pass",
-        &op_params,
-    )
-    .unwrap();
-    assert_eq!(oseq, 1);
-    let otext = String::from_utf8(oplain.to_vec()).unwrap();
-    assert!(otext.contains("key proto=mesh_ca dom=acme.r9 kid=2"));
-    assert!(otext.contains("!signpriv="));
-
-    // Recovery bundle is encrypted at rest and holds kid=1's seed.
     let recovery = fs::read(paths.resolve("/cfg/r9/root-kid1.recovery")).unwrap();
-    assert!(!String::from_utf8_lossy(&recovery).contains("kid=1 seed="));
+    assert!(!String::from_utf8_lossy(&recovery).contains(&hex(&ca_seed)));
     let plain_recovery = unseal_recovery_bundle(b"recovery-pass", &recovery, &op_params).unwrap();
     let rtext = String::from_utf8(plain_recovery.to_vec()).unwrap();
-    assert!(rtext.contains("kid=1 seed="), "the recovery bundle carries kid=1's seed");
-
-    // CRL starts at crl_seq = 1 signed by kid=1 under the new root.
-    let crl_path = paths.resolve("/n/dom/acme.r9/revoked.roar");
-    let raw = fs::read(&crl_path).unwrap();
-    let mut pubkey = [0u8; 32];
-    for (i, slot) in pubkey.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&report.root_ca_pub[2 * i..2 * i + 2], 16).unwrap();
-    }
-    let (header, _, _) =
-        SignedCrlHeader::decode_and_verify(&DalekEd25519, &raw, &hash_auth_domain("acme.r9"), 0, |k| {
-            (k == 1).then_some(pubkey)
-        })
-        .unwrap();
-    assert_eq!(header.crl_seq(), 1);
+    assert!(rtext.contains(&format!("seed={}", hex(&ca_seed))), "{rtext}");
+    assert!(rtext.contains(&format!("issuer={}", hex(&issuer_id))), "{rtext}");
+    assert!(!paths.resolve("/n/dom/acme.r9/revoked.roar").exists());
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -456,12 +454,30 @@ impl EnrollClaim for NoClaim {
 }
 
 #[test]
-fn genesis_1b_mints_full_stack_mesh_cert_and_seals_under_passphrase() {
+fn genesis_1b_seals_canonical_staged_authority_under_passphrase() {
     let dir = temp_dir("gen1b");
     let root = dir.join("root");
     fs::create_dir_all(&root).unwrap();
     let device = dir.join("r9nvram");
     nvram_file(&device);
+    let ca_seed = [0x66u8; 32];
+    let issuer_id = [0x44u8; 16];
+    let server_seed = [0x77u8; 32];
+    let beacon_seed = [0x88u8; 32];
+    let psk = [0xaau8; 32];
+    let (ca_pub, server_pub, server_node, cred_hex) = write_canonical_staged_state(
+        &root,
+        "solo.r9",
+        "authority",
+        &ca_seed,
+        issuer_id,
+        1,
+        1,
+        &psk,
+        &server_seed,
+        &beacon_seed,
+        1,
+    );
     let config = dir.join("configuration.nix");
     fs::write(&config, config_1b(device.to_str().unwrap())).unwrap();
     let evaluated = evaluate(&config_1b(device.to_str().unwrap()));
@@ -490,10 +506,7 @@ fn genesis_1b_mints_full_stack_mesh_cert_and_seals_under_passphrase() {
     .unwrap();
     assert_eq!(report.scenario, "1B");
     assert_eq!(report.cert_serial, Some(1));
-    let mut ca = [0u8; 32];
-    for (i, slot) in ca.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&report.root_ca_pub[2 * i..2 * i + 2], 16).unwrap();
-    }
+    assert_eq!(report.root_ca_pub, hex(&ca_pub));
     let patched = fs::read_to_string(&config).unwrap();
     assert!(patched.contains(&format!("rootCaPub = \"{}\"", report.root_ca_pub)));
 
@@ -506,115 +519,126 @@ fn genesis_1b_mints_full_stack_mesh_cert_and_seals_under_passphrase() {
     )
     .unwrap();
     let text = String::from_utf8(plain.to_vec()).unwrap();
-    let cert_hex = text
-        .split(" cert=")
-        .nth(1)
-        .and_then(|s| s.split_whitespace().next())
-        .expect("cert= in the mesh_id line");
-    let raw = hex_decode(cert_hex).unwrap();
-    let cert = MeshCert::from_bytes(&raw).unwrap();
-    assert_eq!(cert.cert_flags & 0x07, 0x07, "NODE|USER|AUTHORITY");
-    assert_eq!(cert.groups_mask(), u64::MAX);
-    assert_eq!(cert.static_x25519_pub, X25519.pubkey_from_secret(&[0x44; 32]));
-    assert_eq!(cert.issuer_key_id(), 1);
-    cert.verify_chain(
-        &DalekEd25519,
-        &RoaringCrl::default(),
-        &crypto::cert::InlineAuthorityDir {
-            root_kid: 1,
-            root_ed25519_pub: ca,
-            delegated: None,
-        },
-        &hash_auth_domain("solo.r9"),
-        CertFlags::NODE | CertFlags::USER | CertFlags::AUTHORITY,
-        1,
-        Some(&X25519.pubkey_from_secret(&[0x44; 32])),
-    )
-    .expect("the full-stack cert verifies under kid=1");
+    assert!(text.contains(&format!(
+        "key proto=mesh_ca dom=solo.r9 kid=1 epoch=1 pub={} issuer={}",
+        hex(&ca_pub),
+        hex(&issuer_id)
+    )), "{text}");
+    assert!(text.contains(&format!(
+        "key proto=mesh_id role=server dom=solo.r9 issuer={} kid=1 serial=1 cred={cred_hex} !priv={} !sign={}",
+        hex(&issuer_id),
+        hex(&server_seed),
+        hex(&beacon_seed)
+    )), "{text}");
+    assert!(text.contains(&format!("node={}", hex(&server_node))), "{text}");
+    assert!(text.contains(&format!("rs={}", hex(&server_pub))), "{text}");
+    assert!(!text.contains(" cert="), "legacy certificate ctl line rejected");
     fs::remove_dir_all(&dir).unwrap();
 }
 
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect()
-}
-
-fn base64url_nopad(bytes: &[u8]) -> String {
-    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    let mut acc = 0u32;
-    let mut bits = 0u8;
-    for &b in bytes {
-        acc = (acc << 8) | u32::from(b);
-        bits += 8;
-        while bits >= 6 {
-            bits -= 6;
-            out.push(ALPHA[((acc >> bits) & 0x3f) as usize] as char);
-        }
-    }
-    if bits > 0 {
-        out.push(ALPHA[((acc << (6 - bits)) & 0x3f) as usize] as char);
-    }
-    out
-}
-
-fn lp(s: &str) -> Vec<u8> {
-    let mut out = vec![s.len() as u8];
-    out.extend_from_slice(s.as_bytes());
-    out
-}
-
-fn offline_invite_uri(
-    domain: &str,
-    ca_seed: &[u8; 32],
-    ca_kid: u16,
-    user_cert: &MeshCert,
-    edge_cert: &MeshCert,
-    psk: &[u8; 32],
-) -> String {
-    let mut raw = Vec::new();
-    raw.extend_from_slice(b"R9QR1");
-    raw.push(0x02); // offline bundle
-    raw.extend_from_slice(&ca_kid.to_le_bytes());
-    raw.extend_from_slice(&DalekEd25519.pubkey_from_seed(ca_seed));
-    raw.extend_from_slice(&lp(domain));
-    raw.extend_from_slice(&user_cert.to_bytes());
-    raw.extend_from_slice(&edge_cert.to_bytes());
-    raw.extend_from_slice(&lp("tcp!10.0.0.2!564"));
-    raw.extend_from_slice(psk);
-    format!("r9enroll://v1/{}", base64url_nopad(&raw))
+#[test]
+fn unstaged_authority_genesis_is_rejected_without_fallback() {
+    let dir = temp_dir("gen-authority-unstaged");
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let device = dir.join("r9nvram");
+    nvram_file(&device);
+    let config = dir.join("configuration.nix");
+    fs::write(&config, config_1b(device.to_str().unwrap())).unwrap();
+    let evaluated = evaluate(&config_1b(device.to_str().unwrap()));
+    let mut entropy = DeterministicEntropy::from_label(b"gen-unstaged");
+    let params = KdfParams::reduced_for_tests(UnlockPolicy::Passphrase);
+    let err = run_genesis(
+        &evaluated.spec,
+        config.to_str().unwrap(),
+        &GenesisPaths::for_root(&root),
+        &GenesisInputs {
+            primary: PrimarySecret::Passphrase(b"boot-pass".to_vec()),
+            operator: None,
+            recovery: None,
+            node_x25519_seed: Some([0x44; 32]),
+            beacon_seed: Some([0x55; 32]),
+            sas: None,
+        },
+        &mut entropy,
+        &params,
+        &params,
+        &mut NoClaim,
+    )
+    .unwrap_err();
+    assert!(err.contains("meshsetup create") && err.contains("staged"), "{err}");
+    let mut store = r9_rebuild::nvram::FileBlockStore::open(device.to_str().unwrap()).unwrap();
+    assert!(read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        b"boot-pass",
+        &params,
+    )
+    .is_err());
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mint_cert(
+fn write_canonical_staged_state(
+    root: &Path,
+    domain: &str,
+    kind: &str,
     ca_seed: &[u8; 32],
-    dom: &str,
-    public: &[u8; 32],
-    serial: u32,
-    uid: u32,
-    groups: u64,
-    flags: u8,
+    issuer_id: [u8; 16],
     kid: u16,
-) -> MeshCert {
-    let mut cert = MeshCert::empty();
-    cert.version = MESH_CERT_VERSION;
-    cert.cert_flags = flags;
-    cert.valid_from_epoch_le = 1u16.to_le_bytes();
-    cert.expires_epoch_le = 100u16.to_le_bytes();
-    cert.issuer_key_id_le = kid.to_le_bytes();
-    cert.serial_id_le = serial.to_le_bytes();
-    cert.principal_uid_le = uid.to_le_bytes();
-    cert.groups_mask_le = groups.to_le_bytes();
-    cert.domain_hash = hash_auth_domain(dom);
-    cert.node_id = node_id_from_pubkey(public);
-    cert.static_x25519_pub = *public;
-    cert.sign_in_place(&DalekEd25519, ca_seed);
-    cert
+    epoch: u16,
+    psk: &[u8; 32],
+    server_seed: &[u8; 32],
+    beacon_seed: &[u8; 32],
+    serial: u64,
+) -> ([u8; 32], [u8; 32], [u8; 16], String) {
+    let ca_pub = DalekEd25519.pubkey_from_seed(ca_seed);
+    let server_pub = X25519.pubkey_from_secret(server_seed);
+    let server_node = node_id_from_pubkey(&server_pub);
+    let dir = root.join(format!("adm/mesh/{domain}"));
+    fs::create_dir_all(dir.join("peers")).unwrap();
+    let pin = RootPin {
+        domain: Domain::from_name(domain),
+        key: AuthorityKey {
+            issuer_id: IssuerId::new(issuer_id).unwrap(),
+            kid: KeyId::new(kid).unwrap(),
+            ed25519_pub: ca_pub,
+        },
+    };
+    let fields = CertificateFields {
+        reference: CertificateRef {
+            domain: pin.domain,
+            issuer_id: pin.key.issuer_id,
+            serial: Serial::new(serial).unwrap(),
+        },
+        issuer_kid: pin.key.kid,
+        valid_from: 1,
+        expires: u16::MAX,
+        static_x25519_pub: server_pub,
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(beacon_seed),
+        subject: Subject::Node,
+    };
+    let leaf = BundledCertificate::sign(fields, &Default::default(), ca_seed).unwrap();
+    let credential = ParsedCredential::new(leaf, None).unwrap().to_bytes().unwrap();
+    fs::write(dir.join("peers").join(format!("{}.cred", hex(&server_node))), &credential).unwrap();
+    let crl = CrlFields { seq: 1, min_valid_epoch: 0, current_epoch: epoch }
+        .sign(&pin, &Default::default(), &[], ca_seed)
+        .unwrap();
+    fs::write(dir.join("revoked.roar"), &crl).unwrap();
+    if kind == "authority" {
+        fs::write(dir.join("ca.key"), format!("{}\n", hex(ca_seed))).unwrap();
+    }
+    fs::write(dir.join("ca.pub"), format!("{}\n", hex(&ca_pub))).unwrap();
+    fs::write(dir.join("dom.psk"), format!("{}\n", hex(psk))).unwrap();
+    fs::write(dir.join("server.x25519"), format!("{}\n", hex(server_seed))).unwrap();
+    fs::write(dir.join("server.ed25519"), format!("{}\n", hex(beacon_seed))).unwrap();
+    let state = format!(
+        "kind={kind}\ndomain={domain}\nissuer={}\nkid={kid}\nepoch={epoch}\nendpoint=10.0.0.2\nport=17010\nnic=\nuser=glenda\nuid=1000\ngroups=0,1\nfirst_node=\nfirst_vault=0\nserver_node={}\n",
+        hex(&issuer_id),
+        hex(&server_node),
+    );
+    fs::write(dir.join("state"), state).unwrap();
+    (ca_pub, server_pub, server_node, hex(&credential))
 }
 
 fn config_join(device: &str, bundle: &str, root_ca: &str) -> String {
@@ -635,47 +659,42 @@ fn config_join(device: &str, bundle: &str, root_ca: &str) -> String {
 }
 
 #[test]
-fn genesis_join_verifies_offline_bundle_against_pinned_root_and_seals_vault() {
+fn genesis_join_seals_canonical_staged_identity_against_pinned_root() {
     let dir = temp_dir("genjoin");
     let root = dir.join("root");
     fs::create_dir_all(&root).unwrap();
     let device = dir.join("r9nvram");
     nvram_file(&device);
     let ca_seed = [0x66u8; 32];
-    let ca_pub = DalekEd25519.pubkey_from_seed(&ca_seed);
-    let node_seed = [0x77u8; 32];
+    let issuer_id = [0x44u8; 16];
+    let server_seed = [0x77u8; 32];
     let beacon_seed = [0x88u8; 32];
-    let node_pub = X25519.pubkey_from_secret(&node_seed);
-    let edge_seed = [0x99u8; 32];
-    let edge_pub = X25519.pubkey_from_secret(&edge_seed);
     let psk = [0xaa; 32];
-    let user_cert = mint_cert(
-        &ca_seed,
+    let (ca_pub, server_pub, server_node, cred_hex) = write_canonical_staged_state(
+        &root,
         "acme.r9",
-        &node_pub,
-        7,
-        1001,
-        u64::MAX,
-        CertFlags::NODE | CertFlags::USER,
+        "joined",
+        &ca_seed,
+        issuer_id,
         1,
+        1,
+        &psk,
+        &server_seed,
+        &beacon_seed,
+        7,
     );
-    let edge_cert =
-        mint_cert(&ca_seed, "acme.r9", &edge_pub, 3, 0, u64::MAX, CertFlags::NODE, 1);
-    let uri = offline_invite_uri("acme.r9", &ca_seed, 1, &user_cert, &edge_cert, &psk);
     let bundle = dir.join("approved.r9join");
-    fs::write(&bundle, format!("{uri}\n")).unwrap();
     let config = dir.join("configuration.nix");
-    fs::write(&config, config_join(device.to_str().unwrap(), bundle.to_str().unwrap(), &hex(&ca_pub)))
-        .unwrap();
-    let evaluated =
-        evaluate(&config_join(device.to_str().unwrap(), bundle.to_str().unwrap(), &hex(&ca_pub)));
+    let cfg = config_join(device.to_str().unwrap(), bundle.to_str().unwrap(), &hex(&ca_pub));
+    fs::write(&config, &cfg).unwrap();
+    let evaluated = evaluate(&cfg);
     let paths = GenesisPaths::for_root(&root);
     let inputs = GenesisInputs {
         primary: PrimarySecret::PlatformSeed([0x12; 32]),
         operator: None,
         recovery: None,
-        node_x25519_seed: Some(node_seed),
-        beacon_seed: Some(beacon_seed),
+        node_x25519_seed: Some([0x91; 32]),
+        beacon_seed: Some([0x92; 32]),
         sas: None,
     };
     let mut entropy = DeterministicEntropy::from_label(b"genjoin");
@@ -694,6 +713,7 @@ fn genesis_join_verifies_offline_bundle_against_pinned_root_and_seals_vault() {
     .unwrap();
     assert_eq!(report.scenario, "2");
     assert_eq!(report.cert_serial, Some(7));
+    assert_eq!(report.root_ca_pub, hex(&ca_pub));
 
     let mut store = r9_rebuild::nvram::FileBlockStore::open(device.to_str().unwrap()).unwrap();
     let (_seq, plain) = read_latest_vault_record_with_params(
@@ -704,11 +724,21 @@ fn genesis_join_verifies_offline_bundle_against_pinned_root_and_seals_vault() {
     )
     .unwrap();
     let text = String::from_utf8(plain.to_vec()).unwrap();
-    assert!(text.contains(&format!("pub={}", hex(&ca_pub))));
-    assert!(text.contains(&format!("!psk={}", hex(&psk))));
-    assert!(text.contains(&format!("!priv={}", hex(&node_seed))));
-    assert!(text.contains(&format!("!sign={}", hex(&beacon_seed))));
-    assert!(text.contains(&format!("cert={}", hex(&user_cert.to_bytes()))));
+    assert!(text.contains(&format!(
+        "key proto=mesh_ca dom=acme.r9 kid=1 epoch=1 pub={} issuer={}",
+        hex(&ca_pub),
+        hex(&issuer_id)
+    )), "{text}");
+    assert!(text.contains(&format!("!psk={}", hex(&psk))), "{text}");
+    assert!(text.contains(&format!(
+        "key proto=mesh_id role=server dom=acme.r9 issuer={} kid=1 serial=7 cred={cred_hex} !priv={} !sign={}",
+        hex(&issuer_id),
+        hex(&server_seed),
+        hex(&beacon_seed)
+    )), "{text}");
+    assert!(!text.contains(" cert="), "legacy certificate ctl line rejected");
+    assert!(text.contains(&format!("node={}", hex(&server_node))), "{text}");
+    assert!(text.contains(&format!("rs={}", hex(&server_pub))), "{text}");
 
     // Wrong pinned root refuses before sealing anything.
     let dir2 = temp_dir("genjoin-bad");
@@ -719,24 +749,19 @@ fn genesis_join_verifies_offline_bundle_against_pinned_root_and_seals_vault() {
     let bad = "00".repeat(32);
     let config2 = dir2.join("configuration.nix");
     let bundle2 = dir2.join("approved.r9join");
-    fs::write(&bundle2, uri).unwrap();
-    fs::write(
-        &config2,
-        config_join(device2.to_str().unwrap(), bundle2.to_str().unwrap(), &bad),
-    )
-    .unwrap();
-    let evaluated2 =
-        evaluate(&config_join(device2.to_str().unwrap(), bundle2.to_str().unwrap(), &bad));
+    let cfg2 = config_join(device2.to_str().unwrap(), bundle2.to_str().unwrap(), &bad);
+    fs::write(&config2, &cfg2).unwrap();
+    let evaluated2 = evaluate(&cfg2);
     let mut entropy2 = DeterministicEntropy::from_label(b"genjoin-bad");
     let err = run_genesis(
         &evaluated2.spec,
         config2.to_str().unwrap(),
-        &GenesisPaths::for_root(&root2),
+        &GenesisPaths::for_root(&root),
         &GenesisInputs {
             primary: PrimarySecret::PlatformSeed([0x12; 32]),
             operator: None,
             recovery: None,
-            node_x25519_seed: Some(node_seed),
+            node_x25519_seed: Some(server_seed),
             beacon_seed: Some(beacon_seed),
             sas: None,
         },
@@ -900,88 +925,16 @@ fn boot_string_pairs_fill_only_absent_flags() {
     assert_eq!(nvram.as_deref(), Some("/explicit/nvram"));
 }
 
-struct OnlineClaim {
-    ca_seed: [u8; 32],
-    token: [u8; 32],
-    psk: [u8; 32],
-    edge_seed: [u8; 32],
-    endpoint: String,
-    requests: Vec<[u8; 80]>,
-}
-
-impl EnrollClaim for OnlineClaim {
-    fn claim(&mut self, endpoint: &str, request: &[u8; 80]) -> Result<Vec<u8>, String> {
-        assert_eq!(endpoint, self.endpoint);
-        self.requests.push(*request);
-        let local_pub: [u8; 32] = request[16..48].try_into().unwrap();
-        let user_cert = mint_cert(
-            &self.ca_seed,
-            "acme.r9",
-            &local_pub,
-            11,
-            1001,
-            u64::MAX,
-            CertFlags::NODE | CertFlags::USER,
-            1,
-        );
-        let edge_pub = X25519.pubkey_from_secret(&self.edge_seed);
-        let edge_cert =
-            mint_cert(&self.ca_seed, "acme.r9", &edge_pub, 3, 0, u64::MAX, CertFlags::NODE, 1);
-        let ca_pub = DalekEd25519.pubkey_from_seed(&self.ca_seed);
-        let mut msg = [0u8; 13 + 32];
-        msg[..13].copy_from_slice(b"r9 enroll psk");
-        msg[13..].copy_from_slice(&local_pub);
-        let pad = crypto::mac::blake3_keyed(&self.token, &msg);
-        let mut wrapped = [0u8; 32];
-        for i in 0..32 {
-            wrapped[i] = self.psk[i] ^ pad[i];
-        }
-        let mut out = vec![0u8; 532];
-        out[0..5].copy_from_slice(b"R9EB1");
-        out[5] = 0x02; // HAS_PSK
-        out[6..8].copy_from_slice(&1u16.to_le_bytes());
-        out[8..10].copy_from_slice(&1u16.to_le_bytes());
-        out[10..12].copy_from_slice(&30u16.to_le_bytes());
-        out[12..44].copy_from_slice(&ca_pub);
-        out[44..196].copy_from_slice(&user_cert.to_bytes());
-        out[196..348].copy_from_slice(&MeshCert::empty().to_bytes());
-        out[348..500].copy_from_slice(&edge_cert.to_bytes());
-        out[500..532].copy_from_slice(&wrapped);
-        Ok(out)
-    }
-}
-
 #[test]
-fn genesis_join_token_file_claims_csr_verifies_r9eb1_and_unlinks_token() {
-    let dir = temp_dir("gentoken");
+fn genesis_join_requires_staged_state_and_ignores_legacy_files() {
+    let dir = temp_dir("genlegacy");
     let root = dir.join("root");
     fs::create_dir_all(&root).unwrap();
     let device = dir.join("r9nvram");
     nvram_file(&device);
-    let ca_seed = [0x21u8; 32];
-    let ca_pub = DalekEd25519.pubkey_from_seed(&ca_seed);
-    let token = [0x31u8; 32];
-    let psk = [0x41u8; 32];
-    let edge_seed = [0x51u8; 32];
-    let edge_pub = X25519.pubkey_from_secret(&edge_seed);
-    let edge_node_id = node_id_from_pubkey(&edge_pub);
-    let endpoint = "tcp!10.0.0.2!564";
-    let mut raw = Vec::new();
-    raw.extend_from_slice(b"R9QR1");
-    raw.push(0x01); // online ticket
-    raw.extend_from_slice(&1u16.to_le_bytes());
-    raw.extend_from_slice(&ca_pub);
-    raw.extend_from_slice(&lp("acme.r9"));
-    raw.extend_from_slice(&edge_node_id);
-    raw.extend_from_slice(&edge_pub);
-    raw.extend_from_slice(&token);
-    raw.extend_from_slice(&lp("tcp!10.0.0.2!565"));
-    raw.extend_from_slice(&lp(endpoint));
-    let uri = format!("r9enroll://v1/{}", base64url_nopad(&raw));
+    let legacy_uri = "r9enroll://v1/AAAA";
     let token_file = dir.join("bootstrap.r9tok");
-    fs::write(&token_file, format!("{uri}\n")).unwrap();
-    let node_seed = [0x61u8; 32];
-    let beacon_seed = [0x71u8; 32];
+    fs::write(&token_file, format!("{legacy_uri}\n")).unwrap();
     let config = dir.join("configuration.nix");
     let cfg = format!(
         r#"{{ ... }}:
@@ -996,23 +949,15 @@ fn genesis_join_token_file_claims_csr_verifies_r9eb1_and_unlinks_token() {
           boot.nvram.partition = "{}";
           system.stateVersion = "2026.12";
         }}"#,
-        hex(&ca_pub),
+        "8f1c4d902b7e61a3c5d8091f2a4b6c8d0e1f2a4b6c8d0e1f2a3b4c5d6e7f8091",
         token_file.display(),
         device.display()
     );
     fs::write(&config, &cfg).unwrap();
     let evaluated = evaluate(&cfg);
-    let mut claim = OnlineClaim {
-        ca_seed,
-        token,
-        psk,
-        edge_seed,
-        endpoint: endpoint.to_owned(),
-        requests: Vec::new(),
-    };
-    let mut entropy = DeterministicEntropy::from_label(b"gentoken");
+    let mut entropy = DeterministicEntropy::from_label(b"genlegacy");
     let params = KdfParams::reduced_for_tests(UnlockPolicy::PlatformSeed);
-    let report = run_genesis(
+    let err = run_genesis(
         &evaluated.spec,
         config.to_str().unwrap(),
         &GenesisPaths::for_root(&root),
@@ -1020,31 +965,48 @@ fn genesis_join_token_file_claims_csr_verifies_r9eb1_and_unlinks_token() {
             primary: PrimarySecret::PlatformSeed([0x12; 32]),
             operator: None,
             recovery: None,
-            node_x25519_seed: Some(node_seed),
-            beacon_seed: Some(beacon_seed),
+            node_x25519_seed: Some([0x61; 32]),
+            beacon_seed: Some([0x71; 32]),
             sas: None,
         },
         &mut entropy,
         &params,
         &params,
-        &mut claim,
+        &mut NoClaim,
     )
-    .unwrap();
-    assert_eq!(report.cert_serial, Some(11));
-    assert_eq!(claim.requests.len(), 1);
-    assert_eq!(&claim.requests[0][16..48], &X25519.pubkey_from_secret(&node_seed));
-    assert!(!token_file.exists(), "single-use token file is unlinked after the claim");
-    let mut store = r9_rebuild::nvram::FileBlockStore::open(device.to_str().unwrap()).unwrap();
-    let (_seq, plain) = read_latest_vault_record_with_params(
-        &mut store,
-        VaultKind::PrimaryNodeKeys,
-        &[0x12; 32],
+    .unwrap_err();
+    assert!(err.contains("staged") && err.contains("meshsetup join"), "{err}");
+    assert!(token_file.exists(), "unused legacy token file is left untouched");
+
+    let bundle = dir.join("approved.r9join");
+    let mut legacy_bundle = Vec::new();
+    legacy_bundle.extend_from_slice(b"R9QR1");
+    legacy_bundle.extend_from_slice(&[0u8; 64]);
+    fs::write(&bundle, &legacy_bundle).unwrap();
+    let cfg = config_join(device.to_str().unwrap(), bundle.to_str().unwrap(), &"11".repeat(32));
+    fs::write(&config, &cfg).unwrap();
+    let evaluated = evaluate(&cfg);
+    let mut entropy2 = DeterministicEntropy::from_label(b"genlegacy-offline");
+    let err = run_genesis(
+        &evaluated.spec,
+        config.to_str().unwrap(),
+        &GenesisPaths::for_root(&root),
+        &GenesisInputs {
+            primary: PrimarySecret::PlatformSeed([0x12; 32]),
+            operator: None,
+            recovery: None,
+            node_x25519_seed: Some([0x61; 32]),
+            beacon_seed: Some([0x71; 32]),
+            sas: None,
+        },
+        &mut entropy2,
         &params,
+        &params,
+        &mut NoClaim,
     )
-    .unwrap();
-    let text = String::from_utf8(plain.to_vec()).unwrap();
-    assert!(text.contains(&format!("!psk={}", hex(&psk))));
-    assert!(text.contains(&format!("node={}", hex(&edge_node_id))));
+    .unwrap_err();
+    assert!(err.contains("staged") && err.contains("meshsetup join"), "{err}");
+    assert!(bundle.exists(), "unused legacy bundle is left untouched");
     fs::remove_dir_all(&dir).unwrap();
 }
 

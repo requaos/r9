@@ -47,7 +47,7 @@ fn main() {
                     rpc,
                 )
                 .unwrap();
-            assert!(runtime.session(id).unwrap().info.legacy.is_none());
+            assert_eq!(runtime.session(id).unwrap().info.domain, domain.clone());
             until_closed(|| !runtime.is_empty());
         }
         _ => panic!("unexpected client"),

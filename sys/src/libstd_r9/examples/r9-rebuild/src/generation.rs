@@ -282,7 +282,6 @@ pub fn compile_units_with_packages(
             &config,
         )?;
 
-        let storage_mask = resolve_group_mask(&spec.authority.groups, &["storage".to_owned()]);
         let tags = truncate_tag_csv(&spec.services.venti.beacon_tags, 48);
         push_unit(
             &mut units,
@@ -295,8 +294,6 @@ pub fn compile_units_with_packages(
                 format!("venti:{}", spec.services.venti.beacon_instance),
                 "-p".to_owned(),
                 extract_port(&spec.services.venti.listen_addr, "17034"),
-                "-g".to_owned(),
-                format!("0x{storage_mask:04x}"),
                 "-t".to_owned(),
                 tags,
             ],
@@ -365,8 +362,6 @@ pub fn compile_units_with_packages(
     }
 
     if spec.services.cpu.enable {
-        let cpu_mask =
-            resolve_group_mask(&spec.authority.groups, &spec.services.cpu.required_groups);
         if !spec.authority.enable && !spec.services.fossil.enable {
             push_unit(
                 &mut units,
@@ -394,8 +389,6 @@ pub fn compile_units_with_packages(
                 "cpu:worker".to_owned(),
                 "-p".to_owned(),
                 "564".to_owned(),
-                "-g".to_owned(),
-                format!("0x{cpu_mask:04x}"),
             ],
             "",
         )?;
@@ -434,8 +427,6 @@ pub fn compile_units_with_packages(
                     "cpu:mig".to_owned(),
                     "-p".to_owned(),
                     "17039".to_owned(),
-                    "-g".to_owned(),
-                    format!("0x{cpu_mask:04x}"),
                     "-t".to_owned(),
                     arch_tag.to_owned(),
                 ],
@@ -444,9 +435,20 @@ pub fn compile_units_with_packages(
         }
     }
 
+    if spec.services.rexec.enable {
+        let command = spec.services.rexec.listen_command();
+        let Some((program, args)) = command.split_first() else {
+            return Err(GenerationError::EmptyUnitId);
+        };
+        let bin = if program.starts_with('/') {
+            program.clone()
+        } else {
+            format!("/bin/{program}")
+        };
+        push_unit(&mut units, &gen_dir, "rexec", UnitKind::Daemon, &bin, args.to_vec(), "")?;
+    }
+
     if spec.services.gpu.enable {
-        let gpu_mask =
-            resolve_group_mask(&spec.authority.groups, &spec.services.gpu.required_groups);
         let mode_tag = if spec.services.gpu.headless { "venus,headless" } else { "venus,shared" };
         push_unit(
             &mut units,
@@ -459,8 +461,6 @@ pub fn compile_units_with_packages(
                 "gpu:compute".to_owned(),
                 "-p".to_owned(),
                 "564".to_owned(),
-                "-g".to_owned(),
-                format!("0x{gpu_mask:04x}"),
                 "-t".to_owned(),
                 mode_tag.to_owned(),
             ],
@@ -1356,18 +1356,6 @@ fn unescape_field(value: &str) -> Result<String, String> {
         }
     }
     Ok(out)
-}
-
-fn resolve_group_mask(registry: &BTreeMap<String, u8>, names: &[String]) -> u64 {
-    let mut mask = 0u64;
-    for name in names {
-        if let Some(bit) = registry.get(name)
-            && *bit < 64
-        {
-            mask |= 1u64 << bit;
-        }
-    }
-    if mask == 0 { 0x0001 } else { mask }
 }
 
 fn plumbing_rules(plumber: &r9_nixcfg::schema::DesktopPlumberSpec) -> String {

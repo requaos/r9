@@ -13,8 +13,10 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 
 [features]
-# Raw shell extensions (TTF fallback paths, trueColor); enabled by rio and the
-# crate's own tests until r9-nixcfg's typed projection adopts the fields.
+# Raw shell extensions (TTF fallback paths, trueColor); enabled by r9-nixcfg,
+# rio, r9-gpui, r9-font, chat-rs, acme and the crate's own tests. The raw fields
+# remain cfg-gated in settings.rs/codec.rs, so the feature is active, not an
+# obsolete compatibility selector.
 default = []
 shell-ext = []
 

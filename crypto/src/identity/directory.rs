@@ -1,18 +1,22 @@
-//! Detached R9US v2 signatures for Plan 9 `users` text. Rows supply names only.
-//! Leaders and members must resolve, but never grant membership.
+//! Detached canonical R9US signatures for Plan 9 `users` text. Rows supply names only.
+//! Leaders and members must resolve, but never grant membership. Header bytes 4 and 5
+//! are reserved zero.
 
-use super::{Gid, RootPin, Uid};
-use crate::cert::{DalekEd25519, Ed25519Signer, Ed25519Verifier};
+use super::wire::{
+    DIRECTORY_HEADER_LEN, DIRECTORY_MAGIC, DIRECTORY_TBS_LEN, USERS_SIG_LABEL,
+};
+use super::{Gid, RootPin, Uid, valid_name};
+use crate::key::{DalekEd25519, Ed25519Signer, Ed25519Verifier};
 use crate::mac::blake3_hash;
-use crate::userdir::valid_name;
 use alloc::vec::Vec;
 
-pub const HEADER_LEN: usize = 160;
-pub const MAX_BODY: usize = 1 << 20;
-pub const MAX_ROWS: usize = 65_536;
-pub const MAX_LINE: usize = 4096;
-const TBS: usize = 96;
-const LABEL: &[u8] = b"r9 mesh users sig v2\0";
+pub use super::wire::{
+    DIRECTORY_HEADER_LEN as HEADER_LEN, DIRECTORY_MAX_BODY as MAX_BODY,
+    DIRECTORY_MAX_LINE as MAX_LINE, DIRECTORY_MAX_ROWS as MAX_ROWS,
+};
+
+const TBS: usize = DIRECTORY_TBS_LEN;
+const LABEL: &[u8] = USERS_SIG_LABEL;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -119,9 +123,8 @@ pub fn sign(
         return Err(Error::IssuerMismatch);
     }
     Rows::parse(body)?;
-    let mut h = [0; HEADER_LEN];
-    h[..4].copy_from_slice(b"R9US");
-    h[4] = 2;
+    let mut h = [0; DIRECTORY_HEADER_LEN];
+    h[..4].copy_from_slice(DIRECTORY_MAGIC);
     h[6..8].copy_from_slice(&root.key.kid.get().to_le_bytes());
     h[8..16].copy_from_slice(&sequence.to_le_bytes());
     h[16..32].copy_from_slice(&root.domain.0);
@@ -149,8 +152,8 @@ impl<'a> VerifiedDirectory<'a> {
         root: &RootPin,
         min_sequence: u64,
     ) -> Result<Self, Error> {
-        let h: &[u8; HEADER_LEN] = signature.try_into().map_err(|_| Error::Length)?;
-        if &h[..4] != b"R9US" || h[4] != 2 {
+        let h: &[u8; DIRECTORY_HEADER_LEN] = signature.try_into().map_err(|_| Error::Length)?;
+        if &h[..4] != DIRECTORY_MAGIC || h[4] != 0 {
             return Err(Error::Unsupported);
         }
         if h[5] != 0 || h[52..64] != [0; 12] {

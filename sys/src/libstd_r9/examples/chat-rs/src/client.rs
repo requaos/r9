@@ -11,6 +11,7 @@ use std::io::{self, Read, Write};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 
+use crypto::identity::Uid;
 use r9_9p::{Msg, NOFID, NOTAG, OREAD, OWRITE};
 
 use crate::model::{MemberPerms, Message, RoomInfo, RoomMode, decode_record};
@@ -186,7 +187,9 @@ impl ChatClient {
             }
             let Some(name) = words.next() else { continue };
             let Some(mode) = words.next().and_then(RoomMode::parse) else { continue };
-            let owner = words.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+            let Some(owner) = words.next().and_then(|value| value.parse::<Uid>().ok()) else {
+                continue;
+            };
             let _member_count =
                 words.next().and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
             let messages = words.next().and_then(|value| value.parse().ok()).unwrap_or(0);
@@ -227,7 +230,7 @@ impl ChatClient {
     }
 
     /// Read a room's membership table.
-    pub fn members(&mut self, room: &str) -> ClientResult<Vec<(u32, String, MemberPerms)>> {
+    pub fn members(&mut self, room: &str) -> ClientResult<Vec<(Uid, String, MemberPerms)>> {
         let text = self.read_file(&format!("{room}/members"))?;
         let text = String::from_utf8_lossy(&text);
         let mut members = Vec::new();

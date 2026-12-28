@@ -9,6 +9,31 @@ use port::pgrp::{Pgrp, EMOUNTFULL, MAX_NS_MOUNTS, MAFTER, MBEFORE, MCACHE, MCREA
 use port::proc_mig::{encode_proc_snap, NsMountEntry, ProcSnapData, ProcSnapThread};
 use std::sync::Arc;
 
+fn login_block() -> Vec<u8> {
+    use crypto::identity::login::{ParsedLogin, SessionId};
+    use crypto::identity::*;
+    use crypto::key::{DalekEd25519, Ed25519Signer};
+    let domain = Domain([0xab; 16]);
+    let uid = Uid::new(9007199254740993).unwrap();
+    let fields = CertificateFields {
+        reference: CertificateRef {
+            domain,
+            issuer_id: IssuerId::new([4; 16]).unwrap(),
+            serial: Serial::new(4294967298).unwrap(),
+        },
+        subject: Subject::User(uid),
+        issuer_kid: KeyId::new(1).unwrap(),
+        valid_from: 1,
+        expires: 12,
+        static_x25519_pub: [11; 32],
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[55; 32]),
+    };
+    let groups = ds::idset64::IdSet64::from_sorted_unique(&[0, 63, 64, 4294967297]).unwrap();
+    let leaf = BundledCertificate::sign(fields, &groups, &[33; 32]).unwrap();
+    let credential = ParsedCredential::new(leaf, None).unwrap();
+    ParsedLogin::encode(&credential, SessionId([1; 16]), domain, &groups).unwrap()
+}
+
 fn dir(dev: usize, path: u64, name: &[u8]) -> Chan {
     let mut c = Chan::new(dev, Qid { path, vers: 0, typ: 0x80 }, 0);
     c.path = name.to_vec();
@@ -576,7 +601,7 @@ fn the_mount_snapshot_round_trips_through_the_migration_wire() {
         ns_mounts: ns_mounts.clone(),
         ext: None,
     };
-    let blob = encode_proc_snap(&data).expect("the snapshot encodes");
+    let blob = encode_proc_snap(&data, &login_block()).expect("the snapshot encodes");
     let hdr = ProcSnapHeader::decode(&blob[..ProcSnapHeader::LEN]).unwrap();
     assert_eq!(hdr.ns_mount_count as usize, ns_mounts.len());
     let mut at = ProcSnapHeader::LEN + hdr.ureg_blob_bytes as usize;

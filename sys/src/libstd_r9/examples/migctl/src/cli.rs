@@ -8,9 +8,11 @@
 //! migctl ls-targets
 //!
 //! common: [--discovery <dir>] [--status-dir <dir>] [--revoked <path>]
-//!         [--mig-root <dir>] [--proc-root <dir>] [--dom <name>]
-//!         [--arch <arch>] [--groups <mask>] [--min-ram-mb <n>]
+//!         [--keys <path>] [--mig-root <dir>] [--proc-root <dir>] [--dom <name>]
+//!         [--arch <arch>] [--group <decimal GID>]... [--min-ram-mb <n>]
 //! ```
+
+use crypto::identity::Gid;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
@@ -26,11 +28,12 @@ pub struct Options {
     pub discovery: Option<String>,
     pub status_dir: Option<String>,
     pub revoked: Option<String>,
+    pub keys: Option<String>,
     pub mig_root: String,
     pub proc_root: String,
     pub dom: String,
     pub arch: String,
-    pub groups: u64,
+    pub groups: Vec<u64>,
     pub min_ram_mb: u64,
     pub target: Option<String>,
     pub dry_run: bool,
@@ -42,11 +45,12 @@ impl Default for Options {
             discovery: None,
             status_dir: None,
             revoked: None,
+            keys: None,
             mig_root: "/mnt/mig".to_string(),
             proc_root: "/proc".to_string(),
             dom: "r9".to_string(),
             arch: std::env::consts::ARCH.to_string(),
-            groups: 0,
+            groups: Vec::new(),
             min_ram_mb: 0,
             target: None,
             dry_run: false,
@@ -74,11 +78,23 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--discovery" => options.discovery = Some(take("--discovery")?),
             "--status-dir" => options.status_dir = Some(take("--status-dir")?),
             "--revoked" => options.revoked = Some(take("--revoked")?),
+            "--keys" => options.keys = Some(take("--keys")?),
             "--mig-root" => options.mig_root = take("--mig-root")?,
             "--proc-root" => options.proc_root = take("--proc-root")?,
             "--dom" => options.dom = take("--dom")?,
             "--arch" => options.arch = take("--arch")?,
-            "--groups" => options.groups = parse_number(&take("--groups")?)?,
+            "--group" => {
+                let raw = take("--group")?;
+                let gid: Gid = raw
+                    .parse()
+                    .map_err(|_| format!("bad group GID {raw}: expected decimal u64"))?;
+                options.groups.push(gid.0);
+            }
+            "--groups" => {
+                return Err(
+                    "--groups mask is removed; use repeatable --group <decimal GID>".to_string()
+                );
+            }
             "--min-ram-mb" => options.min_ram_mb = parse_number(&take("--min-ram-mb")?)?,
             "--to" | "--target" => options.target = Some(take(arg)?),
             "--dry-run" => options.dry_run = true,
@@ -127,6 +143,6 @@ pub fn usage() -> &'static str {
   migctl ls-targets
 
 common: [--discovery <dir>] [--status-dir <dir>] [--revoked <path>]
-        [--mig-root <dir>] [--proc-root <dir>] [--dom <name>]
-        [--arch <arch>] [--groups <mask>] [--min-ram-mb <n>]"
+        [--keys <path>] [--mig-root <dir>] [--proc-root <dir>] [--dom <name>]
+        [--arch <arch>] [--group <decimal GID>]... [--min-ram-mb <n>]"
 }

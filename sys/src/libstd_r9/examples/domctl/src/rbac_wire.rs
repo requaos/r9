@@ -1,195 +1,66 @@
-//! Deterministic `R9RBAC01` serializer, verifier and decoded-policy view.
+//! Canonical unified `R9RBAC\0\0` wire API re-exports for `domctl rbac`.
 //!
-//! The byte layout lives in `r9-rbac` so the kernel/server evaluator and the
-//! host compiler share one bounds-checked decoder.  This module adapts the
-//! compiler's IR to that format and keeps the `domctl rbac explain` view.
+//! The single codec, evaluator, record layout, labels, and limits live in
+//! `r9-rbac`; `domctl` holds no duplicate wire format.
 
 #![forbid(unsafe_code)]
 
-pub use crypto::cert::{Ed25519Signer, Ed25519Verifier};
-pub use r9_rbac::{
-    DecodedRbacHeader, PermMask, RBAC_HEADER_LEN, RBAC_MAGIC, RbacError, SerializeError,
-    SigningParams,
-};
-
-use r9_rbac::{DecodedPolicy, DecodedPolicyV2, PolicyTables, QuotaPolicy};
-
-use crate::rbac_compile::{
-    CompiledClaimMapIr, CompiledPolicyIr, CompiledPrincipalIr, CompiledProviderIr, CompiledScopeIr,
-    CompiledScopeRoleRuleIr,
-};
-
-pub const RBAC_VERSION_V1: u16 = 1;
-pub const PROVIDER_REC_LEN: usize = r9_rbac::PROVIDER_REC_LEN;
-pub const CLAIM_REC_LEN: usize = r9_rbac::CLAIM_REC_LEN;
-pub const SCOPE_REC_LEN: usize = r9_rbac::SCOPE_REC_LEN;
-pub const RULE_REC_LEN: usize = r9_rbac::RULE_REC_LEN;
-pub const PRINCIPAL_REC_LEN: usize = r9_rbac::PRINCIPAL_REC_LEN;
-pub const USER_OVERRIDE_REC_LEN: usize = r9_rbac::USER_OVERRIDE_REC_LEN;
-
-/// A verified policy in the compiler's terms.
-#[derive(Clone, Debug)]
-pub struct DecodedPolicySnapshot {
-    pub header: DecodedRbacHeader,
-    pub providers: Vec<CompiledProviderIr>,
-    pub claim_maps: Vec<CompiledClaimMapIr>,
-    pub scopes: Vec<CompiledScopeIr>,
-    pub scope_role_rules: Vec<CompiledScopeRoleRuleIr>,
-    pub principals: Vec<CompiledPrincipalIr>,
-    pub quota: QuotaPolicy,
-}
-
-impl DecodedPolicySnapshot {
-    /// A view of freshly compiled IR, before signing.
-    pub fn from_ir(ir: &CompiledPolicyIr) -> Self {
-        Self {
-            header: DecodedRbacHeader {
-                version: RBAC_VERSION_V1,
-                issuer_kid: 0,
-                flags: 0,
-                policy_seq: 0,
-                issued_epoch: 0,
-                min_valid_epoch: 0,
-                anon_perm_ceiling: ir.anon_perm_ceiling,
-                domain_hash: ir.domain_hash,
-                provider_count: ir.providers.len() as u16,
-                claim_count: ir.claim_maps.len() as u16,
-                scope_count: ir.scopes.len() as u16,
-                rule_count: ir.scope_role_rules.len() as u32,
-                principal_count: ir.principals.len() as u16,
-                arena_byte_len: 0,
-                body_blake3: [0u8; 32],
-                ed25519_sig: [0u8; 64],
-            },
-            providers: ir.providers.clone(),
-            claim_maps: ir.claim_maps.clone(),
-            scopes: ir.scopes.clone(),
-            scope_role_rules: ir.scope_role_rules.clone(),
-            principals: ir.principals.clone(),
-            quota: ir.quota.clone(),
-        }
-    }
-
-    pub fn from_decoded(policy: &DecodedPolicy) -> Self {
-        Self {
-            header: policy.header.clone(),
-            providers: policy.providers.clone(),
-            claim_maps: policy.claim_maps.clone(),
-            scopes: policy.scopes.clone(),
-            scope_role_rules: policy.scope_role_rules.clone(),
-            principals: policy.principals.clone(),
-            quota: QuotaPolicy::default_v1(),
-        }
-    }
-
-    pub fn from_decoded_v2(policy: &DecodedPolicyV2) -> Self {
-        Self {
-            header: policy.base.header.clone(),
-            providers: policy.base.providers.clone(),
-            claim_maps: policy.base.claim_maps.clone(),
-            scopes: policy.base.scopes.clone(),
-            scope_role_rules: policy.base.scope_role_rules.clone(),
-            principals: policy.base.principals.clone(),
-            quota: policy.quota.clone(),
-        }
-    }
-
-    pub fn to_decoded_policy_v2(&self) -> DecodedPolicyV2 {
-        DecodedPolicyV2 { base: self.to_decoded_policy(), quota: self.quota.clone() }
-    }
-
-    pub fn to_decoded_policy(&self) -> DecodedPolicy {
-        DecodedPolicy {
-            header: self.header.clone(),
-            providers: self.providers.clone(),
-            claim_maps: self.claim_maps.clone(),
-            scopes: self.scopes.clone(),
-            scope_role_rules: self.scope_role_rules.clone(),
-            principals: self.principals.clone(),
-        }
-    }
-
-    /// The effective mask for a principal on one scope, with the provider
-    /// ceiling applied last (the precedence stack from R9-RBAC-01 §2.4).
-    pub fn eval_principal_perm(&self, principal: &CompiledPrincipalIr, scope_id: u16) -> PermMask {
-        let ceiling = self
-            .providers
-            .iter()
-            .find(|provider| provider.provider_slot == principal.provider_slot)
-            .map_or(PermMask::EMPTY, |provider| {
-                if provider.enabled { provider.allowed_perm_ceiling } else { PermMask::EMPTY }
-            });
-        let mut allow = PermMask::EMPTY;
-        let mut guard = PermMask::EMPTY;
-        for &role_id in &principal.active_roles {
-            let key = ((scope_id as u32) << 16) | role_id as u32;
-            if let Ok(index) = self.scope_role_rules.binary_search_by_key(&key, |rule| {
-                ((rule.scope_id as u32) << 16) | rule.role_id as u32
-            }) {
-                let rule = &self.scope_role_rules[index];
-                allow = allow.union(rule.allow);
-                guard = guard.union(rule.guard_deny);
-            }
-        }
-        let mut net = allow.difference(guard);
-        for override_spec in &principal.overrides {
-            if override_spec.scope_id == scope_id {
-                net = net.union(override_spec.allow).difference(override_spec.deny);
-                break;
-            }
-        }
-        net.intersect(ceiling)
-    }
-}
-
-/// Serializes and signs `CompiledPolicyIr` as `/n/dom/<dom>/rbac.policy`.
-pub fn encode_signed_rbac_policy<S: Ed25519Signer>(
-    signer: &S,
-    signing_key: &[u8; 32],
-    ir: &CompiledPolicyIr,
-    params: &SigningParams,
-) -> Result<Vec<u8>, SerializeError> {
-    let tables = PolicyTables {
-        domain_hash: ir.domain_hash,
-        anon_perm_ceiling: ir.anon_perm_ceiling,
-        providers: ir.providers.clone(),
-        claim_maps: ir.claim_maps.clone(),
-        scopes: ir.scopes.clone(),
-        scope_role_rules: ir.scope_role_rules.clone(),
-        principals: ir.principals.clone(),
-    };
-    if ir.quota == QuotaPolicy::default_v1() {
-        r9_rbac::encode_signed_policy(signer, signing_key, &tables, params)
-    } else {
-        r9_rbac::encode_signed_policy_v2(signer, signing_key, &tables, &ir.quota, params)
-    }
-}
-
-/// Decodes and verifies an `R9RBAC01` image.
-pub fn decode_and_verify_rbac_policy<V: Ed25519Verifier>(
-    verifier: &V,
-    raw: &[u8],
-    expected_domain_hash: &[u8; 16],
-    min_accepted_seq: u64,
-    lookup_authority_pub: impl FnMut(u16) -> Option<[u8; 32]>,
-) -> Result<DecodedPolicySnapshot, RbacError> {
-    let decoded = r9_rbac::decode_and_verify_v2(
-        verifier,
-        raw,
-        expected_domain_hash,
-        min_accepted_seq,
-        lookup_authority_pub,
-    )?;
-    Ok(DecodedPolicySnapshot::from_decoded_v2(&decoded))
-}
+pub use crypto::key::{Ed25519Signer, Ed25519Verifier};
+pub use r9_rbac::*;
+pub use r9_rbac::wire;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crypto::cert::DalekEd25519;
-    use r9_rbac::{QuotaProfile, QuotaProfileId};
+    use crypto::key::DalekEd25519;
+    use crypto::identity::directory::VerifiedDirectory;
+    use crypto::identity::{
+        AuthorityKey, Domain, IssuerId, KeyId, RootPin, Uid, directory,
+    };
+    use r9_rbac::{QuotaProfile, QuotaProfileId, decode_and_verify, encode_signed_policy};
 
-    fn tiny_ir() -> CompiledPolicyIr {
+    const SEED: [u8; 32] = [0x42; 32];
+    const ISSUER: [u8; 16] = [0x42; 16];
+    const USERS: &[u8] =
+        b"1001:larry::\n1002:curly::\ng64:dev:larry:larry\ng4294967297:import:larry:larry\n";
+
+    fn directory_for<'a>(domain: &str, body: &'a [u8], seed: &[u8; 32]) -> VerifiedDirectory<'a> {
+        let pin = RootPin {
+            domain: Domain::from_name(domain),
+            key: AuthorityKey {
+                issuer_id: IssuerId::new(ISSUER).unwrap(),
+                kid: KeyId::new(1).unwrap(),
+                ed25519_pub: DalekEd25519.pubkey_from_seed(seed),
+            },
+        };
+        let sig = directory::sign(&pin, 1, body, seed).unwrap();
+        VerifiedDirectory::verify(&sig, body, &pin, 1).unwrap()
+    }
+
+    fn sign(
+        ir: &crate::rbac_compile::CompiledPolicyIr,
+        directory: &VerifiedDirectory<'_>,
+        seed: &[u8; 32],
+        seq: u64,
+    ) -> Vec<u8> {
+        let tables = ir.policy_tables();
+        encode_signed_policy(
+            &DalekEd25519,
+            seed,
+            &tables,
+            directory,
+            &SigningParams {
+                issuer_kid: 1,
+                flags: 0,
+                policy_seq: seq,
+                issued_epoch: 1,
+                min_valid_epoch: 1,
+            },
+        )
+        .unwrap()
+    }
+
+    fn tiny_ir() -> crate::rbac_compile::CompiledPolicyIr {
         crate::rbac_compile::compile_nix_to_ir(
             "acme.r9",
             r#"{ mesh.rbac = { roles = { reader = { acls."/pub" = { grant = [ "walk" "read" ]; }; }; }; memberships = { reader = [ "local:1001" ]; }; }; }"#,
@@ -201,28 +72,24 @@ mod tests {
     #[test]
     fn roundtrips_compiled_policy() {
         let ir = tiny_ir();
-        let seed = [0x42u8; 32];
-        let pubkey = DalekEd25519.pubkey_from_seed(&seed);
-        let bytes = encode_signed_rbac_policy(
+        let directory = directory_for("acme.r9", USERS, &SEED);
+        let pubkey = DalekEd25519.pubkey_from_seed(&SEED);
+        let bytes = sign(&ir, &directory, &SEED, 3);
+        let snapshot = decode_and_verify(
             &DalekEd25519,
-            &seed,
-            &ir,
-            &SigningParams {
-                issuer_kid: 1,
-                flags: 0,
-                policy_seq: 3,
-                issued_epoch: 1,
-                min_valid_epoch: 1,
-            },
+            &bytes,
+            &ir.domain_hash,
+            3,
+            1,
+            directory.root(),
+            &directory,
         )
         .unwrap();
-        let snapshot =
-            decode_and_verify_rbac_policy(&DalekEd25519, &bytes, &ir.domain_hash, 3, |_| {
-                Some(pubkey)
-            })
-            .unwrap();
         assert_eq!(snapshot.header.policy_seq, 3);
         assert_eq!(snapshot.scopes[0].canon_path, "/");
+        assert_eq!(&bytes[0..8], b"R9RBAC\0\0");
+        assert_eq!(&bytes[8..10], &[0, 0]);
+        assert_eq!(pubkey, directory.root().key.ed25519_pub);
     }
 
     const QUOTA_SAMPLE: &str = r#"# preserve me
@@ -230,7 +97,6 @@ mod tests {
 {
   networking.domain = "acme.r9";
   mesh.rbac = {
-    groups64 = { dev = 0; };
     quotaProfiles = {
       devHigh = {
         sustainedBps = "100M";
@@ -259,7 +125,7 @@ mod tests {
     };
     roles = {
       dev = {
-        groups64 = [ "dev" ];
+        groups = [ "dev" ];
         quota = "devHigh";
         acls = {
           "/" = { grant = [ "walk" "read" "stat" ]; };
@@ -278,7 +144,7 @@ mod tests {
     federation.providers."north.roads.r9" = {
       slot = 1;
       allowedPermCeiling = [ "walk" "read" "stat" ];
-      allowedGroups64Ceiling = [ "dev" ];
+      groupCeiling = [ "dev" ];
       ceilingQuota = "providerCeil";
     };
     principalOverrides = {
@@ -286,63 +152,72 @@ mod tests {
         quota = "devHigh";
         acls."/gpu" = { allow = [ "write" ]; };
       };
+      "north.roads.r9:1002" = {
+        mappedUid = "1002";
+        quota = "devHigh";
+      };
     };
   };
 }
 "#;
 
     #[test]
-    fn quota_policy_compiles_signs_v2_and_explains_effective_quota() {
-        let ir = crate::rbac_compile::compile_nix_to_ir("acme.r9", QUOTA_SAMPLE, None)
-            .expect("quota policy compiles");
-        assert_eq!(ir.quota_profile_names, vec!["unlimited", "defaultAnon", "devHigh", "gpuGuard", "providerCeil"]);
+    fn quota_policy_compiles_signs_and_explains_effective_quota() {
+        let dir = directory_for("acme.r9", USERS, &SEED);
+        let ir = crate::rbac_compile::compile_nix_to_ir_with_directory(
+            "acme.r9",
+            QUOTA_SAMPLE,
+            None,
+            Some(&dir),
+        )
+        .expect("quota policy compiles");
+        assert_eq!(
+            ir.quota_profile_names,
+            vec!["unlimited", "defaultAnon", "devHigh", "gpuGuard", "providerCeil"]
+        );
         assert_eq!(ir.quota.profiles.len(), 5);
         assert!(!ir.quota.bindings.is_empty());
-        let seed = [0x24u8; 32];
-        let pubkey = DalekEd25519.pubkey_from_seed(&seed);
-        let bytes = encode_signed_rbac_policy(
+        let directory = directory_for("acme.r9", USERS, &SEED);
+        let bytes = sign(&ir, &directory, &SEED, 7);
+        assert_eq!(&bytes[0..8], b"R9RBAC\0\0");
+        assert_eq!(&bytes[8..10], &[0, 0]);
+        let policy = decode_and_verify(
             &DalekEd25519,
-            &seed,
-            &ir,
-            &SigningParams {
-                issuer_kid: 1,
-                flags: 0,
-                policy_seq: 7,
-                issued_epoch: 1,
-                min_valid_epoch: 1,
-            },
+            &bytes,
+            &ir.domain_hash,
+            7,
+            1,
+            directory.root(),
+            &directory,
         )
         .unwrap();
-        assert_eq!(&bytes[0..8], b"R9RBAC02");
-        assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 2);
-        let snapshot =
-            decode_and_verify_rbac_policy(&DalekEd25519, &bytes, &ir.domain_hash, 7, |_| {
-                Some(pubkey)
-            })
+        assert_eq!(policy.header.policy_seq, 7);
+        assert_eq!(policy.quota, ir.quota);
+
+        let gpu_scope = policy.scope_by_path("/gpu").unwrap().scope_id;
+        let pub_scope = policy.scope_by_path("/pub").unwrap().scope_id;
+        let empty = r9_rbac::membership::writer::IdSet64::new();
+        let member = policy
+            .resolve_principal(0, Uid::new(1001).unwrap(), &empty)
             .unwrap();
-        assert_eq!(snapshot.header.version, 2);
-        assert_eq!(snapshot.header.policy_seq, 7);
-        assert_eq!(snapshot.quota, ir.quota);
-        let policy_v2 = snapshot.to_decoded_policy_v2();
+        let eff = policy.effective_permission(&member, gpu_scope).unwrap();
+        assert_eq!(
+            eff.quota,
+            QuotaProfile {
+                sustained_bps: 5 * 1024 * 1024,
+                burst_bytes: 1024 * 1024,
+                max_iops: 150,
+                max_stateful_fids: 32,
+                qos_class: 2,
+                flags: 0x02,
+            }
+        );
+        assert_eq!(eff.quota_id, Some(QuotaProfileId(3)));
 
-        // Member at /gpu: devHigh role + override clamped by gpuGuard guardrail.
-        let gpu_scope = policy_v2.scope_by_path("/gpu").unwrap().scope_id;
-        let pub_scope = policy_v2.scope_by_path("/pub").unwrap().scope_id;
-        let member = policy_v2.resolve_principal(0, 1001, 0).unwrap();
-        let eff = policy_v2.effective_permission(&member, gpu_scope).unwrap();
-        assert_eq!(eff.quota, QuotaProfile {
-            sustained_bps: 5 * 1024 * 1024,
-            burst_bytes: 1024 * 1024,
-            max_iops: 150,
-            max_stateful_fids: 32,
-            qos_class: 2,
-            flags: 0x02,
-        });
-        assert_eq!(eff.quota_id, QuotaProfileId(3));
-
-        // Federated principal at /pub: role-scope unlimited clamped by provider ceiling.
-        let fed = policy_v2.resolve_principal(1, 1002, 0).unwrap();
-        let eff_fed = policy_v2.effective_permission(&fed, pub_scope).unwrap();
+        let fed = policy
+            .resolve_principal(1, Uid::new(1002).unwrap(), &empty)
+            .unwrap();
+        let eff_fed = policy.effective_permission(&fed, pub_scope).unwrap();
         assert_eq!(
             eff_fed.quota,
             QuotaProfile {
@@ -354,13 +229,13 @@ mod tests {
                 flags: 0x04,
             }
         );
-        assert_eq!(eff_fed.quota_id, QuotaProfileId(4));
+        assert_eq!(eff_fed.quota_id, Some(QuotaProfileId(4)));
+        assert_eq!(fed.mapped_uid, Some(Uid::new(1002).unwrap()));
 
-        // Anonymous ceiling always clamps to DEFAULT_ANON.
-        let anon = policy_v2.resolve_anonymous();
-        let eff_anon = policy_v2.effective_permission(&anon, pub_scope).unwrap();
+        let anon = policy.resolve_anonymous();
+        let eff_anon = policy.effective_permission(&anon, pub_scope).unwrap();
         assert_eq!(eff_anon.quota, QuotaProfile::default_anon());
-        assert_eq!(eff_anon.quota_id, QuotaProfileId::DEFAULT_ANON);
+        assert_eq!(eff_anon.quota_id, Some(QuotaProfileId::DEFAULT_ANON));
     }
 
     #[test]
@@ -384,6 +259,11 @@ mod tests {
         assert!(matches!(
             crate::rbac_compile::compile_nix_to_ir("acme.r9", unknown_field, None),
             Err(crate::rbac_compile::CompileError::InvalidQuotaProfile(_))
+        ));
+        let legacy_groups = r#"{ mesh.rbac.groups64 = { dev = 0; }; }"#;
+        assert!(matches!(
+            crate::rbac_compile::compile_nix_to_ir("acme.r9", legacy_groups, None),
+            Err(crate::rbac_compile::CompileError::RemovedField(_))
         ));
     }
 
@@ -422,8 +302,14 @@ mod tests {
         assert!(updated.contains("quotaProfiles = {"));
         assert!(updated.contains("custom = {"));
         assert!(updated.contains("guardrailQuota = \"custom\";"));
-        let ir = crate::rbac_compile::compile_nix_to_ir("acme.r9", &updated, None)
-            .expect("mutated quota config compiles");
+        let dir = directory_for("acme.r9", USERS, &SEED);
+        let ir = crate::rbac_compile::compile_nix_to_ir_with_directory(
+            "acme.r9",
+            &updated,
+            None,
+            Some(&dir),
+        )
+        .expect("mutated quota config compiles");
         assert!(ir.quota_profile_names.iter().any(|name| name == "custom"));
         assert!(ir.quota.bindings.len() > 3);
         // Replacing an existing profile preserves comments outside the node.
@@ -443,7 +329,13 @@ mod tests {
         )
         .expect("profile replacement");
         assert!(updated2.starts_with("# preserve me\n"));
-        let ir2 = crate::rbac_compile::compile_nix_to_ir("acme.r9", &updated2, None).unwrap();
+        let ir2 = crate::rbac_compile::compile_nix_to_ir_with_directory(
+            "acme.r9",
+            &updated2,
+            None,
+            Some(&dir),
+        )
+        .unwrap();
         let id = ir2
             .quota_profile_names
             .iter()

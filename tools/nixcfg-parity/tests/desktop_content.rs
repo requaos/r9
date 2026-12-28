@@ -104,6 +104,11 @@ fn desktop_base_manifest_is_the_early_boot_base_tree_plus_the_fifteen_fixtures()
         ("/sys/lib/plumb/basic", "xtask/fixtures/root/sys/lib/plumb/basic", "0644"),
         ("/sys/lib/plumb/fileaddr", "xtask/fixtures/root/sys/lib/plumb/fileaddr", "0644"),
         ("/usr/glenda/lib/mesh.vault", "xtask/fixtures/desktop/mesh/glenda.vault", "0600"),
+        (
+            "/usr/glenda/lib/6b70baddf63ae9a4bca00cba2ac9ef2758a7e95db2e0ab91b76a6b4162fe9b6f",
+            "xtask/fixtures/desktop/mesh/6b70baddf63ae9a4bca00cba2ac9ef2758a7e95db2e0ab91b76a6b4162fe9b6f",
+            "0400",
+        ),
         ("/usr/glenda/lib/profile", "xtask/fixtures/desktop/profile", "0644"),
         ("/usr/glenda/lib/plumbing", "xtask/fixtures/root/usr/glenda/lib/plumbing", "0644"),
         ("/lib/font/bit/lucm/unicode.9.font", "xtask/fixtures/root/lib/font/bit/lucm/unicode.9.font", "0644"),

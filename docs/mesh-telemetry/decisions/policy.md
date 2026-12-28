@@ -1,188 +1,73 @@
-# M0.2 Frozen Policy Contract — Versioned RBAC Quota Envelope
+# Unified RBAC and Quota Contract
 
-Status: frozen M0 contract. Owner approval for the new versioned format and the
-`port/src` integration direction is treated as a stop condition before landing
-the production policy codec; this document fixes the exact format so that
-review is a binary decision rather than an open design.
+Status: canonical contract updated for the 2026-12-28 mesh/RBAC cutover. The full byte and evaluator contract is [Unified RBAC design contract](../../../.planning/wp0/rbac.md) and the reader-facing guide is [RBAC and quotas](../../mesh/rbac-and-quotas.md).
 
-## 1. Compatibility and envelope
+## 1. One canonical policy image
 
-- `R9RBAC01` version 1 remains byte-for-byte decodable with its existing
-  semantics. It carries no quota fields; evaluators treat every v1 result as
-  `QuotaProfileId(QUOTA_UNLIMITED_ID)`.
-- The quota policy format is a new signed envelope with magic `R9RBAC02` and
-  version `2`. It reuses the existing 160-byte header layout, signature domain
-  (`"r9 rbac hdr sig"` over bytes `0..96`), body digest domain (`"r9 rbac body
-  v1"` over bytes `160..`), table ordering, and canonical rules.
-- Section 5 (the IndexArena, section key `0x05`) is occupied and is not reused.
-  New quota sections are numbered 6 and 7 and live between Section 4
-  (`PrincipalTable`) and Section 5 (the IndexArena):
+- Magic is exactly `R9RBAC\0\0` (`52 39 52 42 41 43 00 00`), with bytes `8..10` reserved zero. Any nonzero former version byte is rejected.
+- The signed header is **208 bytes**. Bytes `0..144` are signed with Ed25519 domain `"r9 rbac hdr sig\0"`; the body digest at `112..144` is `BLAKE3("r9 rbac body\0" || raw[208..])`; bytes `144..208` hold the 64-byte Ed25519 signature.
+- Header fields include full-`u64` `policy_seq` (`16..24`), `issuer_kid` (`10..12`), `issued_epoch`/`min_valid_epoch` (`24..28`), explicit `anon_perm_ceiling` and `anon_flags`/`anon_role_id`, domain hash, section counts, arena length, full 128-bit `issuer_id`, and body digest.
+- Fixed body order after byte `208`:
 
 ```text
-SignedRbacHeader (160B, version=2)
-Section 0 ProviderTable      (N_prov  x 48B)
-Section 1 ClaimMapTable      (N_claim x 16B)
-Section 2 ScopeTrieTable     (N_scope x 24B)
-Section 3 ScopeRoleMatrix    (N_rule  x  8B)
-Section 4 PrincipalTable     (N_prin  x 24B)
-Section 6 QuotaProfileTable  (N_quota x 24B)      -- new
-Section 7 QuotaBindingTable  (N_bind  x 16B)      -- new
-Section 5 IndexArena         (arena_byte_len bytes)
+S0 = 208
+S1 = S0 + 48 * provider_count
+S2 = S1 + 24 * claim_count
+S3 = S2 + 24 * scope_count
+S4 = S3 + 8  * rule_count
+S5 = S4 + 40 * principal_count
+S6 = S5 + 24 * quota_profile_count
+S7 = S6 + 24 * quota_binding_count
+ARENA = S7 + 18 * projection_count
+EOF = ARENA + arena_byte_len
+require EOF == raw.len(), raw.len() <= 1048576, arena_byte_len <= 786432
 ```
 
-The v2 body begins with the unchanged five tables. Immediately after Section 4
-is a fixed 32-byte `QuotaExtensionHeader`:
+Sections are ProviderTable (48B records), ClaimTable (24B), ScopeTrieTable (24B), ScopeRoleMatrix (8B), PrincipalTable (40B), QuotaProfileTable (24B), QuotaBindingTable (24B), ProjectionTable (18B), and IndexArena. There is no extension header and no quota-extension magic.
 
-| Offset | Field | Type | Rule |
-|---|---|---|---|
-| `0..8` | `ext_magic` | `[u8; 8]` | `*b"R9QE0001"` |
-| `8..12` | `profile_count` | `u32 LE` | `0..=65535`, must equal decoded profile count |
-| `12..16` | `binding_count` | `u32 LE` | checked against body bounds |
-| `16..20` | `profile_bytes` | `u32 LE` | must equal `profile_count * 24` |
-| `20..24` | `binding_bytes` | `u32 LE` | must equal `binding_count * 16` |
-| `24..32` | `reserved` | `[u8; 8]` | must be zero |
+- The IndexArena begins with the signed directory label block: 56-byte prefix (`R9GROUP\0`, group label count, user label count, full-`u64` directory sequence, 32-byte directory body digest), followed by Plan 9 user labels in PrincipalTable row order and strictly increasing `(gid: u64, label)` group labels. The block must agree exactly with the verified serving `R9US` directory. Every `SetRef` offset must be at least the block length and point to exactly one canonical `R9IDSET\0` frame; zero-length or partial frames are invalid. Repeated references are charged on every occurrence.
+- Primitive widths: full-width `Uid` `u64` (nonzero), full-width `Gid` `u64` (any value including `0`, `63`, `64`, `2^32+1`, and `u64::MAX`), `Domain` 16 bytes, nonzero `IssuerId` 16 bytes, `CertificateRef` 40 bytes, `Principal` 40 bytes with explicit kind (`0=Anonymous`, `1=Node`, `2=User`), `SetRef` 8 bytes, `PermMask` 2 bytes with bits `0..=12` and bits `13..=15` zero.
+- Limits: image ≤1,048,576 bytes; arena ≤786,432; cumulative referenced bytes ≤2,097,152; per-set `GROUP_LIMITS` (bytes 65,536; buckets 2,048; containers 4,096; members 1,048,576; charge 720,896); cumulative set budget across every `SetRef` occurrence is 16× per-set (bytes 1,048,576; buckets 32,768; containers 65,536; members 16,777,216; charge 11,534,336); quota profile count is `2..=65535` (IDs `0..=65534`, no `0xFFFF` wire ID). All count products/offsets use checked arithmetic before allocation.
 
-Total v2 length is exact:
-`160 + s0 + s1 + s2 + s3 + s4 + 32 + profile_bytes + binding_bytes + arena_byte_len`.
-Any truncation, trailing byte, non-zero reserved byte, count/size mismatch, or
-out-of-order table entry is rejected.
+Decoders verify expected domain, issuer/KID pin, signature, body digest, sequence floor, epoch bounds, all zero/reserved bytes, exact lengths, table ordering/uniqueness, SetRef canonicality/budgets, and directory-block agreement before allocating tables. Old RBAC magics, version bytes, labels, body digest labels, scope-hash keys, directory magics, narrow records, masks, sentinels, and UID/mapped-UID truncation fail closed.
 
-## 2. QuotaProfileId and 24-byte profile records
+## 2. Principal, scope, and group resolution
 
-- `QuotaProfileId(u16)`: `0` = `QUOTA_UNLIMITED_ID`, `1` =
-  `QUOTA_DEFAULT_ANON_ID`; `2..=0xFFFE` are user-defined interned profiles;
-  `0xFFFF` is reserved/invalid on the wire.
-- IDs `0` and `1` are mandatory, canonical, and may not be redefined:
-  - ID 0 (`UNLIMITED`): `sustained_bps = u64::MAX`, `burst_bytes = u32::MAX`,
-    `max_iops = u32::MAX`, `max_stateful_fids = u16::MAX`, `qos_class = 0`,
-    `flags = 0`.
-  - ID 1 (`DEFAULT_ANON`): `sustained_bps = 2_097_152`, `burst_bytes =
-    262_144`, `max_iops = 120`, `max_stateful_fids = 0`, `qos_class = 3`,
-    `flags = 0x04` (`DENY_BULK_ON_CONGESTION`).
-- Wire `u64::MAX`/`u32::MAX` rate/burst values denote the protocol unlimited
-  sentinel only in the canonical ID 0 profile; runtime conversion clamps burst
-  advertising to the 30-bit `EXT_STREAM_PRIO` wire ceiling
-  (`(1 << 30) - 1`). A zero rate or zero burst is a real denial/no-credit
-  policy, never an implicit page-sized allowance.
+- Scope modes are `0 PosixGroupSet` (full-width owner/group/other checks against effective serving `IdSet64`), `1 ExplicitAcl`, and `2 IntersectPosix9P`. Scope IDs are dense `0..scope_count-1`; scope `0` is `/` with parent `0`. Scope path hashes use `Keyed_BLAKE3(key = domain_hash[16] || "r9 rbac scope\0\0\0", msg = "r9 scope tpht" || canon_path)[0..8]` little-endian.
+- Role rules are `(scope_id, role_id, allow, guard_deny)` sorted by `(scope_id, role_id)`. The compiler folds the role DAG, scope inheritance, narrowing, guardrails, claims, and provider defaults into these rules and closed role lists; runtime performs no recursive role walk.
+- Effective permission is `((role_net | user_allow) - user_deny) & provider_perm_ceiling`, where `role_net = union(active role allows) - union(active role guards)`. Direct allow can restore a guardrail-denied bit; direct deny wins; provider ceiling is final; a disabled provider has an empty ceiling and no default/claim roles; anonymous uses explicit header ceiling/role.
+- Each PrincipalTable row is keyed by `(provider_slot, full-width origin uid)` and carries `mapped_uid` (full-width serving UID), `projected_groups: SetRef`, flags `HAS_EXPLICIT_ROLES`/`HAS_DROP_ROLES`, folded roles, and sorted per-scope overrides. Slot `0` requires `mapped_uid == uid`; every mapped UID has a serving directory user row and is unique; foreign mapped UIDs cannot collide with local UIDs. A verified user absent from PrincipalTable is denied.
+- Provider records carry `group_ceiling: SetRef` (serving GIDs, a limit not a grant), `allowed_perm_ceiling`, `enabled`, `crl_fail_closed`, `default_roles`, and `max_crl_staleness_sec`. Claims are `(provider_slot, role_id, gid, required: SetRef)`; a claim activates only from the effective serving group set when `gid` and every member of `required` are present, and is suppressed by `HAS_DROP_ROLES`.
+- Foreign group mapping is explicit: each 18-byte projection `(provider_slot, origin_gid, serving_gid)` is foreign-only, sorted by `(provider_slot, origin_gid)`, and one origin GID cannot select multiple targets. Effective foreign groups are the projected serving GIDs from `Gcred` intersected with `provider.group_ceiling ∩ principal.projected_groups`. No numeric coincidence, implicit projection, hash-derived UID, high-bit partition, packed `(slot << 32) | uid`, or transient guest exists.
+- The verified serving `R9US` directory is the sole source of user/group labels. Compiler group tokens are canonical decimal GIDs or exact directory labels; `import` resolves to the exact serving group row named `import` (never a user row named `import`) and fails if absent.
 
-Record layout (little-endian, no host struct casts):
+## 3. Quota profiles, bindings, and lattice
 
-| Offset | Field | Type | Validation |
-|---|---|---|---|
-| `0..8` | `sustained_bps` | `u64 LE` | any value; `0` denies data I/O |
-| `8..12` | `burst_bytes` | `u32 LE` | any value; `0` denies data I/O |
-| `12..16` | `max_iops` | `u32 LE` | any value; `0` denies metadata I/O |
-| `16..18` | `max_stateful_fids` | `u16 LE` | `0` forces stateless/immutable access |
-| `18` | `qos_class` | `u8` | `0..=3` (`Critical`, `MemberInteractive`, `FederatedStandard`, `ScavengerAnon`) |
-| `19` | `flags` | `u8` | bit 0 `ELASTIC_BORROW`, bit 1 `HARD_REJECT`, bit 2 `DENY_BULK_ON_CONGESTION`; bits 3..7 must be 0 |
-| `20..24` | `reserved` | `[u8; 4]` | must be zero |
+- 24-byte `QuotaProfile`: `sustained_bps: u64`, `burst_bytes: u32`, `max_iops: u32`, `max_stateful_fids: u16`, `qos_class: u8` (`0..=3`), `flags: u8` (`ELASTIC_BORROW=0x01`, `HARD_REJECT=0x02`, `DENY_BULK_ON_CONGESTION=0x04`), `zero[4]`.
+- Profile `0` is exactly unlimited (`u64::MAX`, `u32::MAX`, `u32::MAX`, `u16::MAX`, QoS `0`, flags `0`); profile `1` is exactly default anonymous (`2_097_152`, `262_144`, `120`, `0`, QoS `3`, flags `0x04`). User profiles `2..` must be unique and are interned by the compiler; an effective composed profile that does not match an interned profile carries `quota_id: None` with the full profile authoritative. Stream-credit wire advertisement remains clamped to 30 bits (`(1 << 30) - 1`).
+- 24-byte `QuotaBinding`: `kind: u8` (`0 RoleDefault`, `1 ProviderCeiling`, `2 ScopeGuardrail`, `3 PrincipalOverride`, `4 RoleScopeQuota`, `5 ScopeDefault`), `scope_present: u8` (explicit replacement for a wildcard sentinel), `scope_id: u16`, `provider_slot: u16`, `role_id: u16`, `principal_uid: u64` (full-width origin UID for `PrincipalOverride`), `quota_id: u16`, `zero[6]`. Bindings sort by `(kind, scope_present, scope_id, provider_slot, role_id, principal_uid)` with no duplicate selector; `PrincipalOverride` requires a matching PrincipalTable row.
+- Lattice: **join** returns unlimited if either side is unlimited, otherwise max rates/burst/IOPS/FIDs, min QoS, flags OR; **meet** takes min rates/burst/IOPS/FIDs, max QoS, `ELASTIC_BORROW` AND, and strict flags (`HARD_REJECT|DENY_BULK_ON_CONGESTION`) OR.
+- Evaluation order: (1) for each active role start at its `RoleDefault` or unlimited, meet matching `RoleScopeQuota` along the scope ancestry for that role, join roles; (2) `ScopeDefault` at the queried scope is the base when no role quota exists, otherwise meets into it; (3) `PrincipalOverride` (exact scope preferred over absent-scope wildcard) replaces the derived quota for non-anonymous/non-system owners; (4) meet every ancestor `ScopeGuardrail`, then `ProviderCeiling` for the context provider, then `default_anon()` for a real anonymous owner; (5) evaluate permissions alongside the quota and return mask, optional profile ID, and full quota together.
 
-Profiles are sorted ascending by ID with no duplicates. Canonical serialization
-deduplicates structurally equal profiles deterministically before assigning IDs.
+## 4. Full-width sequence, fencing, and debt
 
-## 3. 16-byte QuotaBinding records and five-tier evaluation
+- `policy_seq` is `u64` from the header through `DecodedPolicy`, resolved principal contexts, `HandlePermit`, export `FidMeta`/`FidAction`, lease metadata, caches, and invalidation. Comparisons are full width across `u32::MAX`, `2^32`, `2^53+1`, and `u64::MAX`; stale sequences are rejected. Same-sequence reloads may advance a local generation but never reset state.
+- `StatefulHandle` remains 8 bytes on the wire; scope, quota identity, and policy sequence stay server-side. Open handles carry `(scope_id: u16, open_req_perms: PermMask, validated_policy_seq: u64, quota: QuotaProfile)` and re-evaluate to `Current`/`Revalidated`/`Denied` on policy advance.
+- Lease audit holders carry `(client_id: u64, provider_slot: u16, uid: Uid, mode: LeaseMode)`; shared-read requires `READ | LEASE_READ`, exclusive-write requires `WRITE | LEASE_WRITE`, and only holders whose required bits were lost are revoked.
+- Each scope carries nonzero `stateless_epoch`; the compiler bumps it and descendants when `READ` is narrowed for principals, anonymous, provider probes, or raw rules. Stateless capability checks require exact verified domain, scope ID, and epoch equality; there is no narrowed-authority-ID collapse.
+- Debt is keyed by verified full-width owner identity `(kind, provider_slot, full u64 uid)` in `QuotaOwnerKey` (`Anonymous`, `DomainMember`, `Federated`, `System`), never by quota profile ID. Anonymous traffic is one aggregate parent with at most 32 bounded fairness children; system pool is separate. A rate change calls `rebase_debt` preserving outstanding time debt; profile/path/binding/policy changes alone never reset it. Reservations commit/cancel exactly once; short-read reconciliation and teardown/flush/rekey/policy-change cancel exact charges; deferred pacing is bounded to 64.
+- `R9MS` carries a checked `u32` encoding of `policy_seq` (overflow returns `PolicySeqOverflow`, never truncates silently); `R9CF0001` carries the full `u64`.
 
-`QuotaBindingRecord`:
+## 5. Canonical `mesh.rbac` configuration
 
-| Offset | Field | Type | Meaning |
-|---|---|---|---|
-| `0` | `kind` | `u8` | `0` RoleDefault, `1` ProviderCeiling, `2` ScopeGuardrail, `3` PrincipalOverride, `4` RoleScopeQuota, `5` ScopeDefault |
-| `1` | `flags` | `u8` | must be `0` |
-| `2..4` | `scope_id` | `u16 LE` | `0xFFFF` = all scopes where applicable; otherwise valid `ScopeId` |
-| `4..6` | `provider_slot` | `u16 LE` | provider key for kinds 1/3, else 0 |
-| `6..8` | `subject_id` | `u16 LE` | role key for kinds 0/4, else 0 (`provider_slot` and `subject_id` are mutually exclusive by kind) |
-| `8..12` | `principal_uid` | `u32 LE` | principal key for kind 3, else 0 |
-| `12..14` | `quota_id` | `u16 LE` | must reference a decoded profile |
-| `14..16` | `reserved` | `u16 LE` | must be zero |
+- `mesh.rbac.policySeq` is a canonical unsigned decimal string `0..=18446744073709551615`; numeric values and leading-zero strings are rejected by the Nix schema and compiler.
+- `users.principals.<name>.uid` is a canonical unsigned decimal string `1..=18446744073709551615`; it is full-width, never dense, reused, or an ARG-in-CRL index.
+- Group configuration uses directory labels or canonical decimal GIDs: `roles.<r>.groups`, `groupCeiling`, `groupClaims.<gid>.{ role, required }`, `projections`, and `principalOverrides.<slot>:<uid>.{ mappedUid, projectedGroups, addRoles, dropRoles, acls, quota }`. Provider `mappings` maps origin UID strings to mapped UID strings. Former group-mask keys, hex claim maps, and narrow/numeric IDs are rejected.
+- `quotaProfiles`, `roles.<r>.quota`, `scopes.<s>.guardrailQuota`, `scopes.<s>.roleQuotas.<r>`, provider `ceilingQuota`, and principal override quota reference named profiles. Quantities use one shared overflow-checked parser: unsigned decimal plus optional `K`, `M`, `G`, `T`, `KiB`, `MiB`, `GiB`, or `TiB` binary suffixes. QoS accepts `critical|member|federated|scavenger` or `0..=3`.
+- `domctl rbac` validates/extracts the Nix CST, folds roles/scopes/claims/quotas, preserves stateless epochs, signs with `encode_signed_policy`, self-checks with `decode_and_verify`, and publishes atomically. Default-only quota configuration still emits a canonical `R9RBAC\0\0` image with profiles `0` and `1`.
 
-Bindings are sorted by `(kind, scope_id, provider_slot, subject_id,
-principal_uid, quota_id)` with no duplicate keys. All key fields must be
-canonical (zero unless meaningful for the kind; valid scope/provider/role IDs
-where referenced). Absence of a binding means profile ID 0 for roles/scopes and
-ID 1 for anonymous.
+## 6. Acceptance and rejection
 
-Evaluation result:
-
-```rust
-pub struct EffectivePermission {
-    pub perm_mask: PermMask,
-    pub quota_id: QuotaProfileId,
-}
-```
-
-Quantitative lattice (more permissive = larger limits, smaller `qos_class`):
-
-- `join(a, b)`: `max` sustained/burst/iops/fids, `min` qos_class, flags OR
-  (`ELASTIC_BORROW` participates in OR; strict flags union).
-- `meet(a, b)`: `min` limits, `max` qos_class, `ELASTIC_BORROW` AND, strict
-  flags (`HARD_REJECT | DENY_BULK_ON_CONGESTION`) OR.
-
-Evaluation order:
-
-1. For every active role, start from its RoleDefault and meet each matching
-   RoleScopeQuota for the resolved scope and ancestors; union permissions and
-   join role quotas across active roles.
-2. Meet permissions with every ancestor `ScopeGuardrail`; if a ScopeDefault
-   exists for the resolved scope, use it as the scope base when no role quota is
-   present, otherwise meet it. Meet all matching ScopeGuardrail quotas.
-3. Apply direct principal permission override (`allow` then `deny`) and matching
-   PrincipalOverride quota (exact scope overrides wildcard; direct override
-   replaces Tier 1-3 derived quota).
-4. Meet the scope guardrail quotas again and meet the provider ceiling
-   (`ProviderCeiling` for the resolved provider), plus the anonymous ceiling
-   (DEFAULT_ANON profile) for real anonymous principals. Provider/anonymous
-   ceilings are non-overridable.
-5. Apply the unchanged allow/guard intersection rules to permissions
-   (`UserDeny` before `UserAllow`, role `guard_deny`, provider `allowed_mask`).
-
-No quota/path/profile change resets runtime meter debt; evaluation only supplies
-the new policy generation and quota ID.
-
-## 4. Full-u64 policy generation fencing
-
-- `policy_seq` is `u64` everywhere internally: decoded header,
-  `ResolvedPrincipalCtx.validated_policy_seq`, `HandlePermit.validated_policy_seq`,
-  `FidMeta`/`FidAction`, lease validation metadata, cached metadata, and
-  invalidation comparisons.
-- Fast-path checks compare the full `u64`; there is no `as u32` truncation and
-  no acceptance of a stale generation that aliases across `u32::MAX`.
-- `StatefulHandle` remains exactly 8 bytes on the wire. Quota ID, scope, and
-  policy generation live server-side (slab metadata), never in the wire handle.
-- Migration: existing v1 servers/decoders keep their wire compatibility but
-  new server metadata stores `u64`. Older low-32-bit behavior is superseded; no
-  new code may compare only the low 32 bits.
-- R9MS v1 `policy_seq` is a `u32` field: encoding from `u64` is checked and
-  returns `PolicySeqOverflow` when the value exceeds `u32::MAX`; it never
-  truncates silently. The coherent feedback record (Section 5.2 of telemetry
-  decisions) carries the full `u64` generation.
-- Boundary tests must cover `u32::MAX`, `2^32`, `u64::MAX`, and stale
-  generations that differ only above bit 31.
-
-## 5. Canonical `mesh.rbac` configuration and quantity parser
-
-- `mesh.rbac` owns `policySeq`, `quotaProfiles`, `roles.<r>.quota`,
-  `scopes.<s>.guardrailQuota`, `scopes.<s>.roleQuotas.<r>`,
-  `federation.providers.<p>.ceilingQuota`, and per-principal quota overrides.
-  Existing permission/role/scope fields are preserved.
-- A single overflow-checked quantity parser is shared by `r9-nixcfg` and
-  `domctl`: unsigned decimal digits followed by an optional binary suffix
-  `K`, `M`, `G`, `T`, `KiB`, `MiB`, `GiB`, `TiB` (case-sensitive, 1K = 1024,
-  1M = 1024^2, `KiB` aliases `K`, etc.). Empty strings, signs, whitespace,
-  decimal fractions, unknown suffixes, and values exceeding `u64::MAX` are
-  rejected with a deterministic error. `qosClass` accepts symbolic
-  `critical|member|federated|scavenger` or `0..=3`; flags map canonically to
-  the three frozen bits.
-- `domctl` CST mutation retains comments/formatting, compiles the same
-  topological quota fold, signs v2 policy (`policy_seq + 1`), and `explain`
-  prints effective permissions, profile, QoS, flags, provider clamp, guardrail
-  clamp, and the full `u64` policy sequence.
-
-## 6. Gate
-
-- Existing v1 signed policies decode unchanged.
-- New v2 golden vectors round-trip byte-for-byte; malformed section counts,
-  reserved bytes, duplicate/unsorted records, invalid flags, occupied `0x05`
-  reuse, and stale `policy_seq` are rejected.
-- Lattice differential tests cover join/meet/provider ceiling/anonymous parent
-  and full-u64 fencing across `u32::MAX` and `2^32`.
-- Owner approval is required before production format/port code lands.
+- Canonical codec/vector tests cover valid round trips, header/body/reserved checks, directory binding, budget boundaries, canonical ordering, and full-width UID/GID/sequence/SetRef values.
+- Negative tests cover former RBAC magics/versions, body/digest/signature labels, directory-block magics, quota-extension magic, narrow records/masks/sentinels, wrong domain/issuer/KID/directory sequence/digest/labels, `import` resolution mistakes, unsorted/duplicate records, malformed/truncated sets, and over-budget images/arena/referenced/set usage.
+- Consumer regressions cover `fossilsrv`/`port::mesh` loader refusal of old images, `fossil`, `exportfs`, `chat-rs`, `upas`, `perm-suites`, `domctl`, `r9-nixcfg`, and `nixcfg-parity` using canonical fixtures only, including default-only quota emission and rejection of retired Nix keys.

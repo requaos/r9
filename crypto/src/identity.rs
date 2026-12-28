@@ -1,4 +1,5 @@
-//! Full-width mesh identifiers, R9MC v2 / R9CRED02 credentials and R9CRL002 revocation.
+//! Full-width mesh identifiers, canonical R9MC / R9CRED\0\0 credentials and
+//! R9CRL\0\0\0 revocation.
 //!
 //! [`ParsedCredential`] checks framing, field bindings and canonical group commitments.
 //! Its claims are untrusted. Only [`ParsedCredential::verify`] checks the pinned chain,
@@ -7,8 +8,8 @@
 //!
 //! [`VerifiedCrl::verify`] authenticates a complete domain list. [`CrlState::publish`]
 //! admits updates, and [`CrlState::fresh`] gates each use as a [`Revocations`] view.
-//! Existing protocols still use [`crate::cert`]. A v2 error is terminal: no legacy
-//! decoding or anonymous fallback.
+//! A decode error is terminal: no legacy or earlier encoding or anonymous fallback
+//! is accepted.
 
 use core::{fmt, str::FromStr};
 
@@ -16,8 +17,24 @@ mod credential;
 pub mod directory;
 pub mod login;
 mod revocation;
+pub mod wire;
 pub use credential::*;
 pub use revocation::*;
+pub use wire::*;
+
+/// The longest Plan 9 user/group name (`ANAMELEN - 1`).
+pub const MAX_NAME_LEN: usize = 27;
+
+/// Whether `name` may appear in an identity directory: 1..=27 bytes of
+/// `[A-Za-z0-9._-]` starting with a letter, and not `none`.
+pub fn valid_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_NAME_LEN
+        && bytes[0].is_ascii_alphabetic()
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && name != "none"
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IdError {
@@ -99,7 +116,7 @@ pub struct Domain(pub [u8; 16]);
 
 impl Domain {
     pub fn from_name(name: &str) -> Self {
-        Self(crate::cert::hash_auth_domain(name))
+        Self(crate::mac::hash_auth_domain(name))
     }
 }
 

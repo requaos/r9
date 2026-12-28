@@ -1,4 +1,4 @@
-//! Canonical `R9DIRTY1` / `R9PSNAP1` codec adapters used by the harness.
+//! Canonical `R9DIRTY1` / `R9PSNAP\0` codec adapters used by the harness.
 //!
 //! The `/proc/<pid>` device in `port::proc_mig` owns both encoders.  These
 //! adapters decode the bytes the encoder actually produced, so a test that
@@ -31,6 +31,8 @@ pub struct DecodedSnap {
     pub fds: Vec<SnapFdRecord>,
     pub ns_mounts: Vec<NsMountEntry>,
     pub ns_blob: Vec<u8>,
+    /// Exact trailing canonical `R9LOGIN\0` identity block.
+    pub identity: Vec<u8>,
 }
 
 /// Encode one dirty harvest through `port::proc_mig`, then decode the bytes
@@ -167,6 +169,7 @@ pub fn decode_dirty(bytes: &[u8]) -> Result<DecodedDirty, String> {
 
 /// Encode a snapshot through `port::proc_mig` and decode the bytes back.
 pub fn round_trip_snapshot(
+    identity: &[u8],
     arch: MigArch,
     pid: u32,
     sec_flags: u32,
@@ -194,67 +197,47 @@ pub fn round_trip_snapshot(
         ns_mounts: ns_mounts.to_vec(),
         ext: None,
     };
-    let bytes = port::proc_mig::encode_proc_snap(&data)?;
+    let bytes = port::proc_mig::encode_proc_snap(&data, identity)?;
     decode_snapshot(&bytes)
 }
 
-/// Decode a canonical `R9PSNAP1` image, rejecting trailing bytes.
+/// Decode a canonical `R9PSNAP\0` image with its mandatory `R9LOGIN\0`
+/// identity block, rejecting trailing bytes, legacy magics, and old identity
+/// blocks.
 pub fn decode_snapshot(bytes: &[u8]) -> Result<DecodedSnap, String> {
     if bytes.len() < ProcSnapHeader::LEN {
-        return Err(String::from("R9PSNAP1 stream is shorter than its header"));
+        return Err(String::from("R9PSNAP\0 stream is shorter than its header"));
     }
-    let header = ProcSnapHeader::decode(&bytes[..ProcSnapHeader::LEN])
+    let (header, identity_len) = ProcSnapHeader::decode_with_identity(bytes)
         .map_err(|e| format!("{e:?}"))?;
+    let (data, _principal) = port::proc_mig::decode_proc_snap(bytes)?;
+    let identity = port::proc_mig::snapshot_login(bytes)?.to_vec();
+    if identity.len() != identity_len as usize {
+        return Err(String::from("R9PSNAP\0 identity length disagrees with its header"));
+    }
+    let ns_start = ProcSnapHeader::LEN
+        .checked_add(header.ureg_blob_bytes as usize)
+        .and_then(|at| at.checked_add(header.fd_count as usize * SnapFdRecord::LEN))
+        .ok_or_else(|| String::from("R9PSNAP\0 namespace offset overflows"))?;
+    let ns_end = ns_start
+        .checked_add(header.ns_blob_bytes as usize)
+        .ok_or_else(|| String::from("R9PSNAP\0 namespace length overflows"))?;
+    if ns_end as u64 != header.data_len() {
+        return Err(String::from("R9PSNAP\0 mount blob length disagrees with its header"));
+    }
+    let data_end = ns_end;
+    if data_end
+        .checked_add(identity_len as usize)
+        .map_or(true, |end| end != bytes.len())
+    {
+        return Err(String::from("R9PSNAP\0 stream has trailing bytes"));
+    }
+    let threads = data.threads;
+    let fds = data.fds;
+    let ns_mounts = data.ns_mounts;
+    let ns_blob = bytes[ns_start..ns_end].to_vec();
 
-    let mut cursor = ProcSnapHeader::LEN;
-    let mut threads = Vec::with_capacity(header.thread_count as usize);
-    for _ in 0..header.thread_count {
-        let thread = ProcSnapThread::decode(&bytes[cursor..])?;
-        let wire_len = thread.wire_len();
-        cursor = cursor
-            .checked_add(wire_len)
-            .ok_or_else(|| String::from("R9PSNAP1 thread cursor overflows"))?;
-        if cursor > bytes.len() {
-            return Err(String::from("R9PSNAP1 thread table is truncated"));
-        }
-        threads.push(thread);
-    }
-
-    let fd_end = cursor
-        .checked_add(header.fd_count as usize * SnapFdRecord::LEN)
-        .ok_or_else(|| String::from("R9PSNAP1 fd table overflows"))?;
-    if fd_end > bytes.len() {
-        return Err(String::from("R9PSNAP1 fd table is truncated"));
-    }
-    let mut fds = Vec::with_capacity(header.fd_count as usize);
-    for _ in 0..header.fd_count {
-        let record = SnapFdRecord::decode(&bytes[cursor..cursor + SnapFdRecord::LEN])
-            .map_err(|e| format!("{e:?}"))?;
-        fds.push(record);
-        cursor += SnapFdRecord::LEN;
-    }
-
-    let ns_start = cursor;
-    let mut ns_mounts = Vec::with_capacity(header.ns_mount_count as usize);
-    for _ in 0..header.ns_mount_count {
-        let mount = NsMountEntry::decode(&bytes[cursor..])?;
-        cursor = cursor
-            .checked_add(mount.wire_len())
-            .ok_or_else(|| String::from("R9PSNAP1 mount cursor overflows"))?;
-        if cursor > bytes.len() {
-            return Err(String::from("R9PSNAP1 mount table is truncated"));
-        }
-        ns_mounts.push(mount);
-    }
-    if cursor != bytes.len() {
-        return Err(String::from("R9PSNAP1 stream has trailing bytes"));
-    }
-    let ns_blob = bytes[ns_start..cursor].to_vec();
-    if ns_blob.len() as u32 != header.ns_blob_bytes {
-        return Err(String::from("R9PSNAP1 mount blob length disagrees with its header"));
-    }
-
-    Ok(DecodedSnap { header, threads, fds, ns_mounts, ns_blob })
+    Ok(DecodedSnap { header, threads, fds, ns_mounts, ns_blob, identity })
 }
 
 /// The `ns_mounts` fixture every process migration carries.
@@ -315,16 +298,30 @@ mod tests {
         assert_eq!(dirty.segments, process.segments);
     }
 
+    fn identity(pid: u32) -> Vec<u8> {
+        SimProcess::new(pid, MigArch::X86_64, 32).identity
+    }
+
     #[test]
-    fn the_snapshot_round_trips_threads_fds_and_mounts() {
+    fn the_snapshot_round_trips_threads_fds_mounts_and_identity() {
         let threads = canonical_threads();
-        let decoded =
-            round_trip_snapshot(MigArch::X86_64, 7, 0, &threads, &[], &canonical_mounts())
-                .expect("snapshot encodes");
+        let identity = identity(7);
+        let decoded = round_trip_snapshot(
+            &identity,
+            MigArch::X86_64,
+            7,
+            0,
+            &threads,
+            &[],
+            &canonical_mounts(),
+        )
+        .expect("snapshot encodes");
         assert_eq!(decoded.header.thread_count, 2);
         assert_eq!(decoded.header.fd_count, 0);
         assert_eq!(decoded.header.ns_mount_count, 2);
         assert_eq!(decoded.ns_mounts, canonical_mounts());
+        assert_eq!(decoded.identity, identity);
+        assert!(decoded.identity.starts_with(b"R9LOGIN\0"));
         for (index, (slot, regs, stack)) in threads.iter().enumerate() {
             assert_eq!(decoded.threads[index].slot, *slot);
             assert_eq!(decoded.threads[index].regs, *regs);
@@ -336,6 +333,7 @@ mod tests {
     fn a_private_process_never_encodes_a_snapshot() {
         let threads = canonical_threads();
         let error = round_trip_snapshot(
+            &identity(7),
             MigArch::X86_64,
             7,
             PROC_SEC_PRIVATE | PROC_SEC_NOSWAP,
@@ -345,5 +343,59 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, port::proc_mig::NON_MIGRATABLE);
+    }
+
+    #[test]
+    fn rejects_legacy_snapshot_magics_versions_and_login_blocks() {
+        let threads = canonical_threads();
+        let identity = identity(7);
+        let decoded = round_trip_snapshot(
+            &identity,
+            MigArch::X86_64,
+            7,
+            0,
+            &threads,
+            &[],
+            &canonical_mounts(),
+        )
+        .unwrap();
+        let data = ProcSnapData {
+            arch: MigArch::X86_64,
+            pid: 7,
+            sec_flags: 0,
+            frozen: true,
+            threads: decoded
+                .threads
+                .iter()
+                .map(|t| ProcSnapThread {
+                    slot: t.slot,
+                    regs: t.regs.clone(),
+                    stack: t.stack.clone(),
+                })
+                .collect(),
+            fds: Vec::new(),
+            ns_mounts: canonical_mounts(),
+            ext: None,
+        };
+        let canonical = port::proc_mig::encode_proc_snap(&data, &identity).unwrap();
+        assert!(decode_snapshot(&canonical).is_ok());
+
+        for version in [1u16, 2, 3] {
+            let mut old = canonical.clone();
+            old[..8].copy_from_slice(b"R9PSNAP1");
+            old[8..10].copy_from_slice(&version.to_le_bytes());
+            assert!(decode_snapshot(&old).is_err(), "R9PSNAP1 v{version}");
+        }
+        let mut bad_version = canonical.clone();
+        bad_version[8..10].copy_from_slice(&3u16.to_le_bytes());
+        assert!(decode_snapshot(&bad_version).is_err());
+        let mut old_login = canonical.clone();
+        let login_at = canonical.len() - identity.len();
+        old_login[login_at..login_at + 8].copy_from_slice(b"R9LOGIN3");
+        assert!(decode_snapshot(&old_login).is_err());
+        let mut trailing = canonical.clone();
+        trailing.push(0);
+        assert!(decode_snapshot(&trailing).is_err());
+        assert!(port::proc_mig::encode_proc_snap(&data, &[]).is_err());
     }
 }

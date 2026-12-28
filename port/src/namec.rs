@@ -184,8 +184,53 @@ fn registry_attach(rune: char, spec: &[u8]) -> Result<Chan> {
         // directly through the kernel device attach, surviving init's
         // rfork(RFCNAMEG)/newns with no writable /n in the read-only bootfs.paq.
         'M' => crate::aead_loop::attach_root(spec),
+        #[cfg(test)]
+        'x' => crate::mesh::chan_vfs::test_export_device::attach(spec),
         _ => Err("namec: unknown # device"),
     }
+}
+
+/// Host integration-test fixture dispatch: the in-memory 9P test backend
+/// labels its chans with the production-allowed `DEV_SD` index while keeping
+/// their real `devmnt` session/fid metadata.  This seam is compiled out of
+/// every kernel target (`target_os = "none"`) and all non-debug host builds;
+/// production classification still allows only `DEV_ROOT` and `DEV_SD`.
+#[cfg(all(debug_assertions, not(target_os = "none")))]
+#[inline]
+fn dispatch_dev(c: &Chan) -> usize {
+    if c.dev == DEV_SD
+        && c.mnt.is_some()
+        && c.path.starts_with(b"#S/test-export")
+    {
+        DEV_MNT
+    } else {
+        c.dev
+    }
+}
+
+#[cfg(not(all(debug_assertions, not(target_os = "none"))))]
+#[inline(always)]
+fn dispatch_dev(c: &Chan) -> usize {
+    c.dev
+}
+
+/// Retag a devmnt result with the caller's fixture device index when the
+/// host-only fixture seam is active.
+fn fixture_retag(result: Result<Chan>, from: &Chan) -> Result<Chan> {
+    result.map(|mut c| {
+        c.dev = from.dev;
+        c
+    })
+}
+
+fn fixture_retag_words(
+    result: core::result::Result<Chan, Words>,
+    from: &Chan,
+) -> core::result::Result<Chan, Words> {
+    result.map(|mut c| {
+        c.dev = from.dev;
+        c
+    })
 }
 
 /// UTF-8 decode of the first rune (9k chartorune) — device chars include
@@ -215,7 +260,7 @@ fn first_rune(b: &[u8]) -> Result<(char, usize)> {
 /// knows its device by index.  devroot's walk needs the mounted-image
 /// handle (stateless-per-call over the published image).
 fn dev_walk(c: &Chan, comp: &[u8]) -> core::result::Result<Chan, Words> {
-    match c.dev {
+    match dispatch_dev(c) {
         DEV_ROOT => crate::devroot::root()
             .ok_or("namec: devroot not mounted")
             .and_then(|r| r.walk(c, comp))
@@ -240,7 +285,11 @@ fn dev_walk(c: &Chan, comp: &[u8]) -> core::result::Result<Chan, Words> {
         DEV_VM => crate::devvm::walk(c, comp).map_err(Words::from),
         // A walk into a mounted tree is a Twalk RPC (devmnt — the
         // mount entry's `to` chan carries the session + the attach fid).
-        DEV_MNT => crate::devmnt::walk(c, comp),
+        DEV_MNT => fixture_retag_words(crate::devmnt::walk(c, comp), c),
+        #[cfg(test)]
+        crate::mesh::chan_vfs::test_export_device::DEV => {
+            crate::mesh::chan_vfs::test_export_device::walk(c, comp).map_err(Words::from)
+        }
         _ => Err(Words::from("namec: chan with unknown device index")),
     }
 }
@@ -252,8 +301,11 @@ fn dev_walk_with_deadline(
     comp: &[u8],
     deadline_ms: u64,
 ) -> core::result::Result<Chan, Words> {
-    if c.dev == DEV_MNT && deadline_ms > 0 {
-        crate::devmnt::walk_with_deadline(c, comp, deadline_ms)
+    if dispatch_dev(c) == DEV_MNT && deadline_ms > 0 {
+        fixture_retag_words(
+            crate::devmnt::walk_with_deadline(c, comp, deadline_ms),
+            c,
+        )
     } else {
         dev_walk(c, comp)
     }
@@ -349,7 +401,7 @@ fn checkpoint_walk_layer(
 /// stack's debt first (contract §12.1's idle corner); a missing devroot
 /// image is "devroot: not mounted", the words the arches' arms had.
 pub fn dev_read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
-    match c.dev {
+    match dispatch_dev(c) {
         DEV_ROOT => match crate::devroot::root() {
             Some(root) => root.read(c, buf, offset),
             None => Err("devroot: not mounted"),
@@ -376,6 +428,10 @@ pub fn dev_read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         DEV_DRAW => crate::devdraw::read(c, buf, offset),
         DEV_AUDIO => crate::devaudio::read(c, buf, offset),
         DEV_VM => crate::devvm::read(c, buf, offset),
+        #[cfg(test)]
+        crate::mesh::chan_vfs::test_export_device::DEV => {
+            crate::mesh::chan_vfs::test_export_device::read(c, buf, offset)
+        }
         _ => Err("pread: unknown device"),
     }
 }
@@ -397,7 +453,7 @@ pub fn pread(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
 /// Each device writes what its qid names, at the offset given; the
 /// streaming devices (cons, ssl, mesh) ignore it, as before.
 pub fn dev_write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
-    match c.dev {
+    match dispatch_dev(c) {
         DEV_CONS => crate::devcons::write(c, buf),
         DEV_ROOT => Err("devroot: read-only filesystem"),
         DEV_PROC => crate::devproc::write(c, buf),
@@ -420,6 +476,10 @@ pub fn dev_write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
         DEV_DRAW => crate::devdraw::write(c, buf, offset),
         DEV_AUDIO => crate::devaudio::write(c, buf, offset),
         DEV_VM => crate::devvm::write(c, buf, offset),
+        #[cfg(test)]
+        crate::mesh::chan_vfs::test_export_device::DEV => {
+            crate::mesh::chan_vfs::test_export_device::write(c, buf, offset)
+        }
         _ => Err("pwrite: unknown device"),
     }
 }
@@ -552,7 +612,7 @@ impl UnionRead {
     /// chan off the table's own: nothing is cloned.
     fn open_member(&self) -> Option<Chan> {
         let member = &self.members[self.uri];
-        if member.dev != DEV_MNT {
+        if dispatch_dev(member) != DEV_MNT {
             return open_chan(member, crate::dat::OREAD).ok();
         }
         let clone = redirect_clone(member).ok()?;
@@ -805,10 +865,10 @@ fn namec_walk(
                     .map_err(|e| prefix_err(path, prev_end, Words::from(e)))?;
                 nc.path = c.path.clone();
                 let old = core::mem::replace(c, nc);
-                if old.dev == DEV_MNT {
+                if dispatch_dev(&old) == DEV_MNT {
                     swept.push(old);
                 }
-            } else if c.dev == DEV_MNT {
+            } else if dispatch_dev(c) == DEV_MNT {
                 let mut nc = crate::devmnt::clone_chan(c)
                     .map_err(|e| prefix_err(path, prev_end, Words::from(e)))?;
                 nc.path = c.path.clone();
@@ -854,7 +914,7 @@ fn namec_walk(
             };
             let nc = walked.map_err(|err| namelenerror(path, end, err.as_bytes()))?;
             let old = core::mem::replace(c, nc);
-            if old.dev == DEV_MNT {
+            if dispatch_dev(&old) == DEV_MNT {
                 swept.push(old);
             }
             prev_end = end;
@@ -863,7 +923,7 @@ fn namec_walk(
         match dev_walk(c, comp) {
             Ok(nc) => {
                 let old = core::mem::replace(c, nc);
-                if old.dev == DEV_MNT {
+                if dispatch_dev(&old) == DEV_MNT {
                     swept.push(old);
                 }
                 prev_end = end;
@@ -921,7 +981,7 @@ fn namec_walk(
                 }
             }
             let old = core::mem::replace(c, nc);
-            if old.dev == DEV_MNT {
+            if dispatch_dev(&old) == DEV_MNT {
                 swept.push(old);
             }
         }
@@ -934,8 +994,8 @@ fn namec_walk(
 /// other device value-dups as before.  pub for sys_create's dot redirect.
 pub fn redirect_clone(c: &Chan) -> Result<Chan> {
     legacy_gate(c).map_err(|_| "permission denied: RFNOLEGACY")?;
-    if c.dev == DEV_MNT {
-        crate::devmnt::clone_chan(c)
+    if dispatch_dev(c) == DEV_MNT {
+        fixture_retag(crate::devmnt::clone_chan(c), c)
     } else {
         Ok(c.dup())
     }
@@ -1173,7 +1233,7 @@ pub fn walk_one_union(
 pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
     legacy_gate(c).map_err(|_| "permission denied: RFNOLEGACY")?;
     let access = mode & crate::dat::OMASK;
-    let mut opened = match c.dev {
+    let mut opened = match dispatch_dev(c) {
         DEV_ROOT => {
             if mode & crate::dat::OTRUNC != 0 {
                 return Err("devroot: read-only filesystem");
@@ -1205,7 +1265,15 @@ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
         // Topen over the session (devmnt gets the FULL mode — it
         // masks the wire byte itself, OTRUNC included for the server to
         // refuse).
-        DEV_MNT => crate::devmnt::open(c, mode)?,
+        DEV_MNT => {
+            let mut opened = crate::devmnt::open(c, mode)?;
+            opened.dev = c.dev;
+            opened
+        }
+        #[cfg(test)]
+        crate::mesh::chan_vfs::test_export_device::DEV => {
+            crate::mesh::chan_vfs::test_export_device::open(c, mode)?
+        }
         _ => return Err("namec: chan with unknown device index"),
     };
     // The donor's COPEN — every funnel-opened chan is marked;
@@ -1225,6 +1293,86 @@ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
     // Record fd state on the returned chan even when the device took only
     // the access bits. Mounted opens also send ORCLOSE to the server.
     mark_fd_state(&mut opened, mode);
+    Ok(opened)
+}
+
+/// Clone the mount-point head visible at `c` without copying any backend
+/// FID: the snapshot is taken under the pgrp lock, the head is freshly cloned
+/// (a DEV_MNT head gets its own server fid), and the snapshot copies are
+/// closed before returning.  `None` when `c` is not a mount point.
+pub fn mount_point_head(c: &Chan, pg: &Lock<Pgrp>) -> core::result::Result<Option<Chan>, Words> {
+    let chain = {
+        let node = LockNode::new();
+        let guard = pg.lock(&node);
+        guard.chain_snapshot(c)
+    };
+    let Some(chain) = chain else {
+        return Ok(None);
+    };
+    let result = (|| {
+        let head = chain.first().ok_or("namec: empty union chain")?;
+        legacy_gate(&head.to).map_err(|_| Words::from("permission denied: RFNOLEGACY"))?;
+        let mut nc = redirect_clone(&head.to).map_err(Words::from)?;
+        nc.path = c.path.clone();
+        Ok(nc)
+    })();
+    for mut entry in chain {
+        entry.to.ring = None;
+        close_chan(&entry.to);
+    }
+    result.map(Some)
+}
+
+/// Open a chan while consulting the mount table at the final component.
+/// Mirrors namec's Open tail: a mount point redirects to the union head, and
+/// a directory opened over a union snapshots the members into `union_dir`.
+/// Devices remain the authority for open-mode and per-open format rules.
+pub fn open_chan_mount_aware(c: &Chan, mode: u32, pg: &Lock<Pgrp>) -> Result<Chan> {
+    let chain = {
+        let node = LockNode::new();
+        let guard = pg.lock(&node);
+        guard.chain_snapshot(c).map(ChainSnap)
+    };
+    let Some(chain) = chain else {
+        return open_chan(c, mode);
+    };
+    let Some(head) = chain.as_slice().first() else {
+        return Err("namec: empty union chain");
+    };
+    legacy_gate(&head.to).map_err(|_| "permission denied: RFNOLEGACY")?;
+    let mut nc = redirect_clone(&head.to)?;
+    nc.path = c.path.clone();
+    if nc.qid.typ & QTDIR != 0
+        && mode & crate::dat::OMASK == crate::dat::OREAD
+        && chain.as_slice().len() > 1
+    {
+        let mut members = chain.into_members();
+        if current_no_legacy() {
+            members.retain_mut(|m| {
+                if m.untrusted_wire {
+                    m.ring = None;
+                    close_chan(m);
+                }
+                !m.untrusted_wire
+            });
+        }
+        if members.len() > 1 {
+            nc.union_dir = Some(Arc::new(BusyCell::new(UnionRead::new(members))));
+        } else {
+            for m in &mut members {
+                m.ring = None;
+                close_chan(m);
+            }
+        }
+    }
+    let opened = match open_chan(&nc, mode) {
+        Ok(opened) => opened,
+        Err(err) => {
+            close_chan(&nc);
+            return Err(err);
+        }
+    };
+    close_chan(&nc);
     Ok(opened)
 }
 
@@ -1250,11 +1398,15 @@ pub fn mark_fd_state(c: &mut Chan, mode: u32) {
 /// (devmnt::remove — `rm` through a mounted tree); remove_if_last_rclose
 /// never routes a DEV_MNT chan here (its ORCLOSE rides the wire).
 pub fn remove_chan(c: &Chan) -> Result<()> {
-    match c.dev {
+    match dispatch_dev(c) {
         DEV_CAP => crate::devcap::remove(c),
         DEV_SRV => crate::devsrv::remove(c),
         DEV_ENV => crate::devenv::remove(c),
         DEV_MNT => crate::devmnt::remove(c),
+        #[cfg(test)]
+        crate::mesh::chan_vfs::test_export_device::DEV => {
+            crate::mesh::chan_vfs::test_export_device::remove(c)
+        }
         _ => Err("remove: device does not implement remove"),
     }
 }
@@ -1262,9 +1414,23 @@ pub fn remove_chan(c: &Chan) -> Result<()> {
 /// The wstat dispatch (sys_wstat/sys_fwstat, after validstat): DEV_MNT
 /// forwards Twstat to its server; every other device refuses loudly.
 pub fn wstat_chan(c: &Chan, stat: &[u8]) -> Result<()> {
-    match c.dev {
+    match dispatch_dev(c) {
         DEV_MNT => crate::devmnt::wstat(c, stat),
         _ => Err("wstat: device does not implement wstat"),
+    }
+}
+
+/// The durable commit dispatch: only a mounted 9P session carries a real
+/// whole-FID Tsync barrier.  Success means the backend completed the barrier,
+/// never a local no-op.
+pub fn sync_chan(c: &Chan) -> Result<()> {
+    match dispatch_dev(c) {
+        DEV_MNT => {
+            let mnt = c.mnt_session().ok_or("sync: not a mounted session")?;
+            let fid = c.mnt_fid_value().ok_or("sync: fid-less channel")?;
+            mnt.sync(fid)
+        }
+        _ => Err("sync: device does not implement sync"),
     }
 }
 
@@ -1280,7 +1446,12 @@ pub(crate) fn remove_if_last_rclose(c: &Chan) {
     if alloc::sync::Arc::strong_count(r) != 1 {
         return;
     }
-    if matches!(c.dev, DEV_SRV | DEV_ENV) {
+    #[cfg(test)]
+    let removable = matches!(c.dev, DEV_SRV | DEV_ENV)
+        || c.dev == crate::mesh::chan_vfs::test_export_device::DEV;
+    #[cfg(not(test))]
+    let removable = matches!(c.dev, DEV_SRV | DEV_ENV);
+    if removable {
         let _ = remove_chan(c);
     }
 }
@@ -1289,7 +1460,7 @@ pub(crate) fn remove_if_last_rclose(c: &Chan) {
 /// ride this): per-device stat by dev index.  Returns the stat(5) wire
 /// byte count (the size prefix included — convD2M's contract).
 pub fn stat_chan(c: &Chan, sb: &mut [u8]) -> Result<u64> {
-    match c.dev {
+    match dispatch_dev(c) {
         DEV_ROOT => crate::devroot::root().ok_or("namec: devroot not mounted")?.stat(c, sb),
         DEV_CONS => crate::devcons::stat(c, sb),
         DEV_PROC => crate::devproc::stat(c, sb),
@@ -1311,6 +1482,10 @@ pub fn stat_chan(c: &Chan, sb: &mut [u8]) -> Result<u64> {
         DEV_VM => crate::devvm::stat(c, sb),
         // Tstat over the session (settime's stat of the /tmp mount).
         DEV_MNT => crate::devmnt::stat(c, sb),
+        #[cfg(test)]
+        crate::mesh::chan_vfs::test_export_device::DEV => {
+            crate::mesh::chan_vfs::test_export_device::stat(c, sb)
+        }
         _ => Err("namec: chan with unknown device index"),
     }
 }
@@ -1322,11 +1497,20 @@ pub fn stat_chan(c: &Chan, sb: &mut [u8]) -> Result<u64> {
 /// devsrv (service names), and devmnt (Tcreate) support creation.
 pub fn create_chan(c: &Chan, name: &[u8], mode: u32, perm: u32) -> Result<Chan> {
     legacy_gate(c).map_err(|_| "create: permission denied: RFNOLEGACY")?;
-    let mut created = match c.dev {
+    let mut created = match dispatch_dev(c) {
         DEV_ENV => crate::devenv::create(c, name, mode, perm)?,
         DEV_SRV => crate::devsrv::create(c, name, mode, perm)?,
         // The mounted server decides whether to allow creation.
-        DEV_MNT => crate::devmnt::create(c, name, mode, perm)?,
+        DEV_MNT => {
+            let created = crate::devmnt::create(c, name, mode, perm)?;
+            let mut created = created;
+            created.dev = c.dev;
+            created
+        }
+        #[cfg(test)]
+        crate::mesh::chan_vfs::test_export_device::DEV => {
+            crate::mesh::chan_vfs::test_export_device::create(c, name, mode, perm)?
+        }
         _ => return Err("namec: device has no create"),
     };
     created.copen = true;
@@ -1378,7 +1562,7 @@ pub fn create_chan_union(
         let mut base = entry.to.op_clone();
         base.path = c.path.clone();
         let soft = entry.mflag & MNT_MESH_SOFT != 0;
-        let mut created = match base.dev {
+        let mut created = match dispatch_dev(&base) {
             DEV_MNT => {
                 let result = if soft {
                     crate::devmnt::create_compound_with_deadline(
@@ -1392,7 +1576,10 @@ pub fn create_chan_union(
                     crate::devmnt::create_compound(&base, &segment, mode, perm)
                 };
                 match result {
-                    Ok(created) => created,
+                    Ok(mut created) => {
+                        created.dev = base.dev;
+                        created
+                    }
                     Err(err) if soft && is_timeout_err(&Words::from(err)) => {
                         if let Some(cache) = &union_cache {
                             cache.mark_degraded_and_invalidate(index);
@@ -1422,8 +1609,12 @@ pub fn create_chan_union(
         }
         let mut base = entry.to.op_clone();
         base.path = c.path.clone();
-        match base.dev {
+        match dispatch_dev(&base) {
             DEV_ENV | DEV_SRV | DEV_MNT => return create_chan(&base, name, mode, perm),
+            #[cfg(test)]
+            crate::mesh::chan_vfs::test_export_device::DEV => {
+                return create_chan(&base, name, mode, perm);
+            }
             _ => continue,
         }
     }
@@ -1456,7 +1647,7 @@ pub fn close_chan(c: &Chan) {
         crate::attach::release_ring(id);
     }
     remove_if_last_rclose(c);
-    match c.dev {
+    match dispatch_dev(c) {
         DEV_PIPE => {
             if c.copen {
                 crate::devpipe::close(c);
@@ -1514,6 +1705,10 @@ pub fn close_chan(c: &Chan) {
             if c.copen {
                 crate::devvm::close(c);
             }
+        }
+        #[cfg(test)]
+        crate::mesh::chan_vfs::test_export_device::DEV => {
+            crate::mesh::chan_vfs::test_export_device::close(c);
         }
         _ => {}
     }

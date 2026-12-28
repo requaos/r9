@@ -967,3 +967,34 @@ fn env_seed_adds_colorterm_and_starship_config_deterministically() {
     );
     assert!(!compiled.service_files["env.seed"].contains("/cfg/r9/current/svc/starship.toml"));
 }
+
+#[test]
+fn rexec_unit_uses_trusted_listen1_only_when_enabled() {
+    let enabled = fixture_compiled("valid-rexec.nix");
+    let unit = service_unit(&enabled, "rexec");
+    assert_eq!(unit.kind, UnitKind::Daemon);
+    assert_eq!(unit.bin, "/bin/listen1");
+    assert_eq!(
+        &unit.args[..8],
+        [
+            "-t",
+            "tcp!*!17009",
+            "/bin/rexexec",
+            "dom=acme.r9",
+            "service=rexec",
+            "user=rexecsvc",
+            "uid=18446744073709551615",
+            "profile=rexec",
+        ]
+    );
+    assert!(unit.args.contains(&"node_digest=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned()));
+    assert!(unit.args.contains(&"epoch_floor=7".to_owned()));
+    for arg in &unit.args {
+        for forbidden in ["crl=", "required_groups=", "factotum_rpc=", "secret=", "password=", "psk=", "!priv=", "!sign="] {
+            assert!(!arg.contains(forbidden), "forbidden rexec unit arg {arg}");
+        }
+    }
+
+    let disabled = fixture_compiled("valid-terminal-min.nix");
+    assert!(!disabled.units.iter().any(|unit| unit.id == "rexec"));
+}

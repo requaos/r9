@@ -131,6 +131,10 @@ fn rbac_reload_demotes_and_promotes_without_reconnect() {
     let v3_path = dir.join("policy-v3.bin");
     std::fs::write(&v2_path, lab_policy_bytes(&authority, 2, false)).expect("write v2");
     std::fs::write(&v3_path, lab_policy_bytes(&authority, 3, true)).expect("write v3");
+    std::fs::write(dir.join("users"), authority.directory_body())
+        .expect("write canonical serving directory");
+    std::fs::write(dir.join("users.sig"), authority.directory_signature())
+        .expect("write canonical directory signature");
 
     let mut session = image.open_with_trust(&policy_v1, Some(authority.public));
     let root = session.attach("native:1001", "/").expect("larry attach");

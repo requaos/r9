@@ -1,7 +1,7 @@
 # `control` suite
 
 > **Status:** Planning only; proposed and unexecuted.
-> **Verified against:** the planning package dated 2026-12-27.
+> **Reference baseline:** the canonical experiment catalog, verification ledger, and pinned minimega protocol references as of 2026-12-28.
 > **Scope:** One infrastructure gate. It is not counted among the 67 functional source scenarios and does not prove any higher-level scenario.
 
 The proposed topology uses one native guest at a time, controlled by actual pinned minimega. The same experiment must run twice on native aarch64 and twice on native x86_64; arrows show control and response direction, not a claim of working interoperability.
@@ -58,4 +58,4 @@ sequenceDiagram
 
 A GREEN result requires exact sent/received digests, preserved binary bytes and executable modes, complete large transfers, correct stdout/stderr/exit attribution, unique command-ID correlation under interleaving, confirmed kill/cancel and reaping, and a reconnect that neither loses nor duplicates outstanding results. Private NDJSON/MMCC traffic is explicitly not accepted. There are no benchmark assertions in this gate.
 
-**Sources:** [native protocol requirement and pinned version](../../../minimega-experiments/README.md#41-native-cc-is-new-work); [control oracle](../../../minimega-experiments/EXPERIMENTS.md#2-control-plane); [G2/G5 acceptance](../../../minimega-experiments/VERIFICATION.md#2-acceptance-matrix); reusable guest logic at `sys/src/libstd_r9/examples/r9-cc/`; pinned minimega `cmd/miniccc/dial.go` and `internal/ron/{message,command,file,server}.go` at commit `3284a63ba8f1486c46a88be06f8abb3fc7d15d53`.
+**Sources:** [native protocol requirement and pinned version](../../../minimega-experiments/README.md#41-native-cc-is-new-work); [control oracle](../../../minimega-experiments/EXPERIMENTS.md#2-control-plane); [native protocol and smoke acceptance criteria](../../../minimega-experiments/VERIFICATION.md#2-acceptance-matrix); reusable guest logic at `sys/src/libstd_r9/examples/r9-cc/`; pinned minimega `cmd/miniccc/dial.go` and `internal/ron/{message,command,file,server}.go` at commit `3284a63ba8f1486c46a88be06f8abb3fc7d15d53`.

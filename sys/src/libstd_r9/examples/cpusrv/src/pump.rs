@@ -33,15 +33,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use crypto::cert::CrlChecker;
 use crypto::lane::MeshLane;
 use r9_9p::{Msg, read_message, write_message};
 use r9term_proto::handshake::ReverseTermSession;
 use r9term_proto::mux::{SealedAeadMux, read_lane_frame, write_lane_frame};
 
 use crate::gen1_bridge::{
-    ActiveCapEntry, BridgeError, classify_outbound_tmsg_lane, encode_term_cap_tlv, local_rversion,
-    repack_r9term_reply_for_local_pipe, verify_active_cap_entry,
+    BridgeError, classify_outbound_tmsg_lane, encode_term_cap_tlv, local_rversion,
+    repack_r9term_reply_for_local_pipe,
 };
 
 pub type Reader = Box<dyn Read + Send>;
@@ -110,22 +109,6 @@ impl ServerShared {
 }
 
 /// Start the server's pump over a cut-over mux.
-#[allow(clippy::too_many_arguments)]
-pub fn start_server_pump<C: CrlChecker + Send + Sync + 'static>(
-    mux: SealedAeadMux,
-    cap: ActiveCapEntry,
-    expected_term_cap: [u8; 32],
-    conn_r: Reader,
-    conn_w: Writer,
-    pipe_r: Reader,
-    pipe_w: Writer,
-    crl: Arc<C>,
-    note: NotePoster,
-) -> Pump {
-    let allowed = Arc::new(move || verify_active_cap_entry(&*crl, &cap).is_some());
-    checked_server_pump(mux, expected_term_cap, conn_r, conn_w, pipe_r, pipe_w, allowed, note)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn checked_server_pump(
     mux: SealedAeadMux,
@@ -252,26 +235,6 @@ pub fn start_client_pump(
     )
 }
 
-/// The export side of `/mnt/export`: the importer's sealed requests to the
-/// local exportfs, its replies sealed back.  Every frame each way passes
-/// `admit` (the live CRL); `first` is the opening attach, already given to
-/// exportfs, and `closed` runs once either direction ends.
-#[allow(clippy::too_many_arguments)]
-pub fn start_export_pump<C: CrlChecker + Send + Sync + 'static>(
-    session: ReverseTermSession,
-    first: (u16, MeshLane),
-    conn_r: Reader,
-    conn_w: Writer,
-    local_r: Reader,
-    local_w: Writer,
-    crl: Arc<C>,
-    cap: ActiveCapEntry,
-    closed: Hangup,
-) -> Pump {
-    let admit = Arc::new(move || verify_active_cap_entry(&*crl, &cap).is_some());
-    relay_requests(session, conn_r, conn_w, local_r, local_w, admit, Some(first), closed)
-}
-
 pub(crate) type Admit = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[allow(clippy::too_many_arguments)]
@@ -370,7 +333,6 @@ pub(crate) fn relay_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crypto::cert::NoRevocations;
     use crypto::lane::Direction;
     use std::os::unix::net::UnixStream;
 
@@ -386,25 +348,16 @@ mod tests {
         let mut client = mux(Direction::ClientToServer, Direction::ServerToClient);
         let (net_srv, mut net_cli) = UnixStream::pair().unwrap();
         let (pipe_srv, mut pipe_mnt) = UnixStream::pair().unwrap();
-        let cap = ActiveCapEntry {
-            cap_token: [1; 32],
-            principal_uid: 1001,
-            cert_serial: 701,
-            delegated_parent_serial: 0,
-            delegated_parent_uid: 0,
-            groups_mask: 1,
-        };
         let notes = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen = Arc::clone(&notes);
-        let _pump = start_server_pump(
+        let _pump = checked_server_pump(
             server,
-            cap,
             [2; 32],
             Box::new(net_srv.try_clone().unwrap()),
             Box::new(net_srv),
             Box::new(pipe_srv.try_clone().unwrap()),
             Box::new(pipe_srv),
-            Arc::new(NoRevocations),
+            Arc::new(|| true),
             Arc::new(move |n: &str| seen.lock().unwrap().push(n.to_string())),
         );
 

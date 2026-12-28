@@ -13,7 +13,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::net::TcpStream;
 
-use enroll::{Claim, FileClaim, NinepClaim, Options, Role, VaultTarget, tcp_addr};
+use enroll::{Claim, CrlSource, FileClaim, NinepClaim, Options, Role, VaultTarget, tcp_addr};
+use r9term_proto::enrollment::{EnrollmentQr, QrKind};
 use factotum::getkey::{Cons, readcons};
 use factotum::login::FileFactotum;
 
@@ -22,7 +23,7 @@ fn usage() -> ! {
         "usage: auth/enroll [-fn] [-r node|user] [-u name] [-c crl] [-e enroll] [-v vault] [-E epoch] [-m mtpt] invite\n\
          \x20      auth/enroll -k [-f] [-m mtpt] dom\n\
          \x20      auth/enroll -p [-m mtpt] [-s pop] dom notifykey\n\
-         \x20      auth/enroll stage-v2 TRUST CRL PENDING_PUB_HEX SCAN_FILE BUNDLE NEW_DIR"
+         \x20      auth/enroll stage TRUST CRL PENDING_PUB_HEX SCAN_FILE BUNDLE NEW_DIR"
     );
     std::process::exit(1)
 }
@@ -151,11 +152,21 @@ fn claimer(endpoint: &str) -> Result<Box<dyn Claim>, String> {
     Ok(Box::new(NinepClaim(Some(s))))
 }
 
+fn crl_source(path: String) -> Result<CrlSource, String> {
+    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    let published_unix = std::fs::metadata(&path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Ok(CrlSource { bytes, published_unix, path: Some(path) })
+}
+
 fn run_enroll(f: &Flags, io: &mut FileFactotum) -> Result<(), String> {
     let [invite] = f.args.as_slice() else { usage() };
     let uri = read_text_or(invite);
-    let parsed = r9term_proto::qr_enroll::parse_qr_uri(&uri)
-        .map_err(|e| format!("invite refused: {e:?}"))?;
+    let parsed = EnrollmentQr::from_uri(&uri).map_err(|e| format!("invite refused: {e:?}"))?;
     let dom = parsed.domain().to_string();
     let role = Role::parse(f.val('r').unwrap_or("node"))?;
     let name = f.val('u').map(str::to_string);
@@ -163,10 +174,7 @@ fn run_enroll(f: &Flags, io: &mut FileFactotum) -> Result<(), String> {
         let p = format!("/n/dom/{dom}/revoked.roar");
         std::path::Path::new(&p).exists().then_some(p)
     });
-    let crl = match crl_path {
-        Some(p) => Some((std::fs::read(&p).map_err(|e| format!("{p}: {e}"))?, Some(p))),
-        None => None,
-    };
+    let crl = crl_path.map(crl_source).transpose()?;
     let vault = if f.has('n') {
         None
     } else {
@@ -185,17 +193,16 @@ fn run_enroll(f: &Flags, io: &mut FileFactotum) -> Result<(), String> {
         None => None,
     };
     let opts = Options { role, name, force: f.has('f'), crl, epoch, vault };
-    let endpoint = match (&parsed, f.val('e')) {
+    let online_endpoint = match parsed.kind() {
+        QrKind::OnlineTicket { enroll_endpoint, .. } => Some(enroll_endpoint.clone()),
+        QrKind::OfflineFile { .. } => None,
+    };
+    let endpoint = match (online_endpoint.as_deref(), f.val('e')) {
         (_, Some(e)) => e.to_string(),
-        (
-            r9term_proto::qr_enroll::QrEnrollmentInvite::OnlineTicket { enroll_endpoint, .. },
-            None,
-        ) if enroll_endpoint.starts_with('/') || tcp_addr(enroll_endpoint).is_some() => {
-            enroll_endpoint.clone()
-        }
+        (Some(e), None) if e.starts_with('/') || tcp_addr(e).is_some() => e.to_string(),
         _ => "/mnt/enroll".to_string(),
     };
-    let online = matches!(parsed, r9term_proto::qr_enroll::QrEnrollmentInvite::OnlineTicket { .. });
+    let online = matches!(parsed.kind(), QrKind::OnlineTicket { .. });
     let mut claim: Box<dyn Claim> =
         if online { claimer(&endpoint)? } else { Box::new(FileClaim(endpoint)) };
     let dial = |d: &str| -> Result<TcpStream, String> {
@@ -281,9 +288,9 @@ fn run_pop(f: &Flags, io: &mut FileFactotum) -> Result<(), String> {
     Ok(())
 }
 
-fn stage_v2(args: &[String]) -> io::Result<()> {
-    use enroll::v2::{OfflineFile, Snapshot, hex32, stage};
-    use r9term_proto::enrollment_v2::MAX_URI_LEN;
+fn stage(args: &[String]) -> io::Result<()> {
+    use r9_enroll::{OfflineFile, Snapshot, hex32, stage as stage_enrollment};
+    use r9term_proto::enrollment::MAX_URI_LEN;
 
     let [record, crl, public, scan, bundle, dir] = args else { usage() };
     let pending = hex32(public)?;
@@ -299,7 +306,7 @@ fn stage_v2(args: &[String]) -> io::Result<()> {
     }
     let snapshot = Snapshot::read(File::open(record)?, File::open(crl)?)?;
     picked.with_verified(&snapshot, &pending, sas, |qr, verified| {
-        let staged = stage(verified, dir.as_ref())?;
+        let staged = stage_enrollment(verified, dir.as_ref())?;
         writeln!(
             io::stdout().lock(),
             "staged domain={} uid={} issuer={} serial={} epoch={} user={} gateway={} dial={}",
@@ -317,9 +324,9 @@ fn stage_v2(args: &[String]) -> io::Result<()> {
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.first().is_some_and(|sub| sub == "stage-v2") {
-        if let Err(err) = stage_v2(&argv[1..]) {
-            eprintln!("auth/enroll stage-v2: {err}");
+    if argv.first().is_some_and(|sub| sub == "stage") {
+        if let Err(err) = stage(&argv[1..]) {
+            eprintln!("auth/enroll stage: {err}");
             std::process::exit(1);
         }
         return;

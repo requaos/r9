@@ -1,13 +1,14 @@
 use super::*;
-use crypto::cert::{DalekEd25519, Ed25519Signer};
+use crypto::key::{DalekEd25519, Ed25519Signer};
+use crypto::noise_ik::Secret;
 use r9_identity_store::{Publication, Store, Witness, verify_receipt};
 use r9_rbac::membership::writer::{IdSet64, Mapping, Policy, Provider, VerifiedLabels};
 
 pub fn create(output: &Path, cache: &Path, witness: &Path) {
     fs::create_dir(output).unwrap();
     let save = |name: &str, bytes: &[u8]| fs::write(output.join(name), bytes).unwrap();
-    let signing = v2::Secret::new(random());
-    let signer = v2::Secret::new(random());
+    let signing = Secret::new(random());
+    let signer = Secret::new(random());
     let domain = Domain::from_name(DOMAIN);
     let key = AuthorityKey {
         issuer_id: IssuerId::new([1; 16]).unwrap(),
@@ -30,6 +31,7 @@ pub fn create(output: &Path, cache: &Path, witness: &Path) {
             issuer_kid: key.kid,
             subject,
             static_x25519_pub: X25519.pubkey_from_secret(&secret),
+            beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[76; 32]),
             valid_from: 1,
             expires: 10,
         };
@@ -60,7 +62,7 @@ pub fn create(output: &Path, cache: &Path, witness: &Path) {
         ("import", 17011, " 'root=/usr/ada'", "/bin/is4live deploy read"),
     ] {
         let listen = format!(
-            "/bin/cpusrv serve-v2 'addr=127.0.0.1:{port}' 'dom=is4.test' 'service={service}' 'user=ada' 'uid={WIDE}' 'profile={service}' 'rpc=/mnt/factotum/rpc' 'publication=/tmp/public' 'receipt=/tmp/current' 'witness={}' 'node_digest={}' 'epoch_floor=1'{root}",
+            "/bin/cpusrv serve 'addr=127.0.0.1:{port}' 'dom=is4.test' 'service={service}' 'user=ada' 'uid={WIDE}' 'profile={service}' 'rpc=/mnt/factotum/rpc' 'publication=/tmp/public' 'receipt=/tmp/current' 'witness={}' 'node_digest={}' 'epoch_floor=1'{root}",
             hex(&public),
             hex(&crypto::mac::blake3_hash(&node))
         );
@@ -76,13 +78,13 @@ pub fn create(output: &Path, cache: &Path, witness: &Path) {
             save(&format!("{name}.conf"), config.as_bytes());
             if service == "import" {
                 let native = format!(
-                    "/bin/factotum -2 /is4/{name}.conf -m /mnt && exec /bin/is4live deploy native-{role}\n"
+                    "/bin/factotum -P /is4/{name}.conf -m /mnt && exec /bin/is4live deploy native-{role}\n"
                 );
                 save(&format!("native-{role}.rc"), native.as_bytes());
             }
             save(
                 &format!("{name}.rc"),
-                format!("/bin/factotum -2 /is4/{name}.conf -m /mnt && exec {cmd}\n").as_bytes(),
+                format!("/bin/factotum -P /is4/{name}.conf -m /mnt && exec {cmd}\n").as_bytes(),
             );
         }
     }

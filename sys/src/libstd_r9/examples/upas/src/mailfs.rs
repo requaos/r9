@@ -2,54 +2,80 @@
 
 use std::path::Path;
 
+use crypto::identity::{Principal, Uid};
+use ds::idset64::IdSet64;
 use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat};
 use r9_rbac::{
-    ANON_UID, DecodedPolicy, FEDERATED_UID_HIGH_BIT, PermMask, PolicyScopeIndex,
-    ResolvedPrincipalCtx,
+    DecodedPolicy, PermMask, PolicyScopeIndex, ResolvedPrincipalCtx,
 };
 
 use crate::rfc5322::{Mbox, Message};
 
-/// Maps a 9P `uname` to the UID the policy evaluates.
-pub type PrincipalResolver = fn(&[u8]) -> u32;
+/// An explicit caller identity: anonymous or a full-width user with its
+/// explicit provider slot.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Caller {
+    Anonymous,
+    User { provider_slot: u16, uid: Uid },
+}
 
-/// The default native persona mapping.  Unknown names, anonymous names and
-/// malformed federated names resolve to [`ANON_UID`].
-pub fn default_principal(uname: &[u8]) -> u32 {
+impl Caller {
+    pub fn principal(self) -> Principal {
+        match self {
+            Self::Anonymous => Principal::Anonymous,
+            Self::User { uid, .. } => Principal::User(crypto::identity::Domain([0u8; 16]), uid),
+        }
+    }
+}
+
+/// Maps a 9P `uname` to the caller identity the policy evaluates.
+pub type PrincipalResolver = fn(&[u8]) -> Caller;
+
+/// The default persona mapping. Unknown names, anonymous names, zero or
+/// malformed UIDs resolve to explicit [`Caller::Anonymous`].
+pub fn default_principal(uname: &[u8]) -> Caller {
     let Ok(text) = std::str::from_utf8(uname) else {
-        return ANON_UID;
+        return Caller::Anonymous;
     };
     let text = text.trim();
     if text.is_empty() || matches!(text, "anon" | "none" | "anonymous") {
-        return ANON_UID;
+        return Caller::Anonymous;
     }
     if let Some(rest) = text.strip_prefix("federated:") {
         let mut parts = rest.split(':');
-        let uid = parts
-            .next()
-            .and_then(|value| value.parse::<u32>().ok())
-            .filter(|uid| *uid >= FEDERATED_UID_HIGH_BIT && *uid != ANON_UID);
-        let claims_ok = match parts.next() {
-            None => true,
-            Some(raw) => raw.parse::<u64>().is_ok() && parts.next().is_none(),
+        let Some(slot) = parts.next().and_then(|value| value.parse::<u16>().ok()) else {
+            return Caller::Anonymous;
         };
-        return if claims_ok { uid.unwrap_or(ANON_UID) } else { ANON_UID };
+        let Some(uid) = parts.next().and_then(|value| value.parse::<Uid>().ok()) else {
+            return Caller::Anonymous;
+        };
+        if slot == 0 || parts.next().is_some() {
+            return Caller::Anonymous;
+        }
+        return Caller::User { provider_slot: slot, uid };
     }
     let rest = text.strip_prefix("native:").or_else(|| text.strip_prefix("uid:")).unwrap_or(text);
-    let uid = match rest {
-        "glenda" => 1000,
-        "larry" => 1001,
-        "curly" => 1002,
-        "moe" => 1003,
-        "bob" => 1004,
-        "eve" => 1005,
-        "dan" => 1006,
-        other => match other.parse::<u32>() {
+    let named = match rest {
+        "glenda" => Some(1000),
+        "larry" => Some(1001),
+        "curly" => Some(1002),
+        "moe" => Some(1003),
+        "bob" => Some(1004),
+        "eve" => Some(1005),
+        "dan" => Some(1006),
+        _ => None,
+    };
+    let uid = match named {
+        Some(uid) => match Uid::new(uid) {
             Ok(uid) => uid,
-            Err(_) => return ANON_UID,
+            Err(_) => return Caller::Anonymous,
+        },
+        None => match rest.parse::<Uid>() {
+            Ok(uid) => uid,
+            Err(_) => return Caller::Anonymous,
         },
     };
-    if uid >= FEDERATED_UID_HIGH_BIT || uid == ANON_UID { ANON_UID } else { uid }
+    Caller::User { provider_slot: 0, uid }
 }
 
 /// A file in a message or MIME-part directory.
@@ -296,7 +322,7 @@ pub struct UpasAux {
     /// Whether `Topen` succeeded.
     pub opened: bool,
     /// The UID resolved at attach, or `None` without a policy.
-    pub principal: Option<u32>,
+    pub principal: Option<Caller>,
 }
 
 struct RbacState {
@@ -410,26 +436,22 @@ impl MailFs {
         }
     }
 
-    fn resolve_ctx(&self, uid: u32) -> Option<ResolvedPrincipalCtx> {
+    fn resolve_ctx(&self, caller: Caller) -> Option<ResolvedPrincipalCtx> {
         let policy = self.policy()?;
-        if uid == ANON_UID {
-            return Some(policy.resolve_anonymous());
+        match caller {
+            Caller::Anonymous => Some(policy.resolve_anonymous()),
+            Caller::User { provider_slot, uid } => {
+                policy.resolve_principal(provider_slot, uid, &IdSet64::new())
+            }
         }
-        let (provider_slot, principal_uid) = if uid >= FEDERATED_UID_HIGH_BIT {
-            let principal = policy.principals.iter().find(|p| p.mapped_local_uid == uid)?;
-            (principal.provider_slot, principal.principal_uid)
-        } else {
-            (0, uid)
-        };
-        policy.resolve_principal(provider_slot, principal_uid, 0)
     }
 
-    fn permits(&self, uid: u32, path: &str, need: PermMask) -> bool {
+    fn permits(&self, caller: Caller, path: &str, need: PermMask) -> bool {
         if self.rbac.is_none() {
             return true;
         }
         let Some(policy) = self.policy() else { return false };
-        let Some(ctx) = self.resolve_ctx(uid) else { return false };
+        let Some(ctx) = self.resolve_ctx(caller) else { return false };
         let index = PolicyScopeIndex::new(policy);
         for scope in scopes_along(policy, path) {
             if !ctx.evaluate_scope(&index, scope).contains(PermMask::WALK) {
@@ -439,13 +461,17 @@ impl MailFs {
         ctx.evaluate_scope(&index, scope_for(policy, path)).contains(need)
     }
 
-    fn authorize(&self, uid: u32, path: &str, need: PermMask) -> P9Result<()> {
-        if self.permits(uid, path, need) { Ok(()) } else { Err(String::from("permission denied")) }
+    fn authorize(&self, caller: Caller, path: &str, need: PermMask) -> P9Result<()> {
+        if self.permits(caller, path, need) {
+            Ok(())
+        } else {
+            Err(String::from("permission denied"))
+        }
     }
 
-    fn principal(&self, fid: &Fid<UpasAux>) -> P9Result<u32> {
+    fn principal(&self, fid: &Fid<UpasAux>) -> P9Result<Caller> {
         if self.rbac.is_none() {
-            return Ok(ANON_UID);
+            return Ok(Caller::Anonymous);
         }
         fid.aux
             .as_ref()
@@ -453,9 +479,9 @@ impl MailFs {
             .ok_or_else(|| String::from("permission denied"))
     }
 
-    fn child_visible(&self, uid: u32, child: &MailNode) -> bool {
+    fn child_visible(&self, caller: Caller, child: &MailNode) -> bool {
         let need = if child.is_dir() { PermMask::WALK } else { PermMask::READ };
-        self.permits(uid, &self.node_path(child), need)
+        self.permits(caller, &self.node_path(child), need)
     }
 
     fn children(&self, node: &MailNode) -> Vec<MailNode> {
@@ -541,7 +567,7 @@ impl MailFs {
         }
     }
 
-    fn ctl(&mut self, principal: u32, data: &[u8]) -> P9Result<()> {
+    fn ctl(&mut self, principal: Caller, data: &[u8]) -> P9Result<()> {
         let text = String::from_utf8_lossy(data);
         for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
             let mut words = line.splitn(2, char::is_whitespace);
@@ -667,8 +693,8 @@ impl Handler for MailFs {
             }
             MailNode::Msg(number - 1)
         };
-        if let Some(uid) = principal {
-            self.authorize(uid, &self.node_path(&node), PermMask::WALK)?;
+        if let Some(caller) = principal {
+            self.authorize(caller, &self.node_path(&node), PermMask::WALK)?;
         }
         fid.aux = Some(UpasAux { node: Some(node.clone()), opened: false, principal });
         Ok(self.qid(&node))

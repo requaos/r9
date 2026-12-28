@@ -13,6 +13,7 @@ description = "Guided mesh domain and user provisioning for r9 nodes"
 [dependencies]
 crypto = { path = "../../../../../crypto" }
 domctl = { path = "../domctl" }
+ds = { path = "../../../../../ds" }
 factotum = { path = "../factotum" }
 r9term-proto = { path = "../../../../../tools/r9term/crates/r9term-proto" }
 zeroize = { version = "1", features = ["alloc"] }

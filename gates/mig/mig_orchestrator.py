@@ -25,6 +25,9 @@ import time
 from pathlib import Path
 
 CC_GUEST_PATH = "/tmp/virtio-ports/cc"
+SNAP_MAGIC = "R9PSNAP\0"
+LEGACY_SNAP_MAGIC = "R9PSNAP1"
+LOGIN_MAGIC = "R9LOGIN\0"
 NODE_B_CONFIG_LINES = [
     "{ ... }:",
     "{",
@@ -517,6 +520,7 @@ class Orchestrator:
                 f"{b}/dd -if /proc/$pid/snap -bs 8 -count 1 > /tmp/mig.snap.magic",
                 f"{b}/cat /tmp/mig.dirty.magic /tmp/mig.snap.magic > /tmp/mig.magic",
                 f"{b}/cat /tmp/mig.magic",
+                f"{b}/cat /proc/$pid/snap > /tmp/mig.snap",
                 f"{b}/echo thaw > /proc/$pid/ctl",
                 f"{b}/echo private > /proc/$pid/ctl",
                 f"{b}/echo noswap > /proc/$pid/ctl",
@@ -542,8 +546,10 @@ class Orchestrator:
         err = reply.get("stderr", "")
         if reply.get("code") != 0 or "CHECK-2-3-OK" not in out or "PROC-ALIVE" not in out:
             raise MigError(f"[node-a] proc_mig/security script failed: {reply!r}")
-        if "R9DIRTY1" not in out or "R9PSNAP1" not in out:
-            raise MigError(f"[node-a] missing dirty/snap magic: out={out!r} err={err!r}")
+        if "R9DIRTY1" not in out or SNAP_MAGIC not in out:
+            raise MigError(f"[node-a] missing canonical dirty/snap magic: out={out!r} err={err!r}")
+        if LEGACY_SNAP_MAGIC in out:
+            raise MigError(f"[node-a] legacy R9PSNAP1 magic was reported: out={out!r}")
         if "SNAP-DENIED" not in out or "DIRTY-DENIED" not in out:
             raise MigError(f"[node-a] private+noswap was not refused: out={out!r}")
         if "non-migratable" not in err:
@@ -552,11 +558,24 @@ class Orchestrator:
             raise MigError(f"[node-a] network configuration failed: out={out!r} err={err!r}")
         magic = node.cc.get_file("/tmp/mig.magic", timeout=60.0)
         text = magic.get("stdout", "")
-        if magic.get("code") != 0 or "R9DIRTY1" not in text or "R9PSNAP1" not in text:
-            raise MigError(f"[node-a] get_file magic read failed: {magic!r}")
+        if magic.get("code") != 0 or "R9DIRTY1" not in text or SNAP_MAGIC not in text:
+            raise MigError(f"[node-a] get_file canonical magic read failed: {magic!r}")
+        if LEGACY_SNAP_MAGIC in text:
+            raise MigError(f"[node-a] legacy R9PSNAP1 magic read: {magic!r}")
+        snap = node.cc.get_file("/tmp/mig.snap", timeout=60.0)
+        snap_out = snap.get("stdout", "")
+        if (
+            snap.get("code") != 0
+            or not snap_out.startswith(SNAP_MAGIC)
+            or LOGIN_MAGIC not in snap_out
+        ):
+            raise MigError(f"[node-a] snapshot lacks canonical R9PSNAP\\0/R9LOGIN\\0: {snap!r}")
+        if LEGACY_SNAP_MAGIC in snap_out:
+            raise MigError(f"[node-a] snapshot carries legacy R9PSNAP1 magic: {snap!r}")
         print(
             f"== [2/9] node-a proc_mig: pid={pid} (rhello) "
-            f"dirty=R9DIRTY1 snap=R9PSNAP1 ({len(text)} magic bytes) thaw=ok"
+            f"dirty=R9DIRTY1 snap=R9PSNAP\\0 identity=R9LOGIN\\0 "
+            f"({len(text)} magic bytes) thaw=ok"
         )
         print(
             f"== [3/9] node-a security: pid={pid} private+noswap "
@@ -857,10 +876,12 @@ class Orchestrator:
         if "CID-EXISTS" not in out or "CID-MISSING" in out:
             raise MigError(f"[node-b] migclone container {cid} missing: {reply!r}")
         if "SNAP-REJECTED" not in out or "SNAP-ACCEPTED" in out:
-            raise MigError(f"[node-b] corrupt R9PSNAP1 was not refused: {reply!r}")
+            raise MigError(f"[node-b] corrupt/legacy R9PSNAP1 was not refused: {reply!r}")
         err = re.search(r"SNAP-ERR-START(.*?)SNAP-ERR-END", out, re.S)
         if err is None or not err.group(1).strip():
-            raise MigError(f"[node-b] corrupt R9PSNAP1 refusal had no error text: {reply!r}")
+            raise MigError(
+                f"[node-b] corrupt/legacy R9PSNAP1 refusal had no error text: {reply!r}"
+            )
         if "REAP-OK" not in out or "REAP-FAIL" in out:
             raise MigError(f"[node-b] reap ctl failed for cid={cid}: {reply!r}")
         if "CID-GONE" not in out or "CID-ALIVE" in out:
@@ -869,7 +890,7 @@ class Orchestrator:
         final = self._wait_pid_count(node_b, baseline, timeout=20.0)
         print(
             f"== [9/9] security fail-closed: private+noswap retained; "
-            f"/proc/migclone cid={cid} corrupt R9PSNAP1 -> error; reap ok; "
+            f"/proc/migclone cid={cid} corrupt/legacy R9PSNAP1 -> error; reap ok; "
             f"node-b pids {baseline}->{len(final)} (0 leaked)"
         )
 

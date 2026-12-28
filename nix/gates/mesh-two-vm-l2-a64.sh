@@ -132,70 +132,92 @@ fdtput -t x "$DTB" /chosen linux,initrd-start \
 fdtput -t x "$DTB" /chosen linux,initrd-end \
     "$(printf '0x%x' $((END >> 32)))" "$(printf '0x%x' $((END & 0xffffffff)))"
 
-echo "== step 2/4: generating the mesh domain and both feeds"
-DOMCTL_DIR="$R9_ROOT/sys/src/libstd_r9/examples/domctl"
-[ -f "$DOMCTL_DIR/Cargo.toml" ] || err "domctl example missing"
-( cd "$DOMCTL_DIR" && cargo build --quiet ) || err "host domctl build failed"
-DOMCTL="$DOMCTL_DIR/target/debug/domctl"
-[ -x "$DOMCTL" ] || err "$DOMCTL missing"
+echo "== step 2/4: generating the canonical mesh domain and feeds"
+MESHSETUP_DIR="$R9_ROOT/sys/src/libstd_r9/examples/meshsetup"
+( cd "$MESHSETUP_DIR" && cargo build --quiet ) || err "domain — host meshsetup build failed"
+MESHSETUP="$MESHSETUP_DIR/target/debug/meshsetup"
+[ -x "$MESHSETUP" ] || err "domain — $MESHSETUP missing"
 KEYS="$R9_GATE_OUT/keys"
 rm -rf "$KEYS"
 mkdir -p "$KEYS"
-"$DOMCTL" init-ca dom=mesh kid=1 epoch=1 out="$KEYS" ca_key="$KEYS/ca.key" > "$KEYS/ca.out"
-CA_LINE=$(grep '^key proto=mesh_ca ' "$KEYS/ca.out")
-PSK=$(tr -d '\n' < "$KEYS/dom.psk")
-AOUT=$("$DOMCTL" gen-node out="$KEYS/a.key")
-APUB=$(printf '%s\n' "$AOUT" | sed -n 's/^pub=//p')
-ANODE=$(printf '%s\n' "$AOUT" | sed -n 's/^node=//p')
-BOUT=$("$DOMCTL" gen-node out="$KEYS/b.key")
-BPUB=$(printf '%s\n' "$BOUT" | sed -n 's/^pub=//p')
-BNODE=$(printf '%s\n' "$BOUT" | sed -n 's/^node=//p')
-[ -n "$APUB" ] && [ -n "$ANODE" ] && [ -n "$BPUB" ] && [ -n "$BNODE" ] || err "gen-node failed"
-A_SERIAL=1
-B_SERIAL=2
-AID=$("$DOMCTL" issue-cert dom=mesh ca_key="$KEYS/ca.key" kid=1 pub="$APUB" serial="$A_SERIAL" \
-    out_dir="$KEYS/peers" priv_file="$KEYS/a.key" | grep '^key proto=mesh_id ' \
-    | sed 's/ role=client / role=server /')
-BID=$("$DOMCTL" issue-cert dom=mesh ca_key="$KEYS/ca.key" kid=1 pub="$BPUB" serial="$B_SERIAL" \
-    out_dir="$KEYS/peers" priv_file="$KEYS/b.key" | grep '^key proto=mesh_id ')
-[ -n "$AID" ] && [ -n "$BID" ] || err "issue-cert failed"
-B_SERVER_ID=$(printf '%s\n' "$BID" | sed 's/ role=client / role=server /')
+chmod 700 "$KEYS"
+(od -An -N 32 -tx1 /dev/urandom | tr -d ' \n'; printf '\n') > "$KEYS/meshsetup.pw"
+chmod 600 "$KEYS/meshsetup.pw"
+DOM=mesh
+if [ "$R9_MESH_EXPECT" = refused ] || [ "${R9_MESH_REVOKE_B:-0}" = 1 ]; then
+	err "domain — canonical revocation fixture unavailable: meshsetup does not sign a revoked R9CRL; supply a canonical revocation fixture generator (WP6 dependency)"
+fi
+"$MESHSETUP" create --root "$KEYS/mesh" --domain "$DOM" --user glenda --uid 1001 \
+	--groups cpu_access,compute --address 127.0.0.1 --port 17010 \
+	--password-file "$KEYS/meshsetup.pw" --stage-only --no-start-cpusrv \
+	> "$KEYS/create.out" || err "meshsetup create failed"
+MESH_STATE="$KEYS/mesh/adm/mesh/$DOM"
+[ -f "$MESH_STATE/state" ] || err "canonical mesh state missing"
+CA_PUB=$(tr -d ' \n' < "$MESH_STATE/ca.pub")
+MESH_ISSUER=$(sed -n 's/^issuer=//p' "$MESH_STATE/state")
+MESH_KID=$(sed -n 's/^kid=//p' "$MESH_STATE/state")
+MESH_EPOCH=$(sed -n 's/^epoch=//p' "$MESH_STATE/state")
+ANODE=$(sed -n 's/^server_node=//p' "$MESH_STATE/state")
+BNODE=$(sed -n 's/^first_node=//p' "$MESH_STATE/state")
+[ -n "$CA_PUB" ] && [ -n "$MESH_ISSUER" ] && [ -n "$ANODE" ] && [ -n "$BNODE" ] \
+	|| err "meshsetup create output did not parse"
+CA_LINE="key proto=mesh_ca dom=$DOM issuer=$MESH_ISSUER kid=$MESH_KID epoch=$MESH_EPOCH pub=$CA_PUB"
+CRL_LINE="key proto=mesh_crl dom=$DOM path=/n/dom/$DOM/revoked.roar"
+cred_hex() { od -An -v -tx1 "$1" | tr -d ' \n'; }
+cred_serial() { od -An -v -tu8 -j 64 -N 8 "$1" | tr -d ' \n'; }
+A_CRED="$MESH_STATE/peers/$ANODE.cred"
+B_CRED="$MESH_STATE/peers/$BNODE.cred"
+[ -s "$A_CRED" ] && [ -s "$B_CRED" ] || err "canonical credentials missing"
+A_SERIAL=$(cred_serial "$A_CRED")
+B_SERIAL=$(cred_serial "$B_CRED")
+A_CRED_HEX=$(cred_hex "$A_CRED")
+B_CRED_HEX=$(cred_hex "$B_CRED")
+AID="key proto=mesh_id role=server dom=$DOM issuer=$MESH_ISSUER serial=$A_SERIAL cred=$A_CRED_HEX !priv=$(tr -d ' \n' < "$MESH_STATE/server.x25519") !sign=$(tr -d ' \n' < "$MESH_STATE/server.ed25519")"
+BID="key proto=mesh_id role=client dom=$DOM issuer=$MESH_ISSUER serial=$B_SERIAL cred=$B_CRED_HEX"
+B_PEER="key proto=mesh_peer dom=$DOM node=$BNODE issuer=$MESH_ISSUER serial=$B_SERIAL cred=$B_CRED_HEX"
 if [ "$R9_MESH_GUESTS" = 3 ]; then
-    COUT=$("$DOMCTL" gen-node out="$KEYS/c.key")
-    CPUB=$(printf '%s\n' "$COUT" | sed -n 's/^pub=//p')
-    [ -n "$CPUB" ] || err "gen-node C failed"
-    C_SERIAL=3
-    CID=$("$DOMCTL" issue-cert dom=mesh ca_key="$KEYS/ca.key" kid=1 pub="$CPUB" serial="$C_SERIAL" \
-        out_dir="$KEYS/peers" priv_file="$KEYS/c.key" | grep '^key proto=mesh_id ')
-    [ -n "$CID" ] || err "issue-cert C failed"
+    COUT=$("$MESHSETUP" invite --root "$KEYS/mesh" --domain "$DOM" \
+        --pubkey ad908a8a708aca07588cda7c4ed3e44d4966a80a9abb2f1e4bbac53c67414e34 \
+        --sign-pub 2012cb90ca60e8e5d8daf66e2272d2233e0486d557e8c66141ed8920177d7eb7 \
+        --name carol --user carol --uid 1002 --groups cpu_access,compute) \
+        || err "meshsetup invite C failed"
+    CNODE=$(printf '%s\n' "$COUT" | sed -n 's/^domain=.* node=\([0-9a-f]*\).*/\1/p')
+    CREL=$(printf '%s\n' "$COUT" | sed -n 's/^domain=.* cred=\(peers\/[0-9a-f]*\.cred\).*/\1/p')
+    [ -n "$CNODE" ] && [ -n "$CREL" ] && [ -f "$MESH_STATE/$CREL" ] \
+        || err "meshsetup invite C output did not parse"
+    C_CRED="$MESH_STATE/$CREL"
+    C_SERIAL=$(cred_serial "$C_CRED")
+    C_CRED_HEX=$(cred_hex "$C_CRED")
+    CID="key proto=mesh_id role=client dom=$DOM issuer=$MESH_ISSUER serial=$C_SERIAL cred=$C_CRED_HEX"
 fi
 {
     echo "$CA_LINE"
+    echo "$CRL_LINE"
     echo "$AID"
-    echo "key proto=mesh_peer dom=mesh !psk=$PSK"
-    if [ "${R9_MESH_REVOKE_B:-0}" = 1 ]; then
-        echo "key proto=mesh_crl dom=mesh serials=$B_SERIAL floor=0"
-    fi
 } > "$KEYS/a.feed"
 {
     echo "$CA_LINE"
+    echo "$CRL_LINE"
     echo "$BID"
-    echo "$B_SERVER_ID"
-    echo "key proto=mesh_peer dom=mesh node=$ANODE rs=$APUB !psk=$PSK"
-    echo "key proto=mesh_peer dom=mesh !psk=$PSK"
+    echo "key proto=mesh_peer dom=$DOM node=$ANODE issuer=$MESH_ISSUER serial=$A_SERIAL cred=$A_CRED_HEX"
 } > "$KEYS/b.feed"
 if [ "$R9_MESH_GUESTS" = 3 ]; then
     {
         echo "$CA_LINE"
+        echo "$CRL_LINE"
         echo "$CID"
         if [ "$R9_MESH_STAR" = 1 ]; then
-            echo "key proto=mesh_peer dom=mesh node=$ANODE rs=$APUB !psk=$PSK"
+            echo "key proto=mesh_peer dom=$DOM node=$ANODE issuer=$MESH_ISSUER serial=$A_SERIAL cred=$A_CRED_HEX"
         else
-            echo "key proto=mesh_peer dom=mesh node=$BNODE rs=$BPUB !psk=$PSK"
+            echo "$B_PEER"
         fi
     } > "$KEYS/c.feed"
 fi
-printf 'node=%s\n' "$ANODE" > "$KEYS/a.node"
+printf '%s\n' "$ANODE" > "$KEYS/a.node"
+printf '%s\n' "$BNODE" > "$KEYS/b.node"
+if [ "$R9_MESH_GUESTS" = 3 ]; then
+    printf '%s\n' "$CNODE" > "$KEYS/c.node"
+fi
 
 R9_RUN_TAG="mesh-${R9_MESH_VENUE}-$$-$(date +%s)"
 export R9_RUN_TAG

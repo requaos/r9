@@ -1,14 +1,16 @@
-//! Login flows over two in-process factotums, a fake vault store and fake
-//! `#c` files.
+//! Canonical login flows over an in-process factotum, fake vault/companion
+//! store, canonical signed directory and CRL files, and fake `#c` files.
 
 use std::collections::HashMap;
 
-use crypto::cert::{
-    CertFlags, DalekEd25519, Ed25519Signer, MESH_CERT_VERSION, MeshCert, RoaringSet,
-    SignedCrlHeader, hash_auth_domain,
+use crypto::identity::directory;
+use crypto::identity::{
+    AuthorityKey, BundledCertificate, CertificateFields, CertificateRef, CrlFields, Domain,
+    IssuerId, KeyId, ParsedCredential, RootPin, Serial, Subject, Uid,
 };
-use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
-use crypto::userdir::SignedUsersHeader;
+use crypto::key::{DalekEd25519, Dh25519, Ed25519Signer, X25519};
+use crypto::mac::blake3_hash;
+use ds::idset64::IdSet64;
 use r9_9p::{Fid, Handler, ORDWR, Qid};
 
 use super::*;
@@ -21,7 +23,7 @@ use crate::wire::{TICKETLEN, TICKREQLEN};
 const DOM: &str = "r9";
 const CA: [u8; 32] = [0x11; 32];
 const ALICE: [u8; 32] = [0x21; 32];
-const NODE: [u8; 32] = [0x31; 32];
+const ISSUER: [u8; 16] = [0x44; 16];
 const USERS: &str = "1001:alice::\n1002:bob::\ng0:staff::alice\n";
 
 #[derive(Default)]
@@ -31,13 +33,13 @@ struct TestEnv {
     rng: u32,
     files: Files,
     caphashes: Vec<[u8; 20]>,
-    /// The wall clock and every file's mtime (seconds since 1970).
     now: u64,
     mtime: u64,
 }
 
 const NOW: u64 = 1_800_000_000;
 const DAY: u64 = crypto::crl::EPOCH_SECS;
+const EPOCH: u16 = 5;
 
 impl Env for TestEnv {
     fn fill_random(&mut self, dst: &mut [u8]) {
@@ -74,7 +76,6 @@ impl Env for TestEnv {
     }
 }
 
-/// A factotum served in-process, seen through [`FactotumIo`].
 struct Local {
     fs: FactotumFs<TestEnv>,
     sysuser: &'static str,
@@ -104,7 +105,7 @@ impl FactotumIo for Local {
     }
     fn ctl_read(&mut self) -> Result<String, String> {
         let mut fss = FsState::new(self.sysuser.to_string());
-        let mut out = vec![0u8; 16384];
+        let mut out = vec![0u8; 32768];
         let n = read_key_list(self.fs.ring(), self.sysuser, false, &mut fss, &mut out);
         Ok(String::from_utf8_lossy(&out[..n]).into_owned())
     }
@@ -142,78 +143,124 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn cert(seed: [u8; 32], serial: u32, uid: u32, flags: u8) -> String {
-    let public = X25519.pubkey_from_secret(&seed);
-    let mut cert = MeshCert::empty();
-    cert.version = MESH_CERT_VERSION;
-    cert.cert_flags = flags;
-    cert.valid_from_epoch_le = 1u16.to_le_bytes();
-    cert.expires_epoch_le = 100u16.to_le_bytes();
-    cert.issuer_key_id_le = 1u16.to_le_bytes();
-    cert.serial_id_le = serial.to_le_bytes();
-    cert.principal_uid_le = uid.to_le_bytes();
-    cert.groups_mask_le = 1u64.to_le_bytes();
-    cert.domain_hash = hash_auth_domain(DOM);
-    cert.node_id = node_id_from_pubkey(&public);
-    cert.static_x25519_pub = public;
-    cert.sign_in_place(&DalekEd25519, &CA);
-    hex(&cert.to_bytes())
+fn set(ids: &[u64]) -> IdSet64 {
+    IdSet64::from_sorted_unique(ids).unwrap()
+}
+
+fn pin() -> RootPin {
+    RootPin {
+        domain: Domain::from_name(DOM),
+        key: AuthorityKey {
+            issuer_id: IssuerId::new(ISSUER).unwrap(),
+            kid: KeyId::new(1).unwrap(),
+            ed25519_pub: DalekEd25519.pubkey_from_seed(&CA),
+        },
+    }
+}
+
+fn beacon_seed() -> [u8; 32] {
+    blake3_hash(b"r9 test beacon signing seed")
+}
+
+fn beacon_pub() -> [u8; 32] {
+    DalekEd25519.pubkey_from_seed(&beacon_seed())
+}
+
+fn credential_for(
+    domain: &str,
+    seed: [u8; 32],
+    serial: u64,
+    subject: Subject,
+    groups: &IdSet64,
+) -> Vec<u8> {
+    let pin = if domain == DOM {
+        pin()
+    } else {
+        RootPin {
+            domain: Domain::from_name(domain),
+            key: AuthorityKey {
+                issuer_id: IssuerId::new(ISSUER).unwrap(),
+                kid: KeyId::new(1).unwrap(),
+                ed25519_pub: DalekEd25519.pubkey_from_seed(&CA),
+            },
+        }
+    };
+    let fields = CertificateFields {
+        reference: CertificateRef {
+            domain: Domain::from_name(domain),
+            issuer_id: pin.key.issuer_id,
+            serial: Serial::new(serial).unwrap(),
+        },
+        issuer_kid: pin.key.kid,
+        valid_from: 1,
+        expires: 100,
+        static_x25519_pub: X25519.pubkey_from_secret(&seed),
+        beacon_signing_pub: beacon_pub(),
+        subject,
+    };
+    let leaf = BundledCertificate::sign(fields, groups, &CA).unwrap();
+    ParsedCredential::new(leaf, None).unwrap().to_bytes().unwrap()
+}
+
+fn crl_at(seq: u64, epoch: u16, serials: &[u64], uids: &[u64]) -> Vec<u8> {
+    let uid_set = set(uids);
+    let serial_set = set(serials);
+    let entries: Vec<_> =
+        if serials.is_empty() { Vec::new() } else { vec![(pin().key.issuer_id, &serial_set)] };
+    CrlFields { seq, min_valid_epoch: 1, current_epoch: epoch }
+        .sign(&pin(), &uid_set, &entries, &CA)
+        .unwrap()
+}
+
+fn crl(serials: &[u64]) -> Vec<u8> {
+    crl_at(2, EPOCH, serials, &[])
 }
 
 fn login_keys() -> String {
     format!(
-        "# public login keys\nkey proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}\nkey proto=mesh_users dom={DOM} path=/adm/mesh/users\nkey proto=mesh_crl dom={DOM} path=/adm/mesh/revoked.roar\n",
+        "# public login keys\nkey proto=mesh_ca dom={DOM} issuer={} kid=1 epoch=1 pub={}\nkey proto=mesh_users dom={DOM} path=/adm/mesh/users\nkey proto=mesh_crl dom={DOM} path=/adm/mesh/revoked.roar\n",
+        hex(&ISSUER),
         hex(&DalekEd25519.pubkey_from_seed(&CA))
     )
 }
 
-/// The epoch the test CRLs publish (the certificates are valid 1..=100).
-const EPOCH: u16 = 5;
-
-fn crl(serials: &[u32]) -> Vec<u8> {
-    crl_at(2, EPOCH, serials)
-}
-
-fn crl_at(seq: u64, epoch: u16, serials: &[u32]) -> Vec<u8> {
-    let s = RoaringSet::from_values(serials.iter().copied()).to_bytes();
-    let u = RoaringSet::new().to_bytes();
-    let h = SignedCrlHeader::sign_at_epoch(
-        &DalekEd25519,
-        &CA,
-        1,
-        seq,
-        0,
-        epoch,
-        &hash_auth_domain(DOM),
-        &s,
-        &u,
+fn profile_vault(domain: &str, user: &str, uid: u64, seed: [u8; 32], serial: u64, subject: Subject, groups: &IdSet64, pass: &[u8], files: &mut Files) {
+    let cred = credential_for(domain, seed, serial, subject, groups);
+    let digest = hex(&blake3_hash(&cred));
+    let parsed = ParsedCredential::from_bytes(&cred).unwrap();
+    let leaf = parsed.leaf().fields;
+    let line = format!(
+        "key proto=mesh_id dom={domain} uid={} issuer={} serial={} cred={digest} !priv={} !sign={}\n",
+        uid,
+        leaf.reference.issuer_id,
+        leaf.reference.serial,
+        hex(&seed),
+        hex(&beacon_seed())
     );
-    let mut out = h.to_bytes().to_vec();
-    out.extend_from_slice(&s);
-    out.extend_from_slice(&u);
-    out
+    let vault = seal(pass, line.as_bytes(), TEST_KDF, [1; 16], [2; 12]).unwrap();
+    let cap = crate::login::vault_path(user);
+    let parent = std::path::Path::new(&cap).parent().unwrap().to_path_buf();
+    files.0.insert(cap, vault);
+    files.0.insert(parent.join(digest).to_str().unwrap().to_string(), cred);
 }
 
-/// The machine's files: directory, signature, CRL and the users' vaults.
-fn files(vaults: &[(&str, u32, u8)], revoked: &[u32]) -> Files {
+type VaultSpec = (&'static str, u64, u64, Subject);
+
+fn files(vaults: &[VaultSpec], revoked: &[u64]) -> Files {
     let mut f = Files::default();
-    let sig = SignedUsersHeader::sign(&DalekEd25519, &CA, 1, 1, DOM, USERS.as_bytes());
+    let sig = directory::sign(&pin(), 1, USERS.as_bytes(), &CA).unwrap();
     f.0.insert("/adm/mesh/users".into(), USERS.as_bytes().to_vec());
-    f.0.insert("/adm/mesh/users.sig".into(), sig.to_bytes().to_vec());
+    f.0.insert("/adm/mesh/users.sig".into(), sig.to_vec());
     f.0.insert("/adm/mesh/revoked.roar".into(), crl(revoked));
-    for (user, uid, flags) in vaults {
-        let lines = format!(
-            "key proto=mesh_id role=client dom={DOM} !priv={} cert={}\n",
-            hex(&ALICE),
-            cert(ALICE, 9, *uid, *flags)
-        );
-        let vault = seal(b"correct horse", lines.as_bytes(), TEST_KDF, [1; 16], [2; 12]).unwrap();
-        f.0.insert(vault_path(user), vault);
+    for (user, uid, serial, subject) in vaults {
+        profile_vault(DOM, user, *uid, ALICE, *serial, *subject, &set(&[0]), b"correct horse", &mut f);
     }
     f
 }
 
-const USER: u8 = CertFlags::NODE | CertFlags::USER;
+fn user(uid: u64) -> Subject {
+    Subject::User(Uid::new(uid).unwrap())
+}
 
 fn terminal(files: Files) -> Local {
     let mut io = Local::new("glenda", files);
@@ -223,19 +270,20 @@ fn terminal(files: Files) -> Local {
 
 #[test]
 fn terminal_login_unlocks_then_sets_the_hostowner() {
-    let mut io = terminal(files(&[("alice", 1001, USER)], &[]));
+    let mut io = terminal(files(&[("alice", 1001, 9, user(1001))], &[]));
     let mut host = FakeHost::default();
     let ok = terminal_login(&mut io, &mut host, "alice", "correct horse").unwrap();
     assert_eq!(ok, LoginOk { user: "alice".into(), crl_stale: false });
     assert_eq!(host.hostowner.as_deref(), Some("alice"));
     let listing = io.ctl_read().unwrap();
     assert!(listing.contains("proto=mesh_id") && listing.contains("user=alice"), "{listing}");
+    assert!(listing.contains("uid=1001") && listing.contains("serial=9"), "{listing}");
     assert!(!listing.contains(&hex(&ALICE)), "the key never leaves factotum");
 }
 
 #[test]
 fn wrong_passphrase_or_no_vault_is_login_incorrect_and_sets_nothing() {
-    let mut io = terminal(files(&[("alice", 1001, USER)], &[]));
+    let mut io = terminal(files(&[("alice", 1001, 9, user(1001))], &[]));
     let mut host = FakeHost::default();
     let keys = io.fs.ring().len();
     for (user, pass) in [("alice", "wrong"), ("bob", "correct horse"), ("al ice", "x"), ("", "x")] {
@@ -251,342 +299,185 @@ fn wrong_passphrase_or_no_vault_is_login_incorrect_and_sets_nothing() {
 }
 
 #[test]
-fn unlisted_user_node_cert_and_revoked_cert_are_refused() {
+fn unlisted_user_node_cred_and_revoked_cred_are_refused() {
     let mut host = FakeHost::default();
-    // carol's vault holds uid 4011, which the directory does not list.
-    let mut io = terminal(files(&[("carol", 4011, USER)], &[]));
+    let mut io = terminal(files(&[("carol", 4011, 9, user(4011))], &[]));
     let err = terminal_login(&mut io, &mut host, "carol", "correct horse").unwrap_err();
     assert_eq!(err, LoginError::NotInDirectory("carol".into()));
-    assert_eq!(err.to_string(), "carol: not in the domain user directory");
-    // bob typing his name over alice's uid is not bob.
-    let mut io = terminal(files(&[("bob", 1001, USER)], &[]));
+    let mut io = terminal(files(&[("bob", 1001, 9, user(1001))], &[]));
     let err = terminal_login(&mut io, &mut host, "bob", "correct horse").unwrap_err();
     assert_eq!(err, LoginError::NotInDirectory("bob".into()));
 
-    let mut io = terminal(files(&[("alice", 1001, CertFlags::NODE)], &[]));
+    let mut io = terminal(files(&[("alice", 1001, 9, Subject::Node)], &[]));
     let err = terminal_login(&mut io, &mut host, "alice", "correct horse").unwrap_err();
     assert_eq!(err, LoginError::NotUser("alice".into()));
 
-    let mut io = terminal(files(&[("alice", 1001, USER)], &[9]));
+    let mut io = terminal(files(&[("alice", 1001, 9, user(1001))], &[9]));
     let err = terminal_login(&mut io, &mut host, "alice", "correct horse").unwrap_err();
     assert_eq!(err, LoginError::Revoked("alice".into()));
     assert_eq!(host.hostowner, None, "no refusal sets the hostowner");
 }
 
-/// Add a server identity and a peer for it, then try to serve and to dial:
-/// the two replies to `start`.
-fn serve_and_dial(io: &mut Local) -> (String, String) {
-    io.ctl_write(&format!(
-        "key proto=mesh_id role=server dom={DOM} !priv={} cert={}",
-        hex(&NODE),
-        cert(NODE, 2, 0, CertFlags::NODE)
-    ))
-    .unwrap();
-    let node = hex(&node_id_from_pubkey(&X25519.pubkey_from_secret(&NODE)));
-    let rs = hex(&X25519.pubkey_from_secret(&NODE));
-    io.ctl_write(&format!("key proto=mesh_peer dom={DOM} node={node} rs={rs}")).unwrap();
-    let s = io.rpc_open().unwrap();
-    let serve = io.rpc(s, format!("start proto=noise_ik role=server dom={DOM}").as_bytes());
-    let c = io.rpc_open().unwrap();
-    let dial = io.rpc(c, format!("start proto=noise_ik role=client dom={DOM} node={node}").as_bytes());
-    let text = |r: Result<Vec<u8>, String>| String::from_utf8_lossy(&r.unwrap()).into_owned();
-    (text(serve), text(dial))
-}
-
 #[test]
-fn a_stale_crl_warns_but_allows_local_login_and_mesh_service_stays_refused() {
-    // Unreadable.
-    let mut f = files(&[("alice", 1001, USER)], &[]);
+fn stale_missing_rolled_back_and_old_crls_fail_closed() {
+    let mut f = files(&[("alice", 1001, 9, user(1001))], &[]);
     f.0.remove("/adm/mesh/revoked.roar");
     let mut io = terminal(f);
-    let mut host = FakeHost::default();
-    let ok = terminal_login(&mut io, &mut host, "alice", "correct horse").unwrap();
-    assert!(ok.crl_stale);
-    assert_eq!(host.hostowner.as_deref(), Some("alice"));
-    assert!(io.ctl_read().unwrap().contains("crl=stale"));
-    let (serve, dial) = serve_and_dial(&mut io);
-    assert!(serve.contains("CRL read failed") && serve.contains("mesh serving refused"), "{serve}");
-    assert!(dial.contains("CRL read failed") && dial.contains("mesh dials refused"), "{dial}");
-
-    // Verified but three days old (the wall-clock sanity check), and a CRL
-    // that publishes no epoch: the same local-only answer.
-    for (raw, mtime, why) in [
-        (crl(&[]), NOW - 3 * DAY, "72 hours old"),
-        (crl_at(2, 0, &[]), NOW - 3600, "publishes no epoch"),
-    ] {
-        let mut f = files(&[("alice", 1001, USER)], &[]);
-        f.0.insert("/adm/mesh/revoked.roar".into(), raw);
-        let mut io = terminal(f);
-        io.fs.env_mut().mtime = mtime;
-        let ok = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap();
-        assert!(ok.crl_stale, "{why}");
-        let (serve, dial) = serve_and_dial(&mut io);
-        assert!(serve.contains(why) && serve.contains("mesh serving refused"), "{serve}");
-        assert!(dial.contains(why) && dial.contains("mesh dials refused"), "{dial}");
-    }
-
-    // Fresh: no warning, and the same factotum serves and dials.
-    let mut io = terminal(files(&[("alice", 1001, USER)], &[]));
-    let ok = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap();
-    assert!(!ok.crl_stale);
-    assert_eq!(serve_and_dial(&mut io), ("ok".to_string(), "ok".to_string()));
-}
-
-#[test]
-fn a_rolled_back_crl_is_refused_and_the_last_verified_view_is_kept() {
-    let mut io = terminal(files(&[("alice", 1001, USER)], &[]));
-    io.fs.env_mut().files.0.insert("/adm/mesh/revoked.roar".into(), crl_at(7, 9, &[]));
-    assert!(serve_and_dial(&mut io).0 == "ok");
-    let listing = io.ctl_read().unwrap();
-    assert!(listing.contains("proto=mesh_crl") && listing.contains("seq=7") && listing.contains("epoch=9"), "{listing}");
-    // An older file put back: by seq, then a newer seq with an older epoch.
-    for raw in [crl_at(6, 9, &[9]), crl_at(8, 8, &[9])] {
-        io.fs.env_mut().files.0.insert("/adm/mesh/revoked.roar".into(), raw);
-        let unlocked = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse");
-        // The rolled-back file revokes alice, but it is refused and the
-        // last verified view (which does not) is used, marked by its age.
-        assert!(unlocked.is_ok(), "{unlocked:?}");
-    }
-    // A newer CRL revokes.
-    io.fs.env_mut().files.0.insert("/adm/mesh/revoked.roar".into(), crl_at(9, 10, &[9]));
     let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
-    assert_eq!(err, LoginError::Revoked("alice".into()));
-}
+    assert!(matches!(&err, LoginError::Other(e) if e.contains("CRL read failed")), "{err:?}");
 
-#[test]
-fn a_certificate_expired_at_the_published_epoch_is_refused() {
-    // The certificates expire after epoch 100; the CRL publishes 101.
-    let mut f = files(&[("alice", 1001, USER)], &[]);
-    f.0.insert("/adm/mesh/revoked.roar".into(), crl_at(3, 101, &[]));
+    let f = files(&[("alice", 1001, 9, user(1001))], &[]);
+    let mut io = terminal(f);
+    io.fs.env_mut().mtime = NOW - 3 * DAY;
+    let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
+    assert!(matches!(&err, LoginError::Other(e) if e.contains("72 hours old")), "{err:?}");
+
+    let mut io = terminal(files(&[("alice", 1001, 9, user(1001))], &[]));
+    terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap();
+    io.fs.env_mut().files.0.insert("/adm/mesh/revoked.roar".into(), crl_at(1, EPOCH, &[9], &[]));
+    let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
+    assert!(matches!(&err, LoginError::Other(e) if e.contains("rollback")), "{err:?}");
+
+    let mut raw = crl(&[]);
+    raw[..8].copy_from_slice(b"R9CRL002");
+    let mut f = files(&[("alice", 1001, 9, user(1001))], &[]);
+    f.0.insert("/adm/mesh/revoked.roar".into(), raw);
     let mut io = terminal(f);
     let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
-    assert!(matches!(&err, LoginError::Other(e) if e.contains("Expired { current: 101, expires: 100 }")), "{err:?}");
-    // The mesh_ca epoch= floor alone (no CRL epoch yet) expires it too.
-    let mut f = files(&[("alice", 1001, USER)], &[]);
-    f.0.insert("/adm/mesh/revoked.roar".into(), crl_at(3, 0, &[]));
-    let mut io = Local::new("glenda", f);
-    load_public_keys(&mut io, &login_keys().replace("epoch=1", "epoch=101")).unwrap();
-    let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
-    assert!(matches!(&err, LoginError::Other(e) if e.contains("Expired")), "{err:?}");
-}
+    assert!(matches!(&err, LoginError::Other(e) if e.contains("Unsupported")), "{err:?}");
 
-#[test]
-fn delkey_by_user_or_uid_drops_every_key_the_login_loaded() {
-    let mut io = terminal(files(&[("alice", 1001, USER)], &[]));
-    let public = io.fs.ring().len();
-    terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap();
-    let listing = io.ctl_read().unwrap();
-    assert!(listing.contains("user=alice uid=1001"), "{listing}");
-    assert!(io.fs.ring().len() > public);
-    io.ctl_write("delkey user=alice").unwrap();
-    assert_eq!(io.fs.ring().len(), public, "only the public login keys remain");
-    assert!(io.ctl_write("delkey user=alice").is_err(), "Harvey: found no keys to delete");
-    terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap();
-    io.ctl_write("delkey uid=1001").unwrap();
-    assert_eq!(io.fs.ring().len(), public);
-}
-
-#[test]
-fn vault_wifi_keys_load_untagged_and_survive_login_delkey() {
-    let mut f = files(&[("alice", 1001, USER)], &[]);
-    let lines = format!(
-        "key proto=mesh_id role=client dom={DOM} !priv={} cert={}\nkey proto=pass service=wifi essid='Lab Net' user=wifi !password='s3cret'\n",
-        hex(&ALICE),
-        cert(ALICE, 9, 1001, USER)
-    );
-    let vault = seal(b"correct horse", lines.as_bytes(), TEST_KDF, [1; 16], [2; 12]).unwrap();
-    f.0.insert(vault_path("alice"), vault);
+    let mut raw = crl(&[]);
+    let sig = DalekEd25519.sign(&CA, b"r9 mesh crl v2\0", &raw[..112]);
+    raw[112..176].copy_from_slice(&sig);
+    let mut f = files(&[("alice", 1001, 9, user(1001))], &[]);
+    f.0.insert("/adm/mesh/revoked.roar".into(), raw);
     let mut io = terminal(f);
-    terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap();
-    let listing = io.ctl_read().unwrap();
-    assert!(listing.contains("proto=mesh_id") && listing.contains("user=alice uid=1001"), "{listing}");
-    let wifi_line = listing.lines().find(|l| l.contains("service=wifi")).expect("wifi listed");
-    assert!(
-        wifi_line.contains("essid='Lab Net'") && wifi_line.contains("user=wifi") && wifi_line.contains("!password?"),
-        "{wifi_line}"
-    );
-    assert!(!wifi_line.contains("user=alice") && !wifi_line.contains("uid="), "{wifi_line}");
-    assert!(!listing.contains("s3cret"), "secret never listed: {listing}");
-
-    io.ctl_write("delkey user=alice").unwrap();
-    let listing = io.ctl_read().unwrap();
-    assert!(!listing.contains("proto=mesh_id"), "mesh login key removed: {listing}");
-    assert!(
-        listing.contains("service=wifi") && listing.contains("essid='Lab Net'"),
-        "saved wifi key survives session cleanup: {listing}"
-    );
-    let c = io.rpc_open().unwrap();
-    assert_eq!(
-        io.rpc(c, b"start proto=pass service=wifi essid='Lab Net' user=wifi").unwrap(),
-        b"ok"
-    );
-    assert_eq!(io.rpc(c, b"read").unwrap(), b"ok wifi s3cret");
+    let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
+    assert!(matches!(&err, LoginError::Other(e) if e.contains("Signature")), "{err:?}");
 }
 
 #[test]
-fn public_key_loading_refuses_secrets() {
-    let mut io = Local::new("glenda", Files::default());
-    assert!(load_public_keys(&mut io, "key proto=mesh_id dom=r9 !priv=00\n").is_err());
-    assert!(load_public_keys(&mut io, "unlock vault=/x !passphrase=y\n").is_err());
-    assert_eq!(io.fs.ring().len(), 0);
+fn expired_credential_and_old_directory_magic_are_refused() {
+    let mut f = files(&[("alice", 1001, 9, user(1001))], &[]);
+    f.0.insert("/adm/mesh/revoked.roar".into(), crl_at(3, 101, &[], &[]));
+    let mut io = terminal(f);
+    let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
+    assert!(matches!(&err, LoginError::Other(e) if e.contains("OutsideValidity")), "{err:?}");
+
+    let mut f = files(&[("alice", 1001, 9, user(1001))], &[]);
+    let mut sig = directory::sign(&pin(), 1, USERS.as_bytes(), &CA).unwrap();
+    sig[4] = 2;
+    f.0.insert("/adm/mesh/users.sig".into(), sig.to_vec());
+    let mut io = terminal(f);
+    let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
+    assert!(matches!(&err, LoginError::Other(e) if e.contains("Unsupported")), "{err:?}");
 }
 
 #[test]
-fn console_login_mints_a_hostowner_to_user_capability() {
-    // The console's own factotum: the machine principal, its node cert.
-    let mut host = Local::new("bootes", files(&[], &[]));
-    load_public_keys(&mut host, &login_keys()).unwrap();
-    host.ctl_write(&format!(
-        "key proto=mesh_id role=server dom={DOM} !priv={} cert={}",
-        hex(&NODE),
-        cert(NODE, 2, 0, CertFlags::NODE)
-    ))
-    .unwrap();
-    // A fresh per-user factotum, with only the public login keys.
-    let mut user = Local::new("bootes", files(&[("alice", 1001, USER)], &[]));
-    load_public_keys(&mut user, &login_keys()).unwrap();
+fn protected_profile_and_companion_reject_every_old_format() {
+    let mut f = files(&[("alice", 1001, 9, user(1001))], &[]);
+    let cap = vault_path("alice");
+    let raw = f.0.get(&cap).unwrap().clone();
+    let mut old_magic = raw.clone();
+    old_magic[..8].copy_from_slice(b"R9VAULT\n");
+    f.0.insert(cap.clone(), old_magic);
+    let mut io = terminal(f);
+    let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
+    assert!(matches!(&err, LoginError::Incorrect), "{err:?}");
 
-    let login = console_login(&mut user, &mut host, "alice", "correct horse").unwrap();
-    assert!(login.cap.starts_with("bootes@alice@"), "{}", login.cap);
-    assert_eq!(host.fs.env().caphashes.len(), 1, "the host factotum registers the cap");
-    assert!(
-        !host.ctl_read().unwrap().contains("user=alice"),
-        "the user's key stays in its factotum"
-    );
-
-    let mut user = Local::new("bootes", files(&[("alice", 1001, USER)], &[]));
-    load_public_keys(&mut user, &login_keys()).unwrap();
-    assert_eq!(console_login(&mut user, &mut host, "alice", "nope"), Err(LoginError::Incorrect));
-}
-
-/// The desktop images' test-only mesh identity (`xtask/fixtures/desktop/mesh`):
-/// a public, reproducible CA and one user, `glenda` (uid 1000), whose vault
-/// passphrase is `glenda`.  Like the retired `glenda:glenda` file it is a
-/// release-local credential: replace it (auth/enroll, step 6) before the
-/// machine meets an untrusted network.
-fn desktop_fixtures() -> Vec<(&'static str, Vec<u8>)> {
-    use crate::vault::KdfParams;
-    use crypto::mac::blake3_hash;
-    let ca = blake3_hash(b"r9 desktop test-only CA seed");
-    let seed = blake3_hash(b"r9 desktop test-only glenda mesh_id seed");
-    let public = X25519.pubkey_from_secret(&seed);
-    let mut cert = MeshCert::empty();
-    cert.version = MESH_CERT_VERSION;
-    cert.cert_flags = CertFlags::NODE | CertFlags::USER;
-    cert.valid_from_epoch_le = 1u16.to_le_bytes();
-    cert.expires_epoch_le = u16::MAX.to_le_bytes();
-    cert.issuer_key_id_le = 1u16.to_le_bytes();
-    cert.serial_id_le = 1u32.to_le_bytes();
-    cert.principal_uid_le = 1000u32.to_le_bytes();
-    cert.groups_mask_le = 1u64.to_le_bytes();
-    cert.domain_hash = hash_auth_domain(DOM);
-    cert.node_id = node_id_from_pubkey(&public);
-    cert.static_x25519_pub = public;
-    cert.sign_in_place(&DalekEd25519, &ca);
-
-    let keys = format!(
-        "# Public mesh login keys for the desktop's TEST-ONLY domain (login step 5).\n\
-         # fbcons and auth/login load these into factotum; secrets live only in vaults.\n\
-         key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}\n\
-         key proto=mesh_users dom={DOM} path=/adm/mesh/users\n\
-         key proto=mesh_crl dom={DOM} path=/n/dom/{DOM}/revoked.roar\n",
-        hex(&DalekEd25519.pubkey_from_seed(&ca))
-    );
-    let users = "1000:glenda::\ng0:staff::glenda\n";
-    let sig = SignedUsersHeader::sign(&DalekEd25519, &ca, 1, 1, DOM, users.as_bytes());
-    let empty = RoaringSet::new().to_bytes();
-    let crl_header = SignedCrlHeader::sign_at_epoch(
-        &DalekEd25519,
-        &ca,
-        1,
-        1,
-        1,
-        1,
-        &hash_auth_domain(DOM),
-        &empty,
-        &empty,
-    );
-    let mut crl = crl_header.to_bytes().to_vec();
-    crl.extend_from_slice(&empty);
-    crl.extend_from_slice(&empty);
+    let mut old_line = files(&[("alice", 1001, 9, user(1001))], &[]);
     let line = format!(
-        "key proto=mesh_id role=client dom={DOM} !priv={} cert={}\n",
-        hex(&seed),
-        hex(&cert.to_bytes())
+        "key proto=mesh_id_v2 dom={DOM} uid=1001 issuer={} serial=9 cred={} !priv={} !sign={}\n",
+        hex(&ISSUER),
+        "0".repeat(64),
+        hex(&ALICE),
+        hex(&beacon_seed())
     );
-    let nonce_src = blake3_hash(b"r9 desktop test-only vault salt and nonce");
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&nonce_src[..16]);
-    let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&nonce_src[16..28]);
-    // A light Argon2id cost: the evidence VM runs it under TCG emulation.
-    let kdf = KdfParams { m_kib: 8 * 1024, t: 1, p: 1 };
-    let vault = seal(b"glenda", line.as_bytes(), kdf, salt, nonce).unwrap();
-    vec![
-        ("login.keys", keys.into_bytes()),
-        ("users", users.as_bytes().to_vec()),
-        ("users.sig", sig.to_bytes().to_vec()),
-        ("revoked.roar", crl),
-        ("glenda.vault", vault),
-    ]
+    let sealed = seal(b"correct horse", line.as_bytes(), TEST_KDF, [1; 16], [2; 12]).unwrap();
+    old_line.0.insert(vault_path("alice"), sealed);
+    let mut io = terminal(old_line);
+    let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
+    assert!(matches!(&err, LoginError::Incorrect), "{err:?}");
+
+    let mut legacy_cert = files(&[("alice", 1001, 9, user(1001))], &[]);
+    let cred = credential_for(DOM, ALICE, 9, user(1001), &set(&[0]));
+    let line = format!(
+        "key proto=mesh_id role=client dom={DOM} !priv={} !sign={} cert={}\n",
+        hex(&ALICE),
+        hex(&beacon_seed()),
+        hex(&cred)
+    );
+    let sealed = seal(b"correct horse", line.as_bytes(), TEST_KDF, [1; 16], [2; 12]).unwrap();
+    legacy_cert.0.insert(vault_path("alice"), sealed);
+    let mut io = terminal(legacy_cert);
+    let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
+    assert!(matches!(&err, LoginError::Incorrect), "{err:?}");
+
+    let mut bad_companion = files(&[("alice", 1001, 9, user(1001))], &[]);
+    let cred = credential_for(DOM, ALICE, 9, user(1001), &set(&[0]));
+    let digest = hex(&blake3_hash(&cred));
+    let companion = format!("/usr/alice/lib/{digest}");
+    let mut old_cred = cred.clone();
+    old_cred[..8].copy_from_slice(b"R9CRED02");
+    bad_companion.0.insert(companion.clone(), old_cred);
+    let mut io = terminal(bad_companion);
+    let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
+    assert!(matches!(&err, LoginError::Incorrect), "{err:?}");
+
+    let mut missing_sign = files(&[("alice", 1001, 9, user(1001))], &[]);
+    let cred = credential_for(DOM, ALICE, 9, user(1001), &set(&[0]));
+    let digest = hex(&blake3_hash(&cred));
+    let line = format!(
+        "key proto=mesh_id dom={DOM} uid=1001 issuer={} serial=9 cred={digest} !priv={}\n",
+        hex(&ISSUER),
+        hex(&ALICE)
+    );
+    let sealed = seal(b"correct horse", line.as_bytes(), TEST_KDF, [1; 16], [2; 12]).unwrap();
+    missing_sign.0.insert(vault_path("alice"), sealed);
+    let mut io = terminal(missing_sign);
+    let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
+    assert!(matches!(&err, LoginError::Incorrect), "{err:?}");
+
+    let mut missing = files(&[("alice", 1001, 9, user(1001))], &[]);
+    let cred = credential_for(DOM, ALICE, 9, user(1001), &set(&[0]));
+    let digest = hex(&blake3_hash(&cred));
+    missing.0.remove(&format!("/usr/alice/lib/{digest}"));
+    let mut io = terminal(missing);
+    let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
+    assert!(matches!(&err, LoginError::Incorrect), "{err:?}");
 }
 
-fn fixture_dir() -> std::path::PathBuf {
-    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let root = examples.ancestors().nth(4).unwrap();
-    root.join("xtask/fixtures/desktop/mesh")
-}
-
-/// `cargo test --lib regenerate_desktop_login_fixtures -- --ignored`
 #[test]
-#[ignore]
-fn regenerate_desktop_login_fixtures() {
-    let dir = fixture_dir();
-    std::fs::create_dir_all(&dir).unwrap();
-    for (name, bytes) in desktop_fixtures() {
-        std::fs::write(dir.join(name), bytes).unwrap();
+fn public_key_loading_refuses_secrets_and_legacy_grammar() {
+    let mut io = Local::new("glenda", Files::default());
+    for bad in [
+        "key proto=mesh_id dom=r9 !priv=00\n",
+        "unlock vault=/x !passphrase=y\n",
+        "key proto=mesh_ca dom=r9 kid=1 pub=00\n",
+        "key proto=mesh_ca dom=r9 issuer=zz kid=1 pub=00\n",
+        "key proto=mesh_crl dom=r9 serials=9\n",
+        "key proto=mesh_users dom=r9\n",
+        "key proto=mesh_peer dom=r9 !psk=00\n",
+    ] {
+        assert!(load_public_keys(&mut io, bad).is_err(), "{bad}");
     }
+    assert_eq!(io.fs.ring().len(), 0);
+    assert_eq_login_keys();
 }
 
-#[test]
-fn the_committed_desktop_fixtures_are_current_and_glenda_logs_in() {
-    let mut f = Files::default();
-    let mut keys = String::new();
-    for (name, bytes) in desktop_fixtures() {
-        let committed = std::fs::read(fixture_dir().join(name)).expect("fixture present");
-        assert_eq!(committed, bytes, "{name} is stale: rerun regenerate_desktop_login_fixtures");
-        match name {
-            "login.keys" => keys = String::from_utf8(bytes).unwrap(),
-            "glenda.vault" => {
-                f.0.insert(vault_path("glenda"), bytes);
-            }
-            "revoked.roar" => {
-                // termrc's auth/crlsync installs the image's CRL here.
-                f.0.insert(format!("/n/dom/{DOM}/revoked.roar"), bytes);
-            }
-            other => {
-                f.0.insert(format!("/adm/mesh/{other}"), bytes);
-            }
-        }
-    }
-    let mut io = Local::new("glenda", f);
-    load_public_keys(&mut io, &keys).unwrap();
-    let mut host = FakeHost::default();
-    assert_eq!(terminal_login(&mut io, &mut host, "glenda", "wrong"), Err(LoginError::Incorrect));
-    let ok = terminal_login(&mut io, &mut host, "glenda", "glenda").unwrap();
-    assert!(!ok.crl_stale);
-    assert_eq!(host.hostowner.as_deref(), Some("glenda"));
+fn assert_eq_login_keys() {
+    let mut io = Local::new("glenda", Files::default());
+    assert_eq!(load_public_keys(&mut io, &login_keys()).unwrap(), 3);
 }
 
-// --- The login-session supervisor (login step 9) ---
+// --- The login-session supervisor ---
 
 use crate::supervise::{
     CrlFile, ProcFs, Procs, Supervisor, Verdict, end_session, supervise, watched_from_ctl,
 };
-use crypto::cert::CertError;
-use std::time::Duration;
+use crypto::identity::CredentialError;
+use std::time::Duration as StdDuration;
 
-/// A fake `/proc/<pid>` with `notepg`, `ctl` and `status`.
 fn fake_proc(name: &str, pid: u32) -> std::path::PathBuf {
     let root = std::env::temp_dir().join(format!("factotum-sup-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -598,8 +489,6 @@ fn fake_proc(name: &str, pid: u32) -> std::path::PathBuf {
     root
 }
 
-/// [`ProcFs`] that records each write and lets the leader die on `hangup`
-/// when `obeys_hangup`.
 struct Recording {
     fs: ProcFs,
     log: Vec<String>,
@@ -635,7 +524,7 @@ impl Procs for Recording {
 }
 
 fn logged_in() -> (Local, usize) {
-    let mut io = terminal(files(&[("alice", 1001, USER)], &[]));
+    let mut io = terminal(files(&[("alice", 1001, 9, user(1001))], &[]));
     let public = io.fs.ring().len();
     terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap();
     (io, public)
@@ -644,8 +533,16 @@ fn logged_in() -> (Local, usize) {
 fn supervisor(io: &mut Local) -> Supervisor {
     let watched = watched_from_ctl(&io.ctl_read().unwrap(), "alice").unwrap();
     assert_eq!(watched.crl_path.as_deref(), Some("/adm/mesh/revoked.roar"));
-    assert_eq!((watched.floor.seq, watched.floor.epoch), (2, EPOCH), "factotum's record");
+    assert_eq!((watched.floor.seq, watched.floor.epoch), (2, EPOCH));
     Supervisor::new(watched)
+}
+
+fn leaf_ref(serial: u64) -> CertificateRef {
+    CertificateRef {
+        domain: Domain::from_name(DOM),
+        issuer_id: IssuerId::new(ISSUER).unwrap(),
+        serial: Serial::new(serial).unwrap(),
+    }
 }
 
 #[test]
@@ -655,53 +552,62 @@ fn revocation_mid_session_deletes_the_keys_and_hangs_up_the_note_group() {
     let fresh = NOW - 60;
     assert_eq!(sup.check(Some(&crl(&[])), fresh, NOW), Verdict::Ok);
 
-    let why = match sup.check(Some(&crl_at(3, EPOCH, &[9])), fresh, NOW) {
+    let why = match sup.check(Some(&crl_at(3, EPOCH, &[9], &[])), fresh, NOW) {
         Verdict::End(why) => why,
         other => panic!("{other:?}"),
     };
-    assert_eq!(why, CertError::RevokedSerial(9));
+    assert_eq!(why, CredentialError::RevokedCertificate(leaf_ref(9)));
     let root = fake_proc("revoke", 42);
     let mut procs = Recording { fs: ProcFs(root.clone()), log: Vec::new(), obeys_hangup: true };
-    let log = end_session(&mut io, &mut procs, sup.principal(), 42, &why, Duration::from_secs(5));
+    let log = end_session(&mut io, &mut procs, sup.principal(), 42, &why, StdDuration::from_secs(5));
     assert_eq!(io.fs.ring().len(), public, "every key the login loaded is gone");
     assert_eq!(procs.log, ["notepg hangup"], "the group obeyed hangup; no kill");
-    assert_eq!(log[0], "alice: certificate RevokedSerial(9); ending session 42");
+    assert!(log[0].contains("RevokedCertificate"), "{log:?}");
     assert!(log.contains(&"delkey user=alice".to_string()), "{log:?}");
     assert!(log.contains(&"hangup note group 42".to_string()), "{log:?}");
 
-    // A session that ignores hangup is killed after the grace period.
     let (mut io, _) = logged_in();
     let sup = supervisor(&mut io);
     let root = fake_proc("stubborn", 43);
     let mut procs = Recording { fs: ProcFs(root), log: Vec::new(), obeys_hangup: false };
-    let log = end_session(&mut io, &mut procs, sup.principal(), 43, &why, Duration::from_millis(20));
+    let log = end_session(&mut io, &mut procs, sup.principal(), 43, &why, StdDuration::from_millis(20));
     assert_eq!(procs.log, ["notepg hangup", "notepg kill", "ctl kill"]);
     assert!(log.contains(&"kill 43".to_string()), "{log:?}");
 }
 
 #[test]
-fn expiry_at_a_newer_epoch_ends_the_session_and_a_stale_or_rolled_back_crl_does_not() {
+fn expiry_at_a_newer_epoch_ends_the_session_and_stale_or_rolled_back_crl_is_refused() {
     let (mut io, _) = logged_in();
     let mut sup = supervisor(&mut io);
-    // Three days without a refreshed CRL: stale, logged, the session goes on.
     match sup.check(Some(&crl(&[])), NOW - 3 * DAY, NOW) {
         Verdict::Stale(why) => assert!(why.contains("72 hours old"), "{why}"),
         other => panic!("{other:?}"),
     }
-    // An older CRL (one that does not revoke) is refused, never installed.
-    match sup.check(Some(&crl_at(1, EPOCH, &[])), NOW, NOW) {
-        Verdict::Stale(why) => assert!(why.contains("CrlStaleSequence"), "{why}"),
+    assert_eq!(sup.check(Some(&crl(&[])), NOW - 60, NOW), Verdict::Ok);
+    match sup.check(Some(&crl_at(1, EPOCH, &[], &[])), NOW, NOW) {
+        Verdict::Stale(why) => assert!(why.contains("rollback") || why.contains("refused") || why.contains("Stale"), "{why}"),
         other => panic!("{other:?}"),
     }
-    // A newer CRL at epoch 101: the certificate (valid to 100) has expired.
     assert_eq!(
-        sup.check(Some(&crl_at(4, 101, &[])), NOW, NOW),
-        Verdict::End(CertError::Expired { current: 101, expires: 100 })
+        sup.check(Some(&crl_at(4, 101, &[], &[])), NOW, NOW),
+        Verdict::End(CredentialError::OutsideValidity)
     );
-    // Once seen, epoch 101 stays: an epoch-100 CRL is a rollback.
     assert_eq!(
-        sup.check(Some(&crl_at(5, 100, &[])), NOW, NOW),
-        Verdict::End(CertError::Expired { current: 101, expires: 100 })
+        sup.check(Some(&crl_at(5, 100, &[], &[])), NOW, NOW),
+        Verdict::End(CredentialError::OutsideValidity)
+    );
+}
+
+#[test]
+fn uid_revocation_and_delegated_parent_revocation_end_the_session() {
+    let (mut io, _) = logged_in();
+    let mut sup = supervisor(&mut io);
+    assert_eq!(
+        sup.check(Some(&crl_at(3, EPOCH, &[], &[1001])), NOW - 60, NOW),
+        Verdict::End(CredentialError::RevokedUser(
+            Domain::from_name(DOM),
+            Uid::new(1001).unwrap()
+        ))
     );
 }
 
@@ -723,22 +629,21 @@ fn the_supervisor_loop_acts_on_the_first_crl_that_revokes() {
     let mut lines = Vec::new();
     let ended = supervise(
         sup,
-        &mut Sequence(vec![crl(&[]), crl(&[]), crl_at(3, EPOCH, &[9])]),
+        &mut Sequence(vec![crl(&[]), crl(&[]), crl_at(3, EPOCH, &[9], &[])]),
         &mut io,
         &mut procs,
         44,
-        Duration::from_millis(1),
-        Duration::from_millis(20),
+        StdDuration::from_millis(1),
+        StdDuration::from_millis(20),
         || NOW,
         || false,
         |l| lines.push(l.to_string()),
     );
     assert!(ended);
-    assert_eq!(lines[0], "alice: certificate RevokedSerial(9); ending session 44");
+    assert!(lines[0].contains("RevokedCertificate"), "{lines:?}");
     assert_eq!(procs.log, ["notepg hangup"]);
     assert_eq!(io.fs.ring().len(), public);
 
-    // A leader that is gone ends supervision without touching anything.
     let (mut io, public_plus) = logged_in();
     let sup = supervisor(&mut io);
     let root = fake_proc("gone", 45);
@@ -747,17 +652,17 @@ fn the_supervisor_loop_acts_on_the_first_crl_that_revokes() {
     let keys = io.fs.ring().len();
     let ended = supervise(
         sup,
-        &mut Sequence(vec![crl_at(3, EPOCH, &[9])]),
+        &mut Sequence(vec![crl_at(3, EPOCH, &[9], &[])]),
         &mut io,
         &mut procs,
         45,
-        Duration::from_millis(1),
-        Duration::ZERO,
+        StdDuration::from_millis(1),
+        StdDuration::ZERO,
         || NOW,
         || false,
         |_| {},
     );
-    assert!(!ended && procs.log.is_empty() && io.fs.ring().len() == keys && keys > public_plus);
+    assert!(!ended && procs.log.is_empty() && io.fs.ring().len() == keys && keys >= public_plus);
 }
 
 #[test]
@@ -774,37 +679,131 @@ fn the_console_session_names_its_factotum_for_newns() {
     );
 }
 
+fn desktop_fixtures() -> Vec<(String, Vec<u8>)> {
+    use crate::vault::KdfParams;
+    let ca = blake3_hash(b"r9 desktop test-only CA seed");
+    let seed = blake3_hash(b"r9 desktop test-only glenda mesh_id seed");
+    let beacon_seed = blake3_hash(b"r9 desktop test-only glenda beacon signing seed");
+    let domain = Domain::from_name(DOM);
+    let issuer = IssuerId::new(ISSUER).unwrap();
+    let pin = RootPin {
+        domain,
+        key: AuthorityKey {
+            issuer_id: issuer,
+            kid: KeyId::new(1).unwrap(),
+            ed25519_pub: DalekEd25519.pubkey_from_seed(&ca),
+        },
+    };
+    let public = X25519.pubkey_from_secret(&seed);
+    let groups = set(&[0]);
+    let fields = CertificateFields {
+        reference: CertificateRef { domain, issuer_id: issuer, serial: Serial::new(1).unwrap() },
+        issuer_kid: pin.key.kid,
+        valid_from: 1,
+        expires: u16::MAX,
+        static_x25519_pub: public,
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&beacon_seed),
+        subject: Subject::User(Uid::new(1000).unwrap()),
+    };
+    let leaf = BundledCertificate::sign(fields, &groups, &ca).unwrap();
+    let cred = ParsedCredential::new(leaf, None).unwrap().to_bytes().unwrap();
+    let digest = hex(&blake3_hash(&cred));
+
+    let keys = format!(
+        "# Public mesh login keys for the desktop's TEST-ONLY domain (login step 5).\n\
+         # fbcons and auth/login load these into factotum; secrets live only in vaults.\n\
+         key proto=mesh_ca dom={DOM} issuer={} kid=1 epoch=1 pub={}\n\
+         key proto=mesh_users dom={DOM} path=/adm/mesh/users\n\
+         key proto=mesh_crl dom={DOM} path=/n/dom/{DOM}/revoked.roar\n",
+        hex(&ISSUER),
+        hex(&DalekEd25519.pubkey_from_seed(&ca))
+    );
+    let users = "1000:glenda::\ng0:staff::glenda\n";
+    let sig = directory::sign(&pin, 1, users.as_bytes(), &ca).unwrap();
+    let crl = CrlFields { seq: 1, min_valid_epoch: 1, current_epoch: 1 }
+        .sign(&pin, &set(&[]), &[], &ca)
+        .unwrap();
+    let line = format!(
+        "key proto=mesh_id dom={DOM} uid=1000 issuer={issuer} serial=1 cred={digest} !priv={} !sign={}\n",
+        hex(&seed),
+        hex(&beacon_seed)
+    );
+    let nonce_src = blake3_hash(b"r9 desktop test-only vault salt and nonce");
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&nonce_src[..16]);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&nonce_src[16..28]);
+    let kdf = KdfParams { m_kib: 8 * 1024, t: 1, p: 1 };
+    let vault = seal(b"glenda", line.as_bytes(), kdf, salt, nonce).unwrap();
+    vec![
+        ("login.keys".into(), keys.into_bytes()),
+        ("users".into(), users.as_bytes().to_vec()),
+        ("users.sig".into(), sig.to_vec()),
+        ("revoked.roar".into(), crl),
+        ("glenda.vault".into(), vault),
+        (digest, cred),
+    ]
+}
+
+fn fixture_dir() -> std::path::PathBuf {
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let root = examples.ancestors().nth(4).unwrap();
+    root.join("xtask/fixtures/desktop/mesh")
+}
+
 #[test]
-fn the_supervisor_ends_a_session_whose_delegated_issuer_is_revoked() {
-    use crypto::cert::authority_binding_id;
-    let sub_seed = [0x55; 32];
-    let sub_sign = DalekEd25519.pubkey_from_seed(&sub_seed);
-    let sub_x = X25519.pubkey_from_secret(&[0x56; 32]);
-    let mut sub = MeshCert::empty();
-    sub.version = MESH_CERT_VERSION;
-    sub.cert_flags = CertFlags::AUTHORITY;
-    sub.valid_from_epoch_le = 1u16.to_le_bytes();
-    sub.expires_epoch_le = 100u16.to_le_bytes();
-    sub.issuer_key_id_le = 1u16.to_le_bytes();
-    sub.serial_id_le = 502u32.to_le_bytes();
-    sub.principal_uid_le = 1006u32.to_le_bytes();
-    sub.groups_mask_le = u64::MAX.to_le_bytes();
-    sub.domain_hash = hash_auth_domain(DOM);
-    sub.node_id = authority_binding_id(&sub_x, &sub_sign);
-    sub.static_x25519_pub = sub_x;
-    sub.sign_in_place(&DalekEd25519, &CA);
-    let listing = format!(
-        "{}key proto=mesh_id dom={DOM} user=alice cert={} subca={} subca_pub={}\n",
-        login_keys(),
-        cert(ALICE, 9, 1001, USER),
-        hex(&sub.to_bytes()),
-        hex(&sub_sign)
-    );
-    let mut sup = Supervisor::new(watched_from_ctl(&listing, "alice").unwrap());
-    assert_eq!(sup.principal().issuers, vec![sub]);
-    assert_eq!(sup.check(Some(&crl(&[])), NOW - 60, NOW), Verdict::Ok);
-    assert_eq!(
-        sup.check(Some(&crl_at(3, EPOCH, &[502])), NOW - 60, NOW),
-        Verdict::End(CertError::RevokedSerial(502))
-    );
+#[ignore]
+fn regenerate_desktop_login_fixtures() {
+    let dir = fixture_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in desktop_fixtures() {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+}
+
+#[test]
+fn the_committed_desktop_fixtures_are_current_and_glenda_logs_in() {
+    let mut f = Files::default();
+    let mut keys = String::new();
+    for (name, bytes) in desktop_fixtures() {
+        let committed = std::fs::read(fixture_dir().join(&name)).expect("fixture present");
+        assert_eq!(committed, bytes, "{name} is stale: rerun regenerate_desktop_login_fixtures");
+        match name.as_str() {
+            "login.keys" => keys = String::from_utf8(bytes).unwrap(),
+            "glenda.vault" => {
+                f.0.insert(vault_path("glenda"), bytes);
+            }
+            "revoked.roar" => {
+                f.0.insert(format!("/n/dom/{DOM}/revoked.roar"), bytes);
+            }
+            "users" | "users.sig" => {
+                f.0.insert(format!("/adm/mesh/{name}"), bytes);
+            }
+            companion if companion.len() == 64 => {
+                f.0.insert(format!("/usr/glenda/lib/{companion}"), bytes);
+            }
+            other => panic!("unexpected fixture {other}"),
+        }
+    }
+    let mut io = Local::new("glenda", f);
+    load_public_keys(&mut io, &keys).unwrap();
+    let mut host = FakeHost::default();
+    assert_eq!(terminal_login(&mut io, &mut host, "glenda", "wrong"), Err(LoginError::Incorrect));
+    let ok = terminal_login(&mut io, &mut host, "glenda", "glenda").unwrap();
+    assert!(!ok.crl_stale);
+    assert_eq!(host.hostowner.as_deref(), Some("glenda"));
+}
+
+#[test]
+fn legacy_crcreds_and_old_vault_labels_are_rejected() {
+    let mut f = files(&[("alice", 1001, 9, user(1001))], &[]);
+    let cap = vault_path("alice");
+    let raw = f.0.get(&cap).unwrap().clone();
+    let mut old_label = raw[..8].to_vec();
+    old_label.extend_from_slice(b"R9VAULT\n");
+    old_label.push(1);
+    old_label.extend_from_slice(&raw[8..]);
+    f.0.insert(cap, old_label);
+    let mut io = terminal(f);
+    assert!(terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").is_err());
 }

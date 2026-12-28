@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 fn start(role: &str) -> Child {
     let mut child = Command::new("/bin/factotum")
-        .args(["login-v3", "/is4/cpu-client.conf", "/bin/is4live", "deploy", "member", role])
+        .args(["login", "/is4/cpu-client.conf", "/bin/is4live", "deploy", "member", role])
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();

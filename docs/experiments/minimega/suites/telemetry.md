@@ -1,25 +1,32 @@
 # `telemetry` suite
 
-> **Status:** Planning only; all three flows are proposed and unexecuted. Fleet/minimega evidence is optional until explicitly enabled, but a selected required leg cannot be skipped.
-> **Verified against:** the planning package dated 2026-12-27.
+> **Status:** Planning only; all three flows are proposed and unexecuted on minimega. Fleet/minimega evidence is optional until explicitly enabled, but a selected required leg cannot be skipped.
+> **Reference baseline:** canonical `R9RBAC\0\0` policy, `R9CRED\0\0` identity, R9CS/R9MS/R9CF telemetry codecs, and meshviz source and host fixtures as of 2026-12-28.
 > **Scope:** Anti-congestion/quiescence, live provider requota, and sustained load with its companion full-scene/lifecycle/backend assertions.
 
 The proposed subset uses a congested `cpu01↔fossil01` link, meshviz on `term01` and `cpu04`, an unauthorized Eve client, and a signed-policy authority. The source anti-congestion scenario names a 12-node cluster; the unified harness selects its required nodes from the canonical superset and records the exact rendered set rather than creating another experiment ID.
+
+Current telemetry and policy surfaces referenced by this suite:
+
+- `R9CS0001` connection records are 64 bytes, `R9MS` aggregate edge records are 104 bytes, and `R9CF0001` coherent feedback records are 152 bytes. R9MS and R9CF owner identity is an explicit owner-kind byte plus a full-width `u64` UID: anonymous and system-pool owners use UID `0`, while domain-member and federated UIDs are full width with no sentinel or high-bit partition. R9MS carries a checked `u32` narrowing of `policy_seq` (overflow is an explicit error); R9CF carries the full-`u64` `policy_seq`.
+- Policies are canonical `R9RBAC\0\0` images bound to a verified `R9US` serving directory. The live `#m/ctl` loader accepts `rbac <policy-path> <64-hex-trust-public-key>` or `rbac-hex <hex-policy-path> <64-hex-trust-public-key>` and requires sibling `users` and `users.sig`; `domctl rbac` compiles, signs, self-checks, and atomically publishes each incremented full-`u64` sequence.
+- The current meshviz live commands are `meshviz --probe-once --live '<ip>!<port>' --domain <domain> --node <32-hex-node-id> [--expect-denied] [--repeat <n>] [--wait-file <path>]` and `meshviz --probe-soak --live '<ip>!<port>' --domain <domain> --node <32-hex-node-id> --probes <n>`. Authorized reads require `WALK`/`READ`/`STAT` under the captured policy generation; aggregate audit additionally requires `DELEGATE`; provider ceilings, guardrail denies, direct denies, and the anonymous ceiling all apply before a row is included.
+- Current host fixtures in `port/tests/mesh_stats*.rs` and `sys/src/libstd_r9/examples/meshviz/tests/probe.rs` cover the canonical record layouts, owner mapping, full-`u64` snapshot generations, policy overflow, and sealed probe behavior. Live gates must be regenerated and rerun against these canonical records and policies before any telemetry pass is claimed; host and QEMU evidence remain separate from minimega.
 
 ```mermaid
 flowchart LR
   DA[da01<br/>domctl signed RBAC policy]
   FS[fossil01<br/>telemetry and BulkPage endpoint]
-  C1[cpu01<br/>BulkPage saturation]
-  C4[cpu04<br/>Bob audit meshviz]
+  CPU1[cpu01<br/>BulkPage saturation]
+  CPU4[cpu04<br/>Bob audit meshviz]
   T[term01<br/>Larry meshviz and vdbar]
-  E[term02<br/>Eve groups 0x0000]
+  E[term02<br/>Eve empty signed group set]
   V[venti01<br/>BulkPage source]
   DA --> FS
-  V --> C1
-  C1 ==>|40 ms jitter and saturation| FS
+  V --> CPU1
+  CPU1 ==>|40 ms jitter and saturation| FS
   FS --> T
-  FS --> C4
+  FS --> CPU4
   E --> FS
 ```
 
@@ -27,7 +34,7 @@ flowchart LR
 
 **Functional oracle:** Under 40 ms jitter and BulkPage saturation, probe intervals back off, telemetry stays within budget, Eve has bounded denial/no retry storm, and switching away from meshviz yields zero remote stats packets/s within 250 ms. The detailed source budgets and companion rendering assertions are retained below.
 
-This **proposed flow** measures backoff and budgets while the link is loaded, holds Eve's policy unchanged to detect retries, and acknowledges collector cancellation before measuring the zero-emission window. Full-scene and lifecycle checks use the production presenter, not a test-only substitute.
+This **proposed flow** measures backoff and budgets while the link is loaded, holds Eve's policy and empty group set unchanged to detect retries, and acknowledges collector cancellation before measuring the zero-emission window. Full-scene and lifecycle checks use the production presenter, not a test-only substitute.
 
 ```mermaid
 sequenceDiagram
@@ -41,7 +48,7 @@ sequenceDiagram
   Note over R,E: Proposed setup, unexecuted
   R->>T: Launch Larry meshviz through production rio presenter
   R->>B: Launch Bob audit meshviz
-  R->>DA: Fix Eve policy_seq and groups 0x0000
+  R->>DA: Fix Eve full-u64 policy_seq and empty signed group set
   R->>C: Start Venti BulkPage saturation with 40 ms queueing jitter
   Note over R,E: Proposed stimulus and messages
   T->>FS: Probe remote net mesh stats during congestion
@@ -68,7 +75,8 @@ sequenceDiagram
 The complete proposed assertion set is:
 
 - probe interval stretches automatically beyond **1,100 ms** as `rttvar_us` rises; telemetry remains **≤0.2% of active link throughput** and **≤1,536 B/s idle**;
-- Eve records at most one initial `Eperm` per unauthorized peer and **zero retries** until `domctl rbac` increments `policy_seq`;
+- Eve records at most one initial `Eperm` per unauthorized peer and **zero retries** until `domctl rbac` publishes and increments the full-`u64` `policy_seq`;
+- denial caching is keyed by target and authenticated reporter/provider/principal/policy state, so an unrelated policy change does not re-enable probing;
 - after switching away, queued work is invalidated and in-flight transport actively closes with retransmission/timer suppression; remote `/net/mesh/stats` emission is exactly **0 packets/s**, with the **250 ms** window starting at cancellation acknowledgement and pre-ack/teardown bytes logged separately;
 - backbuffer poisoning proves every scheduled frame clears/renders the complete target; idle frames submit nothing;
 - alternating disjoint updates match a from-scratch oracle with no stale pixels, partial uploads, `present_damage`, or per-rectangle `show`;
@@ -78,13 +86,13 @@ The complete proposed assertion set is:
 - the all-backend path preserves ordering/clipping through CPU rasterization or supported-primitive tessellation and uses rio's production `FullScenePresenter`/`Native.present`;
 - exact Venus destination-rectangle pixels are not claimed without the corresponding wire extension and physical evidence.
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#11-telemetry); [anti-congestion/full-scene gate](../../../mesh-telemetry/Plan%20r9%20Lock-Free%20Mesh%20Connection%20Telemetry%20%26%20GPUI%20Visualizer%20Plan.md), lines 2381-2402; [cancellation requirements](../../../mesh-telemetry/VERIFICATION.md#3-mandatory-negative-and-adversarial-tests).
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#11-telemetry); [anti-congestion and full-scene design notes](../../../mesh-telemetry/Plan%20r9%20Lock-Free%20Mesh%20Connection%20Telemetry%20%26%20GPUI%20Visualizer%20Plan.md), lines 2381-2402; [cancellation requirements](../../../mesh-telemetry/VERIFICATION.md#3-mandatory-negative-and-adversarial-tests); [mesh stats host fixtures](../../../../port/tests/mesh_stats_namespace.rs).
 
 ## `telemetry.live-requota`
 
-**Functional oracle:** Move an active stream from 50M to a 4M provider ceiling through signed policy seq 1→2; converge to **4 MiB/s ±10% within 300 ms** without reconnect. Session/policy continuity is functional; timing/throughput tolerances are benchmarks until approved for the venue.
+**Functional oracle:** Move an active stream from 50M to a 4M provider ceiling through signed canonical policy seq 1→2; converge to **4 MiB/s ±10% within 300 ms** without reconnect. Session/policy continuity is functional; timing/throughput tolerances are benchmarks until approved for the venue.
 
-The **proposed flow** holds one sealed session and socket across `Tlease_revoke`, verifies the new signed sequence, and records the convergence measurement independently.
+The **proposed flow** holds one sealed session and socket across `Tlease_revoke`, verifies the new signed canonical `R9RBAC\0\0` sequence, and records the convergence measurement independently.
 
 ```mermaid
 sequenceDiagram
@@ -93,7 +101,7 @@ sequenceDiagram
   participant C as Active streaming client
   participant FS as fossil01 provider and stats
   Note over R,FS: Proposed setup, unexecuted
-  R->>DA: Sign policy_seq 1 with sustainedBps 50M
+  R->>DA: Sign canonical R9RBAC policy_seq 1 with sustainedBps 50M
   C->>FS: Open active Tstream on held sealed session
   FS-->>C: Apply initial provider ceiling and record socket identity
   Note over R,FS: Proposed stimulus and messages
@@ -102,7 +110,7 @@ sequenceDiagram
   FS->>C: Send Tlease_revoke and apply replacement stream credit
   C->>FS: Continue same Tstream without reconnect or capability reissue
   FS-->>R: Expose EXT_OBINARY stats and measured throughput
-  R->>FS: Verify socket session and policy generation after convergence
+  R->>FS: Verify socket session and full-u64 policy generation after convergence
   Note over R,FS: Proposed assertions
   R->>R: Verify signed sequence 1 to 2 and 50M to 4M ceiling
   R->>R: Verify zero socket reconnects and continuous session policy identity
@@ -112,7 +120,7 @@ sequenceDiagram
   R->>R: Close stream and clean isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#11-telemetry); [live requota gate](../../../mesh-telemetry/Plan%20r9%20RBAC%20Feedback-Driven%20Rate%20Limiting%20%26%20Congestion%20Control%20Specification.md), lines 1134-1135.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#11-telemetry); [feedback-driven rate limiting and congestion control design notes](../../../mesh-telemetry/Plan%20r9%20RBAC%20Feedback-Driven%20Rate%20Limiting%20%26%20Congestion%20Control%20Specification.md), lines 1134-1135.
 
 ## `telemetry.sustained-load`
 
@@ -152,7 +160,7 @@ sequenceDiagram
 
 The companion assertions retain all full-scene requirements listed for `telemetry.anti-congestion-quiescence`: complete-target clears, no idle submission, from-scratch equivalence for disjoint updates, no stale/partial/damage/per-rectangle presentation, primitive ordering/clipping, expected atlas pixels, no double presentation or invalid V3D/Venus substitution, release/vsync presentation with bounded queues, node/quad/solver removal, empty-background behavior, `ForceLayout` equivalence, CPU/supported-primitive backend correctness, and production `FullScenePresenter`/`Native.present`. Atlas eviction must not release current-frame tiles; empty graphs retain chrome but no graph primitives. Exact Venus destination-rectangle pixels remain unclaimed without the wire extension and physical evidence.
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#11-telemetry); [G13 sustained load](../../../mesh-telemetry/VERIFICATION.md#2-acceptance-matrix), line 38; [rendering companion](../../../mesh-telemetry/Plan%20r9%20Lock-Free%20Mesh%20Connection%20Telemetry%20%26%20GPUI%20Visualizer%20Plan.md), lines 2391-2402.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#11-telemetry); [sustained-load acceptance criteria](../../../mesh-telemetry/VERIFICATION.md#2-acceptance-matrix), line 38; [rendering companion design notes](../../../mesh-telemetry/Plan%20r9%20Lock-Free%20Mesh%20Connection%20Telemetry%20%26%20GPUI%20Visualizer%20Plan.md), lines 2391-2402.
 
 ## Benchmarks
 

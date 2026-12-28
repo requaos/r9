@@ -12,7 +12,7 @@
   };
 
   mesh.rbac = {
-    policySeq = 42;
+    policySeq = "18446744073709551615";
     quotaProfiles = {
       memberInteractive = {
         sustainedBps = "250M";
@@ -41,10 +41,12 @@
     };
     roles = {
       dev = {
+        groups = [ "dev" "import" "4294967297" ];
         allow = [ "walk" "read" "write" ];
         quota = "memberInteractive";
       };
       publicGuest = {
+        groups = [ "18446744073709551615" ];
         allow = [ "walk" "read" "stat" ];
         quota = "anonPublicRead";
       };
@@ -62,11 +64,26 @@
     federation = {
       providers."north.roads.r9" = {
         slot = 1;
+        groupCeiling = [ "dev" "import" ];
+        groupClaims = {
+          import = {
+            role = "dev";
+            required = [ "dev" ];
+          };
+        };
+        projections = {
+          "16" = "import";
+          "64" = "dev";
+        };
+        mappings = {
+          "0" = "18446744073709551615";
+          "4011" = "9007199254740993";
+        };
         ceilingQuota = "gpuInferencePublic";
       };
     };
     principalOverrides = {
-      "local:1001" = "memberInteractive";
+      "local:9007199254740993" = "memberInteractive";
     };
   };
 

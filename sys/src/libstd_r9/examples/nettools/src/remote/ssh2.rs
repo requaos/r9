@@ -10,10 +10,9 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
-use crypto::cert::{DalekEd25519, Ed25519Signer, Ed25519Verifier};
 use crypto::kdf::{hkdf_expand, hkdf_extract};
+use crypto::key::{DalekEd25519, Dh25519, Ed25519Signer, Ed25519Verifier, X25519};
 use crypto::mac::{blake3_hash, blake3_keyed, verify_keyed};
-use crypto::noise_ik::{Dh25519, X25519};
 use crypto::page::chacha20_xor;
 use sha2::{Digest, Sha256};
 use ssh_cipher::aead::{AeadInOut as _, KeyInit as _};

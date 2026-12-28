@@ -30,6 +30,17 @@
     pipeProcMacros = true;
   };
 
+  users.principals = {
+    glenda = {
+      uid = "9007199254740993";
+      groups = [ "wheel" "compute" ];
+    };
+    drawterm = {
+      uid = "18446744073709551615";
+      groups = [ "members" ];
+    };
+  };
+
   users.users = {
     glenda = {
       home = "/usr/glenda";

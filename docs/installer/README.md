@@ -3,10 +3,12 @@
 This guide covers the first-boot installer on the default Raspberry Pi 4B image:
 what the image boots, the nine-step graphical/TUI wizard, what applying it
 changes, how it relates to non-destructive `r9-rebuild` operations, and how to
-verify the result. The authoritative design is in
-[`RASPI4B-FIRST-BOOT-INSTALLER-PLAN.md`](../../.planning/desktop-milestone/RASPI4B-FIRST-BOOT-INSTALLER-PLAN.md)
+verify the result. Design rationale is recorded in the
+[first-boot installer plan](../../.planning/desktop-milestone/RASPI4B-FIRST-BOOT-INSTALLER-PLAN.md)
 and
-[`RASPI4B-GUIDED-MESH-PROVISIONING-PLAN.md`](../../.planning/desktop-milestone/RASPI4B-GUIDED-MESH-PROVISIONING-PLAN.md).
+[guided mesh provisioning plan](../../.planning/desktop-milestone/RASPI4B-GUIDED-MESH-PROVISIONING-PLAN.md);
+the current canonical behavior is defined by the source and the
+[canonical mesh and RBAC contract](../../.planning/CANONICAL-MESH-RBAC-CONTRACT.md).
 
 Companion guides in this directory:
 
@@ -24,15 +26,15 @@ Companion guides in this directory:
   and bare-metal checks, including the hardware-pending Pi evidence.
 
 > **Status.** The host implementation and composed host seams for the
-> installer, factory reset, shared catalog, layout editor, enrolled `r9term`
-> login, `meshsetup`, networking and remote package staging are integrated and
-> covered by host tests. Both aarch64 `rpi4b-installer-full` and
-> `rpi4b-installer-tiny` image derivations build and their staged `gen-0000`
-> roots were inspected; the `boot-r9-installer` QEMU stage 1 install-medium
-> path passed. Full-image guest acceptance, QEMU stage 2, and Raspberry Pi 4B
+> installer, factory reset, shared catalog, layout editor, canonical enrolled
+> `r9term` login, `meshsetup`, networking, and remote package staging are
+> integrated and covered by host tests. The staged `gen-0000` layouts and a
+> partial `boot-r9-installer` stage-1 install-medium run are recorded in
+> [acceptance.md](acceptance.md); they are not a canonical full-image guest
+> pass. Full-image guest acceptance, QEMU stage 2, and Raspberry Pi 4B
 > bare-metal evidence remain **pending**; see [acceptance.md](acceptance.md).
-> The semantics below follow the approved plans and the implementation's exact
-> flags are used.
+> The semantics below follow the current source and its exact flags; old
+> legacy profile/enrollment modes are not supported.
 
 ## 1. Boot model: `gen-0000` vs configured generations
 
@@ -81,8 +83,9 @@ listeners.
 
 The wizard extends the existing `inst::wizard::WizardCore` with a `r9-gpui`
 frontend and an automatic `/dev/cons` TUI fallback. Secrets are entered in
-masked/protected fields and never placed in Nix, previews, logs, URLs or
-process arguments.
+masked/protected fields and never placed in Nix, previews, logs, URLs, status
+files, or process arguments; staged mesh identity and protected vault material
+are regenerated from empty state during factory apply.
 
 ### Step 1 — Welcome and reset warning
 
@@ -102,21 +105,32 @@ Fields:
 
 Create flow:
 
-- generates a new CA and domain PSK through the `meshsetup` library; never
+- generates a new canonical domain through the `meshsetup` library: random
+  issuer ID/root key, domain PSK, server X25519/Ed25519 identity, signed
+  `R9US` directory, initial `R9CRL\0\0\0` CRL, first-user `R9CRED\0\0`
+  credential, and canonical `R9VAULT\0` vault with digest companion; never
   reuses the test-only fixture CA or a previous installation's keys;
 - configures the same domain for `cpusrv` and the guided mesh flow.
 
 Join flow:
 
-- selects a discovered domain or enters an authority endpoint;
-- imports an offline enrollment bundle/URI or completes the existing ticket
-  flow;
-- never generates a new CA for a joined node;
-- verifies SAS and granted groups before enabling dependent services;
-- when `--join-material-dir` supplies the authority-issued material, an
-  optional `client.x25519` matching the offline bundle's user certificate
-  lets `join_domain` seal the first-user vault (and later Wi-Fi entries)
-  without generating a local CA.
+- selects an existing domain/topology and supplies the canonical offline
+  enrollment material (or `--join-material-dir`): one exact `R9ENROL\0` file
+  plus its `r9enroll://` verification QR and six-digit SAS. `inst` stages the
+  bundle/QR (`approved.r9join`, `approved.r9qr`) and calls `meshsetup join`;
+- does **not** support an online ticket flow inside the installer or
+  `meshsetup`; online ticket issuance is a separate canonical `enrollsrv` /
+  `auth/enroll` workflow and is not wired into `inst` join. A joined node
+  never generates or retains a local CA key;
+- verifies the QR/file commitment, domain/authority anchor, credential chains,
+  SAS, and granted groups before enabling dependent services;
+- when `--join-material-dir` supplies authority-issued material, it reads
+  `server.cred`, `revoked.roar`, `users`, `users.sig`, `server.x25519`,
+  optional `server.ed25519`, `dom.psk`/`psk`, and optional
+  `client.x25519`/`client.ed25519` alongside the offline bundle/QR; with the
+  client key and signing key, `join_domain` seals the first-user canonical
+  vault without generating a local CA. Missing bundle, QR, or SAS verification
+  fails before apply.
 
 ### Step 3 — First user and networking
 
@@ -134,10 +148,10 @@ Fields:
   remote package source.
 
 The installer reuses the multi-NIC and Wi-Fi controller mechanisms; it may use
-the network for domain joining and package downloads but starts no remote
-listeners. Passwords and Wi-Fi secrets stay in protected memory and are sealed
-into the new user's vault/factotum state (`proto=pass service=wifi ...` for
-Wi-Fi). The first console username/password and the mesh domain PSK are
+the network for package downloads but starts no remote listeners during apply
+staging. Passwords and Wi-Fi secrets stay in protected memory and are sealed
+into the new user's canonical `R9VAULT\0` vault (`proto=pass service=wifi ...`
+for Wi-Fi). The first console username/password and the mesh domain PSK are
 distinct credentials and remain distinct in the UI and storage model.
 
 ### Step 4 — Desktop appearance and rio behavior
@@ -358,7 +372,7 @@ The wizard's CLI flags include:
 inst --tui | --gui | --non-interactive [--dry-run] [--stage-dir <dir>]
      [--root <dir>] [--disk-device <device>] [--fossil-root <device>]
      [--sysname <name>] [--domain <domain>] [--topology 1a|1b|2]
-     [--disk <index>|--diskless] [--arch <x86_64|aarch64>]
+     [--disk <index>|--diskless] [--arch <x86_64|aarch64|riscv64>]
      [--r9-rebuild <path>] [--yes]
      [--factory-reset --confirm-reset ERASE] [--password-file <path>]
      [--user <name>] [--uid <n>]
@@ -370,9 +384,12 @@ inst --tui | --gui | --non-interactive [--dry-run] [--stage-dir <dir>]
 `--yes` authorizes the existing additive/normal install path; it is not the
 factory-reset confirmation. Interactive GUI/TUI confirmation sets the explicit
 factory-reset authorization; non-interactive destructive runs require
-`--factory-reset --confirm-reset ERASE`. Package blobs and mesh identity are
-staged before `r9-rebuild factory-reset` is invoked; a staging/network failure
-never invokes the destructive command.
+`--factory-reset --confirm-reset ERASE`. Package blobs and canonical mesh
+identity (`meshsetup create` or `meshsetup join` from the offline bundle/QR and
+material) are staged before `r9-rebuild factory-reset` is invoked; a
+staging/network/verification failure never invokes the destructive command.
+`--dry-run` stages `hardware.nix`/`configuration.nix` and never invokes
+`r9-rebuild`; `--root` with `--join-material-dir` is the joined staging path.
 
 ## 5. Host build and tests
 
@@ -398,6 +415,11 @@ cargo check --manifest-path xtask/Cargo.toml
 pre-existing 96-byte argv-ceiling tests do not fail on long default temp paths.
 `gates/installer/composed-checks.sh` exercises non-destructive `inst --dry-run`
 staging only; it does not claim a QEMU guest or bare-metal pass.
+`gates/installer/validate-fixtures.sh` checks the documentation/fixture
+contract; keep the machine-readable acceptance/negative-matrix artifacts in
+`xtask/fixtures/installer/` synchronized with the canonical enrollment/profile
+behavior when those fixtures are updated. Host tests do not replace guest or
+hardware evidence.
 
 ## 6. Bare-metal build, flash and verification (hardware-pending)
 
@@ -436,7 +458,9 @@ path refuses the host root disk. The serial console is GPIO 14 (TX), GPIO 15
    full, confirm offline staging succeeds.
 4. On the final review page confirm the generated Nix shows no password, PSK,
    private key, Wi-Fi secret or remote-source credential. Type `ERASE` and
-   apply.
+   apply. For a join topology, confirm the canonical offline `R9ENROL\0` file,
+   verification QR, SAS, and authority material were supplied and staged; an
+   online ticket cannot be used as an installer join.
 5. After reboot and activation, log in as the new user with the new password.
    Expected evidence on the Pi:
 
@@ -456,9 +480,12 @@ path refuses the host root disk. The serial console is GPIO 14 (TX), GPIO 15
 
    Verify the selected `services.desktop` values in `/cfg/r9/configuration.nix`
    and `svc/desktop.cfg`, auto-start windows appear in their saved workspaces
-   and scaled positions on the real desktop, and selected services run.
+   and scaled positions on the real desktop, and selected services run. For a
+   guided mesh node, `meshsetup verify` reports canonical persisted state,
+   runtime projection, public `login.keys`, and listener readiness; secret
+   files are `0600` and public files `0644`.
 6. Select `gen-0000` again from the boot menu, type `ERASE`, and reinstall.
    Prove previous users/data/credentials are gone and the new setup is
    required. See [acceptance.md](acceptance.md) for the full negative matrix
    and [mesh-enrollment-and-r9term.md](mesh-enrollment-and-r9term.md) for the
-   remote `r9term` enrollment/reconnect step.
+   remote `r9term` canonical offline enrollment/reconnect step.

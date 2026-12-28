@@ -88,7 +88,7 @@ fun QrEnrollmentScreen(
         ) {
             Text(
                 text = if (granted) {
-                    "Scan an r9enroll://v1/ invitation"
+                    "Scan an r9enroll:// invitation"
                 } else {
                     "Camera permission is required to enroll"
                 },

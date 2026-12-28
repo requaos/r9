@@ -214,6 +214,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpusrv"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "meshsession",
+ "r9-9p",
+ "r9-cmdlib",
+ "r9-identity-store",
+ "r9term-proto",
+ "zeroize",
+]
+
+[[package]]
 name = "crypto"
 version = "0.1.0"
 dependencies = [
@@ -619,6 +632,7 @@ name = "meshsession"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "ds",
  "r9-9p",
  "r9-identity-transport",
  "r9term-proto",
@@ -629,7 +643,9 @@ dependencies = [
 name = "nettools"
 version = "0.1.0"
 dependencies = [
+ "cpusrv",
  "crypto",
+ "ds",
  "etherparse",
  "factotum",
  "httparse",
@@ -637,6 +653,8 @@ dependencies = [
  "meshsession",
  "r9-9p",
  "r9-cmdlib",
+ "r9-identity-store",
+ "r9-rbac",
  "rustls",
  "rustls-pemfile",
  "rustls-rustcrypto",

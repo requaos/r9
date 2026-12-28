@@ -1,4 +1,4 @@
-//! Host-only R9IDSET1 known answers. No dependency on the production set or codec.
+//! Host-only R9IDSET known answers. No dependency on the production set or codec.
 
 pub struct Vector {
     pub name: &'static str,
@@ -18,7 +18,7 @@ fn hex(text: &str) -> Vec<u8> {
 }
 
 fn case(name: &'static str, ids: Vec<u64>, fields: &str) -> Vector {
-    let mut wire = b"R9IDSET1".to_vec();
+    let mut wire = b"R9IDSET\0".to_vec();
     wire.extend(hex(fields));
     Vector { name, ids, wire }
 }

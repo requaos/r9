@@ -10,6 +10,13 @@ publish = false
 # `cargo xtask std --arch <arch> --program r9-infer`.
 [workspace]
 
+[lib]
+test = false
+
+[[bin]]
+name = "r9-infer"
+test = false
+
 [features]
 default = []
 # Enable the SpacemiT K1 IME `smt.vmadot` matrix path on riscv64.

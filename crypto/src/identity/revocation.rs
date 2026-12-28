@@ -1,24 +1,13 @@
+use super::wire::{
+    CRL_HEADER_LEN, CRL_LABEL as LABEL, CRL_LIMITS, CRL_MAGIC as MAGIC, CRL_TBS_LEN as TBS_LEN,
+    MAX_CRL_ISSUERS, MAX_CRL_LEN, MAX_REVOCATIONS_PER_UPDATE,
+};
 use super::{CertificateRef, Domain, IssuerId, Revocations, RootPin, Uid};
-use crate::cert::{DalekEd25519, Ed25519Signer, Ed25519Verifier};
 use crate::crl::{Advance, CrlStamp, Freshness, Stale, freshness};
+use crate::key::{DalekEd25519, Ed25519Signer, Ed25519Verifier};
 use crate::mac::blake3_hash;
 use alloc::vec::Vec;
 use ds::idset64::{self, IdSet64, Limits};
-
-const MAGIC: &[u8; 8] = b"R9CRL002";
-const LABEL: &[u8] = b"r9 mesh crl v2\0";
-const TBS_LEN: usize = 112;
-pub const CRL_HEADER_LEN: usize = 176;
-pub const MAX_CRL_ISSUERS: usize = 4096;
-pub const MAX_REVOCATIONS_PER_UPDATE: usize = 4096;
-pub const CRL_LIMITS: Limits = Limits {
-    bytes: 16 * 1024 * 1024,
-    buckets: 262_144,
-    containers: 524_288,
-    members: 1 << 32,
-    charge: 96 * 1024 * 1024,
-};
-pub const MAX_CRL_LEN: usize = CRL_HEADER_LEN + 16 * MAX_CRL_ISSUERS + CRL_LIMITS.bytes;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CrlError {

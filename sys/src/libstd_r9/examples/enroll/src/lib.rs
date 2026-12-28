@@ -1,45 +1,32 @@
-//! `auth/enroll`: give this machine or person a domain identity (login
-//! step 6, `LOGIN-MESH-DESIGN.md` §5c and §11).
+//! `auth/enroll`: canonical domain identity enrollment (login step 6).
 //!
-//! 1. factotum makes the X25519 key itself (ctl `key proto=mesh_id dom=<d>
-//!    !priv?`); this program only ever reads its `pub=`.
-//! 2. The claim, `ticket_id || pub || Keyed_BLAKE3(token, pub)`, goes to the
-//!    domain's enrollment service (`/mnt/enroll/claim`, or `tcp!h!p` over 9P),
-//!    which answers an `R9EB1` bundle: the new `MeshCert`, the entry
-//!    gateway's certificate and the domain PSK wrapped under the token.
-//! 3. The bundle is verified against the invite's trust anchor (`mesh_ca`),
-//!    the CRL when one is given, the requested role and the pending key.
-//! 4. factotum installs the trust anchor, the PSK, the gateway peer and the
-//!    certificate (completing the pending key; it re-verifies).
-//! 5. Proof of possession: the first `noise_ik` handshake with the gateway,
-//!    whose [`pop::serve`] reports it to enrollsrv's `pop` before answering.
-//! 6. factotum seals the identity, the trust anchor and the PSK into the
-//!    `R9VAULT` vault (ctl `seal`) that `factotum -v` and login unlock.
-//!
-//! An offline (`R9QR1` kind 2) invite carries a certificate the authority
-//! signed for a key `auth/enroll -k` made earlier; it is installed and
-//! sealed the same way, with no claim and no proof (the authority saw the key).
+//! 1. Factotum makes the X25519 key itself (`key proto=mesh_id dom=<d> !priv?`);
+//!    this program only ever reads its public half.
+//! 2. The 80-byte claim goes to the domain's enrollment service.
+//! 3. The returned `R9ENROL\0` bundle is verified against the invitation's
+//!    pinned root, the fresh canonical CRL, current epoch and pending key.
+//! 4. Factotum installs the trust anchor, PSK, gateway peer and canonical
+//!    `R9CRED\0\0` credential.
+//! 5. Proof of possession completes over the authenticated gateway handshake.
+//! 6. Factotum seals the identity into the canonical `R9VAULT\0` vault.
 
 #![forbid(unsafe_code)]
 
 pub mod pop;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub mod provision_v2;
-pub use r9_enroll_v2 as v2;
+pub mod provision;
 
 use std::io::{Read, Write};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
-use crypto::cert::{
-    CertFlags, DalekEd25519, InlineAuthorityDir, MeshCert, NoRevocations, RoaringCrl, RoaringSet,
-    SignedCrlHeader, hash_auth_domain,
-};
+use crypto::identity::{Certificate, CrlState, Principal, RootPin, Subject, VerifiedCrl};
 use factotum::attr::AttrList;
 use factotum::login::FactotumIo;
-use meshsession::{Framing, Params, RpcLine};
+use meshsession::RpcLine;
 use r9_9p::client::Client;
-use r9term_proto::qr_enroll::{
-    EnrollBundle, QrEnrollmentInvite, build_claim_request, parse_qr_uri, verify_enroll_bundle_as,
-    verify_offline_invite, wrap_psk,
+use r9term_proto::enrollment::{
+    EnrollmentQr, EnrollmentTrust, ParsedBundle, QrKind, build_claim_request, wrap_psk,
 };
 
 /// The mesh service name a gateway's proof-of-possession responder answers.
@@ -64,27 +51,24 @@ impl Role {
         }
     }
 
-    fn leaf_roles(self) -> u8 {
-        match self {
-            Role::Node => CertFlags::NODE,
-            Role::User => CertFlags::NODE | CertFlags::USER,
-        }
-    }
-
-    fn check(self, cert: &MeshCert) -> Result<(), String> {
-        if cert.cert_flags & CertFlags::AUTHORITY != 0 {
-            return Err("the authority issued an AUTHORITY certificate".into());
-        }
-        let user = cert.cert_flags & CertFlags::USER != 0;
-        match (self, user) {
-            (Role::Node, true) => Err("a node enrollment got a user certificate".into()),
-            (Role::User, false) => Err("a user enrollment got a node certificate".into()),
-            _ => Ok(()),
+    fn check(self, cert: &Certificate) -> Result<(), String> {
+        match (self, cert.fields.subject) {
+            (Role::Node, Subject::Node) => Ok(()),
+            (Role::User, Subject::User(_)) => Ok(()),
+            (Role::Node, Subject::User(_)) => {
+                Err("a node enrollment got a user certificate".into())
+            }
+            (Role::User, Subject::Node) => {
+                Err("a user enrollment got a node certificate".into())
+            }
+            (_, Subject::Authority(_)) => {
+                Err("the authority issued an AUTHORITY certificate".into())
+            }
         }
     }
 }
 
-/// The one claim exchange: 80 bytes in, the bundle out.
+/// The one claim exchange: 80 bytes in, the canonical bundle out.
 pub trait Claim {
     fn claim(&mut self, request: &[u8; 80]) -> Result<Vec<u8>, String>;
 }
@@ -118,7 +102,7 @@ impl Claim for FileClaim {
             .open(&path)
             .map_err(|e| format!("{path}: {e}"))?;
         f.write_all(request).map_err(|e| format!("{path}: {e}"))?;
-        let mut out = vec![0u8; 1024];
+        let mut out = vec![0u8; 264 * 1024];
         let n = f.read(&mut out).map_err(|e| format!("{path}: {e}"))?;
         out.truncate(n);
         Ok(out)
@@ -141,7 +125,7 @@ pub fn ninep_exchange<S: Read + Write>(
     }
     c.open(1, if answer { r9_9p::ORDWR } else { r9_9p::OWRITE }).map_err(e)?;
     c.write(1, 0, data).map_err(e)?;
-    let out = if answer { c.read(1, 0, 4096).map_err(e)? } else { Vec::new() };
+    let out = if answer { c.read(1, 0, 264 * 1024).map_err(e)? } else { Vec::new() };
     let _ = c.clunk(1);
     let _ = c.clunk(0);
     Ok(out)
@@ -168,6 +152,13 @@ impl Drop for VaultTarget {
     }
 }
 
+/// A local canonical CRL file and its trusted publication time.
+pub struct CrlSource {
+    pub bytes: Vec<u8>,
+    pub published_unix: u64,
+    pub path: Option<String>,
+}
+
 /// One enrollment's settings.
 pub struct Options {
     pub role: Role,
@@ -175,9 +166,9 @@ pub struct Options {
     pub name: Option<String>,
     /// Re-enroll a domain that already has a certified key.
     pub force: bool,
-    /// The domain's signed `revoked.roar`, and the path factotum reads it at.
-    pub crl: Option<(Vec<u8>, Option<String>)>,
-    /// The current epoch, when the caller knows better than the bundle.
+    /// The domain's canonical CRL and the path factotum reads it at.
+    pub crl: Option<CrlSource>,
+    /// Validity/epoch floor, when the caller knows better than the CRL.
     pub epoch: Option<u16>,
     /// `None` keeps the identity in factotum's memory only.
     pub vault: Option<VaultTarget>,
@@ -188,13 +179,13 @@ pub struct Options {
 pub struct Report {
     pub dom: String,
     pub role: Role,
-    pub principal_uid: u32,
-    pub serial: u32,
+    pub principal_uid: u64,
+    pub serial: u64,
     pub public: [u8; 32],
     /// The gateway confirmed the first handshake to enrollsrv.
     pub proved: bool,
     pub vault: Option<String>,
-    /// What the domain authority must run so a user can log in (owner Q1).
+    /// What the domain authority must run so a user can log in.
     pub directory_request: Option<String>,
 }
 
@@ -254,30 +245,6 @@ fn check_dom(dom: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Verify a signed CRL against the root and the bundle's delegated issuer.
-pub fn verified_crl(
-    raw: &[u8],
-    dom: &str,
-    dir: &InlineAuthorityDir,
-    epoch: u16,
-) -> Result<RoaringCrl, String> {
-    let (header, serials, uids) = SignedCrlHeader::decode_and_verify_chained(
-        &DalekEd25519,
-        &NoRevocations,
-        dir,
-        raw,
-        &hash_auth_domain(dom),
-        epoch,
-        0,
-    )
-    .map_err(|e| format!("CRL refused: {e:?}"))?;
-    Ok(RoaringCrl {
-        serials: RoaringSet::from_bytes(serials).map_err(|e| format!("CRL serials: {e:?}"))?,
-        uids: RoaringSet::from_bytes(uids).map_err(|e| format!("CRL uids: {e:?}"))?,
-        min_valid_epoch: header.min_valid_epoch(),
-    })
-}
-
 struct RpcConv<'a, F: FactotumIo> {
     io: &'a mut F,
     conv: usize,
@@ -291,24 +258,24 @@ impl<F: FactotumIo> RpcLine for RpcConv<'_, F> {
 
 struct Anchor {
     dom: String,
-    kid: u16,
-    ca_pub: [u8; 32],
+    pin: RootPin,
 }
 
 /// Refuse a factotum that trusts another authority for `dom`, and say
 /// whether it needs the invite's anchor.
 fn anchor_needed<F: FactotumIo>(io: &mut F, a: &Anchor) -> Result<bool, String> {
     let cas = listed(io, "mesh_ca", &a.dom)?;
+    let pubkey = a.pin.key.ed25519_pub;
     if cas.is_empty() {
         return Ok(true);
     }
-    if cas.iter().any(|k| k.find_val("pub").and_then(unhex32) != Some(a.ca_pub)) {
+    if cas.iter().any(|k| k.find_val("pub").and_then(unhex32) != Some(pubkey)) {
         return Err(format!("factotum trusts another authority for dom {}", a.dom));
     }
     Ok(false)
 }
 
-/// Install the trust anchor, CRL, PSK, gateway peer and certificate.
+/// Install the trust anchor, CRL, PSK, gateway peer and canonical credential.
 #[allow(clippy::too_many_arguments)]
 fn install<F: FactotumIo>(
     io: &mut F,
@@ -316,9 +283,9 @@ fn install<F: FactotumIo>(
     epoch: u16,
     crl_path: Option<&str>,
     psk: &[u8; 32],
-    edge: Option<&MeshCert>,
-    cert: &MeshCert,
-    subca: Option<(&MeshCert, &[u8; 32])>,
+    gateway: &Certificate,
+    gateway_credential: &[u8],
+    credential: &[u8],
 ) -> Result<(), String> {
     let dom = &a.dom;
     let ctl = |io: &mut F, line: &str| io.ctl_write(line).map_err(|e| format!("factotum: {e}"));
@@ -327,8 +294,8 @@ fn install<F: FactotumIo>(
             io,
             &format!(
                 "key proto=mesh_ca dom={dom} kid={} epoch={epoch} pub={}",
-                a.kid,
-                hex(&a.ca_pub)
+                a.pin.key.kid,
+                hex(&a.pin.key.ed25519_pub)
             ),
         )?;
     }
@@ -339,13 +306,11 @@ fn install<F: FactotumIo>(
     }
     let mut psk_hex = hex(psk);
     let mut lines = vec![format!("key proto=mesh_peer dom={dom} !psk={psk_hex}")];
-    if let Some(edge) = edge {
-        lines.push(format!(
-            "key proto=mesh_peer dom={dom} node={} rs={} !psk={psk_hex}",
-            hex(&edge.node_id),
-            hex(&edge.static_x25519_pub)
-        ));
-    }
+    lines.push(format!(
+        "key proto=mesh_peer dom={dom} node={} rs={} !psk={psk_hex}",
+        hex(&gateway.fields.node_id().0),
+        hex(&gateway.fields.static_x25519_pub)
+    ));
     wipe_string(&mut psk_hex);
     let mut result = Ok(());
     for line in &mut lines {
@@ -355,11 +320,11 @@ fn install<F: FactotumIo>(
         wipe_string(line);
     }
     result?;
-    let mut line = format!("key proto=mesh_id dom={dom} cert={}", hex(&cert.to_bytes()));
-    if let Some((sub, sub_pub)) = subca {
-        line.push_str(&format!(" subca={} subca_pub={}", hex(&sub.to_bytes()), hex(sub_pub)));
-    }
-    ctl(io, &line)
+    let _ = gateway_credential;
+    let mut line = format!("key proto=mesh_id dom={dom} cred={}", hex(credential));
+    let r = ctl(io, &line);
+    wipe_string(&mut line);
+    r
 }
 
 fn seal<F: FactotumIo>(io: &mut F, dom: &str, vault: &VaultTarget) -> Result<(), String> {
@@ -378,17 +343,24 @@ fn seal<F: FactotumIo>(io: &mut F, dom: &str, vault: &VaultTarget) -> Result<(),
     r
 }
 
-fn directory_request(role: Role, dom: &str, name: Option<&str>, uid: u32) -> Option<String> {
+fn directory_request(role: Role, dom: &str, name: Option<&str>, uid: u64) -> Option<String> {
     (role == Role::User).then(|| {
         format!(
-            "domctl users add dom={dom} name={} uid={uid}\ndomctl users sign dom={dom} ca_key=<authority key>",
+            "authority must publish a signed R9US directory entry for dom={dom} user={} uid={uid}",
             name.unwrap_or("<login name>")
         )
     })
 }
 
-/// Enroll from a scanned invite.  `claim` reaches the enrollment service and
-/// `dial` the invite's gateway; both are only used for an online ticket.
+fn crl_state(pin: &RootPin, source: &CrlSource, now_unix: u64) -> Result<CrlState, String> {
+    let verified = VerifiedCrl::verify(&source.bytes, pin, source.published_unix)
+        .map_err(|e| format!("CRL refused: {e:?}"))?;
+    let mut state = CrlState::default();
+    state.publish(verified, now_unix).map_err(|e| format!("CRL refused: {e:?}"))?;
+    Ok(state)
+}
+
+/// Enroll from a scanned canonical online invitation.
 pub fn enroll<F, C, D, S>(
     io: &mut F,
     uri: &str,
@@ -402,155 +374,83 @@ where
     D: FnOnce(&str) -> Result<S, String>,
     S: Read + Write,
 {
-    let invite = parse_qr_uri(uri).map_err(|e| format!("invite refused: {e:?}"))?;
+    let invite = EnrollmentQr::from_uri(uri).map_err(|e| format!("invite refused: {e:?}"))?;
     check_dom(invite.domain())?;
-    let anchor = Anchor {
-        dom: invite.domain().to_string(),
-        kid: invite.ca_kid(),
-        ca_pub: *invite.ca_ed25519_pub(),
+    let QrKind::OnlineTicket { one_time_token, enroll_endpoint, .. } = invite.kind() else {
+        return Err("offline verification QR requires auth/enroll stage with the enrollment file"
+            .into());
     };
-    anchor_needed(io, &anchor)?;
-    match &invite {
-        QrEnrollmentInvite::OnlineTicket { .. } => online(io, &invite, &anchor, opts, claim, dial),
-        QrEnrollmentInvite::OfflineBundle { .. } => offline(io, &invite, &anchor, opts),
-    }
-}
-
-fn online<F, C, D, S>(
-    io: &mut F,
-    invite: &QrEnrollmentInvite,
-    a: &Anchor,
-    opts: &Options,
-    claim: &mut C,
-    dial: D,
-) -> Result<Report, String>
-where
-    F: FactotumIo,
-    C: Claim,
-    D: FnOnce(&str) -> Result<S, String>,
-    S: Read + Write,
-{
-    let QrEnrollmentInvite::OnlineTicket {
-        one_time_token,
-        edge_x25519_pub,
-        edge_node_id,
-        edge_dial,
-        ..
-    } = invite
-    else {
-        return Err("not an online invite".into());
-    };
+    let _ = enroll_endpoint;
+    let a = Anchor { dom: invite.domain().to_string(), pin: *invite.anchor() };
+    anchor_needed(io, &a)?;
     let dom = a.dom.as_str();
     let public = keygen(io, dom, opts.force)?;
     let request = build_claim_request(one_time_token, &public);
     let raw = claim.claim(&request).map_err(|e| format!("claim refused: {e}"))?;
-    let bundle = EnrollBundle::from_bytes(&raw).map_err(|e| format!("bundle refused: {e:?}"))?;
-    let epoch = opts.epoch.unwrap_or(bundle.current_epoch);
-    let delegated = bundle.has_subca.then_some((
-        bundle.user_cert.issuer_key_id(),
-        bundle.subca_cert,
-        bundle.subca_ed25519_pub,
-    ));
-    let dir = InlineAuthorityDir { root_kid: a.kid, root_ed25519_pub: a.ca_pub, delegated };
-    let crl = match &opts.crl {
-        Some((raw, _)) => verified_crl(raw, dom, &dir, epoch)?,
-        None => RoaringCrl::default(),
-    };
-    verify_enroll_bundle_as(
-        &bundle,
-        dom,
-        a.kid,
-        &a.ca_pub,
-        &crl,
-        epoch,
-        Some(&public),
-        opts.role.leaf_roles(),
-    )
-    .map_err(|e| format!("certificate refused: {e:?}"))?;
-    opts.role.check(&bundle.user_cert)?;
-    if bundle.edge_cert.static_x25519_pub != *edge_x25519_pub
-        || bundle.edge_cert.node_id != *edge_node_id
-    {
-        return Err("the bundle's gateway is not the invite's".into());
+    let bundle = ParsedBundle::from_bytes(&raw).map_err(|e| format!("bundle refused: {e:?}"))?;
+    if bundle.root() != &a.pin {
+        return Err("bundle root does not match the invitation anchor".into());
     }
-    let wrapped = bundle
-        .wrapped_psk
+    let now_unix =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "clock")?.as_secs();
+    let source = opts.crl.as_ref().ok_or("canonical enrollment requires a fresh CRL")?;
+    let crl = crl_state(&a.pin, source, now_unix)?;
+    let trust = EnrollmentTrust {
+        pin: &a.pin,
+        crl: &crl,
+        now_unix,
+        epoch_floor: opts.epoch.unwrap_or(0),
+        user_x25519_pub: &public,
+    };
+    let verified = bundle
+        .verify_online(&invite, &trust)
+        .map_err(|e| format!("certificate refused: {e:?}"))?;
+    opts.role.check(verified.user().leaf())?;
+    let wrapped = verified
+        .wrapped_psk()
         .ok_or("the enrollment service sent no domain PSK; refusing (a vault must hold it)")?;
-    let mut psk = wrap_psk(&wrapped, one_time_token, &public);
-    let sub = delegated.map(|(_, c, p)| (c, p));
+    let mut psk = wrap_psk(&wrapped.0, one_time_token, &public);
+    let (credential, gateway_credential) = verified.credential_bytes();
     let installed = install(
         io,
-        a,
-        epoch,
-        opts.crl.as_ref().and_then(|(_, p)| p.as_deref()),
+        &a,
+        verified.verified_at_epoch(),
+        source.path.as_deref(),
         &psk,
-        Some(&bundle.edge_cert),
-        &bundle.user_cert,
-        sub.as_ref().map(|(c, p)| (c, p)),
+        verified.gateway().leaf(),
+        gateway_credential,
+        credential,
     );
     psk.fill(0);
     std::hint::black_box(&psk);
     installed?;
 
-    let mut stream = dial(edge_dial).map_err(|e| format!("gateway {edge_dial}: {e}"))?;
+    let mut stream = dial(invite.gateway()).map_err(|e| format!("gateway {}: {e}", invite.gateway()))?;
     let conv = io.rpc_open()?;
-    let mut p = Params::new(dom, POP_SERVICE);
-    p.framing = Framing::Raw;
-    let keyspec = format!("node={}", hex(edge_node_id));
-    p.keyspec = &keyspec;
-    meshsession::handshake_with(&mut stream, RpcConv { io, conv }, meshsession::Role::Client, &p)
-        .map_err(|e| {
-        format!("proof of possession failed ({e}); the certificate will be revoked unclaimed")
-    })?;
-    finish(io, a, opts, &bundle.user_cert, public, true)
-}
-
-fn offline<F: FactotumIo>(
-    io: &mut F,
-    invite: &QrEnrollmentInvite,
-    a: &Anchor,
-    opts: &Options,
-) -> Result<Report, String> {
-    let QrEnrollmentInvite::OfflineBundle { user_cert, domain_psk, .. } = invite else {
-        return Err("not an offline invite".into());
-    };
-    let dom = a.dom.as_str();
-    let psk = domain_psk.ok_or("the offline invite carries no domain PSK; refusing")?;
-    let public = pending_pub(io, dom)?
-        .ok_or("no pending key: run auth/enroll -k first and give the authority its key")?;
-    if user_cert.static_x25519_pub != public {
-        return Err("the offline certificate is for another key".into());
+    let stop = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let exchange = meshsession::segmented::Exchange::new(&mut stream, deadline, &stop);
+    let rpc = meshsession::line_rpc(RpcConv { io, conv }, 4096).map_err(str::to_string)?;
+    let params = format!("profile={dom}");
+    let (pending, msg1) = rpc.client(&params)?;
+    let (msg2, _h0) = exchange.raw_client(POP_SERVICE, "enroll", &msg1)?;
+    let done = pending.finish(&msg2)?;
+    if done.len() != 80 || done[..32] == [0; 32] || done[32..64] == [0; 32] {
+        return Err("proof of possession returned an invalid result".into());
     }
-    let epoch = opts.epoch.unwrap_or(user_cert.valid_from_epoch());
-    let dir = InlineAuthorityDir { root_kid: a.kid, root_ed25519_pub: a.ca_pub, delegated: None };
-    let crl = match &opts.crl {
-        Some((raw, _)) => verified_crl(raw, dom, &dir, epoch)?,
-        None => RoaringCrl::default(),
+    let (principal_uid, serial) = match verified.user().principal() {
+        Principal::User(_, uid) => (uid.get(), verified.user().leaf().fields.reference.serial.get()),
+        _ => return Err("expected named user credential".into()),
     };
-    verify_offline_invite(invite, &crl, epoch)
-        .map_err(|e| format!("certificate refused: {e:?}"))?;
-    opts.role.check(user_cert)?;
-    let mut psk = psk;
-    let installed = install(
-        io,
-        a,
-        epoch,
-        opts.crl.as_ref().and_then(|(_, p)| p.as_deref()),
-        &psk,
-        None,
-        user_cert,
-        None,
-    );
-    psk.fill(0);
-    installed?;
-    finish(io, a, opts, user_cert, public, false)
+    finish(io, &a, opts, principal_uid, serial, public, true)
 }
 
 fn finish<F: FactotumIo>(
     io: &mut F,
     a: &Anchor,
     opts: &Options,
-    cert: &MeshCert,
+    principal_uid: u64,
+    serial: u64,
     public: [u8; 32],
     proved: bool,
 ) -> Result<Report, String> {
@@ -560,8 +460,8 @@ fn finish<F: FactotumIo>(
     Ok(Report {
         dom: a.dom.clone(),
         role: opts.role,
-        principal_uid: cert.principal_uid(),
-        serial: cert.serial_id(),
+        principal_uid,
+        serial,
         public,
         proved,
         vault: opts.vault.as_ref().map(|v| v.path.clone()),
@@ -569,7 +469,7 @@ fn finish<F: FactotumIo>(
             opts.role,
             &a.dom,
             opts.name.as_deref(),
-            cert.principal_uid(),
+            principal_uid,
         ),
     })
 }

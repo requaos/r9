@@ -50,8 +50,9 @@ pub use self::programs_users::{
 };
 pub use self::security_mesh::{
     AuthorityMode, AuthoritySpec, CpuRole, CrlsyncSpec, DiscoverSpec, DmzRoles, EnrollsrvSpec,
-    EnrollmentMethod, FactotumSpec, FactotumVaultVersion, IdentityServicesSpec, JoinSpec,
-    MigrationMode, MigrationSpec, RbacSpec, RoadsSpec, SecuritySpec,
+    EnrollmentMethod, FactotumSpec, IdentityServicesSpec, JoinSpec,
+    MigrationMode, MigrationSpec, RbacSpec, REXEC_EXECUTABLE, REXEC_SERVICE, RexecSpec, RoadsSpec,
+    SecuritySpec,
 };
 pub use crate::rbac_quota::{RbacQuotaSpec, extract_mesh_rbac};
 
@@ -73,9 +74,10 @@ use self::programs_users::{
     starship_json, validate_git, validate_rc, validate_starship, validate_users,
 };
 use self::security_mesh::{
-    AUTHORITY, CC_AGENT, CPU, CRLSYNC, DISCOVER, DMZ, ENROLLSRV, JOIN, ROADS, SECURITY,
-    extract_discover, extract_identity_services, extract_migration, extract_security,
-    validate_discover, validate_identity_services, validate_migration, validate_security,
+    AUTHORITY, CC_AGENT, CPU, CRLSYNC, DISCOVER, DMZ, ENROLLSRV, JOIN, REXEC, ROADS, SECURITY,
+    extract_discover, extract_identity_services, extract_migration, extract_rexec, extract_security,
+    validate_discover, validate_identity_services, validate_migration, validate_rexec,
+    validate_security,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +107,6 @@ pub enum DefaultRule {
     List(&'static [&'static str]),
     IntList(&'static [i64]),
     EmptyAttrs,
-    GroupsDefault,
     SharedMountsDefault,
     Arch,
     HardwarePlatform,
@@ -166,6 +167,7 @@ const SERVICES: OptionNode = group(&[
     ("venti", VENTI),
     ("fossil", FOSSIL),
     ("cpu", CPU),
+    ("rexec", REXEC),
     ("gpu", GPU),
     ("desktop", DESKTOP),
     ("audio", AUDIO),
@@ -197,7 +199,7 @@ const SYSTEM: OptionNode = group(&[
 ]);
 
 const MESH_RBAC: OptionNode = group(&[
-    ("policySeq", leaf(LeafType::Int, DefaultRule::Int(0))),
+    ("policySeq", leaf(LeafType::Str, DefaultRule::Str("0"))),
     ("quotaProfiles", leaf(LeafType::Attrs, DefaultRule::EmptyAttrs)),
     ("roles", leaf(LeafType::Attrs, DefaultRule::EmptyAttrs)),
     ("scopes", leaf(LeafType::Attrs, DefaultRule::EmptyAttrs)),
@@ -327,7 +329,6 @@ pub fn default_value(
             Some(NixValue::List(items.iter().copied().map(NixValue::Int).collect()))
         }
         DefaultRule::EmptyAttrs => Some(NixValue::Attrs(BTreeMap::new())),
-        DefaultRule::GroupsDefault => Some(default_groups(&span)),
         DefaultRule::SharedMountsDefault => Some(default_shared_mounts(&span)),
         DefaultRule::Arch => Some(NixValue::Str(default_arch.to_owned())),
         DefaultRule::AuthoritySigningKid
@@ -476,6 +477,8 @@ pub fn default_value(
             )?;
             let cc_agent =
                 resolve_str(fixpoint, budget, &["services", "ccAgent", "enable"], &span)?;
+            let rexec_enable =
+                resolve_bool(fixpoint, budget, &["services", "rexec", "enable"], &span)?;
             let selection = crate::pkgs::RoleAutoWire {
                 cpu: resolve_bool(fixpoint, budget, &["services", "cpu", "enable"], &span)?,
                 cpu_migration: resolve_bool(
@@ -579,7 +582,8 @@ pub fn default_value(
                 gfx05: resolve_bool(fixpoint, budget, &["programs", "gfx05", "enable"], &span)?,
                 user_packages: resolve_user_packages(fixpoint, budget, &span)?,
             };
-            packages.extend(crate::pkgs::role_system_packages(&selection));
+            packages
+                .extend(crate::pkgs::role_system_packages_with_rexec(&selection, rexec_enable));
             Ok(NixValue::List(packages.into_iter().map(NixValue::Str).collect()))
         }
         DefaultRule::SourceTrees => {
@@ -702,17 +706,6 @@ fn resolve_user_packages(
     Ok(out)
 }
 
-fn default_groups(span: &SourceSpan) -> NixValue {
-    let mut groups = BTreeMap::new();
-    for (name, bit) in [("wheel", 0), ("compute", 1), ("storage", 2), ("gpu", 3), ("members", 4)] {
-        groups.insert(
-            name.to_owned(),
-            AnnotatedValue { value: NixValue::Int(bit), span: span.clone() },
-        );
-    }
-    NixValue::Attrs(groups)
-}
-
 fn default_shared_mounts(span: &SourceSpan) -> NixValue {
     let mut mounts = BTreeMap::new();
     mounts.insert(
@@ -797,6 +790,7 @@ pub struct ServiceRoles {
     pub venti: VentiRole,
     pub fossil: FossilRole,
     pub cpu: CpuRole,
+    pub rexec: RexecSpec,
     pub gpu: GpuRole,
     pub desktop: DesktopRole,
     pub audio: AudioRole,
@@ -1006,10 +1000,15 @@ impl NodeSpec {
                 .unwrap_or(168);
         let fleet_nodes_dir =
             opt_path_or_str(&authority_map, "mesh.authority.fleetNodesDir", "fleetNodesDir")?;
+        if let Some(annotated) = authority_map.get("groups") {
+            return Err(NixCfgError::UnknownOption {
+                attr_path: "mesh.authority.groups".to_owned(),
+                span: Some(annotated.span.clone()),
+            });
+        }
         let attenuated_groups =
             opt_str_list(&authority_map, "mesh.authority.attenuatedGroups", "attenuatedGroups")?
                 .unwrap_or_default();
-        let groups = parse_groups(&authority_map)?;
 
         let join_map = get_submap(&mesh, "join")?;
         let join_enable = opt_bool(&join_map, "mesh.join.enable", "enable")?.unwrap_or(false);
@@ -1343,6 +1342,7 @@ impl NodeSpec {
             migration_enable: migration.enable,
             migration,
         };
+        let rexec = extract_rexec(root)?;
 
         let desktop_map = get_submap(&services, "desktop")?;
         let desktop_enable =
@@ -1655,13 +1655,36 @@ impl NodeSpec {
                     span: Some(annotated.span.clone()),
                 });
             };
-            let uid = opt_u32(fields, &format!("users.principals.{name}.uid"), "uid")?
-                .ok_or_else(|| NixCfgError::TypeMismatch {
-                    attr_path: format!("users.principals.{name}.uid"),
-                    expected: "non-null int",
-                    found: "unset".to_owned(),
-                    span: None,
-                })?;
+            let uid_path = format!("users.principals.{name}.uid");
+            let uid = match fields.get("uid") {
+                None | Some(AnnotatedValue { value: NixValue::Null, .. }) => {
+                    return Err(NixCfgError::TypeMismatch {
+                        attr_path: uid_path,
+                        expected: "non-null canonical unsigned decimal string",
+                        found: "unset".to_owned(),
+                        span: None,
+                    });
+                }
+                Some(AnnotatedValue { value: NixValue::Str(text), .. }) => {
+                    if !is_canonical_uid_text(text) {
+                        return Err(NixCfgError::SchemaInvariant {
+                            code: "E_INVALID_UID",
+                            message: format!(
+                                "{uid_path} must be a canonical unsigned decimal string in 1..=18446744073709551615, got '{text}'"
+                            ),
+                        });
+                    }
+                    text.clone()
+                }
+                Some(annotated) => {
+                    return Err(NixCfgError::TypeMismatch {
+                        attr_path: uid_path,
+                        expected: "canonical unsigned decimal string",
+                        found: annotated.value.type_name().to_owned(),
+                        span: Some(annotated.span.clone()),
+                    });
+                }
+            };
             let groups = opt_str_list(fields, &format!("users.principals.{name}.groups"), "groups")?
                 .unwrap_or_default();
             let home = opt_str(fields, &format!("users.principals.{name}.home"), "home")?
@@ -1733,7 +1756,7 @@ impl NodeSpec {
             user_packages,
         };
         let mut effective_system = raw_system_packages.clone();
-        effective_system.extend(crate::pkgs::role_system_packages(&selection));
+        effective_system.extend(crate::pkgs::role_system_packages_with_rexec(&selection, rexec.enable));
         effective_system.extend(crate::pkgs::toolchain_system_packages(
             toolchain.enable,
             &toolchain.rustc_backend,
@@ -1795,7 +1818,6 @@ impl NodeSpec {
                 cluster_psk_ref,
                 crl_validity_hours,
                 fleet_nodes_dir,
-                groups,
                 attenuated_groups,
             },
             join: JoinSpec {
@@ -1816,6 +1838,7 @@ impl NodeSpec {
                 venti,
                 fossil,
                 cpu,
+                rexec,
                 gpu,
                 desktop,
                 audio,
@@ -2008,6 +2031,7 @@ impl NodeSpec {
         })?;
         self.hardware.validate(self.arch)?;
         validate_migration(&self.services.cpu.migration)?;
+        validate_rexec(&self.services.rexec)?;
         if !(2..=16).contains(&self.programs.git.geometric_factor) {
             return Err(NixCfgError::SchemaInvariant {
                 code: "E_GIT_GEOMETRIC_FACTOR",
@@ -2101,14 +2125,6 @@ impl NodeSpec {
     /// Compact, lexicographically key-sorted JSON matching `builtins.toJSON`
     /// of `config.system.build.normalizedSpec` in the host Nix module.
     pub fn to_canonical_json(&self) -> String {
-        let groups_kv: Vec<String> = self
-            .authority
-            .groups
-            .iter()
-            .map(|(name, bit)| format!("{}:{bit}", json_str(name)))
-            .collect();
-        let groups_json = format!("{{{}}}", groups_kv.join(","));
-
         let authority_json = json_object(vec![
             ("activeSigningKid", self.authority.active_signing_kid.to_string()),
             ("attenuatedGroups", json_str_list(&self.authority.attenuated_groups)),
@@ -2116,7 +2132,6 @@ impl NodeSpec {
             ("crlValidityHours", self.authority.crl_validity_hours.to_string()),
             ("enable", self.authority.enable.to_string()),
             ("fleetNodesDir", json_opt_str(&self.authority.fleet_nodes_dir)),
-            ("groups", groups_json.clone()),
             ("mode", json_str(self.authority.mode.as_str())),
             ("rootCaPub", json_opt_str(&self.authority.root_ca_pub)),
         ]);
@@ -2141,7 +2156,7 @@ impl NodeSpec {
         ]);
         let rbac_json = json_object(vec![
             ("federation", json_value(&self.rbac.federation)),
-            ("policySeq", self.rbac.policy_seq.to_string()),
+            ("policySeq", json_str(&self.rbac.policy_seq)),
             ("principalOverrides", json_value(&self.rbac.principal_overrides)),
             ("quotaProfiles", json_value(&self.rbac.quota_profiles)),
             ("roles", json_value(&self.rbac.roles)),
@@ -2338,17 +2353,9 @@ impl NodeSpec {
                 "factotum",
                 json_object(vec![
                     ("autoReloadCrl", self.security.factotum.auto_reload_crl.to_string()),
-                    (
-                        "noiseIkV2",
-                        json_object(vec![(
-                            "enable",
-                            self.security.factotum.noise_ik_v2_enable.to_string(),
-                        )]),
-                    ),
                     ("residentProfile", json_opt_str(&self.security.factotum.resident_profile)),
                     ("supervise", self.security.factotum.supervise.to_string()),
                     ("vaultPath", json_opt_str(&self.security.factotum.vault_path)),
-                    ("vaultVersion", json_str(self.security.factotum.vault_version.as_str())),
                 ]),
             ),
             (
@@ -2403,7 +2410,7 @@ impl NodeSpec {
                         json_object(vec![
                             ("groups", json_str_list(&principal.groups)),
                             ("home", json_str(&principal.home)),
-                            ("uid", principal.uid.to_string()),
+                            ("uid", json_str(&principal.uid)),
                         ])
                     )
                 })
@@ -2479,7 +2486,6 @@ impl NodeSpec {
         ]);
 
         let migration_json = json_object(vec![
-            ("allowV3Principal", services.cpu.migration.allow_v3_principal.to_string()),
             ("cutoverDeadlineMs", services.cpu.migration.cutover_deadline_ms.to_string()),
             ("enable", services.cpu.migration.enable.to_string()),
             ("evacuateOnDrain", services.cpu.migration.evacuate_on_drain.to_string()),
@@ -2567,13 +2573,6 @@ impl NodeSpec {
             ("certTtlHours", services.enrollsrv.cert_ttl_hours.to_string()),
             ("enable", services.enrollsrv.enable.to_string()),
             ("listenAddr", json_str(&services.enrollsrv.listen_addr)),
-            (
-                "offlineV2",
-                json_object(vec![(
-                    "enable",
-                    services.enrollsrv.offline_v2_enable.to_string(),
-                )]),
-            ),
             ("ticketStorePath", json_str(&services.enrollsrv.ticket_store_path)),
         ]);
         let crlsync_json = json_object(vec![
@@ -2612,6 +2611,21 @@ impl NodeSpec {
             ("srvName", json_str(&services.chat.srv_name)),
         ]);
         let cc_agent_json = json_object(vec![("enable", json_str(&services.cc_agent))]);
+        let rexec_json = json_object(vec![
+            ("dom", json_opt_str(&services.rexec.dom)),
+            ("enable", services.rexec.enable.to_string()),
+            ("epochFloor", services.rexec.epoch_floor.to_string()),
+            ("listenAddr", json_str(&services.rexec.listen_addr)),
+            ("nodeDigest", json_opt_str(&services.rexec.node_digest)),
+            ("profile", json_opt_str(&services.rexec.profile)),
+            ("publication", json_opt_str(&services.rexec.publication)),
+            ("receipt", json_opt_str(&services.rexec.receipt)),
+            ("rpc", json_opt_str(&services.rexec.rpc)),
+            ("service", json_str(&services.rexec.service)),
+            ("uid", json_opt_str(&services.rexec.uid)),
+            ("user", json_opt_str(&services.rexec.user)),
+            ("witness", json_opt_str(&services.rexec.witness)),
+        ]);
 
         let services_json = json_object(vec![
             ("audio", audio_json),
@@ -2625,6 +2639,7 @@ impl NodeSpec {
             ("fossil", fossil_json),
             ("gpu", gpu_json),
             ("r9sl", r9sl_json),
+            ("rexec", rexec_json),
             ("roads", roads_json),
             ("upas", upas_json),
             ("venti", venti_json),
@@ -2712,52 +2727,13 @@ fn validate_package_invariants(
     Ok(())
 }
 
-fn parse_groups(
-    authority_map: &BTreeMap<String, AnnotatedValue>,
-) -> Result<BTreeMap<String, u8>, NixCfgError> {
-    let mut groups = default_group_registry();
-    match authority_map.get("groups") {
-        None | Some(AnnotatedValue { value: NixValue::Null, .. }) => {}
-        Some(AnnotatedValue { value: NixValue::Attrs(map), .. }) => {
-            groups.clear();
-            for (name, annotated) in map {
-                let NixValue::Int(bit) = &annotated.value else {
-                    return Err(NixCfgError::TypeMismatch {
-                        attr_path: format!("mesh.authority.groups.{name}"),
-                        expected: "int (0..63)",
-                        found: annotated.value.type_name().to_owned(),
-                        span: Some(annotated.span.clone()),
-                    });
-                };
-                if !(0..=63).contains(bit) {
-                    return Err(NixCfgError::SchemaInvariant {
-                        code: "E_GROUP_BIT_RANGE",
-                        message: format!("group '{name}' bit index {bit} out of 0..=63 range"),
-                    });
-                }
-                groups.insert(name.clone(), *bit as u8);
-            }
-        }
-        Some(annotated) => {
-            return Err(NixCfgError::TypeMismatch {
-                attr_path: "mesh.authority.groups".to_owned(),
-                expected: "attrset of bit indices (0..63)",
-                found: annotated.value.type_name().to_owned(),
-                span: Some(annotated.span.clone()),
-            });
-        }
-    }
-    Ok(groups)
-}
-
-fn default_group_registry() -> BTreeMap<String, u8> {
-    let mut groups = BTreeMap::new();
-    groups.insert("wheel".to_owned(), 0);
-    groups.insert("compute".to_owned(), 1);
-    groups.insert("storage".to_owned(), 2);
-    groups.insert("gpu".to_owned(), 3);
-    groups.insert("members".to_owned(), 4);
-    groups
+fn is_canonical_uid_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 20
+        && !(text.len() > 1 && text.starts_with('0'))
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && text != "0"
+        && text.parse::<u64>().is_ok()
 }
 
 fn validate_64_hex(attr_path: &'static str, value: &str) -> Result<(), NixCfgError> {
@@ -3174,7 +3150,6 @@ mod node_spec_tests {
         assert_eq!(node.authority.mode, AuthorityMode::CompanySeed);
         assert_eq!(node.authority.active_signing_kid, 2);
         assert_eq!(node.unlock_policy, UnlockPolicy::DualOperator);
-        assert_eq!(node.authority.groups.len(), 5);
         assert!(node.services.gpu.headless);
         assert!(!node.services.audio.enable);
     }
@@ -3438,12 +3413,48 @@ mod node_spec_tests {
     }
 
     #[test]
-    fn group_bit_indices_are_in_range() {
+    fn removed_authority_group_registry_is_unknown_option() {
         let err = spec_err(&[(
             "/cfg/r9/configuration.nix",
-            &valid_authority("mesh.authority.groups = { wheel = 64; };"),
+            &valid_authority("mesh.authority.groups = { wheel = 0; };"),
         )]);
-        expect_code(err, "E_GROUP_BIT_RANGE");
+        match err {
+            NixCfgError::UnknownOption { attr_path, .. } => {
+                assert_eq!(attr_path, "mesh.authority.groups");
+            }
+            other => panic!("expected UnknownOption, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn principal_uid_requires_full_width_canonical_decimal_string() {
+        let node = spec(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority(
+                r#"users.principals.alice = { uid = "9007199254740993"; groups = [ "wheel" ]; };"#,
+            ),
+        )]);
+        let principal = node.users.principals.get("alice").expect("principal");
+        assert_eq!(principal.uid, "9007199254740993");
+        assert!(node
+            .to_canonical_json()
+            .contains(r#""uid":"9007199254740993""#));
+        for bad in [
+            r#"users.principals.alice = { uid = 1000; };"#,
+            r#"users.principals.alice = { uid = "0"; };"#,
+            r#"users.principals.alice = { uid = "01"; };"#,
+            r#"users.principals.alice = { uid = "18446744073709551616"; };"#,
+        ] {
+            let err = spec_err(&[("/cfg/r9/configuration.nix", &valid_authority(bad))]);
+            assert!(
+                matches!(
+                    err,
+                    NixCfgError::TypeMismatch { .. }
+                        | NixCfgError::SchemaInvariant { code: "E_INVALID_UID", .. }
+                ),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -3502,9 +3513,8 @@ mod node_spec_tests {
         assert_eq!(first, second);
         assert!(first.starts_with(r#"{"arch":"x86_64","authority":"#));
         assert!(first.contains(r#""autoUpgrade":false"#));
-        assert!(
-            first.contains(r#""groups":{"compute":1,"gpu":3,"members":4,"storage":2,"wheel":0}"#)
-        );
+        assert!(!first.contains(r#""groups":{"compute""#));
+        assert!(first.contains(r#""policySeq":"0""#));
         assert!(first.contains(r#""stateVersion":"2026.12""#));
         assert!(first.contains(r#""unlockPolicy":"passphrase""#));
     }

@@ -1,5 +1,7 @@
-# gates/mesh/discovery-b.tail — Node B discovery client tail for the two-guest
-# mesh discovery, lifecycle and roaming gate over nix/launch/prelude.expect.
+# gates/mesh/discovery-b.tail — Node B canonical discovery client tail for the
+# two-guest mesh discovery, lifecycle and roaming gate over
+# nix/launch/prelude.expect. Canonical beacon frames are 232..1184 bytes;
+# discover uses 52+1184+1 = 1237 B UDP and 40+1184 = 1224 B overlay buffers.
 source [file join [file dirname [info script]] l2-common.tcl]
 fail_on {panic}
 fail_on {uart16550: WARNING: RX byte loss}
@@ -37,13 +39,16 @@ proc tail_main {boot} {
     mesh_stage B ifstats {link: 1}
     mesh_stage B ifstats-prompt {\n% }
     wait_file $env(R9_A_READY)
-    send "echo mount $aip 564 factotum factotum/rpc mesh $anode /n/remote >'#m/ctl' && echo MOUNT-OK\r"
+    set mount_profile [expr {[info exists env(R9_MOUNT_PROFILE)] ? $env(R9_MOUNT_PROFILE) : "import"}]
+    set mount_user [expr {[info exists env(R9_MESH_USER)] ? $env(R9_MESH_USER) : "glenda"}]
+    send "echo mount 564 $mount_profile /mnt/factotum/rpc $mount_user $aip /n/remote >'#m/ctl' && echo MOUNT-OK\r"
     mesh_stage B mount {\nMOUNT-OK\r}
     mesh_stage B mounted {\n% }
     send "cat /n/remote/lib/namespace >/dev/null && echo M-OK\r"
     mesh_stage B mok {\nM-OK\r}
 
-    send "discover -d mesh -m 1 -g 0x4 & echo D-OK\r"
+    set profile [expr {[info exists env(R9_DISCOVER_PROFILE)] ? $env(R9_DISCOVER_PROFILE) : "discover"}]
+    send "discover -d mesh -m 1 -P $profile & echo D-OK\r"
     mesh_stage B dok {\nD-OK\r}
     wait_marker $env(R9_B_LOG) {discover: joined 239\.9\.9\.9 on } B joined
     exec touch $env(R9_PHASE_MOUNTED)
@@ -75,8 +80,12 @@ proc tail_main {boot} {
     send "test -f /srv/${anode}_gpu_compute && echo PRESENT-REV\r"
     wait_marker $env(R9_B_LOG) {\nPRESENT-REV} B present
 
+    # Canonical CRL refresh: replace the signed R9CRL\0\0\0 file at the
+    # path named by factotum's mesh_crl key; discover re-verifies it under
+    # the pinned root and prunes revoked leaf/parent references.
+    set crl_path [expr {[info exists env(R9_CRL_PATH)] ? $env(R9_CRL_PATH) : "/n/dom/mesh/revoked.roar"}]
     set crl_pos $log_pos
-    send "echo 'key proto=mesh_crl dom=mesh serials=1 floor=0' > /mnt/factotum/ctl && echo CRL-OK\r"
+    send "cat /tmp/revoked.roar > $crl_path && echo CRL-OK\r"
     wait_marker $env(R9_B_LOG) {\nCRL-OK} B crl
     set log_pos $crl_pos
     wait_marker $env(R9_B_LOG) "discover: pruned srv ${anode}_gpu_compute" B revoked

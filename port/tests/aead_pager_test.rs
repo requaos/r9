@@ -13,7 +13,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::Barrier;
+use std::sync::{Barrier, Once};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -695,6 +695,13 @@ fn drive_session_exchange(
 #[test]
 fn mounted_tail_stays_lazy_and_keeps_adjacent_file_bytes() {
     use port::devmnt;
+    static HOOKS: Once = Once::new();
+    HOOKS.call_once(|| {
+        port::devcons::set_user_hooks(port::devcons::UserHooks {
+            current: || b"glenda".to_vec(),
+            set: |_| {},
+        });
+    });
 
     let loopback = port::aead_loop::start("aeadloop=1").unwrap();
     let root = loopback.attach_root(b"").unwrap();
@@ -947,11 +954,11 @@ fn aead_exportfs_bulkpage_rread_stages_sealed_and_fault_decrypts() {
             &mut client,
             &mut server,
             &mut vfs,
-            wire::TCLUNK,
+            wire::TFLUSH,
             100 + i,
-            &Msg::Tclunk { fid: 100 + i as u32 },
+            &Msg::Tflush { oldtag: 0 },
         );
-        assert!(matches!(msg, Msg::Rclunk));
+        assert!(matches!(msg, Msg::Rflush));
     }
     assert!(client.rekey_due(), "eight client packets make a re-key due");
     let mut ce = TestExchange::with_payload(vec![Key::from_bytes([0x22; 32])], b"next-client".to_vec());

@@ -52,47 +52,23 @@ fdtput -t x "$DTB" /chosen linux,initrd-start \
 fdtput -t x "$DTB" /chosen linux,initrd-end \
     "$(printf '0x%x' $((END >> 32)))" "$(printf '0x%x' $((END & 0xffffffff)))"
 
-echo "== step 2/5: generating the domain, both nodes and the two feeds"
-DOMCTL_DIR="$R9_ROOT/sys/src/libstd_r9/examples/domctl"
-[ -f "$DOMCTL_DIR/Cargo.toml" ] || err "domctl example missing"
-( cd "$DOMCTL_DIR" && cargo build --quiet ) || err "host domctl build failed"
-DOMCTL="$DOMCTL_DIR/target/debug/domctl"
-[ -x "$DOMCTL" ] || err "$DOMCTL missing"
+echo "== step 2/5: generating canonical domain fixtures"
+# Canonical provisioning artifacts only: canonical CA pin line, canonical
+# R9CRL\0\0\0 files, canonical leaf credentials, full-width descriptors and
+# golden MeshBeacon frames. The live gate still requires Factotum's
+# protected-profile/pending mesh_id install and guest-side CRL staging
+# (owned outside this fixture script) before it can pass.
 KEYS="$R9_GATE_OUT/keys"
 rm -rf "$KEYS"
 mkdir -p "$KEYS"
-"$DOMCTL" init-ca dom=mesh kid=1 epoch=1 out="$KEYS" ca_key="$KEYS/ca.key" > "$KEYS/ca.out"
-CA_LINE=$(grep '^key proto=mesh_ca ' "$KEYS/ca.out")
+"$R9_ROOT/gates/mesh/discovery-fixtures.sh" "$R9_ROOT" "$KEYS" mesh 4 \
+    || err "canonical fixture provisioning failed"
+CA_LINE=$(tr -d '\n' < "$KEYS/ca.line")
 PSK=$(tr -d '\n' < "$KEYS/dom.psk")
-AOUT=$("$DOMCTL" gen-node out="$KEYS/a.key")
-APUB=$(printf '%s\n' "$AOUT" | sed -n 's/^pub=//p')
-ANODE=$(printf '%s\n' "$AOUT" | sed -n 's/^node=//p')
-BOUT=$("$DOMCTL" gen-node out="$KEYS/b.key")
-BPUB=$(printf '%s\n' "$BOUT" | sed -n 's/^pub=//p')
-BNODE=$(printf '%s\n' "$BOUT" | sed -n 's/^node=//p')
-[ -n "$APUB" ] && [ -n "$ANODE" ] && [ -n "$BPUB" ] && [ -n "$BNODE" ] || err "gen-node failed"
-ASIGN=$("$DOMCTL" sign-pub priv_file="$KEYS/a.key" | sed -n 's/^sign=//p')
-BSIGN=$("$DOMCTL" sign-pub priv_file="$KEYS/b.key" | sed -n 's/^sign=//p')
-[ -n "$ASIGN" ] && [ -n "$BSIGN" ] || err "sign-pub failed"
-A_SERIAL=1
-B_SERIAL=2
-AID=$("$DOMCTL" issue-cert dom=mesh ca_key="$KEYS/ca.key" kid=1 pub="$APUB" serial="$A_SERIAL" groups=0x4 \
-    out_dir="$KEYS/peers" priv_file="$KEYS/a.key" | grep '^key proto=mesh_id ' \
-    | sed 's/ role=client / role=server /')
-BID=$("$DOMCTL" issue-cert dom=mesh ca_key="$KEYS/ca.key" kid=1 pub="$BPUB" serial="$B_SERIAL" groups=0x4 \
-    out_dir="$KEYS/peers" priv_file="$KEYS/b.key" | grep '^key proto=mesh_id ')
-[ -n "$AID" ] && [ -n "$BID" ] || err "issue-cert failed"
-{
-    echo "$CA_LINE"
-    echo "$AID"
-    echo "key proto=mesh_peer dom=mesh !psk=$PSK"
-} > "$KEYS/a.feed"
-{
-    echo "$CA_LINE"
-    echo "$BID"
-    echo "key proto=mesh_peer dom=mesh node=$ANODE rs=$APUB sign=$ASIGN !psk=$PSK"
-    echo "key proto=mesh_peer dom=mesh !psk=$PSK"
-} > "$KEYS/b.feed"
+ANODE=$(tr -d '\n' < "$KEYS/a.node")
+BNODE=$(tr -d '\n' < "$KEYS/b.node")
+[ -n "$CA_LINE" ] && [ -n "$PSK" ] && [ -n "$ANODE" ] && [ -n "$BNODE" ] \
+    || err "canonical fixture output did not parse"
 printf '%s\n' "$ANODE" > "$KEYS/a.node"
 printf '%s\n' "$BNODE" > "$KEYS/b.node"
 
@@ -134,6 +110,9 @@ export R9_RAMFS="/arm64/bin/ramfs"
 export R9_FACTOTUM="/arm64/bin/factotum"
 export R9_A_FEED="$KEYS/a.feed" R9_B_FEED="$KEYS/b.feed"
 export R9_A_NODE="$ANODE" R9_B_NODE="$BNODE"
+export R9_DISCOVER_PROFILE=discover R9_MOUNT_PROFILE=import R9_EXPORT_PROFILE=export
+export R9_MESH_USER=glenda R9_MESH_UID=2000
+export R9_CRL_PATH="/n/dom/mesh/revoked.roar"
 export R9_A_IP="169.254.9.1" R9_B_IP="169.254.9.2" R9_ROAM_IP="169.254.9.11"
 export R9_A_MAC="52:54:00:09:00:01" R9_B_MAC="52:54:00:09:00:02"
 export R9_A_LOG="$A_LOG" R9_B_LOG="$B_LOG" R9_A_READY R9_STOP

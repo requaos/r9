@@ -22,7 +22,8 @@ use r9_9p::tlv::{Exts, QidVolatility};
 use r9_9p::{
     FID_CURRENT, Msg, NOFID, OREAD, VolatilityClass, write_message,
 };
-use r9_rbac::{ANON_UID, FEDERATED_UID_HIGH_BIT, PermMask};
+use crypto::identity::Uid;
+use r9_rbac::PermMask;
 use r9term_proto::handshake::BootstrapSecrets;
 use r9term_proto::mux::{FrameFlags, MuxError, SealedAeadMux};
 
@@ -30,7 +31,7 @@ use crate::collector::{
     CancelAck, PeerTarget, ProbeRequest, ProbeSubmitError, ProbeTransport, TransportOutcome,
     WireBytes,
 };
-use crate::wire::{RecordFormat, SnapshotToken};
+use crate::wire::{RecordFormat, SnapshotToken, MAX_RECORD_BYTES};
 
 pub const PROBE_MSIZE: u32 = 8192;
 pub const PROBE_ROOT_FID: u32 = 1;
@@ -38,7 +39,7 @@ pub const PROBE_TEARDOWN_CLOSE_BYTES: u64 = 0;
 const NANOS_PER_MS: u64 = 1_000_000;
 const MAX_PROBE_PATH_COMPONENTS: usize = 16;
 const MAX_DEADLINE_MS: u64 = u64::MAX / NANOS_PER_MS;
-const MAX_PROBE_COUNT: u32 = 512 * 144;
+const MAX_PROBE_COUNT: u32 = (512 * MAX_RECORD_BYTES) as u32;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProbeError {
@@ -613,20 +614,26 @@ fn map_refusal(ename: Vec<u8>) -> ProbeError {
     }
 }
 
-/// Establish a sealed 9P session with factotum over `stream`, then build the
-/// probe client. The caller's `Params` must name the auth domain/keys; this
-/// function forces the `9P2000.aead` framing.
+/// Establish a sealed 9P session with factotum over `stream` using the
+/// canonical protected profile, then build the probe client.
 pub fn connect_sealed<S: Read + Write, R: meshsession::RpcLine>(
     mut stream: S,
     rpc: R,
-    params: &meshsession::Params<'_>,
+    profile: &str,
+    service: &str,
+    user: &str,
 ) -> Result<SealedProbeClient<S>, ProbeError> {
-    let mut params = params.clone();
-    params.framing = meshsession::Framing::Ninep;
-    let session = meshsession::handshake_with(&mut stream, rpc, meshsession::Role::Client, &params)
-        .map_err(ProbeError::Sealed)?;
-    let secrets = session.into_bootstrap();
-    SealedProbeClient::from_bootstrap(stream, &secrets)
+    let rpc = meshsession::line_rpc(rpc, 4096).map_err(|e| ProbeError::Sealed(e.to_string()))?;
+    let channel = meshsession::segmented::terminal::dial(
+        &mut stream, rpc, profile, service, user,
+    )
+    .map_err(ProbeError::Sealed)?;
+    SealedProbeClient::from_secrets(
+        stream,
+        &channel.session_secret,
+        &channel.h0,
+        channel.msize,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -996,7 +1003,9 @@ impl ProbeTransport for LiveProbeTransport {
 // Authenticated inference principal-capability bridge
 // ---------------------------------------------------------------------------
 
-pub const CAPABILITY_BRIDGE_DOMAIN: &[u8] = b"r9 infer principal capability bridge v1";
+pub const CAPABILITY_BRIDGE_DOMAIN: &[u8] = b"r9 infer principal capability bridge\0";
+pub const CAPABILITY_CLAIMS_LEN: usize = 32;
+pub const CAPABILITY_WIRE_LEN: usize = 48;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum InferenceScope {
@@ -1019,18 +1028,42 @@ impl InferenceScope {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum AuthTier {
+    Anonymous = 0,
+    Federated = 1,
+    DomainMember = 2,
+    SystemPool = 0xFF,
+}
+
+impl AuthTier {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Anonymous),
+            1 => Some(Self::Federated),
+            2 => Some(Self::DomainMember),
+            0xFF => Some(Self::SystemPool),
+            _ => None,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PrincipalKey {
     pub provider_slot: u16,
-    pub principal_uid: u32,
-    pub auth_tier: u8,
+    pub auth_tier: AuthTier,
+    pub principal_uid: Option<Uid>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SealedPrincipalClaims {
     pub provider_slot: u16,
-    pub principal_uid: u32,
-    pub mapped_local_uid: u32,
-    pub auth_tier: u8,
+    pub auth_tier: AuthTier,
+    pub principal_uid: Option<Uid>,
+    pub mapped_uid: Option<Uid>,
     pub policy_seq: u64,
     pub scope_id: u16,
     pub perm_mask: u16,
@@ -1042,9 +1075,9 @@ pub struct SealedPrincipalClaims {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SealedSessionIdentity {
     pub provider_slot: u16,
-    pub principal_uid: u32,
-    pub mapped_local_uid: u32,
-    pub auth_tier: u8,
+    pub auth_tier: AuthTier,
+    pub principal_uid: Option<Uid>,
+    pub mapped_uid: Option<Uid>,
     pub peer_node_id: [u8; 16],
     pub cap_token: [u8; 32],
 }
@@ -1053,9 +1086,9 @@ impl SealedSessionIdentity {
     pub const fn anonymous(peer_node_id: [u8; 16]) -> Self {
         Self {
             provider_slot: 0,
-            principal_uid: ANON_UID,
-            mapped_local_uid: ANON_UID,
-            auth_tier: 0,
+            auth_tier: AuthTier::Anonymous,
+            principal_uid: None,
+            mapped_uid: None,
             peer_node_id,
             cap_token: [0u8; 32],
         }
@@ -1064,25 +1097,25 @@ impl SealedSessionIdentity {
     pub const fn system_pool(peer_node_id: [u8; 16]) -> Self {
         Self {
             provider_slot: 0,
-            principal_uid: 0,
-            mapped_local_uid: 0,
-            auth_tier: 0xFF,
+            auth_tier: AuthTier::SystemPool,
+            principal_uid: None,
+            mapped_uid: None,
             peer_node_id,
             cap_token: [0u8; 32],
         }
     }
 
     pub const fn domain_member(
-        principal_uid: u32,
-        mapped_local_uid: u32,
+        principal_uid: Uid,
+        mapped_uid: Uid,
         peer_node_id: [u8; 16],
         cap_token: [u8; 32],
     ) -> Self {
         Self {
             provider_slot: 0,
-            principal_uid,
-            mapped_local_uid,
-            auth_tier: 2,
+            auth_tier: AuthTier::DomainMember,
+            principal_uid: Some(principal_uid),
+            mapped_uid: Some(mapped_uid),
             peer_node_id,
             cap_token,
         }
@@ -1090,16 +1123,16 @@ impl SealedSessionIdentity {
 
     pub const fn federated(
         provider_slot: u16,
-        principal_uid: u32,
-        mapped_local_uid: u32,
+        principal_uid: Uid,
+        mapped_uid: Uid,
         peer_node_id: [u8; 16],
         cap_token: [u8; 32],
     ) -> Self {
         Self {
             provider_slot,
-            principal_uid,
-            mapped_local_uid,
-            auth_tier: 1,
+            auth_tier: AuthTier::Federated,
+            principal_uid: Some(principal_uid),
+            mapped_uid: Some(mapped_uid),
             peer_node_id,
             cap_token,
         }
@@ -1116,14 +1149,17 @@ impl PrincipalCapability {
     pub fn provider_slot(&self) -> u16 {
         self.claims.provider_slot
     }
-    pub fn principal_uid(&self) -> u32 {
+    pub fn principal_uid(&self) -> Option<Uid> {
         self.claims.principal_uid
     }
-    pub fn mapped_local_uid(&self) -> u32 {
-        self.claims.mapped_local_uid
+    pub fn mapped_uid(&self) -> Option<Uid> {
+        self.claims.mapped_uid
+    }
+    pub fn auth_tier_kind(&self) -> AuthTier {
+        self.claims.auth_tier
     }
     pub fn auth_tier(&self) -> u8 {
-        self.claims.auth_tier
+        self.claims.auth_tier.as_u8()
     }
     pub fn policy_seq(&self) -> u64 {
         self.claims.policy_seq
@@ -1146,24 +1182,24 @@ impl PrincipalCapability {
     pub fn key(&self) -> PrincipalKey {
         PrincipalKey {
             provider_slot: self.claims.provider_slot,
-            principal_uid: self.claims.principal_uid,
             auth_tier: self.claims.auth_tier,
+            principal_uid: self.claims.principal_uid,
         }
     }
     pub fn is_anonymous(&self) -> bool {
-        self.claims.auth_tier == 0 && self.claims.principal_uid == ANON_UID
+        self.claims.auth_tier == AuthTier::Anonymous
     }
 
-    fn canonical_bytes(&self) -> [u8; 24] {
-        let mut out = [0u8; 24];
+    fn canonical_bytes(&self) -> [u8; CAPABILITY_CLAIMS_LEN] {
+        let mut out = [0u8; CAPABILITY_CLAIMS_LEN];
         out[0..2].copy_from_slice(&self.claims.provider_slot.to_le_bytes());
-        out[2..6].copy_from_slice(&self.claims.principal_uid.to_le_bytes());
-        out[6..10].copy_from_slice(&self.claims.mapped_local_uid.to_le_bytes());
-        out[10] = self.claims.auth_tier;
-        out[11] = self.claims.scope.as_byte();
-        out[12..14].copy_from_slice(&self.claims.scope_id.to_le_bytes());
-        out[14..16].copy_from_slice(&self.claims.perm_mask.to_le_bytes());
-        out[16..24].copy_from_slice(&self.claims.policy_seq.to_le_bytes());
+        out[2] = self.claims.auth_tier.as_u8();
+        out[3] = self.claims.scope.as_byte();
+        out[4..12].copy_from_slice(&self.claims.principal_uid.map_or(0, Uid::get).to_le_bytes());
+        out[12..20].copy_from_slice(&self.claims.mapped_uid.map_or(0, Uid::get).to_le_bytes());
+        out[20..22].copy_from_slice(&self.claims.scope_id.to_le_bytes());
+        out[22..24].copy_from_slice(&self.claims.perm_mask.to_le_bytes());
+        out[24..32].copy_from_slice(&self.claims.policy_seq.to_le_bytes());
         out
     }
 
@@ -1187,28 +1223,38 @@ impl PrincipalCapability {
         diff == 0
     }
 
-    /// 40-byte compact wire form: canonical claims(24) + MAC(16).
-    pub fn to_bytes(&self) -> [u8; 40] {
-        let mut out = [0u8; 40];
-        out[..24].copy_from_slice(&self.canonical_bytes());
-        out[24..].copy_from_slice(&self.mac);
+    /// Canonical capability wire form: 32-byte claims + 16-byte MAC.
+    pub fn to_bytes(&self) -> [u8; CAPABILITY_WIRE_LEN] {
+        let mut out = [0u8; CAPABILITY_WIRE_LEN];
+        out[..CAPABILITY_CLAIMS_LEN].copy_from_slice(&self.canonical_bytes());
+        out[CAPABILITY_CLAIMS_LEN..].copy_from_slice(&self.mac);
         out
     }
 
-    pub fn from_bytes(bytes: &[u8; 40]) -> Result<Self, BridgeError> {
+    pub fn from_bytes(bytes: &[u8; CAPABILITY_WIRE_LEN]) -> Result<Self, BridgeError> {
+        let auth_tier = AuthTier::from_u8(bytes[2]).ok_or(BridgeError::InvalidIdentity)?;
+        let scope = InferenceScope::from_byte(bytes[3]).ok_or(BridgeError::ScopeDenied)?;
+        let uid = |raw: [u8; 8]| -> Result<Option<Uid>, BridgeError> {
+            let value = u64::from_le_bytes(raw);
+            if value == 0 {
+                Ok(None)
+            } else {
+                Uid::new(value).map(Some).map_err(|_| BridgeError::InvalidIdentity)
+            }
+        };
         let claims = SealedPrincipalClaims {
             provider_slot: u16::from_le_bytes([bytes[0], bytes[1]]),
-            principal_uid: u32::from_le_bytes(bytes[2..6].try_into().expect("4")),
-            mapped_local_uid: u32::from_le_bytes(bytes[6..10].try_into().expect("4")),
-            auth_tier: bytes[10],
-            scope: InferenceScope::from_byte(bytes[11]).ok_or(BridgeError::InvalidIdentity)?,
-            scope_id: u16::from_le_bytes([bytes[12], bytes[13]]),
-            perm_mask: u16::from_le_bytes([bytes[14], bytes[15]]),
-            policy_seq: u64::from_le_bytes(bytes[16..24].try_into().expect("8")),
+            auth_tier,
+            principal_uid: uid(bytes[4..12].try_into().expect("8"))?,
+            mapped_uid: uid(bytes[12..20].try_into().expect("8"))?,
+            scope,
+            scope_id: u16::from_le_bytes([bytes[20], bytes[21]]),
+            perm_mask: u16::from_le_bytes([bytes[22], bytes[23]]),
+            policy_seq: u64::from_le_bytes(bytes[24..32].try_into().expect("8")),
         };
         validate_claims(&claims)?;
         let mut mac = [0u8; 16];
-        mac.copy_from_slice(&bytes[24..]);
+        mac.copy_from_slice(&bytes[CAPABILITY_CLAIMS_LEN..]);
         Ok(Self { claims, mac })
     }
 }
@@ -1230,50 +1276,14 @@ impl std::fmt::Display for BridgeError {
 impl std::error::Error for BridgeError {}
 
 fn validate_identity(claims: &SealedPrincipalClaims) -> Result<(), BridgeError> {
-    match claims.auth_tier {
-        0 => {
-            if claims.provider_slot == 0
-                && claims.principal_uid == ANON_UID
-                && claims.mapped_local_uid == ANON_UID
-            {
-                Ok(())
-            } else {
-                Err(BridgeError::InvalidIdentity)
-            }
-        }
-        1 => {
-            let valid_uid = claims.principal_uid >= FEDERATED_UID_HIGH_BIT
-                && claims.principal_uid != ANON_UID;
-            let valid_mapped = claims.mapped_local_uid >= FEDERATED_UID_HIGH_BIT
-                && claims.mapped_local_uid != ANON_UID;
-            if valid_uid && valid_mapped {
-                Ok(())
-            } else {
-                Err(BridgeError::InvalidIdentity)
-            }
-        }
-        2 => {
-            if claims.principal_uid < FEDERATED_UID_HIGH_BIT
-                && claims.mapped_local_uid < FEDERATED_UID_HIGH_BIT
-                && claims.mapped_local_uid != ANON_UID
-            {
-                Ok(())
-            } else {
-                Err(BridgeError::InvalidIdentity)
-            }
-        }
-        0xFF => {
-            if claims.provider_slot == 0
-                && claims.principal_uid == 0
-                && claims.mapped_local_uid == 0
-            {
-                Ok(())
-            } else {
-                Err(BridgeError::InvalidIdentity)
-            }
-        }
-        _ => Err(BridgeError::InvalidIdentity),
-    }
+    let has_uids = claims.principal_uid.is_some() && claims.mapped_uid.is_some();
+    let no_uids = claims.principal_uid.is_none() && claims.mapped_uid.is_none();
+    let valid = match claims.auth_tier {
+        AuthTier::Anonymous | AuthTier::SystemPool => claims.provider_slot == 0 && no_uids,
+        AuthTier::DomainMember => claims.provider_slot == 0 && has_uids,
+        AuthTier::Federated => claims.provider_slot != 0 && has_uids,
+    };
+    if valid { Ok(()) } else { Err(BridgeError::InvalidIdentity) }
 }
 
 fn validate_claims(claims: &SealedPrincipalClaims) -> Result<(), BridgeError> {
@@ -1314,15 +1324,16 @@ impl SealedTransportBridge {
     ) -> Result<PrincipalCapability, BridgeError> {
         let session = session.ok_or(BridgeError::MissingCapability)?;
         if policy_seq == 0
-            || (session.cap_token == [0u8; 32] && matches!(session.auth_tier, 1 | 2))
+            || (session.cap_token == [0u8; 32]
+                && matches!(session.auth_tier, AuthTier::Federated | AuthTier::DomainMember))
         {
             return Err(BridgeError::InvalidIdentity);
         }
         let claims = SealedPrincipalClaims {
             provider_slot: session.provider_slot,
-            principal_uid: session.principal_uid,
-            mapped_local_uid: session.mapped_local_uid,
             auth_tier: session.auth_tier,
+            principal_uid: session.principal_uid,
+            mapped_uid: session.mapped_uid,
             policy_seq,
             scope_id,
             perm_mask: perm_mask.0,
@@ -1340,8 +1351,8 @@ impl SealedTransportBridge {
         }
     }
 
-    /// Decode and verify the compact 40-byte wire form.
-    pub fn decode(&self, bytes: &[u8; 40]) -> Result<PrincipalCapability, BridgeError> {
+    /// Decode and verify the canonical capability wire form.
+    pub fn decode(&self, bytes: &[u8; CAPABILITY_WIRE_LEN]) -> Result<PrincipalCapability, BridgeError> {
         let capability = PrincipalCapability::from_bytes(bytes)?;
         self.verify(&capability)?;
         Ok(capability)

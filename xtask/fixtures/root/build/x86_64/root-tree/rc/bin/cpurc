@@ -4,7 +4,7 @@
 # kernel #! pre-pass re-execs this file through /amd64/bin/rc.
 #
 # Mesh-only (owner decision 2026-12-16): the mesh domain authority
-# (domctl MeshCerts + CRL, factotum noise_ik) is the only identity
+# (canonical R9CRED credentials + R9CRL\0\0\0, factotum noise_ik) is the only identity
 # authority.  The Harvey ladder this file used to run (the p9sk1
 # domain pairing, keyfs, authsrv behind listen1 on tcp!*!567, the
 # p9sk1 server key, aux/listen's tcp17010 `cpu -R' service) is retired.

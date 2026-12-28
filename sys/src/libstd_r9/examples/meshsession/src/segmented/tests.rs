@@ -5,7 +5,7 @@ use ::factotum::rpc::{CoreCtx, Protocol, SegmentRole};
 use ::factotum::wire::{TICKETLEN, TICKREQLEN};
 use crypto::mac::Blake3;
 use r9_9p::{Msg, ORDWR, serve};
-use r9_identity_transport::{MAX_MSG1, MAX_MSG2, MAX_SERVER_DONE};
+use r9_identity_transport::{MAX_MSG1, MAX_MSG2, MAX_SERVER_DONE, MAX_GRANT, MAX_CRED};
 use std::io::Cursor;
 use std::os::unix::net::UnixStream;
 use std::thread;
@@ -13,6 +13,7 @@ use std::time::Duration;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const TIMEOUT: Duration = Duration::from_secs(15);
+const START_SERVER: &[u8] = b"start proto=noise_ik role=server profile=synthetic";
 
 fn exchange<S>(stream: S) -> Exchange<'static, S> {
     Exchange::new(stream, Instant::now() + TIMEOUT, &ACTIVE)
@@ -35,14 +36,16 @@ fn pattern(n: usize) -> Vec<u8> {
 
 fn done() -> Vec<u8> {
     let mut data = pattern(MAX_SERVER_DONE);
-    let grant = &mut data[80..];
-    grant[..8].copy_from_slice(b"R9GRANT2");
-    grant[8..12].copy_from_slice(&65_680u32.to_le_bytes());
+    let grant = &mut data[80..80 + MAX_GRANT];
+    grant[..8].copy_from_slice(b"R9GRANT\0");
+    grant[8..12].copy_from_slice(&(MAX_GRANT as u32).to_le_bytes());
+    grant[12] = 3;
     grant[13] = 0;
+    grant[14..16].copy_from_slice(&7u16.to_le_bytes());
     grant[112..144].copy_from_slice(&pattern(80)[32..64]);
-    let cred = &mut grant[65_680..];
-    cred[..8].copy_from_slice(b"R9CRED02");
-    cred[8..12].copy_from_slice(&131_600u32.to_le_bytes());
+    let cred = &mut data[80 + MAX_GRANT..];
+    cred[..8].copy_from_slice(b"R9CRED\0\0");
+    cred[8..12].copy_from_slice(&(MAX_CRED as u32).to_le_bytes());
     cred[12..16].copy_from_slice(&[2, 0, 0, 0]);
     data
 }
@@ -72,7 +75,7 @@ fn start(
     args: &str,
 ) -> Result<Protocol, String> {
     assert_eq!(user, "test");
-    assert_eq!(args, "synthetic");
+    assert_eq!(args, "profile=synthetic");
     match role {
         SegmentRole::Client => Ok(Protocol::Client {
             msg1: pattern(MAX_MSG1),
@@ -135,19 +138,20 @@ fn maximum_rpc_and_auth_fid_roundtrip_over_three_socket_pairs() {
             let mut t = Blake3::new();
             let result = exchange(Short(b))
                 .auth_server(9, msize, &mut t, |msg1| {
-                    fid_rpc(&mut rpc, 2, msize, 0)?.server("synthetic", msg1)
+                    fid_rpc(&mut rpc, 2, msize, 0)?.server("profile=synthetic", msg1)
                 })
                 .unwrap();
             assert_eq!(&*result, done());
             let view = server_done(&result).unwrap();
-            assert_eq!((view.grant.len(), view.credential.len()), (65_680, 131_600));
+            assert_eq!((view.grant.len(), view.credential.len()), (MAX_GRANT, MAX_CRED));
             rpc.clunk(2).unwrap();
             drop(rpc);
             fs.join().unwrap();
             t.finalize()
         });
         let (mut rpc, fs) = factotum(msize);
-        let (pending, msg1) = fid_rpc(&mut rpc, 2, msize, 0).unwrap().client("synthetic").unwrap();
+        let (pending, msg1) =
+            fid_rpc(&mut rpc, 2, msize, 0).unwrap().client("profile=synthetic").unwrap();
         let mut t = Blake3::new();
         let msg2 = exchange(Short(a)).auth_client(9, msize, &mut t, &msg1).unwrap();
         assert_eq!(&*pending.finish(&msg2).unwrap(), pattern(80));
@@ -161,26 +165,29 @@ fn maximum_rpc_and_auth_fid_roundtrip_over_three_socket_pairs() {
 #[test]
 fn malformed_or_clunked_rpc_cannot_resume_or_change_another_fid() {
     let (mut rpc, fs) = factotum(512);
-    let start = b"start2 proto=noise_ik role=server synthetic";
     let part = [b"part ".as_slice(), &(MAX_MSG1 as u32).to_le_bytes(), &[0; 4], &[1]].concat();
-    for bad in [&part[..], b"read", b"write obsolete", b"start proto=noise_ik", start, b"abort"] {
+    let legacy = b"start2 proto=noise_ik role=server profile=synthetic";
+    open(&mut rpc, 3);
+    assert!(rpc.write(3, 0, legacy).is_err());
+    rpc.clunk(3).unwrap();
+    for bad in [&part[..], b"read", b"write obsolete", b"start proto=noise_ik", b"abort"] {
         open(&mut rpc, 3);
-        for req in [&start[..], &part] {
+        for req in [START_SERVER, &part] {
             rpc.write(3, 0, req).unwrap();
             assert_eq!(rpc.read(3, 0, 256).unwrap(), b"ok");
         }
-        rpc.write(3, 0, bad).unwrap();
-        assert!(rpc.read(3, 0, 256).is_err());
-        assert!(rpc.write(3, 0, start).is_err());
+        let wrote = rpc.write(3, 0, bad);
+        assert!(wrote.is_err() || rpc.read(3, 0, 256).is_err());
+        assert!(rpc.write(3, 0, START_SERVER).is_err());
         rpc.clunk(3).unwrap();
     }
-    rpc.write(2, 0, start).unwrap();
+    rpc.write(2, 0, START_SERVER).unwrap();
     assert_eq!(rpc.read(2, 0, 256).unwrap(), b"ok");
     rpc.write(2, 0, &part).unwrap();
     assert_eq!(rpc.read(2, 0, 256).unwrap(), b"ok");
     rpc.clunk(2).unwrap();
     open(&mut rpc, 2);
-    rpc.write(2, 0, start).unwrap();
+    rpc.write(2, 0, START_SERVER).unwrap();
     assert_eq!(rpc.read(2, 0, 256).unwrap(), b"ok");
     let mut gap = part;
     gap[9] = 1;
@@ -207,7 +214,7 @@ fn raw_maximum_transcript_includes_names_lengths_and_status() {
     let (msg2, hash) = exchange(Short(a)).raw_client("abc", "x", &msg1).unwrap();
     assert_eq!(&*msg2, pattern(MAX_MSG2));
     let mut t = Blake3::new();
-    t.update(b"r9mesh3\0\x03\0abc\x01\0x");
+    t.update(b"r9mesh\0\0\x03\0abc\x01\0x");
     t.update(&131_744u32.to_le_bytes());
     t.update(&msg1);
     t.update(&[0]);
@@ -277,11 +284,55 @@ fn auth_rejects_before_callback_and_discards_incomplete_output() {
         let mut calls = 0;
         let result = exchange(&mut wire).auth_server(9, msize, &mut Blake3::new(), |_| {
             calls += 1;
-            Ok((Body::new(Kind::Msg2, pattern(240))?, "private"))
+            Ok((Body::new(Kind::Msg2, pattern(240))?, ()))
         });
         assert!(result.is_err());
         assert_eq!(calls, usize::from(msize == 475));
     }
+}
+
+#[test]
+fn auth_phase_change_clunk_and_timeout_discard_state() {
+    let full_msg1 = [&448u32.to_le_bytes()[..], &[1; 448]].concat();
+    // A clunk mid-write is refused and never delivers a callback.
+    let mut wire = Wire::default();
+    wire.add(write(0, full_msg1[..100].to_vec()));
+    wire.add(Msg::Tclunk { tag: 8, fid: 9 });
+    let mut calls = 0;
+    assert!(
+        exchange(&mut wire)
+            .auth_server::<()>(9, 512, &mut Blake3::new(), |_| {
+                calls += 1;
+                Ok((Body::new(Kind::Msg2, pattern(240))?, ()))
+            })
+            .is_err()
+    );
+    assert_eq!(calls, 0, "a clunked auth stream never invokes the callback");
+
+    // A restart at offset zero after a partial write is refused.
+    let mut wire = Wire::default();
+    wire.add(write(0, full_msg1[..100].to_vec()));
+    wire.add(write(0, full_msg1.clone()));
+    assert!(
+        exchange(&mut wire)
+            .auth_server::<()>(9, 512, &mut Blake3::new(), |_| {
+                Ok((Body::new(Kind::Msg2, pattern(240))?, ()))
+            })
+            .is_err()
+    );
+
+    // A timeout before the complete writer message discards the partial state.
+    let mut wire = Wire::default();
+    wire.add(write(0, full_msg1[..100].to_vec()));
+    let expired = Instant::now() - Duration::from_millis(1);
+    assert!(
+        Exchange::new(&mut wire, expired, &ACTIVE)
+            .auth_server::<()>(9, 512, &mut Blake3::new(), |_| {
+                panic!("callback must not run before the complete message")
+            })
+            .is_err()
+    );
+    assert_eq!(wire.output, b"");
 }
 
 #[test]
@@ -299,15 +350,17 @@ fn cancellation_deadline_and_truncation_never_publish() {
         Exchange::new(&mut wire, Instant::now() + TIMEOUT, &cancel)
             .auth_server(9, 512, &mut Blake3::new(), |_| {
                 cancel.store(true, Ordering::Release);
-                Ok((Body::new(Kind::Msg2, pattern(240))?, "private"))
+                Ok((Body::new(Kind::Msg2, pattern(240))?, ()))
             })
             .is_err()
     );
     assert!(wire.output.is_empty());
     for raw in [
-        b"r9mesh2\0".as_slice(),
-        b"r9mesh3\0\0\0\0\0\xff\xff\xff\xff",
-        b"r9mesh3\0\0\0\0\0\xc0\x01\0\0short",
+        b"r9mesh1\0".as_slice(),
+        b"r9mesh2\0",
+        b"r9mesh3\0",
+        b"r9mesh\0\0\0\0\0\xff\xff\xff\xff",
+        b"r9mesh\0\0\0\0\0\xc0\x01\0\0short",
     ] {
         let wire = Wire { input: Cursor::new(raw.to_vec()), ..Wire::default() };
         assert!(exchange(wire).raw_server::<()>(|_, _, _| panic!()).is_err());
@@ -346,7 +399,7 @@ fn short_ack_resumes_inside_prefix_and_short_reads_keep_exact_offsets() {
 #[test]
 fn raw_refusal_and_wrong_message_kinds_do_not_publish() {
     let mut wire = Wire::default();
-    wire.input.get_mut().extend(b"r9mesh3\0\0\0\0\0\xc0\x01\0\0");
+    wire.input.get_mut().extend(b"r9mesh\0\0\0\0\0\0\xc0\x01\0\0");
     wire.input.get_mut().extend(pattern(448));
     assert!(exchange(&mut wire).raw_server::<()>(|_, _, _| Err("private".into())).is_err());
     assert_eq!(&wire.output, b"\x01\x07\x00refused");
@@ -357,12 +410,25 @@ fn raw_refusal_and_wrong_message_kinds_do_not_publish() {
 }
 
 #[test]
+fn rejects_r9grant2_r9cred02_old_done_frames() {
+    let mut old_grant = done();
+    old_grant[80..88].copy_from_slice(b"R9GRANT2");
+    assert!(Body::new(Kind::ServerDone, old_grant).is_err());
+    let mut old_cred = done();
+    old_cred[80 + MAX_GRANT..80 + MAX_GRANT + 8].copy_from_slice(b"R9CRED02");
+    assert!(Body::new(Kind::ServerDone, old_cred).is_err());
+    let mut mismatch = done();
+    mismatch[32] ^= 1;
+    assert!(Body::new(Kind::ServerDone, mismatch).is_err());
+}
+
+#[test]
 fn atomic_file_rpc_never_retries_a_short_command_or_falls_back() {
     let mut file = Cursor::new([0; 8]);
-    assert!(file_rpc(&mut file, 4096).unwrap().client("test").is_err());
-    assert_eq!(file.into_inner(), *b"start2 p");
+    assert!(file_rpc(&mut file, 4096).unwrap().client("profile=test").is_err());
+    assert_eq!(file.into_inner(), *b"start pr");
     let mut wire = Wire::default();
     wire.input.get_mut().extend(b"error unknown verb");
-    assert!(file_rpc(&mut wire, 64).unwrap().client("test").is_err());
-    assert_eq!(wire.output, b"start2 proto=noise_ik role=client test");
+    assert!(file_rpc(&mut wire, 64).unwrap().client("profile=test").is_err());
+    assert_eq!(wire.output, b"start proto=noise_ik role=client profile=test");
 }

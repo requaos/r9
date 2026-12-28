@@ -1,33 +1,18 @@
 //! Mesh-native login, the client half (LOGIN-MESH-DESIGN §5, step 5).
 //!
-//! A login never holds a private key.  It hands factotum the user's vault
-//! path and passphrase (`ctl unlock vault= user= !passphrase=`), and
-//! factotum does every check: the cert is CA-signed, binds its key and is
-//! not revoked, it is a USER cert, and the directory names its uid with
-//! exactly the typed name (owner Q1).  What happens next depends on the
-//! machine (owner Q3):
-//!
-//! - **terminal** ([`terminal_login`], fbcons): the user's keys go into the
-//!   boot factotum and `#c/hostowner` becomes the user before rio starts.
-//! - **CPU console** ([`console_login`], `auth/login`): the keys go into a
-//!   per-user factotum.  A loopback `noise_ik` handshake (the user factotum
-//!   as client, the hostowner's as `role=server need=user`) gives the
-//!   hostowner factotum the AuthInfo to mint a `hostowner@user`
-//!   capability, and the caller writes it to `#¤/capuse`.  The hostowner
-//!   stays the machine.
+//! A login never holds a private key. It sends factotum the canonical
+//! protected profile path and passphrase (`ctl unlock vault= user= !passphrase=`);
+//! factotum verifies the digest companion `R9CRED\0\0` credential, pinned
+//! `mesh_ca` root, fresh `R9CRL\0\0\0` list, exact `R9US` directory name, and
+//! writes nothing unless every check passes.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 
-use crypto::cert::MeshCert;
-use crypto::userdir::valid_name;
 use r9_cmdlib::quote;
 
 use crate::attr::AttrList;
 use crate::keyring::zeroize_string;
-use crate::proto::noise_ik::unhex;
-use crate::vault::{E_NO_ENTRY, E_NOT_USER, E_OTHER_NAME, v2};
-use crate::wire::AuthInfo;
 
 /// The per-user vault, `/usr/<user>/lib/mesh.vault` (LOGIN-MESH-DESIGN §5a).
 pub fn vault_path(user: &str) -> String {
@@ -50,7 +35,8 @@ pub fn session_env(user: &str, srv: &str) -> [(&'static str, String); 4] {
     ]
 }
 
-/// What a stale or unreadable CRL means for the user (owner Q5).
+/// Retained for callers that display a stale-CRL notice; canonical login and
+/// mesh admission now fail closed on a missing or stale CRL.
 pub const STALE_CRL_WARNING: &str =
     "warning: revocation list unavailable; mesh dials refused until it is refreshed";
 
@@ -73,9 +59,9 @@ pub enum LoginError {
     Incorrect,
     /// The directory has no entry for the cert's uid under this name.
     NotInDirectory(String),
-    /// The vault's certificate is a node certificate.
+    /// The vault's credential is a node credential.
     NotUser(String),
-    /// The certificate is revoked.
+    /// The credential is revoked.
     Revoked(String),
     /// Anything else.
     Other(String),
@@ -98,14 +84,14 @@ impl core::fmt::Display for LoginError {
 pub struct LoginOk {
     /// The user.
     pub user: String,
-    /// The CRL could not be read (owner Q5: local login proceeds, warn).
+    /// Canonical login is fail-closed on a stale CRL; retained for callers.
     pub crl_stale: bool,
 }
 
 fn classify(user: &str, err: &str) -> LoginError {
-    if err.contains(E_NO_ENTRY) || err.contains(E_OTHER_NAME) {
+    if err.contains("has no directory entry") || err.contains("is another name in the directory") {
         LoginError::NotInDirectory(user.to_string())
-    } else if err.contains(E_NOT_USER) || err.contains("refuses a node certificate") {
+    } else if err.contains("not a user certificate") || err.contains("refuses a node certificate") {
         LoginError::NotUser(user.to_string())
     } else if err.contains("Revoked") {
         LoginError::Revoked(user.to_string())
@@ -113,24 +99,48 @@ fn classify(user: &str, err: &str) -> LoginError {
         || err.contains("vault format")
         || err.starts_with(&vault_path(user))
     {
-        // No vault and a wrong passphrase read the same, as in Harvey.
         LoginError::Incorrect
     } else {
         LoginError::Other(err.to_string())
     }
 }
 
-/// Load the public login keys: comments and blank lines are skipped and a
-/// line carrying a `!` field is refused (secrets live only in vaults).
+fn valid_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 27
+        && bytes[0].is_ascii_alphabetic()
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && name != "none"
+}
+
+/// Load the public login keys: comments and blank lines are skipped, a line
+/// carrying a `!` field is refused, and only canonical `mesh_ca` (explicit
+/// `issuer=`), `mesh_users path=`, and `mesh_crl path=` lines are accepted.
 pub fn load_public_keys(io: &mut impl FactotumIo, text: &str) -> Result<usize, String> {
     let lines: Vec<&str> =
         text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
     for line in &lines {
-        if !line.starts_with("key ")
-            || AttrList::parse(line).iter().any(|a| a.name.starts_with('!'))
-        {
+        if !line.starts_with("key ") {
             return Err(format!("{LOGIN_KEYS}: only public key lines: {line}"));
         }
+        let attr = AttrList::parse(&line[4..]);
+        if attr.iter().any(|a| a.name.starts_with('!')) {
+            return Err(format!("{LOGIN_KEYS}: only public key lines: {line}"));
+        }
+        let proto = attr.find_val("proto").ok_or_else(|| format!("{LOGIN_KEYS}: missing proto"))?;
+        let kind = crate::proto::ProtoKind::from_name(proto)
+            .ok_or_else(|| format!("{LOGIN_KEYS}: unknown proto {proto}"))?;
+        if !matches!(
+            kind,
+            crate::proto::ProtoKind::MeshCa
+                | crate::proto::ProtoKind::MeshUsers
+                | crate::proto::ProtoKind::MeshCrl
+        ) {
+            return Err(format!("{LOGIN_KEYS}: not a public login key: {line}"));
+        }
+        crate::meshkey::validate_key_line(kind, &attr, &AttrList::new())
+            .map_err(|e| format!("{LOGIN_KEYS}: {e}"))?;
     }
     for line in &lines {
         io.ctl_write(line)?;
@@ -138,7 +148,8 @@ pub fn load_public_keys(io: &mut impl FactotumIo, text: &str) -> Result<usize, S
     Ok(lines.len())
 }
 
-/// Unlock `user`'s vault into `io` under the login checks.
+
+/// Unlock `user`'s canonical protected profile into `io` under the login checks.
 pub fn unlock(
     io: &mut impl FactotumIo,
     user: &str,
@@ -172,17 +183,8 @@ pub trait TerminalHost {
     fn write_hostowner(&mut self, user: &str) -> Result<(), String>;
 }
 
-/// Explicit local v2 login. Commit the prepared key only if the host accepts the name.
-pub fn terminal_login_v2<'a>(
-    vault: &'a mut v2::LoginVault,
-    host: &mut impl TerminalHost,
-    request: v2::Unlock<'_>,
-) -> Result<&'a v2::Identity, v2::Error> {
-    vault.unlock_with(request, |name| host.write_hostowner(name))
-}
-
 /// Terminal login (owner Q3): unlock into the boot factotum, then make the
-/// user the hostowner.  The hostowner is written only after every check.
+/// user the hostowner. The hostowner is written only after every check.
 pub fn terminal_login(
     io: &mut impl FactotumIo,
     host: &mut impl TerminalHost,
@@ -194,42 +196,6 @@ pub fn terminal_login(
     Ok(ok)
 }
 
-fn server_identity(listing: &str) -> Result<(String, MeshCert), String> {
-    for line in listing.lines() {
-        let Some(rest) = line.strip_prefix("key ") else { continue };
-        let attr = AttrList::parse(rest);
-        if attr.find_val("proto") != Some("mesh_id") || attr.find_val("role") != Some("server") {
-            continue;
-        }
-        let (Some(dom), Some(cert)) = (attr.find_val("dom"), attr.find_val("cert")) else {
-            continue;
-        };
-        if let Some(cert) = unhex(cert).and_then(|b| MeshCert::from_bytes(&b).ok()) {
-            return Ok((dom.to_string(), cert));
-        }
-    }
-    Err("the console's factotum has no certified mesh_id role=server".to_string())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn expect_write(reply: Vec<u8>, what: &str) -> Result<Vec<u8>, String> {
-    match reply.strip_prefix(b"ok write ") {
-        Some(msg) => Ok(msg.to_vec()),
-        None => Err(format!("{what}: {}", String::from_utf8_lossy(&reply))),
-    }
-}
-
-fn expect_ok(reply: Vec<u8>, what: &str) -> Result<(), String> {
-    if reply == b"ok" {
-        Ok(())
-    } else {
-        Err(format!("{what}: {}", String::from_utf8_lossy(&reply)))
-    }
-}
-
 /// A CPU console login's result: the capability to write to `#¤/capuse`.
 #[derive(Debug, Eq, PartialEq)]
 pub struct ConsoleLogin {
@@ -239,68 +205,17 @@ pub struct ConsoleLogin {
     pub cap: String,
 }
 
-/// CPU console login (owner Q3; Harvey `login.c` shape): `user_io` is a
-/// fresh per-user factotum that already holds the public login keys,
-/// `host_io` the hostowner's factotum.
+/// CPU console login requires canonical protected profiles on both sides;
+/// the old mesh-keyring fixed-Noise loopback is removed.
 pub fn console_login(
-    user_io: &mut impl FactotumIo,
-    host_io: &mut impl FactotumIo,
-    user: &str,
-    passphrase: &str,
+    _user_io: &mut impl FactotumIo,
+    _host_io: &mut impl FactotumIo,
+    _user: &str,
+    _passphrase: &str,
 ) -> Result<ConsoleLogin, LoginError> {
-    let ok = unlock(user_io, user, passphrase)?;
-    let other = LoginError::Other;
-    let (dom, server) = server_identity(&host_io.ctl_read().map_err(other)?).map_err(other)?;
-    let node = hex(&server.node_id);
-    user_io
-        .ctl_write(&format!(
-            "key proto=mesh_peer dom={} node={node} rs={}",
-            quote(&dom),
-            hex(&server.static_x25519_pub)
-        ))
-        .map_err(other)?;
-
-    let c = user_io.rpc_open().map_err(other)?;
-    // `login=console`: this loopback is a local login, which a stale CRL
-    // does not refuse (owner Q5); every other dial and serve it does.
-    let start =
-        format!("start proto=noise_ik role=client dom={} node={node} login=console", quote(&dom));
-    expect_ok(user_io.rpc(c, start.as_bytes()).map_err(other)?, "client start").map_err(other)?;
-    let msg1 =
-        expect_write(user_io.rpc(c, b"read").map_err(other)?, "client msg1").map_err(other)?;
-
-    let s = host_io.rpc_open().map_err(other)?;
-    let start =
-        format!("start proto=noise_ik role=server dom={} need=user login=console", quote(&dom));
-    expect_ok(host_io.rpc(s, start.as_bytes()).map_err(other)?, "server start").map_err(other)?;
-    let mut write1 = b"write ".to_vec();
-    write1.extend_from_slice(&msg1);
-    let reply = host_io.rpc(s, &write1).map_err(other)?;
-    if reply != b"ok" {
-        return Err(classify(user, &String::from_utf8_lossy(&reply)));
-    }
-    let msg2 =
-        expect_write(host_io.rpc(s, b"read").map_err(other)?, "server msg2").map_err(other)?;
-    let mut write2 = b"write ".to_vec();
-    write2.extend_from_slice(&msg2);
-    expect_ok(user_io.rpc(c, &write2).map_err(other)?, "client msg2").map_err(other)?;
-    let _ = user_io.rpc(c, b"read");
-    let _ = host_io.rpc(s, b"read");
-
-    let raw = host_io.rpc(s, b"authinfo").map_err(other)?;
-    let body = raw
-        .strip_prefix(b"ok ")
-        .ok_or_else(|| LoginError::Other(format!("authinfo: {}", String::from_utf8_lossy(&raw))))?;
-    let (ai, _) = AuthInfo::decode(body).ok_or(LoginError::Other("authinfo: malformed".into()))?;
-    if ai.cuid != user.as_bytes() {
-        return Err(LoginError::Other("authinfo names another user".to_string()));
-    }
-    if ai.cap.is_empty() {
-        return Err(LoginError::Other("factotum could not register a capability".to_string()));
-    }
-    let cap =
-        String::from_utf8(ai.cap.clone()).map_err(|_| other("capability not UTF-8".into()))?;
-    Ok(ConsoleLogin { ok, cap })
+    Err(LoginError::Other(
+        "console login requires canonical protected profiles".to_string(),
+    ))
 }
 
 /// [`FactotumIo`] over a mounted factotum's files (`<mtpt>/factotum/…`).

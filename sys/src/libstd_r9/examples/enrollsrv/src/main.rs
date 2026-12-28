@@ -1,37 +1,39 @@
-//! `enrollsrv` — the enrollment claim responder and proof-of-possession
-//! daemon.  Serves the synthetic `/mnt/enroll` namespace (`claim`, `pop`)
-//! over 9P.
-//!
-//! The pure core lives in `lib.rs`; this shell reads the keys and
-//! certificates, binds the listener, and runs the serve loop.
+//! `enrollsrv` — the canonical enrollment claim responder and
+//! proof-of-possession daemon. Serves the synthetic `/mnt/enroll` namespace
+//! (`claim`, `pop`) over 9P.
 
 #![forbid(unsafe_code)]
 
 use std::fs;
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crypto::cert::{DalekEd25519, Ed25519Signer, MESH_CERT_LEN, MeshCert};
-use enrollsrv::cert_signer::EnrollmentSigner;
+use crypto::identity::{Domain, GROUP_LIMITS, MAX_CREDENTIAL_LEN, ParsedCredential, RootPin};
+use crypto::key::{DalekEd25519, Ed25519Signer};
+use crypto::mac::{Blake3, blake3_hash};
+use domctl::issue::LedgerWitness;
+use domctl::issue::r9_issuer::{Binding, Checkpoint as LedgerCheckpoint, Issuer, IssuerId};
+use enrollsrv::issue::durable::ExpiryRoute;
 use enrollsrv::namespace::EnrollHandler;
-use enrollsrv::service::EnrollmentService;
-use enrollsrv::ticket_store::TicketStore;
+use enrollsrv::service::{EnrollmentService, IssuerMaterial, ServiceConfig};
+use r9_enroll::Snapshot;
+use r9_identity_store::{CrlFloor, PinHistory, PolicyLimits, Publication, Store};
 
 fn usage() {
-    #[cfg(all(feature = "issue-v2", any(target_os = "macos", target_os = "linux")))]
-    eprintln!(
-        "usage: enrollsrv provision-route-v2 TRUST CRL RECEIPT WITNESS_PUB_HEX GATEWAY_CRED GATEWAY_PUB_HEX NEW_GATEWAY_DIR NEW_AUTHORITY_DIR"
+        eprintln!(
+        "usage: enrollsrv provision-route TRUST CRL RECEIPT WITNESS_PUB_HEX GATEWAY_CRED GATEWAY_PUB_HEX NEW_GATEWAY_DIR NEW_AUTHORITY_DIR"
     );
     eprintln!(
         "usage:
   enrollsrv serve addr=<host:port> dom=<name> ca_priv=<seed path>
+                    trust=<snapshot record path> crl=<revoked.roar path>
+                    gateway_cred=<R9CRED path> invites_dir=<dir>
+                    owner_dir=<dir> ticketbook_dir=<dir> publication_dir=<dir>
+                    ledger_dir=<dir> witness_dir=<dir>
                     [ca_kid=<u16>] [ca_pub=<64hex|path>] [issuer_kid=<u16>]
-                    [subca_cert=<152-byte path>] edge_cert=<152-byte path>
-                    invites_dir=<dir> serial_ledger=<path>
-                    [epoch=<u16>] [lifetime=<u16>]
-                    [serial_start=<u32>] [serial_ceiling=<u32>]
-                    [crl_path=<revoked.roar>]
-                    pop_notify_key=<64hex> [pop_ttl=<u16>]
-                    [psk=<64hex|path>]   the domain PSK each bundle carries, wrapped"
+                    [lifetime=<u16>] [pop_notify_key=<64hex|path>] [pop_ttl=<u16>]
+                    [capacity=<usize>] [psk=<64hex|path>]"
     );
 }
 
@@ -46,26 +48,15 @@ fn arg_u16(args: &[String], name: &str, default: u16) -> Result<u16, String> {
     }
 }
 
-fn arg_u32(args: &[String], name: &str, default: u32) -> Result<u32, String> {
+fn arg_usize(args: &[String], name: &str, default: usize) -> Result<usize, String> {
     match arg(args, name) {
         None => Ok(default),
-        Some(v) => v.parse().map_err(|_| format!("{name}: not a u32")),
+        Some(v) => v.parse().map_err(|_| format!("{name}: not a usize")),
     }
-}
-
-fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
-    if !s.len().is_multiple_of(2) {
-        return Err("odd hex length".to_string());
-    }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    for i in (0..s.len()).step_by(2) {
-        out.push(u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| format!("bad hex: {s}"))?);
-    }
-    Ok(out)
 }
 
 fn hex32(s: &str) -> Result<[u8; 32], String> {
-    hex_decode(s)?.try_into().map_err(|_| format!("expected 32 bytes: {s}"))
+    r9_enroll::hex32(s).map_err(|e| e.to_string())
 }
 
 fn read_hex32(path_or_hex: &str) -> Result<[u8; 32], String> {
@@ -77,20 +68,42 @@ fn read_seed(path: &str) -> Result<[u8; 32], String> {
     read_hex32(path)
 }
 
-fn read_cert(path: &str) -> Result<MeshCert, String> {
+fn read_gateway(path: &str) -> Result<ParsedCredential, String> {
     let raw = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    if raw.len() == MESH_CERT_LEN {
-        return MeshCert::from_bytes(&raw).map_err(|e| format!("{path}: {e:?}"));
+    if raw.len() > MAX_CREDENTIAL_LEN {
+        return Err(format!("{path}: credential too large"));
     }
-    let text = std::str::from_utf8(&raw).map_err(|_| format!("{path}: not a certificate"))?;
-    let bytes = hex_decode(text.trim()).map_err(|e| format!("{path}: {e}"))?;
-    MeshCert::from_bytes(&bytes).map_err(|e| format!("{path}: {e:?}"))
+    ParsedCredential::from_bytes(&raw).map_err(|e| format!("{path}: {e:?}"))
 }
 
-#[cfg(all(feature = "issue-v2", any(target_os = "macos", target_os = "linux")))]
+fn pin_history(pin: &RootPin) -> [u8; 32] {
+    let mut hash = Blake3::new();
+    hash.update(b"r9 publication pins\0");
+    hash.update(&pin.domain.0);
+    hash.update(pin.key.issuer_id.as_bytes());
+    hash.update(&pin.key.kid.get().to_le_bytes());
+    hash.update(&pin.key.ed25519_pub);
+    hash.finalize()
+}
+
+fn ensure_ledger(
+    root: &Path,
+    issuer: IssuerId,
+    binding: Binding,
+) -> Result<LedgerCheckpoint, String> {
+    if !root.exists() {
+        fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
+        let ledger = Issuer::register(root, issuer, binding).map_err(|e| format!("{e:?}"))?;
+        let cp = ledger.checkpoint().map_err(|e| format!("{e:?}"))?;
+        drop(ledger);
+        Ok(cp)
+    } else {
+        let record = Issuer::inspect(root, issuer).map_err(|e| format!("{e:?}"))?;
+        Ok(record.checkpoint())
+    }
+}
+
 fn provision_route(args: &[String]) -> Result<(), String> {
-    use crypto::identity::{MAX_CREDENTIAL_LEN, ParsedCredential};
-    use enrollsrv::issue_v2::durable::ExpiryRoute;
     use r9_identity_store::{RECEIPT_LEN, verify_receipt};
     use std::io::Read;
 
@@ -99,9 +112,8 @@ fn provision_route(args: &[String]) -> Result<(), String> {
         return Err("wrong argument count".into());
     };
     let file = |path: &str| fs::File::open(path).map_err(|e| format!("{path}: {e}"));
-    let snapshot =
-        r9_enroll_v2::Snapshot::read(file(trust)?, file(crl)?).map_err(|e| e.to_string())?;
-    let public = r9_enroll_v2::hex32(witness).map_err(|e| e.to_string())?;
+    let snapshot = Snapshot::read(file(trust)?, file(crl)?).map_err(|e| e.to_string())?;
+    let public = r9_enroll::hex32(witness).map_err(|e| e.to_string())?;
     let mut ack = Vec::new();
     file(receipt)?.take(RECEIPT_LEN as u64 + 1).read_to_end(&mut ack).map_err(|e| e.to_string())?;
     let floor = verify_receipt(&ack, &public).map_err(|_| "invalid witness receipt")?.crl;
@@ -114,7 +126,7 @@ fn provision_route(args: &[String]) -> Result<(), String> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     let gateway = ParsedCredential::from_bytes(&bytes).map_err(|_| "invalid gateway credential")?;
-    let peer = r9_enroll_v2::hex32(peer).map_err(|e| e.to_string())?;
+    let peer = r9_enroll::hex32(peer).map_err(|e| e.to_string())?;
     let state = snapshot.trust(&peer).map_err(|e| e.to_string())?;
     let fresh = state.crl.fresh(state.now_unix).map_err(|_| "stale publication")?;
     let epoch = crypto::crl::current_epoch(fresh.fields().current_epoch, state.epoch_floor);
@@ -132,8 +144,7 @@ fn main() {
     let rest = args.get(1..).unwrap_or_default();
     let result = match sub {
         "serve" => serve(rest),
-        #[cfg(all(feature = "issue-v2", any(target_os = "macos", target_os = "linux")))]
-        "provision-route-v2" => provision_route(rest),
+        "provision-route" => provision_route(rest),
         _ => {
             usage();
             std::process::exit(1);
@@ -152,64 +163,114 @@ fn serve(args: &[String]) -> Result<(), String> {
     let mut seed = read_seed(ca_priv)?;
     let ca_kid = arg_u16(args, "ca_kid", 1)?;
     let issuer_kid = arg_u16(args, "issuer_kid", ca_kid)?;
+    if issuer_kid != ca_kid {
+        return Err("canonical serving signs with the pinned root issuer key".into());
+    }
     let ca_pub = match arg(args, "ca_pub") {
         Some(v) => read_hex32(v)?,
         None => DalekEd25519.pubkey_from_seed(&seed),
     };
-    let edge_cert = read_cert(arg(args, "edge_cert").ok_or("missing edge_cert=")?)?;
-    let subca_cert = match arg(args, "subca_cert") {
-        Some(path) => Some(read_cert(path)?),
-        None => None,
-    };
-    let invites_dir = arg(args, "invites_dir").ok_or("missing invites_dir=")?;
-    let serial_ledger = arg(args, "serial_ledger").ok_or("missing serial_ledger=")?;
-    if let Some(parent) = std::path::Path::new(serial_ledger).parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let trust_path = arg(args, "trust").ok_or("missing trust=")?;
+    let crl_path = arg(args, "crl").ok_or("missing crl=")?;
+    let trust_record = fs::read(trust_path).map_err(|e| format!("{trust_path}: {e}"))?;
+    let crl_bytes = fs::read(crl_path).map_err(|e| format!("{crl_path}: {e}"))?;
+    let snapshot = Snapshot::read(trust_record.as_slice(), crl_bytes.as_slice())
+        .map_err(|e| format!("trust snapshot: {e}"))?;
+    let (pin, _crl_digest, published_unix) = snapshot.publication();
+    if Domain::from_name(domain) != pin.domain {
+        return Err("dom= does not match the trust snapshot domain".into());
     }
-    let epoch = arg_u16(args, "epoch", 1)?;
+    if pin.key.kid.get() != ca_kid || pin.key.ed25519_pub != ca_pub {
+        return Err("ca_priv/ca_kid do not match the pinned root authority".into());
+    }
+    let gateway_path = arg(args, "gateway_cred").ok_or("missing gateway_cred=")?;
+    let gateway = read_gateway(gateway_path)?;
+    let invites_dir = PathBuf::from(arg(args, "invites_dir").ok_or("missing invites_dir=")?);
+    let owner_dir = PathBuf::from(
+        arg(args, "owner_dir").ok_or("missing owner_dir=")?,
+    );
+    let ticketbook_dir = PathBuf::from(
+        arg(args, "ticketbook_dir").ok_or("missing ticketbook_dir=")?,
+    );
+    let publication_dir = PathBuf::from(
+        arg(args, "publication_dir").ok_or("missing publication_dir=")?,
+    );
+    let ledger_dir = PathBuf::from(arg(args, "ledger_dir").ok_or("missing ledger_dir=")?);
+    let witness_dir = PathBuf::from(arg(args, "witness_dir").ok_or("missing witness_dir=")?);
     let lifetime = arg_u16(args, "lifetime", 100)?;
-    let serial_start = arg_u32(args, "serial_start", 100_000)?;
-    let serial_ceiling = arg_u32(args, "serial_ceiling", 199_999)?;
     let mut pop_notify_key =
         read_hex32(arg(args, "pop_notify_key").ok_or("missing pop_notify_key=")?)?;
     let pop_ttl = arg_u16(args, "pop_ttl", 120)?;
-    let crl_path = arg(args, "crl_path").map(std::path::PathBuf::from);
+    let capacity = arg_usize(args, "capacity", 1024)?;
+    let domain_psk = arg(args, "psk").map(read_hex32).transpose()?;
 
-    let signer = EnrollmentSigner::new(
-        domain,
-        ca_kid,
-        ca_pub,
-        issuer_kid,
-        seed,
-        subca_cert,
-        edge_cert,
-        epoch,
-        lifetime,
-        serial_start,
-        serial_ceiling,
-        serial_ledger,
-    );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock".to_string())?
+        .as_secs();
+    let gateway_pub = gateway.leaf().fields.static_x25519_pub;
+    let trust = snapshot.trust(&gateway_pub).map_err(|e| format!("trust snapshot: {e}"))?;
+    let fields = trust.crl.fresh(now).map_err(|e| format!("CRL refused: {e:?}"))?.fields();
+    let limits = PolicyLimits {
+        image_bytes: 1 << 20,
+        referenced_bytes: 2 << 20,
+        sets: GROUP_LIMITS,
+    };
+    let expected_publication = r9_identity_store::Checkpoint {
+        pins: PinHistory { count: 1, digest: pin_history(&pin) },
+        pair: None,
+        crl: CrlFloor { signer: pin, fields, digest: blake3_hash(&crl_bytes), published_unix },
+    };
+    let publication = if publication_dir.exists() {
+        Store::open(&publication_dir, &[pin], limits, expected_publication)
+            .map_err(|e| format!("publication store: {e:?}"))?
+    } else {
+        Store::create(
+            &publication_dir,
+            pin,
+            limits,
+            Publication { crl: &crl_bytes, published_unix },
+            now,
+        )
+        .map_err(|e| format!("publication store: {e:?}"))?
+    };
+
+    let issuer_id = IssuerId {
+        domain: pin.domain.0,
+        issuer_id: *pin.key.issuer_id.as_bytes(),
+    };
+    let binding = Binding { kid: ca_kid, public_key: ca_pub };
+    ensure_ledger(&ledger_dir, issuer_id, binding)?;
+    let witness_cp = ensure_ledger(&witness_dir, issuer_id, binding)?;
+    let witness =
+        LedgerWitness::open(&witness_dir, witness_cp).map_err(|e| format!("{e:?}"))?;
+
+    let create = !owner_dir.exists();
+    let service = EnrollmentService::new(ServiceConfig {
+        trust_record,
+        crl: crl_bytes,
+        gateway,
+        notify: pop_notify_key,
+        domain_psk,
+        tickets_dir: invites_dir,
+        owner_dir,
+        ticketbook_dir,
+        publication,
+        issuer: IssuerMaterial {
+            ledger_root: ledger_dir,
+            signer: pin.key,
+            root_seed: seed,
+            witness,
+        },
+        pop_ttl_secs: pop_ttl,
+        lifetime_epochs: lifetime,
+        capacity,
+        create,
+    })?;
     seed.fill(0);
     core::hint::black_box(&seed);
-    let signer = signer?;
-    let service = EnrollmentService::new(
-        TicketStore::new(invites_dir),
-        signer,
-        pop_notify_key,
-        pop_ttl,
-        crl_path,
-    );
     pop_notify_key.fill(0);
     core::hint::black_box(&pop_notify_key);
-    let service = match arg(args, "psk") {
-        Some(v) => {
-            let mut psk = read_hex32(v)?;
-            let service = service.with_domain_psk(psk);
-            psk.fill(0);
-            service
-        }
-        None => service,
-    };
     let mut handler = EnrollHandler::new(service);
 
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;

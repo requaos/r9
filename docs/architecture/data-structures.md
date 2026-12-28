@@ -1,8 +1,8 @@
 # Data structures
 
 > **Status:** Current implementation; verification boundaries noted below.
-> **Verified against:** `5e2d25a57f0a45b2946e61298e87039cd68fdf5c`.
-> **Scope:** `ds/src` and its direct consumers: TPHT, generational slabs, Roaring and `IdSet64`, `ClientSet`, wait queues, bulk/LZ4, sealed pager, rate rings, GCRA, and SIMD safety. Performance figures in source comments are measurements, not targets or guarantees.
+> **Verified against:** 2026-12-28 canonical source check.
+> **Scope:** `ds/src` and its direct consumers: TPHT, generational slabs, Roaring and canonical `IdSet64` (`R9IDSET\0`), `ClientSet`, wait queues, bulk/LZ4, sealed pager, rate rings, GCRA, and SIMD safety. Performance figures in source comments are measurements, not targets or guarantees.
 
 `ds` is `no_std + alloc`. Most modules are mounted under `#[forbid(unsafe_code)]`. The two explicit exceptions are growing-TPHT table pointers and the SIMD kernel module; their contracts matter as much as the algorithms. The page cache, FID table, frame allocator, swap index, mount table, sealed pager and telemetry code reuse the same safe cores on the host and in the kernel.
 
@@ -79,18 +79,18 @@ Array-to-bitmap conversion occurs above 4,096 values, and bitmap-to-array at 4,0
 
 `find_run_excluding`, `next_absent`, `first`/`last`, and ordered iteration support physical-frame and slot allocation. `ClientSet` and `IdSet64` build on the same algebra.
 
-### `IdSet64` and the frozen `R9IDSET1` frame
+### `IdSet64` and the frozen `R9IDSET\0` frame
 
 `ds/src/roaring/idset64.rs` represents every `u64` id, including `u64::MAX`. It splits an id into `high32:middle16:low16`: a sorted sparse directory keyed by `high32`, with each low-32 set held as `ClientSet` for up to four values and `RoaringBitmap` after promotion. `len()` returns `u128`, so even the full universe cannot wrap. Iteration is strictly increasing. Union, intersection and difference merge bucket keys in order.
 
 The wire format is a **Frozen contract**, documented in [ds/IDSET64.md](../../ds/IDSET64.md) and implemented in `ds/src/roaring/idset64/wire.rs`:
 
-- 32-byte frame header: `R9IDSET1`, frame bytes, bucket count, cardinality;
-- 8-byte bucket header: `high32`, container count;
-- 8-byte container header: `middle16`, kind (`0` array, `1` run, `2` bitmap), reserved zero, cardinality minus one, payload bytes;
+- 32-byte frame header: 8-byte magic `R9IDSET\0`, `frame_bytes:u64`, `bucket_count:u64`, `cardinality:u64`;
+- 8-byte bucket header: `high32:u32`, `container_count:u32`;
+- 8-byte container header: `middle16:u16`, kind (`0` array, `1` run, `2` bitmap), reserved zero, `cardinality_minus_one:u16`, `payload_bytes:u16`;
 - canonical payload selected by encoded size, with array before run before bitmap on ties. Arrays are limited to 4,096 members, runs to `(start, additional)` pairs, and bitmaps to 8,192 bytes.
 
-The decoder requires one exact frame and rejects noncanonical but equivalent encodings. `Limits` bounds bytes, buckets, containers, members and charge (`bytes + 64*buckets + 128*containers`). `decode_charged` deducts from a shared budget only on success; a failed frame leaves the budget unchanged. There is no unbounded network default and no partial set on error. `R9IDSET1` is not a portable Roaring file or a concatenation of legacy CRL bodies.
+The decoder requires one exact frame and rejects noncanonical but equivalent encodings. `Limits` bounds bytes, buckets, containers, members and charge (`bytes + 64*buckets + 128*containers`). `decode_charged` deducts from a shared budget only on success; a failed frame leaves the budget unchanged. There is no unbounded network default and no partial set on error. `R9IDSET\0` is not a portable Roaring file or a concatenation of CRL bodies.
 
 ## `ClientSet`
 
@@ -185,11 +185,13 @@ The unsafe SIMD module is a sibling of the safe `setops` and `roaring` modules b
 
 ## Evidence and verification boundaries
 
-| Area | Implementation | Host evidence | QEMU aarch64 | QEMU x86_64 | minimega | Physical | Remaining work |
-|---|---|---|---|---|---|---|---|
-| TPHT, slabs, sets, wait queues, bulk/LZ4 | **Current implementation** | **Host evidence:** `cargo test -p ds` passed 147 tests with 3 ignored in this run, plus bulk, IdSet64, rate-ring and GCRA integration tests; `cargo test -p port --lib` passed 674 tests with 2 ignored | Not claimed by this page | Not claimed by this page | Not established by this page | Not established by this page | Miri-scale and architecture-specific interleavings remain separate evidence |
-| Sealed pager and SIMD | **Current implementation** | **Host evidence:** `cargo test -p port --test aead_pager_test` passed 7 tests; `ds` SIMD/scalar equivalence tests passed on the host CPU | **QEMU evidence:** pager selftests exist in current boot paths; not rerun here | **QEMU evidence:** same; not rerun here | Not established by this page | Not established by this page | Keep vector feature detection and fault-context restrictions tied to guest runs |
-| NUMA and swap | **Current implementation** | **Host evidence:** `cargo test -p port --test numa_test --test two_tier_swap` passed 14 tests in this run | **QEMU evidence:** swap apps are listed in the root README; not rerun here | **QEMU evidence:** same; not rerun here | Not established by this page | Not established by this page | Host block models are not power-cut or physical durability evidence |
-| Rate ring and GCRA | **Current implementation** | **Host evidence:** `ds/tests/rate_ring.rs` 9 tests and `ds/tests/gcra.rs` 8 tests passed in this run | **QEMU evidence:** `docs/mesh-telemetry/VERIFICATION.md` records two aarch64 HVF two-guest telemetry passes and two 1000-probe soak passes | **QEMU evidence:** the x86_64 app is registered but requires an x86_64-linux venue; not run by this page | **Pending** in the telemetry ledger | **Pending** in the telemetry ledger | Shaping/security-flood/quiescence, x86_64, fleet and physical evidence remain distinct gates |
+This page was checked against the current canonical source; no test suite was rerun solely for this documentation update. The table separates current implementation from the venues and boundaries that remain unverified.
 
-The documentation run did not execute QEMU, minimega, or physical hardware. The telemetry ledger is [docs/mesh-telemetry/VERIFICATION.md](../mesh-telemetry/VERIFICATION.md); it explicitly separates host, QEMU, fleet and physical evidence and should not be read as a universal performance guarantee.
+| Area | Implementation | Host evidence boundary | QEMU aarch64 | QEMU x86_64 | minimega | Physical | Remaining work |
+|---|---|---|---|---|---|---|---|
+| TPHT, slabs, sets, wait queues, bulk/LZ4 | **Current implementation** | Host suites include `cargo test -p ds` plus bulk, IdSet64, rate-ring, GCRA, and `port` integration tests; not rerun here | Not claimed by this page | Not claimed by this page | Not established by this page | Not established by this page | Miri-scale and architecture-specific interleavings remain separate evidence |
+| Sealed pager and SIMD | **Current implementation** | Host suites include `cargo test -p port --test aead_pager_test` and `ds` SIMD/scalar equivalence tests; not rerun here | Pager selftests exist in current boot paths; not rerun here | Same; not rerun here | Not established by this page | Not established by this page | Keep vector feature detection and fault-context restrictions tied to guest runs |
+| NUMA and swap | **Current implementation** | Host suites include `cargo test -p port --test numa_test --test two_tier_swap`; not rerun here | Swap apps are listed in the root README; not rerun here | Same; not rerun here | Not established by this page | Not established by this page | Host block models are not power-cut or physical durability evidence |
+| Rate ring and GCRA | **Current implementation** | Host suites include `ds/tests/rate_ring.rs` and `ds/tests/gcra.rs`; not rerun here | `docs/mesh-telemetry/VERIFICATION.md` records two aarch64 HVF two-guest telemetry passes and two 1000-probe soak passes as historical evidence | The x86_64 app is registered but requires an x86_64-linux venue; not run by this page | **Pending** in the telemetry ledger | **Pending** in the telemetry ledger | Shaping, security-flood, quiescence, x86_64, fleet, and physical evidence remain distinct gates |
+
+This documentation pass did not execute QEMU, minimega, or physical hardware. The telemetry ledger is [docs/mesh-telemetry/VERIFICATION.md](../mesh-telemetry/VERIFICATION.md); it separates host, QEMU, fleet, and physical evidence and is not a universal performance guarantee.

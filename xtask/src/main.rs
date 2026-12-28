@@ -326,7 +326,7 @@ fn main() {
                     clap::arg!(--stream "Run the certified two-guest mesh gate over QEMU's \
                                         stream netdev (no daemon, no root; the CI venue)"),
                     clap::arg!(--"stream-crl" "Run the revoked-client direction of the stream \
-                                               gate: B's MeshCert is revoked and its mount must \
+                                               gate: B's credential is revoked and its mount must \
                                                be refused"),
                     clap::arg!(--"stream-rekey" "Run the live in-band re-key direction: B's \
                                                 threshold is 8 and the mount/exec must continue \

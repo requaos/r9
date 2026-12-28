@@ -2,8 +2,8 @@
 
 > **Status:** Complete integrated implementation with host evidence; feature policy remains default-off and multiple live venues remain outstanding.
 > **Planning and execution:** 2026-12-23; owner-approved main landing at `a5643c25` later that day.
-> **Milestone boundary:** AEAD-01 through AEAD-10 complete on `aead/integration` and merged into local main; P6B remains future work.
-> **Verified against:** execution dashboard, `069dffdd`, `a5643c25`, and `d4acc9f5`.
+> **Milestone boundary:** common protocol foundations, reliable BulkPage, multipath failover, RAS and binary producers, pager integrity and NUMA allocation, lease/durability, burst journal, checkpoint sharding, and forwarding complete on `aead/integration` and merged into local main; shared-file reconstruction remains future work.
+> **Verified against:** the resilience execution dashboard, `069dffdd`, `a5643c25`, and `d4acc9f5`.
 
 ## Driving plan and event boundary
 
@@ -30,15 +30,15 @@ The final clean-worktree verification passed `check`, clippy, full test, test-us
 | QEMU x86_64 | No program-wide q35 boot-to-rio evidence | q35 golden venue remained outstanding. |
 | QEMU aarch64 | Existing AEAD gates provided background, not full resilience coverage | Real multi-QEMU checkpoint and two-node forwarding venues remained outstanding. |
 | Minimega | None | No native multi-node resilience experiment. |
-| Physical | None | P5B real `#S`/NVMe power-cut and P4B firmware-topology venue evidence are missing. |
-| Integration | All ten AEAD requirements complete on integration and landed locally | `IMPLEMENTED_FEATURES = 0` and default policies zero; legacy behavior remains the default. |
+| Physical | None | Real `#S`/NVMe power-cut evidence for the burst-journal path and firmware-topology venue evidence for NUMA-local allocation are missing. |
+| Integration | All ten resilience work areas complete on integration and landed locally | `IMPLEMENTED_FEATURES = 0` and default policies zero; legacy behavior remains the default. |
 
-Several features are programmatic rather than fully wired into mount policy: P4A needs mount-specific `PageRefetcher` registration, P5B's `MNT_BURST_BUFFER` is not a namec mount flag and recovery is API-only, and P6A checkpoint options are not architecture `mount(2)` flags. `Tstream` remains synchronous. These are not presented as finished operator-facing features.
+Several features are programmatic rather than fully wired into mount policy: pager integrity manifests need mount-specific `PageRefetcher` registration, the burst-journal `MNT_BURST_BUFFER` is not a namec mount flag and recovery is API-only, and checkpoint-sharding options are not architecture `mount(2)` flags. `Tstream` remains synchronous. These are not presented as finished operator-facing features.
 
 ## Deferrals and superseding decisions
 
-- **P6B shared-file reconstruction is future work**, requiring a separately locked manifest specification for logical/physical ranges, authority/versioning, crash/snapshot semantics, concurrent publication, degraded reads, and recovery. Roaring filters and deterministic union hashing are not substitutes.
-- q35 boot-to-rio, real multi-QEMU checkpoint, two-node forwarding/proxy restart, P4B firmware topology, and P5B hardware power-cut evidence remain open.
+- **Shared-file reconstruction is future work**, requiring a separately locked manifest specification for logical/physical ranges, authority/versioning, crash/snapshot semantics, concurrent publication, degraded reads, and recovery. Roaring filters and deterministic union hashing are not substitutes.
+- q35 boot-to-rio, real multi-QEMU checkpoint, two-node forwarding/proxy restart, NUMA firmware-topology, and hardware power-cut evidence remain open.
 - Feature bits remain default-disabled behind explicit mount/server policy. Codec presence is not default enablement.
 - Metadata multipath, pager prefetch, fake asynchronous success, and `AuthoritativeCommit` claims are outside scope. Transport ACK alone never proves VFS acceptance or durable storage.
 
@@ -51,9 +51,9 @@ Several features are programmatic rather than fully wired into mount policy: P4A
 
 ## Original records
 
-- [AEAD execution dashboard](../../../.planning/aead-execution-dashboard.md)
+- [Resilience execution dashboard](../../../.planning/aead-execution-dashboard.md)
 - [Locked resilience specification](../../9p2000-aead-improvements-spec.md)
 - [Resilience implementation plan](../../9p2000-aead-improvements-implementation-plan.md)
 - [Final verification record `a5643c25`](https://github.com/requaos/r9/commit/a5643c25)
 - [Owner approval/main landing `d4acc9f5`](https://github.com/requaos/r9/commit/d4acc9f5fc3778ca8f46698525dc7c6f03265968)
-- [Current requirement traceability](../../../.planning/REQUIREMENTS.md)
+- [Current requirements ledger](../../../.planning/REQUIREMENTS.md)

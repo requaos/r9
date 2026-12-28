@@ -1,4 +1,4 @@
-//! Adaptive unsigned sets. See `ds/IDSET64.md` for the R9IDSET1 contract.
+//! Adaptive unsigned sets. See `ds/IDSET64.md` for the `R9IDSET\0` contract.
 
 use super::{Chunk, Container, RoaringBitmap, SetOp, runs_of_values, zero_words};
 use crate::clientset::ClientSet;
@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 mod wire;
-pub use wire::{Error, Limits};
+pub use wire::{Error, Limits, WIRE_MAGIC};
 
 /// Keep the bitmap inline so decoding a large directory needs no box per bucket.
 #[derive(Clone)]

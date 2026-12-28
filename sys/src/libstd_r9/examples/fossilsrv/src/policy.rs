@@ -1,26 +1,22 @@
-//! Loading a signed `R9RBAC01` policy from a file.
+//! Loading a signed canonical `R9RBAC\0\0` policy from a file.
 //!
-//! The wire's decoder and evaluator live in `r9-rbac`; this module adds
-//! only the daemon's trust edge.  A policy is accepted when its Ed25519
-//! signature verifies under the daemon's trust key: the one named by
-//! `--rbac-key`, or the 32-byte key in the sidecar `<policy>.pub`.  Without
-//! a key the file is refused — an unsigned or self-signed policy must not
-//! become the server's law.
-//!
-//! The image's own header names its domain hash, which is covered by the
-//! signature; the loader passes it to `decode_and_verify` so the evaluator's
-//! domain check is satisfied without pinning a second copy here.  The
-//! sequence floor is zero: the enforcer's atomic swap refuses a policy whose
-//! `policy_seq` is older than the active one, so a reload cannot go back.
+//! The wire's decoder and evaluator live in `r9-rbac`; this module adds only
+//! the daemon's trust edge. A policy is admitted only with its serving
+//! directory snapshot (`users` and `users.sig` beside the policy file) and a
+//! trusted Ed25519 root key named by `--rbac-key` or the sidecar
+//! `<policy>.pub`. Without a key the file is refused. The directory signature
+//! names the serving domain, issuer ID, and KID signed by that key; the policy
+//! decoder then requires exact domain/issuer/KID/sequence/directory agreement.
 
 use std::path::{Path, PathBuf};
 
-use crypto::cert::DalekEd25519;
+use crypto::key::DalekEd25519;
+use crypto::identity::directory::{self, VerifiedDirectory};
+use crypto::identity::{
+    AuthorityKey, Domain, IssuerId, KeyId, RootPin,
+};
 use fossil::rbac::CompiledPolicy;
 use r9_rbac::{RBAC_HEADER_LEN, decode_and_verify};
-
-/// The offset of the header's domain hash, signed as part of `raw[0..96]`.
-const DOMAIN_HASH_AT: usize = 32;
 
 /// A policy file and its trust key, verified and decoded.
 pub fn load_policy(
@@ -39,20 +35,72 @@ pub fn load_policy(
             )
         })?,
     };
-    decode_policy(&raw, key).map_err(|error| format!("{}: {error}", path.display()))
+    let users = std::fs::read(sibling(path, "users"))
+        .map_err(|error| format!("{}: directory users: {error}", path.display()))?;
+    let signature = std::fs::read(sibling(path, "users.sig"))
+        .map_err(|error| format!("{}: directory signature: {error}", path.display()))?;
+    decode_policy(&raw, key, &users, &signature)
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Verify and decode an image with `key`.
-pub fn decode_policy(raw: &[u8], key: [u8; 32]) -> Result<CompiledPolicy, String> {
+fn sibling(path: &Path, name: &str) -> PathBuf {
+    match path.parent() {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+fn pin_from_directory_signature(
+    signature: &[u8],
+    key: [u8; 32],
+) -> Result<RootPin, String> {
+    if signature.len() != directory::HEADER_LEN {
+        return Err("directory signature has the wrong length".to_string());
+    }
+    if &signature[..4] != b"R9US" || signature[4] != 0 || signature[5] != 0 {
+        return Err("directory signature has an invalid canonical header".to_string());
+    }
+    let kid = u16::from_le_bytes([signature[6], signature[7]]);
+    let kid = KeyId::new(kid).map_err(|_| "directory signature has zero kid".to_string())?;
+    let domain = Domain(
+        signature[16..32]
+            .try_into()
+            .map_err(|_| "directory signature has no domain".to_string())?,
+    );
+    let issuer_bytes: [u8; 16] = signature[32..48]
+        .try_into()
+        .map_err(|_| "directory signature has no issuer".to_string())?;
+    let issuer_id = IssuerId::new(issuer_bytes)
+        .map_err(|_| "directory signature has zero issuer".to_string())?;
+    Ok(RootPin {
+        domain,
+        key: AuthorityKey { issuer_id, kid, ed25519_pub: key },
+    })
+}
+
+/// Verify a canonical policy image with `key` and its signed serving directory.
+pub fn decode_policy(
+    raw: &[u8],
+    key: [u8; 32],
+    directory_body: &[u8],
+    directory_signature: &[u8],
+) -> Result<CompiledPolicy, String> {
     if raw.len() < RBAC_HEADER_LEN {
         return Err("policy image is shorter than its header".to_string());
     }
-    let domain: [u8; 16] = raw
-        .get(DOMAIN_HASH_AT..DOMAIN_HASH_AT + 16)
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or("policy image has no domain hash")?;
-    decode_and_verify(&DalekEd25519, raw, &domain, 0, |_| Some(key))
-        .map_err(|error| format!("policy refused: {error:?}"))
+    let pin = pin_from_directory_signature(directory_signature, key)?;
+    let directory = VerifiedDirectory::verify(directory_signature, directory_body, &pin, 0)
+        .map_err(|error| format!("directory refused: {error:?}"))?;
+    decode_and_verify(
+        &DalekEd25519,
+        raw,
+        &pin.domain.0,
+        0,
+        u16::MAX,
+        &pin,
+        &directory,
+    )
+    .map_err(|error| format!("policy refused: {error:?}"))
 }
 
 /// The sidecar key `<path>.pub`: 32 raw bytes or 64 hex digits.
@@ -106,37 +154,82 @@ pub fn sidecar_name(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crypto::cert::{DalekEd25519, Ed25519Signer, hash_auth_domain};
-    use r9_rbac::{PolicyTables, ScopeMode, ScopeRecord, SigningParams, encode_signed_policy};
+    use crypto::key::{DalekEd25519, Ed25519Signer};
+    use crypto::identity::Uid;
+    use crypto::identity::directory;
+    use ds::idset64::IdSet64;
+    use r9_rbac::{
+        PermMask, PolicyTables, PrincipalRecord, ProviderRecord, ScopeMode, ScopeRecord,
+        SigningParams, decode_and_verify, encode_signed_policy,
+    };
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn tables() -> PolicyTables {
+    const USERS: &[u8] = b"1:root::\n";
+    const DIRECTORY_SEQ: u64 = 3;
+
+    fn pin(seed: &[u8; 32]) -> RootPin {
+        RootPin {
+            domain: Domain::from_name("lab.r9"),
+            key: AuthorityKey {
+                issuer_id: IssuerId::new([0x11; 16]).unwrap(),
+                kid: KeyId::new(1).unwrap(),
+                ed25519_pub: DalekEd25519.pubkey_from_seed(seed),
+            },
+        }
+    }
+
+    fn tables(seed: &[u8; 32]) -> PolicyTables {
+        let pin = pin(seed);
         PolicyTables {
-            domain_hash: hash_auth_domain("lab.r9"),
-            anon_perm_ceiling: r9_rbac::PermMask::WALK,
-            providers: Vec::new(),
-            claim_maps: Vec::new(),
+            domain_hash: pin.domain.0,
+            anon_perm_ceiling: PermMask::WALK,
+            anon_role: None,
+            providers: vec![ProviderRecord {
+                provider_slot: 0,
+                enabled: true,
+                crl_fail_closed: true,
+                provider_domain_hash: pin.domain.0,
+                group_ceiling: IdSet64::new(),
+                allowed_perm_ceiling: PermMask::EMPTY,
+                default_roles: Vec::new(),
+                max_crl_staleness_sec: 0,
+            }],
+            claims: Vec::new(),
             scopes: vec![ScopeRecord {
                 scope_id: 0,
                 parent_scope_id: 0,
                 canon_path: "/".to_string(),
-                path_hash64: 1,
-                scope_mode: ScopeMode::LegacyGroups64,
+                path_hash64: r9_rbac::wire::scope_path_hash64(&pin.domain.0, "/"),
+                scope_mode: ScopeMode::PosixGroupSet,
                 stateless_epoch: 1,
                 flags: 0,
             }],
             scope_role_rules: Vec::new(),
-            principals: Vec::new(),
+            principals: vec![PrincipalRecord {
+                provider_slot: 0,
+                flags: 0,
+                uid: Uid::new(1).unwrap(),
+                mapped_uid: Uid::new(1).unwrap(),
+                projected_groups: IdSet64::new(),
+                active_roles: Vec::new(),
+                overrides: Vec::new(),
+            }],
+            projections: Vec::new(),
+            quota: r9_rbac::quota::QuotaPolicy::default(),
         }
     }
 
-    fn signed(seq: u64) -> (Vec<u8>, [u8; 32]) {
+    fn signed(seq: u64) -> (Vec<u8>, [u8; 32], [u8; directory::HEADER_LEN], Vec<u8>) {
         let seed = [0x42u8; 32];
+        let root = pin(&seed);
         let key = DalekEd25519.pubkey_from_seed(&seed);
+        let signature = directory::sign(&root, DIRECTORY_SEQ, USERS, &seed).unwrap();
+        let directory = VerifiedDirectory::verify(&signature, USERS, &root, DIRECTORY_SEQ).unwrap();
         let bytes = encode_signed_policy(
             &DalekEd25519,
             &seed,
-            &tables(),
+            &tables(&seed),
+            &directory,
             &SigningParams {
                 issuer_kid: 1,
                 flags: 0,
@@ -146,7 +239,7 @@ mod tests {
             },
         )
         .unwrap();
-        (bytes, key)
+        (bytes, key, signature, USERS.to_vec())
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -157,14 +250,28 @@ mod tests {
         std::env::temp_dir().join(format!("fossilsrv-policy-{tag}-{}-{nanos}", std::process::id()))
     }
 
-    #[test]
-    fn a_signed_policy_loads_with_the_sidecar_key() {
-        let (bytes, key) = signed(7);
-        let dir = temp_dir("load");
-        std::fs::create_dir_all(&dir).unwrap();
+    fn write_fixture(
+        dir: &Path,
+        bytes: &[u8],
+        key: [u8; 32],
+        signature: &[u8],
+        users: &[u8],
+    ) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
         let path = dir.join("policy.bin");
-        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
         std::fs::write(sidecar_name(&path), key).unwrap();
+        std::fs::write(dir.join("users"), users).unwrap();
+        std::fs::write(dir.join("users.sig"), signature).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_signed_policy_loads_with_the_sidecar_key_and_directory() {
+        let (bytes, key, signature, users) = signed(7);
+        let dir = temp_dir("load");
+        let path = write_fixture(&dir, &bytes, key, &signature, &users);
+        assert_eq!(&bytes[..8], b"R9RBAC\0\0");
         let policy = load_policy(&path, None).expect("loads");
         assert_eq!(policy.header.policy_seq, 7);
         assert_eq!(policy.scopes[0].canon_path, "/");
@@ -173,8 +280,8 @@ mod tests {
 
     #[test]
     fn a_wrong_key_or_no_key_is_refused() {
-        let (bytes, _) = signed(1);
-        assert!(decode_policy(&bytes, [0u8; 32]).is_err());
+        let (bytes, _, signature, users) = signed(1);
+        assert!(decode_policy(&bytes, [0u8; 32], &users, &signature).is_err());
         let dir = temp_dir("nokey");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("policy.bin");
@@ -200,9 +307,38 @@ mod tests {
 
     #[test]
     fn a_truncated_image_is_refused_before_a_slice() {
-        let (bytes, key) = signed(1);
-        assert!(decode_policy(&bytes[..RBAC_HEADER_LEN - 1], key).is_err());
-        assert!(decode_policy(&[], key).is_err());
+        let (bytes, key, signature, users) = signed(1);
+        assert!(decode_policy(&bytes[..RBAC_HEADER_LEN - 1], key, &users, &signature).is_err());
+        assert!(decode_policy(&[], key, &users, &signature).is_err());
+    }
+
+    #[test]
+    fn old_images_and_labels_are_refused_without_fallback() {
+        let (bytes, key, signature, users) = signed(1);
+        let pin = pin(&[0x42u8; 32]);
+        let mut old_magic = bytes.clone();
+        old_magic[..8].copy_from_slice(b"R9RBAC01");
+        assert!(decode_policy(&old_magic, key, &users, &signature).is_err());
+        for version in [1u16, 2u16] {
+            let mut versioned = bytes.clone();
+            versioned[8..10].copy_from_slice(&version.to_le_bytes());
+            assert!(decode_policy(&versioned, key, &users, &signature).is_err());
+        }
+        let mut old_directory = bytes.clone();
+        if let Some(at) = old_directory.windows(8).position(|w| w == b"R9GROUP\0") {
+            old_directory[at..at + 8].copy_from_slice(b"R9GROUP1");
+        }
+        assert!(decode_policy(&old_directory, key, &users, &signature).is_err());
+        assert!(decode_and_verify(
+            &DalekEd25519,
+            &bytes,
+            &pin.domain.0,
+            0,
+            u16::MAX,
+            &pin,
+            &VerifiedDirectory::verify(&signature, &users, &pin, 0).unwrap(),
+        )
+        .is_ok());
     }
 
     #[test]

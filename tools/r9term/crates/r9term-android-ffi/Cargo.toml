@@ -17,14 +17,14 @@ rqrr = { workspace = true }
 getrandom = { workspace = true }
 zeroize = { workspace = true }
 
+[dev-dependencies]
+ds = { path = "../../../../ds" }
+
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { workspace = true }
 wgpu = { workspace = true }
 raw-window-handle = { workspace = true }
 pollster = { workspace = true }
-
-[dev-dependencies]
-domctl = { path = "../../../../sys/src/libstd_r9/examples/domctl" }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"

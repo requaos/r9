@@ -2,6 +2,7 @@
 //! isolation.
 
 use chat_rs::{ChatClient, ChatServer, MemberPerms, Principal, RoomMode, loopback, uid_for_name};
+use crypto::identity::Uid;
 
 fn client(server: &ChatServer, user: &str) -> ChatClient {
     let (client, _handle) = loopback(server.clone(), user).expect("client connects");
@@ -53,7 +54,7 @@ fn private_membership_and_read_only_rights_are_enforced() {
     moe.post("ops", "moe can post without reading").unwrap();
     larry.post("ops", "owner can still post").unwrap();
     assert_eq!(larry.transcript("ops").unwrap().len(), 3);
-    assert!(server.room_info(Principal::native(1003), "ops").is_none());
+    assert!(server.room_info(Principal::native(Uid::new(1003).unwrap()), "ops").is_none());
 }
 
 #[test]
@@ -111,8 +112,9 @@ fn membership_changes_are_recompiled_into_the_policy() {
     let server = ChatServer::seeded();
     let moe = Principal::native(uid_for_name("moe"));
     assert!(server.transcript(moe, "pair_ab").is_err());
-    server.add_member("pair_ab", moe.uid, MemberPerms::BOTH).unwrap();
+    let moe_uid = moe.uid().unwrap();
+    server.add_member("pair_ab", moe_uid, MemberPerms::BOTH).unwrap();
     assert!(server.transcript(moe, "pair_ab").is_ok());
-    server.remove_member("pair_ab", moe.uid).unwrap();
+    server.remove_member("pair_ab", moe_uid).unwrap();
     assert!(server.transcript(moe, "pair_ab").is_err());
 }

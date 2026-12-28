@@ -2,12 +2,12 @@
 
 > **Status:** Complete historical feature event; scale-out beyond two CPUs is a separate partial event.
 > **Planning:** 2026-11-25; execution 2026-11-25 to 2026-11-29; owner clearance 2026-12-01.
-> **Milestone boundary:** early SMP, course correction, and memory pools; all 27 executed plans accepted at Owner Stop 4.
-> **Verified against:** Owner Stop 4, `307f63e`, and the final requirement ledger.
+> **Milestone boundary:** early SMP, course correction, and memory pools; all 27 executed implementation plans were accepted at the fourth owner review.
+> **Verified against:** the fourth owner review record, `307f63e`, and the final requirements ledger.
 
 ## Driving plan and event boundary
 
-The v3.0 rescope required a minimal two-CPU kernel before distributed and storage work. The phase first repaired integration debt and corrected the design, then brought up SMP on aarch64 and x86_64, and finally added demand loading, frame pools, eviction, and SIMD set operations. The work explicitly replaced the superseded cryptographic-memory plan with hardware MMU isolation and non-cryptographic page management.
+The v3.0 rescope required a minimal two-CPU kernel before distributed and storage work. The work first repaired integration debt and corrected the design, then brought up SMP on aarch64 and x86_64, and finally added demand loading, frame pools, eviction, and SIMD set operations. The work explicitly replaced the superseded cryptographic-memory plan with hardware MMU isolation and non-cryptographic page management.
 
 ## Execution and actual outcome
 
@@ -16,7 +16,7 @@ The v3.0 rescope required a minimal two-CPU kernel before distributed and storag
 - Added ranked IRQ-safe locks, per-CPU state and run queues with stealing, TLB shootdown, aarch64 PSCI/AP bring-up and x86_64 MADT/APIC trampoline bring-up. Migrated default gates to `-smp 2` while retaining single-CPU controls.
 - Added Roaring clean/dirty/active/pinned frame pools, a 64-byte `SuperpageResidency`, TPHT page cache, demand-loaded read-only text, dirty tracking, pin guards, AVX2/NEON set kernels, and XSAVE/FXSAVE selection.
 - Added an opt-in in-kernel AEAD loopback for real two-CPU stress, plus small-memory pressure gates on both architectures.
-- Closed scale prerequisites: high BARs and frames, IOMMU reporting, UEFI boot, heap growth, and host-aware large-memory gates. CI reached 19/19 at `307f63e`; the owner cleared the phase on 2026-12-01 after the aarch64 HVF series passed.
+- Closed scale prerequisites: high BARs and frames, IOMMU reporting, UEFI boot, heap growth, and host-aware large-memory gates. CI reached 19/19 at `307f63e`; the owner cleared the early-SMP work on 2026-12-01 after the aarch64 HVF series passed.
 
 Notable deviations included a loopback coroutine overflowing the 16 KiB kernel stack (fixed with 32 KiB and a guard page), an evictor that reclaimed too little and selected hot pages (fixed with batching and unmapped preference), and a large-memory CI failure initially misdiagnosed from timing alone (fixed by making the gate host-aware rather than guessing).
 
@@ -35,7 +35,7 @@ The pressure criterion changed honestly: `pinned_skipped > 0` was unreachable fr
 
 ## Deferrals and superseding decisions
 
-- More than two CPUs, the full arm64 HVF series, WINDOWS items, and per-CPU load/idle/IRQ accounting moved to the scale-out event.
+- More than two CPUs, the full arm64 HVF series, deferred legacy harness-defect items, and per-CPU load/idle/IRQ accounting moved to the scale-out event.
 - The geometric chunk spine was deferred to distributed work. Software RAM encryption and crypto `rfork` flags remained retired.
 - An aarch64 heap supplier, IOMMU translation policy, GRUB/OVMF patch policy, and frame hand-out ordering remained explicit owner decisions rather than silent completions.
 - The early FidTable's slab handle layout and later distributed lease/reclaim semantics should be read from current docs, not inferred from the initial v3.0 TPHT implementation.
@@ -50,8 +50,8 @@ The pressure criterion changed honestly: `pinned_skipped > 0` was unreachable fr
 
 ## Original records
 
-- [Owner Stop 4 and final clearance](../../../.planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-OWNER-STOP-4.md)
+- [Fourth owner review and final clearance](../../../.planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-OWNER-STOP-4.md)
 - [Slab FidTable execution summary](../../../.planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-06-SUMMARY.md)
 - [Stress/pressure execution summary and post-script](../../../.planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-21-SUMMARY.md)
 - [Early-SMP context and decisions](../../../.planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-CONTEXT.md)
-- [Current requirement traceability](../../../.planning/REQUIREMENTS.md)
+- [Current requirements ledger](../../../.planning/REQUIREMENTS.md)

@@ -16,6 +16,8 @@
 
 use std::collections::BTreeMap;
 
+use crypto::identity::Uid;
+
 use ds::tpht::store::BoxedStore;
 use fossil::fs::{Fs, FsOptions};
 use migd::engine::{
@@ -59,11 +61,11 @@ pub const SRC_CLIENT_ID: u32 = 0x0A01;
 /// shares this connection, which is what makes cohort deduplication visible.
 pub const DST_CLIENT_ID: u32 = 0x0B02;
 /// The migrating principal (`larry`, uid 1001).
-pub const PRINCIPAL_UID: u32 = 1001;
+pub const PRINCIPAL_UID: u64 = 1001;
 /// `larry`'s mesh certificate serial.
-pub const SRC_CERT_SERIAL: u32 = 101;
+pub const SRC_CERT_SERIAL: u64 = 101;
 /// `curly`'s mesh certificate serial.
-pub const DST_CERT_SERIAL: u32 = 102;
+pub const DST_CERT_SERIAL: u64 = 102;
 /// The Fossil server epoch every handle carries.
 pub const SERVER_EPOCH: u16 = 7;
 
@@ -93,7 +95,7 @@ pub struct SimNode {
     pub name: &'static str,
     pub node_id: [u8; 16],
     pub client_id: u32,
-    pub cert_serial: u32,
+    pub cert_serial: u64,
     pub free_ram_mb: u64,
     pub personas: Vec<&'static str>,
 }
@@ -129,7 +131,7 @@ pub struct WireCounters {
     pub ram_bytes_sent: u64,
     /// 4 KiB RAM pages that crossed the migration wire (staged packets).
     pub ram_pages_sent: u64,
-    /// Snapshot / metadata blob bytes carried by the R9PSNAP1/R9GPUST1 lanes.
+    /// Snapshot / metadata blob bytes carried by the R9PSNAP\0/R9GPUST1 lanes.
     pub metadata_bytes_sent: u64,
     /// Bytes elided because an immutable segment or weight blob lives in Venti.
     pub venti_skipped_bytes: u64,
@@ -197,13 +199,17 @@ const FOSSIL_BYTES: usize = 64 * 1024 * 1024;
 const FOSSIL_OPTIONS: FsOptions = FsOptions::new(64 * 1024 * 1024, 4 * 1024 * 1024);
 const LEASE_BLOCKS: usize = 256;
 
+fn principal_uid() -> Option<Uid> {
+    Uid::new(PRINCIPAL_UID).ok()
+}
+
 impl Fossil01 {
     pub fn new() -> Self {
         let caller = ReclaimCallerCtx {
             src_client_id: SRC_CLIENT_ID,
             dst_client_id: DST_CLIENT_ID,
             dst_node_id: NODE_ID_B,
-            principal_uid: PRINCIPAL_UID,
+            principal_uid: principal_uid(),
             src_cert_serial: SRC_CERT_SERIAL,
             dst_cert_serial: DST_CERT_SERIAL,
         };
@@ -240,7 +246,7 @@ impl Fossil01 {
             .leases
             .acquire_read(qid_path, client_id, now_ms)
             .expect("lease table read grant");
-        self.reclaim.insert_leased_reader(handle, qid_path, client_id, PRINCIPAL_UID, generation);
+        self.reclaim.insert_leased_reader(handle, qid_path, client_id, principal_uid(), generation);
         generation
     }
 
@@ -259,7 +265,7 @@ impl Fossil01 {
             handle,
             qid_path,
             SRC_CLIENT_ID,
-            PRINCIPAL_UID,
+            principal_uid(),
             generation,
         );
         generation
@@ -267,7 +273,7 @@ impl Fossil01 {
 
     /// A volatile (no-lease) FID, e.g. the `#p` control handle.
     pub fn seed_volatile(&mut self, handle: StatefulHandle, qid_path: u64) {
-        self.reclaim.insert_volatile(handle, qid_path, SRC_CLIENT_ID, PRINCIPAL_UID);
+        self.reclaim.insert_volatile(handle, qid_path, SRC_CLIENT_ID, principal_uid());
     }
 
     pub fn lease_generation(&self, qid_path: u64) -> u64 {
@@ -728,7 +734,7 @@ fn snapshot_bytes(snapshot: &ProcSnapshot) -> usize {
     for thread in &snapshot.threads {
         total += 16 + pad8(thread.ureg.len()) + pad8(thread.fpu.len());
     }
-    total + snapshot.fds.len() * SnapFdRecord::LEN + snapshot.ns_blob.len()
+    total + snapshot.fds.len() * SnapFdRecord::LEN + snapshot.ns_blob.len() + snapshot.identity.len()
 }
 
 const fn pad8(n: usize) -> usize {

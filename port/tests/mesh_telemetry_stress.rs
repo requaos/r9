@@ -8,6 +8,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
+use crypto::identity::Uid;
 use ds::gcra::{CachedFeedbackCell, ClassFeedbackScales};
 use ds::rate_ring::{RateAccumulatorRing, RateRingSnapshot};
 use port::mesh::{
@@ -22,6 +23,10 @@ use port::quota_enforcer::{
     VerifiedIdentity,
 };
 use r9_rbac::{QuotaProfile, QuotaProfileId};
+
+fn uid(value: u64) -> Uid {
+    Uid::new(value).unwrap()
+}
 
 fn percentile(sorted: &[u64], p: usize) -> u64 {
     if sorted.is_empty() {
@@ -151,12 +156,13 @@ fn meter_table_and_stats_slots_pressure_fail_closed_and_reclaim() {
     let now_ns = 1_000_000_000u64;
     let mut claimed = 0usize;
     let mut hit_ceiling = false;
-    for uid in 1..=TOTAL_SLOTS as u32 + 512 {
-        let identity = VerifiedIdentity::domain_member(0, uid, uid, 1);
+    for value in 1..=TOTAL_SLOTS as u32 + 512 {
+        let identity =
+            VerifiedIdentity::domain_member(0, uid(u64::from(value)), uid(u64::from(value)), 1);
         let verdict = table.charge_request(
             &identity,
             &profile,
-            QuotaProfileId(2),
+            Some(QuotaProfileId(2)),
             &scales,
             RequestKind::Metadata { mints_stateful_fid: false },
             now_ns,
@@ -189,7 +195,7 @@ fn meter_table_and_stats_slots_pressure_fail_closed_and_reclaim() {
             [cycle as u8; 16],
             OwnerKind::DomainMember { uid: 1001 },
             0,
-            1001,
+            Some(uid(1001)),
         );
         reg.active_lanes = 0x07;
         mesh::register_stats_connection(reg).expect("slot registers");
@@ -201,7 +207,7 @@ fn meter_table_and_stats_slots_pressure_fail_closed_and_reclaim() {
             [0x55; 16],
             OwnerKind::DomainMember { uid: 1001 },
             0,
-            1001,
+            Some(uid(1001)),
         );
         reg.active_lanes = 0x07;
         mesh::register_stats_connection(reg).expect("bounded row registers");
@@ -211,7 +217,7 @@ fn meter_table_and_stats_slots_pressure_fail_closed_and_reclaim() {
         [0x66; 16],
         OwnerKind::DomainMember { uid: 1001 },
         0,
-        1001,
+        Some(uid(1001)),
     );
     assert_eq!(
         mesh::register_stats_connection(excess),

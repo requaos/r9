@@ -341,6 +341,7 @@ name = "meshsession"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "ds",
  "factotum",
  "r9-9p",
  "r9-identity-transport",

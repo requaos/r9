@@ -1,585 +1,525 @@
-//! rx and rexexec end to end: two real factotum cores, a socket pair for
-//! the network, a signed CRL file, and a fake command runner.
+//! Strict CLI/config parsing and canonical `rx`/`rexexec` record tests.
 
 use super::*;
-use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::mpsc;
-use std::time::Instant;
-
-use ::factotum::env::Env;
-use ::factotum::keyring::KeyRing;
-use ::factotum::rpc::{CoreCtx, FsState, LogBuf, ctl_write, rpc_read, rpc_write};
-use ::factotum::wire::{TICKETLEN, TICKREQLEN};
-use crypto::cert::{
-    CertFlags, DalekEd25519, Ed25519Signer, InlineAuthorityDir, MESH_CERT_VERSION, MeshCert,
-    RoaringSet, SignedCrlHeader, hash_auth_domain,
-};
-use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
-use r9_cmdlib::auth::mock::RecordingIdentity;
-
-const DOM: &str = "lab.r9";
-const CA: [u8; 32] = [0x11; 32];
-const CLIENT: [u8; 32] = [0x21; 32];
-const SERVER: [u8; 32] = [0x31; 32];
-const PSK: [u8; 32] = [0x41; 32];
-
-struct TestEnv(u32);
-
-impl Env for TestEnv {
-    fn fill_random(&mut self, dst: &mut [u8]) {
-        for b in dst {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 17;
-            self.0 ^= self.0 << 5;
-            *b = self.0 as u8;
-        }
-    }
-    fn register_caphash(&mut self, _: &[u8; 20]) -> bool {
-        true
-    }
-    fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
-        std::fs::read(path).map_err(|e| format!("{path}: {e}"))
-    }
-    fn get_as_tickets(
-        &mut self,
-        _: &str,
-        _: &[u8; TICKREQLEN],
-    ) -> Result<[u8; 2 * TICKETLEN], String> {
-        Err("no auth server".into())
-    }
-}
-
-struct Core {
-    ring: KeyRing,
-    env: TestEnv,
-    debug: bool,
-    seq: u32,
-    log: LogBuf,
-    err: String,
-    fss: FsState,
-    vault: Option<::factotum::vault::VaultSession>,
-}
-
-impl Core {
-    fn new(seed: u32, keys: &[String]) -> Core {
-        let mut c = Core {
-            ring: KeyRing::new(),
-            env: TestEnv(seed),
-            debug: false,
-            seq: 0,
-            log: LogBuf::new(),
-            err: String::new(),
-            fss: FsState::new("glenda".into()),
-            vault: None,
-        };
-        for k in keys {
-            let mut ctx = c.ctx();
-            ctl_write(&mut ctx, k, false).expect("ctl");
-        }
-        c
-    }
-
-    fn ctx(&mut self) -> CoreCtx<'_, TestEnv> {
-        CoreCtx {
-            ring: &mut self.ring,
-            owner: "glenda",
-            askforkeys: false,
-            sflag: false,
-            legacy: false,
-            debug: &mut self.debug,
-            seqnum: &mut self.seq,
-            log: &mut self.log,
-            last_err: &mut self.err,
-            env: &mut self.env,
-            vault: &mut self.vault,
-        }
-    }
-}
-
-impl RpcLine for Core {
-    fn rpc(&mut self, line: &[u8]) -> Result<Vec<u8>, String> {
-        let mut vault = None;
-        let mut ctx = CoreCtx {
-            ring: &mut self.ring,
-            owner: "glenda",
-            askforkeys: false,
-            sflag: false,
-            legacy: false,
-            debug: &mut self.debug,
-            seqnum: &mut self.seq,
-            log: &mut self.log,
-            last_err: &mut self.err,
-            env: &mut self.env,
-            vault: &mut vault,
-        };
-        rpc_write(&mut self.fss, line)?;
-        let mut out = vec![0u8; 4096];
-        let n = rpc_read(&mut self.fss, &mut ctx, &mut out)?;
-        out.truncate(n);
-        Ok(out)
-    }
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn node() -> String {
-    hex(&node_id_from_pubkey(&X25519.pubkey_from_secret(&SERVER)))
-}
-
-/// uid 1001 is glenda, the rexexec process's own user.
-const GLENDA: &str = "1001:glenda::\n";
-
-fn server_core() -> Core {
-    server_core_users(GLENDA)
-}
-
-/// The server's factotum with the signed user directory `users`.
-fn server_core_users(users: &str) -> Core {
-    use crypto::userdir::SignedUsersHeader;
-    let dir = scratch("users");
-    let sig = SignedUsersHeader::sign(&DalekEd25519, &CA, 1, 1, DOM, users.as_bytes());
-    std::fs::write(dir.join("users"), users).unwrap();
-    std::fs::write(dir.join("users.sig"), sig.to_bytes()).unwrap();
-    Core::new(
-        0x1234_5678,
-        &[
-            format!(
-                "key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}",
-                hex(&DalekEd25519.pubkey_from_seed(&CA))
-            ),
-            format!("key proto=mesh_id role=server dom={DOM} !priv={}", hex(&SERVER)),
-            format!("key proto=mesh_peer dom={DOM} !psk={}", hex(&PSK)),
-            format!("key proto=mesh_users dom={DOM} path={}", dir.join("users").display()),
-        ],
-    )
-}
-
-fn client_core(flags: u8, groups: u64) -> Core {
-    let public = X25519.pubkey_from_secret(&CLIENT);
-    let mut cert = MeshCert::empty();
-    cert.version = MESH_CERT_VERSION;
-    cert.cert_flags = flags;
-    cert.valid_from_epoch_le = 1u16.to_le_bytes();
-    cert.expires_epoch_le = 100u16.to_le_bytes();
-    cert.issuer_key_id_le = 1u16.to_le_bytes();
-    cert.serial_id_le = 701u32.to_le_bytes();
-    cert.principal_uid_le = 1001u32.to_le_bytes();
-    cert.groups_mask_le = groups.to_le_bytes();
-    cert.domain_hash = hash_auth_domain(DOM);
-    cert.node_id = node_id_from_pubkey(&public);
-    cert.static_x25519_pub = public;
-    cert.sign_in_place(&DalekEd25519, &CA);
-    Core::new(
-        0x8765_4321,
-        &[
-            format!(
-                "key proto=mesh_id role=client dom={DOM} !priv={} cert={}",
-                hex(&CLIENT),
-                hex(&cert.to_bytes())
-            ),
-            format!(
-                "key proto=mesh_peer dom={DOM} node={} rs={} !psk={}",
-                node(),
-                hex(&X25519.pubkey_from_secret(&SERVER)),
-                hex(&PSK)
-            ),
-        ],
-    )
-}
-
-fn scratch(name: &str) -> PathBuf {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "nettools-rx-{name}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn publish(path: &Path, seq: u64, serials: &[u32]) {
-    let s = RoaringSet::from_values(serials.iter().copied()).to_bytes();
-    let u = RoaringSet::new().to_bytes();
-    let h = SignedCrlHeader::sign_at_epoch(
-        &DalekEd25519,
-        &CA,
-        1,
-        seq,
-        0,
-        10,
-        &hash_auth_domain(DOM),
-        &s,
-        &u,
-    );
-    let mut raw = h.to_bytes().to_vec();
-    raw.extend_from_slice(&s);
-    raw.extend_from_slice(&u);
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, raw).unwrap();
-    std::fs::rename(&tmp, path).unwrap();
-}
-
-/// A fresh CRL, and its path.
-fn crl() -> (Arc<LiveCrl>, PathBuf) {
-    let path = scratch("crl").join("revoked.roar");
-    publish(&path, 1, &[]);
-    let authority = InlineAuthorityDir {
-        root_kid: 1,
-        root_ed25519_pub: DalekEd25519.pubkey_from_seed(&CA),
-        delegated: None,
-    };
-    (Arc::new(LiveCrl::open(&path, DOM, authority)), path)
-}
-
-fn method(core: Core, crl: Arc<LiveCrl>) -> NoiseIk {
-    let mut once = Some(core);
-    NoiseIk {
-        dom: DOM.into(),
-        rpc: Box::new(move || {
-            once.take().map(|c| Box::new(c) as Box<dyn RpcLine>).ok_or_else(|| "used".to_string())
-        }),
-        crl: Some(crl),
-        uname: String::new(),
-        keyspec: String::new(),
-        dom_root: PathBuf::from("/nonexistent"),
-    }
-}
-
-/// A domain tree that projects the server's node at 10.0.0.2.
-fn tree() -> PathBuf {
-    let root = scratch("tree");
-    std::fs::create_dir_all(root.join("peers")).unwrap();
-    std::fs::write(root.join("peers").join(format!("{}.cert", node())), [0u8; 152]).unwrap();
-    std::fs::create_dir_all(root.join("services/cpu/0")).unwrap();
-    std::fs::write(
-        root.join("services/cpu/0").join(node()),
-        format!("node={}\nendpoint=10.0.0.2!17009\nstatus=healthy\nserial=7\n", node()),
-    )
-    .unwrap();
-    root
-}
-
-#[derive(Clone, Default)]
-struct Seen {
-    cmd: Arc<Mutex<Option<String>>>,
-}
-
-/// Upper-cases its input to stdout, says `warn` on stderr, exits 3.
-struct Upcase(Seen);
-
-impl Runner for Upcase {
-    fn run(
-        &mut self,
-        cmd: &str,
-        mut stdin: Box<dyn Read + Send>,
-        mut stdout: Box<dyn Write + Send>,
-        mut stderr: Box<dyn Write + Send>,
-    ) -> i32 {
-        *self.0.cmd.lock().unwrap() = Some(cmd.to_string());
-        let mut input = Vec::new();
-        stdin.read_to_end(&mut input).unwrap();
-        stdout.write_all(&input.to_ascii_uppercase()).unwrap();
-        stderr.write_all(b"warn\n").unwrap();
-        3
-    }
-}
+use std::io::{Cursor, Read, Write};
+use std::sync::{Arc, Mutex};
 
 fn args(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
-struct Served {
-    status: i32,
-    stderr: String,
-    id: RecordingIdentity,
+fn rx_valid() -> Vec<String> {
+    args(&["-l", "glenda", "-k", "profile=rexec", "net!127.0.0.1", "echo", "hi"])
 }
 
-fn serve(
-    mut m: NoiseIk,
-    call: UnixStream,
-    runner: Box<dyn Runner + Send>,
-    hangup: Hangup,
-) -> std::thread::JoinHandle<Served> {
-    std::thread::spawn(move || {
-        let mut runner = runner;
-        let mut id = RecordingIdentity::default();
-        let mut err = Vec::new();
-        let status = rexexec_serve(
-            &mut m,
-            || Ok((call.try_clone().unwrap(), call)),
-            &mut id,
-            "glenda",
-            &mut *runner,
-            hangup,
-            Duration::from_millis(10),
-            &mut err,
-        );
-        Served { status, stderr: String::from_utf8(err).unwrap(), id }
-    })
+fn rexec_valid() -> Vec<String> {
+    let hex = "11".repeat(32);
+    let digest = "22".repeat(32);
+    args(&[
+        "dom=consumer.test",
+        "service=rexec",
+        "user=glenda",
+        "uid=9007199254740993",
+        "profile=rexec",
+        "rpc=/mnt/factotum/rpc",
+        "publication=/tmp/publication",
+        "receipt=/tmp/publication/current.ack",
+        &format!("witness={hex}"),
+        &format!("node_digest={digest}"),
+        "epoch_floor=1",
+    ])
 }
 
-fn no_hangup() -> Hangup {
-    Arc::new(|| {})
+fn without_field(field: &str) -> Vec<String> {
+    rexec_valid().into_iter().filter(|a| !a.starts_with(&format!("{field}="))).collect()
 }
 
-fn dialer(c: UnixStream) -> impl FnOnce(&str, u16) -> Result<Conversation, String> {
-    move |host, port| {
-        assert_eq!((host, port), ("10.0.0.2", REXEXEC_PORT));
-        Ok((Box::new(c.try_clone().unwrap()), Box::new(c)))
+fn replacing(field: &str, value: &str) -> Vec<String> {
+    rexec_valid()
+        .into_iter()
+        .map(|a| {
+            if a.starts_with(&format!("{field}=")) {
+                format!("{field}={value}")
+            } else {
+                a
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn rx_cli_strict_parsing_and_claim_assertion() {
+    let config = RxConfig::parse(&rx_valid(), "glenda-default").unwrap();
+    assert_eq!(config.claimed_user, "glenda");
+    assert_eq!(config.profile, "rexec");
+    assert_eq!(config.host, "127.0.0.1");
+    assert_eq!(config.port, REXEXEC_PORT);
+    assert_eq!(config.command, "echo hi");
+
+    // Attached and detached forms (including multi-token -k specs).
+    for argv in [
+        args(&["-lglenda", "-kprofile=rexec", "net!h", "echo", "hi"]),
+        args(&["-l", "glenda", "-k", "profile=rexec", "net!h", "echo", "hi"]),
+        args(&["-kprofile=rexec user=glenda", "-lglenda", "net!h", "echo", "hi"]),
+        args(&["-k", "profile=rexec", "user=glenda", "-l", "glenda", "net!h", "echo", "hi"]),
+        args(&["-k", "profile=rexec user=glenda", "-lglenda", "--", "net!h", "echo", "hi"]),
+    ] {
+        let c = RxConfig::parse(&argv, "other").unwrap();
+        assert_eq!(c.claimed_user, "glenda", "{argv:?}");
+        assert_eq!(c.profile, "rexec", "{argv:?}");
+        assert_eq!(c.command, "echo hi", "{argv:?}");
     }
-}
+    // Default claimed user comes from the local user; user= must match it.
+    let c = RxConfig::parse(&args(&["-k", "profile=rexec user=glenda", "net!h", "echo"]), "glenda")
+        .unwrap();
+    assert_eq!(c.claimed_user, "glenda");
+    let c = RxConfig::parse(&args(&["-k", "profile=rexec", "net!h", "echo"]), "glenda").unwrap();
+    assert_eq!(c.claimed_user, "glenda");
+    // No -l: the default local claim must still match an explicit user=.
+    let err = RxConfig::parse(
+        &args(&["-k", "profile=rexec user=glenda", "net!h", "echo"]),
+        "other",
+    )
+    .unwrap_err();
+    assert!(err.contains("user= does not match the claimed user"), "{err}");
 
-#[test]
-fn rx_runs_a_command_on_rexexec_over_the_mesh() {
-    let (crl, _) = crl();
-    let (cs, ss) = UnixStream::pair().unwrap();
-    let seen = Seen::default();
-    let srv = method(server_core(), Arc::clone(&crl));
-    let server = serve(srv, ss, Box::new(Upcase(seen.clone())), no_hangup());
-
-    let mut cli = method(client_core(CertFlags::NODE | CertFlags::USER, 0x1), crl);
-    cli.dom_root = tree();
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let status = rx_with(
-        &mut cli,
-        &args(&["tcp!10.0.0.2", "tr", "a-z", "A-Z"]),
-        dialer(cs),
-        Box::new(std::io::Cursor::new(b"hello, mesh".to_vec())),
-        &mut out,
-        &mut err,
-    );
-    let served = server.join().unwrap();
-    assert_eq!(served.stderr, "");
-    assert_eq!((status, served.status), (3, 3), "the remote status comes back");
-    assert_eq!(out, b"HELLO, MESH");
-    assert_eq!(String::from_utf8(err).unwrap(), "warn\n", "stderr stays apart");
-    assert_eq!(seen.cmd.lock().unwrap().as_deref(), Some("tr a-z A-Z"));
-    assert_eq!(served.id.namespaces, [("glenda".to_string(), None)]);
-    assert!(served.id.caps.is_empty(), "already the user: no capability is used");
-}
-
-/// The call the server sees, run to its end; nothing must have run.
-fn refused(m: NoiseIk, peer: &[u8]) -> Served {
-    let (mut cs, ss) = UnixStream::pair().unwrap();
-    let seen = Seen::default();
-    let server = serve(m, ss, Box::new(Upcase(seen.clone())), no_hangup());
-    let _ = cs.write_all(peer);
-    let _ = cs.shutdown(std::net::Shutdown::Write);
-    let served = server.join().unwrap();
-    assert_eq!(served.status, 1);
-    assert!(seen.cmd.lock().unwrap().is_none(), "nothing ran");
-    assert!(served.id.namespaces.is_empty() && served.id.caps.is_empty());
-    served
-}
-
-#[test]
-fn rexexec_refuses_unauthenticated_ticket_and_anonymous_peers() {
-    let (crl, _) = crl();
-    for peer in [&b"rm -rf /\0"[..], &b"p9sk1 dom\0echo hi\0"[..], &b"v.2 p9sk1@dom\0"[..], b""] {
-        let served = refused(method(server_core(), Arc::clone(&crl)), peer);
-        assert!(served.stderr.starts_with("rexexec: "), "{}", served.stderr);
-    }
-}
-
-fn rx_against(srv: NoiseIk, client: Core) -> (i32, String, Served) {
-    let (crl, _) = crl();
-    let (cs, ss) = UnixStream::pair().unwrap();
-    let seen = Seen::default();
-    let server = serve(srv, ss, Box::new(Upcase(seen.clone())), no_hangup());
-    let mut cli = method(client, crl);
-    cli.keyspec = format!("node={}", node());
-    let mut err = Vec::new();
-    let status = rx_with(
-        &mut cli,
-        &args(&["10.0.0.2", "echo"]),
-        dialer(cs),
-        Box::new(std::io::empty()),
-        &mut Vec::new(),
-        &mut err,
-    );
-    let served = server.join().unwrap();
-    assert!(seen.cmd.lock().unwrap().is_none(), "nothing ran");
-    (status, String::from_utf8(err).unwrap(), served)
-}
-
-#[test]
-fn rexexec_refuses_node_certs_unlisted_users_and_callers_without_the_group() {
-    let (crl, _) = crl();
-    let srv = |c: &Arc<LiveCrl>| method(server_core(), Arc::clone(c));
-    let (status, err, served) = rx_against(srv(&crl), client_core(CertFlags::NODE, 0x1));
-    assert_eq!((status, served.status), (1, 1));
-    assert!(err.contains("node certificate"), "{err}");
-
-    let (_, err, _) = rx_against(srv(&crl), client_core(CertFlags::NODE | CertFlags::USER, 0x2));
-    assert!(err.contains("lacks required groups 0x1"), "{err}");
-
-    let unlisted = method(server_core_users("1002:bob::\n"), Arc::clone(&crl));
-    let (status, err, _) = rx_against(unlisted, client_core(CertFlags::NODE | CertFlags::USER, 1));
-    assert_eq!(status, 1);
-    assert!(err.contains("no directory entry"), "{err}");
-}
-
-#[test]
-fn rexexec_switches_the_caller_in_with_factotums_capability() {
-    let (crl, _) = crl();
-    let (cs, ss) = UnixStream::pair().unwrap();
-    let seen = Seen::default();
-    let srv = method(server_core_users("1001:alice::\n"), Arc::clone(&crl));
-    let server = serve(srv, ss, Box::new(Upcase(seen.clone())), no_hangup());
-    let mut cli = method(client_core(CertFlags::NODE | CertFlags::USER, 1), crl);
-    cli.keyspec = format!("node={}", node());
-    cli.uname = "alice".into();
-    let mut out = Vec::new();
-    let status = rx_with(
-        &mut cli,
-        &args(&["-l", "alice", "10.0.0.2", "id"]),
-        dialer(cs),
-        Box::new(std::io::Cursor::new(b"x".to_vec())),
-        &mut out,
-        &mut Vec::new(),
-    );
-    let served = server.join().unwrap();
-    assert_eq!((status, out.as_slice()), (3, &b"X"[..]), "{}", served.stderr);
-    assert_eq!(served.id.caps.len(), 1);
-    assert!(served.id.caps[0].starts_with("glenda@alice@"), "{:?}", served.id.caps);
-    assert_eq!(served.id.namespaces, [("alice".to_string(), None)]);
-}
-
-#[test]
-fn a_stale_crl_refuses_before_any_io() {
-    let (_, path) = crl();
-    let old = std::time::SystemTime::now() - Duration::from_secs(3 * 86_400);
-    std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
-    let authority = InlineAuthorityDir {
-        root_kid: 1,
-        root_ed25519_pub: DalekEd25519.pubkey_from_seed(&CA),
-        delegated: None,
-    };
-    let stale = Arc::new(LiveCrl::open(&path, DOM, authority));
-
-    let mut opened = false;
-    let mut err = Vec::new();
-    let status = rexexec_serve(
-        &mut method(server_core(), Arc::clone(&stale)),
-        || {
-            opened = true;
-            Ok((std::io::empty(), std::io::sink()))
-        },
-        &mut RecordingIdentity::default(),
+    // `--` permits dashed command operands; the command is a single-space join.
+    let c = RxConfig::parse(
+        &args(&["-l", "glenda", "-k", "profile=rexec", "--", "net!host", "-x", "--flag", "a b"]),
         "glenda",
-        &mut Upcase(Seen::default()),
-        no_hangup(),
-        Duration::from_millis(10),
-        &mut err,
-    );
-    assert_eq!(status, 1);
-    assert!(!opened, "the call is never opened");
-    assert!(String::from_utf8(err).unwrap().contains("refreshed"));
+    )
+    .unwrap();
+    assert_eq!(c.host, "host");
+    assert_eq!(c.command, "-x --flag a b");
+    let c = RxConfig::parse(
+        &args(&["-l", "glenda", "-k", "profile=rexec", "net!host", "--", "-x"]),
+        "glenda",
+    )
+    .unwrap();
+    assert_eq!(c.command, "-- -x");
 
-    let mut dialed = false;
-    let mut err = Vec::new();
-    let status = rx_with(
-        &mut method(client_core(CertFlags::NODE | CertFlags::USER, 1), stale),
-        &args(&["10.0.0.2", "echo"]),
-        |_, _| {
-            dialed = true;
-            Err("no".into())
-        },
-        Box::new(std::io::empty()),
-        &mut Vec::new(),
-        &mut err,
-    );
-    assert_eq!(status, 1);
-    assert!(!dialed, "rx never dials");
-    assert!(String::from_utf8(err).unwrap().contains("refreshed"));
-}
+    // Duplicate flags, duplicate attributes, unknown flags/attrs, missing values.
+    for argv in [
+        args(&["-l", "glenda", "-l", "glenda", "-k", "profile=rexec", "net!h", "echo"]),
+        args(&["-lglenda", "-lglenda", "-k", "profile=rexec", "net!h", "echo"]),
+        args(&["-l", "glenda", "-k", "profile=rexec", "-k", "profile=rexec", "net!h", "echo"]),
+        args(&["-l", "glenda", "-k", "profile=rexec profile=other", "net!h", "echo"]),
+        args(&["-l", "glenda", "-k", "profile=rexec user=glenda user=glenda", "net!h", "echo"]),
+        args(&["-x", "-k", "profile=rexec", "net!h", "echo"]),
+        args(&["-e", "-k", "profile=rexec", "net!h", "echo"]),
+        args(&["-T", "-k", "profile=rexec", "net!h", "echo"]),
+        args(&["-r", "-k", "profile=rexec", "net!h", "echo"]),
+        args(&["-l"]),
+        args(&["-k"]),
+        args(&["-l", ""]),
+        args(&["-k", ""]),
+        args(&["-l", "glenda", "-k", "profile=", "net!h", "echo"]),
+        args(&["-l", "glenda", "-k", "=x", "net!h", "echo"]),
+        args(&["-l", "glenda", "-k", "profile=bad/name", "net!h", "echo"]),
+        args(&["-l", "glenda", "-k", "profile=rexec", "net!h"]),
+        args(&["-l", "glenda", "-k", "profile=rexec", "net!h", ""]),
+        args(&["-l", "glenda", "-k", "profile=rexec", "net!h", "   "]),
+        args(&["-l", "glenda", "-k", "profile=rexec", "net!h", "echo\0hi"]),
+        args(&["-l", "glenda", "-k", "profile=rexec"]),
+        args(&["-l", "none", "-k", "profile=rexec", "net!h", "echo"]),
+    ] {
+        assert!(RxConfig::parse(&argv, "glenda").is_err(), "{argv:?}");
+    }
 
-/// Waits for the test, then writes once.
-struct Held {
-    ready: mpsc::Sender<()>,
-    go: mpsc::Receiver<()>,
-    wrote: Arc<Mutex<Option<bool>>>,
-}
+    // Claim mismatch and legacy selectors.
+    for spec in [
+        "profile=rexec user=bob",
+        "profile=rexec dom=lab.r9",
+        "profile=rexec node=peer",
+        "profile=rexec mask=0x1",
+        "profile=rexec key=secret",
+        "profile=rexec keyspec=profile=rexec",
+        "profile=rexec proto=mesh_id",
+        "profile=rexec proto=mesh_id_v2",
+        "profile=rexec groups_mask=1",
+        "profile=rexec user=glenda extra",
+    ] {
+        let argv = args(&["-l", "glenda", "-k", spec, "net!h", "echo"]);
+        assert!(RxConfig::parse(&argv, "glenda").is_err(), "{spec}");
+    }
 
-impl Runner for Held {
-    fn run(
-        &mut self,
-        _cmd: &str,
-        _stdin: Box<dyn Read + Send>,
-        mut stdout: Box<dyn Write + Send>,
-        _stderr: Box<dyn Write + Send>,
-    ) -> i32 {
-        stdout.write_all(b"before\n").unwrap();
-        self.ready.send(()).unwrap();
-        let _ = self.go.recv();
-        *self.wrote.lock().unwrap() = Some(stdout.write_all(b"after\n").is_ok());
-        0
+    // Exact CMD ceiling: 65,536 bytes accepted, 65,537 rejected.
+    let max_cmd = "a".repeat(wire::MAX);
+    let argv = args(&["-l", "glenda", "-k", "profile=rexec", "net!h", &max_cmd]);
+    let c = RxConfig::parse(&argv, "glenda").unwrap();
+    assert_eq!(c.command.len(), wire::MAX);
+    let too_long = "a".repeat(wire::MAX + 1);
+    let argv = args(&["-l", "glenda", "-k", "profile=rexec", "net!h", &too_long]);
+    assert!(RxConfig::parse(&argv, "glenda").is_err());
+
+    // Dial forms retain default 17009 and explicit port forms.
+    for (dial, host, port) in [
+        ("net!host!1", "host", 1u16),
+        ("net!host", "host", REXEXEC_PORT),
+        ("host:2", "host", 2),
+        ("host", "host", REXEXEC_PORT),
+        ("[::1]:3", "::1", 3),
+    ] {
+        assert_eq!(dial_parts(dial, REXEXEC_PORT), Ok((host.into(), port)));
+    }
+    for dial in ["", "!", "tcp!", "!h", "net!host!", "net!host!1!2", "host:notaport", "bad host"] {
+        assert!(dial_parts(dial, REXEXEC_PORT).is_err(), "{dial:?}");
     }
 }
 
 #[test]
-fn revoking_the_caller_mid_call_hangs_it_up() {
-    let (crl, path) = crl();
-    let (cs, ss) = UnixStream::pair().unwrap();
-    let (ready_tx, ready) = mpsc::channel();
-    let (go, go_rx) = mpsc::channel();
-    let wrote = Arc::new(Mutex::new(None));
-    let hung = Arc::new(AtomicBool::new(false));
-    let h = Arc::clone(&hung);
-    let srv = method(server_core(), Arc::clone(&crl));
-    let runner = Held { ready: ready_tx, go: go_rx, wrote: Arc::clone(&wrote) };
-    let server =
-        serve(srv, ss, Box::new(runner), Arc::new(move || h.store(true, Ordering::SeqCst)));
+fn rexexec_server_strict_config_and_legacy_rejection() {
+    let config = RexecConfig::parse(&rexec_valid()).unwrap();
+    assert_eq!(config.domain, "consumer.test");
+    assert_eq!(config.service, Service::Rexec);
+    assert_eq!(config.user, "glenda");
+    assert_eq!(config.uid, 9007199254740993);
+    assert_eq!(config.profile, "rexec");
+    assert_eq!(config.rpc, "/mnt/factotum/rpc");
+    assert_eq!(config.epoch_floor, 1);
+    assert_eq!(config.witness, [0x11; 32]);
+    assert_eq!(config.node_digest, [0x22; 32]);
+    let profile = config.profile().unwrap();
+    assert_eq!(profile.service, Service::Rexec);
+    assert_eq!(profile.user, "glenda");
+    assert_eq!(profile.uid.get(), 9007199254740993);
+    assert_eq!(profile.name, "rexec");
+    assert_eq!(profile.export_root, None);
 
-    let client_crl = Arc::clone(&crl);
-    let client = std::thread::spawn(move || {
-        let mut cli = method(client_core(CertFlags::NODE | CertFlags::USER, 1), client_crl);
-        cli.keyspec = format!("node={}", node());
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let status = rx_with(
-            &mut cli,
-            &args(&["10.0.0.2", "cat"]),
-            dialer(cs),
-            Box::new(std::io::empty()),
-            &mut out,
-            &mut err,
+    // service= may be omitted (normalizes to Service::Rexec) and explicit
+    // service=rexec is the same canonical config.
+    let omitted = without_field("service");
+    let c = RexecConfig::parse(&omitted).unwrap();
+    assert_eq!(c.service, Service::Rexec);
+    assert_eq!(c.profile().unwrap().service, Service::Rexec);
+    assert_eq!(c, RexecConfig { service: Service::Rexec, ..config.clone() });
+    let mut duplicate_service = rexec_valid();
+    duplicate_service.push("service=rexec".into());
+    assert!(RexecConfig::parse(&duplicate_service).is_err());
+
+    for field in [
+        "dom",
+        "user",
+        "uid",
+        "profile",
+        "rpc",
+        "publication",
+        "receipt",
+        "witness",
+        "node_digest",
+        "epoch_floor",
+    ] {
+        assert!(
+            RexecConfig::parse(&without_field(field)).is_err(),
+            "missing {field} must be rejected"
         );
-        (status, out)
-    });
-    ready.recv_timeout(Duration::from_secs(10)).expect("the call is live");
-    publish(&path, 2, &[701]);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !hung.load(Ordering::SeqCst) {
-        assert!(Instant::now() < deadline, "the watch never hung up");
-        std::thread::sleep(Duration::from_millis(5));
     }
-    go.send(()).unwrap();
-    let served = server.join().unwrap();
-    let (status, out) = client.join().unwrap();
-    assert_eq!(*wrote.lock().unwrap(), Some(false), "nothing passes after the revocation");
-    assert_eq!(out, b"before\n", "live before");
-    assert_eq!(status, 1, "no exit status crosses a revoked session");
-    let _ = served;
+    let duplicates: Vec<String> = vec![
+        "dom=consumer.test".into(),
+        "user=glenda".into(),
+        format!("uid={}", 9007199254740993u64),
+        "profile=rexec".into(),
+        "rpc=/mnt/factotum/rpc".into(),
+        "publication=/tmp/publication".into(),
+        "receipt=/tmp/publication/current.ack".into(),
+        format!("witness={}", "11".repeat(32)),
+        format!("node_digest={}", "22".repeat(32)),
+        "epoch_floor=1".into(),
+    ];
+    for duplicate in duplicates {
+        let mut argv = rexec_valid();
+        argv.push(duplicate.clone());
+        assert!(RexecConfig::parse(&argv).is_err(), "duplicate {duplicate}");
+    }
+
+    let mut bad_configs = Vec::new();
+    for (field, value) in [
+        ("dom", ""),
+        ("dom", "bad domain"),
+        ("dom", "bad\n"),
+        ("dom", "$dom"),
+        ("dom", "lab.$dom"),
+        ("dom", "a..b"),
+        ("dom", ".a"),
+        ("dom", "a."),
+        ("dom", "a.."),
+        ("dom", "-a"),
+        ("dom", "a-.b"),
+        ("dom", "a/b"),
+        ("dom", "a_b"),
+        ("dom", "a:b"),
+        ("service", "cpu"),
+        ("service", "import"),
+        ("service", "other"),
+        ("uid", "0"),
+        ("uid", "-1"),
+        ("uid", "18446744073709551616"),
+        ("user", "root"),
+        ("user", "none"),
+        ("user", "a/b"),
+        ("user", "bad name"),
+        ("profile", "bad/name"),
+        ("rpc", "relative"),
+        ("rpc", "/a/../b"),
+        ("rpc", "/a/./b"),
+        ("publication", "relative"),
+        ("receipt", "/a/../b"),
+        ("witness", "00"),
+        ("witness", "nothex"),
+        ("witness", "0000000000000000000000000000000000000000000000000000000000000000"),
+        ("node_digest", "00"),
+        ("node_digest", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+        ("epoch_floor", "0"),
+        ("epoch_floor", "-1"),
+        ("epoch_floor", "65536"),
+    ] {
+        bad_configs.push(replacing(field, value));
+    }
+    for extra in [
+        "unknown=value",
+        "=value",
+        "positional",
+        "$dom",
+        "netdir",
+        "crl=/tmp/crl",
+        "required_groups=cpu_access",
+        "factotum_rpc=/mnt/factotum/rpc",
+        "root=/",
+        "node=peer",
+        "mask=0x1",
+        "masks=1",
+        "groups_mask=1",
+        "proto=mesh_id_v2",
+        "key=secret",
+        "keyspec=profile=rexec",
+        "addr=127.0.0.1!17009",
+        "pub=11",
+        "sign=11",
+        "priv=11",
+        "psk=11",
+    ] {
+        let mut argv = rexec_valid();
+        argv.push(extra.into());
+        bad_configs.push(argv);
+    }
+    for argv in bad_configs {
+        assert!(RexecConfig::parse(&argv).is_err(), "bad config {argv:?}");
+    }
+
+    // Canonical full-width UID and epoch floor boundary.
+    let mut max = rexec_valid();
+    for arg in &mut max {
+        if arg.starts_with("uid=") {
+            *arg = format!("uid={}", u64::MAX);
+        } else if arg.starts_with("epoch_floor=") {
+            *arg = "epoch_floor=65535".into();
+        }
+    }
+    let c = RexecConfig::parse(&max).unwrap();
+    assert_eq!(c.uid, u64::MAX);
+    assert_eq!(c.epoch_floor, 65535);
+    assert_eq!(c.profile().unwrap().uid.get(), u64::MAX);
+
+    // Valid dotted/hyphen domain labels remain canonical.
+    for domain in ["lab.r9", "a-b.c-d", "single"] {
+        let argv = replacing("dom", domain);
+        assert_eq!(RexecConfig::parse(&argv).unwrap().domain, domain);
+    }
 }
 
 #[test]
-fn rexexec_names_its_domain_from_factotum() {
-    let ctl = "key proto=mesh_ca dom=lab.r9 kid=1 pub=00\nkey proto=mesh_id role=server dom=lab.r9 !priv?\n";
-    assert_eq!(server_domain(ctl).as_deref(), Some("lab.r9"));
-    assert_eq!(server_domain("key proto=mesh_id role=client dom=x\n"), None);
+fn record_boundaries_and_malformed_records_reject() {
+    // Exact 64 KiB record boundaries for one record and stream splitting.
+    let max = vec![b'x'; wire::MAX];
+    let mut buf = Vec::new();
+    wire::put_one(&mut buf, wire::CMD, &max).unwrap();
+    assert_eq!(buf.len(), 5 + wire::MAX);
+    let mut cursor = Cursor::new(buf);
+    assert_eq!(wire::get(&mut cursor).unwrap(), Some((wire::CMD, max.clone())));
+    assert_eq!(wire::get(&mut cursor).unwrap(), None);
+
+    let mut out = Vec::new();
+    assert!(wire::put_one(&mut out, wire::CMD, &vec![0; wire::MAX + 1]).is_err());
+    assert!(out.is_empty());
+    assert!(wire::put_one(&mut out, 0, b"bad kind").is_err());
+    assert!(wire::put_one(&mut out, 7, b"bad kind").is_err());
+
+    let stream = vec![b'a'; wire::MAX * 2 + 1];
+    let mut records = Vec::new();
+    wire::put(&mut records, wire::STDOUT, &stream).unwrap();
+    let mut cursor = Cursor::new(records);
+    let mut seen = Vec::new();
+    while let Some((kind, body)) = wire::get(&mut cursor).unwrap() {
+        assert_eq!(kind, wire::STDOUT);
+        assert!(body.len() <= wire::MAX);
+        seen.push(body.len());
+    }
+    assert_eq!(seen, vec![wire::MAX, wire::MAX, 1]);
+
+    let mut empty = Vec::new();
+    wire::put(&mut empty, wire::STDIN, &[]).unwrap();
+    assert_eq!(empty.len(), 5);
+    assert_eq!(wire::get(&mut Cursor::new(empty.clone())).unwrap(), Some((wire::STDIN, vec![])));
+    wire::put_one(&mut empty, wire::STDIN, b"abc").unwrap();
+    let mut cursor = Cursor::new(empty);
+    let _ = wire::get(&mut cursor).unwrap();
+    assert_eq!(cursor.position(), 5);
+
+    // Oversize declared length is rejected after the 5-byte header without
+    // allocating or consuming the body.
+    let mut oversize = vec![wire::STDOUT];
+    oversize.extend_from_slice(&((wire::MAX + 1) as u32).to_le_bytes());
+    let mut cursor = Cursor::new(oversize);
+    let err = wire::get(&mut cursor).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(cursor.position(), 5);
+
+    // Invalid kind, truncated header, and truncated body are errors.
+    let invalid_kind = vec![9u8, 0, 0, 0, 0];
+    assert!(wire::get(&mut Cursor::new(invalid_kind.clone())).is_err());
+    let invalid_zero = vec![0u8, 0, 0, 0, 0];
+    assert!(wire::get(&mut Cursor::new(invalid_zero)).is_err());
+    assert!(wire::get(&mut Cursor::new(vec![wire::STDOUT, 0])).is_err());
+    let mut truncated_body = vec![wire::STDOUT];
+    truncated_body.extend_from_slice(&10u32.to_le_bytes());
+    truncated_body.extend_from_slice(b"short");
+    assert!(wire::get(&mut Cursor::new(truncated_body)).is_err());
+
+    // EXIT must carry exactly four bytes (the client/server check body length).
+    for status in [0i32, 1, -1, i32::MIN, i32::MAX] {
+        let mut body = Vec::new();
+        wire::put_one(&mut body, wire::EXIT, &status.to_le_bytes()).unwrap();
+        let (kind, data) = wire::get(&mut Cursor::new(body)).unwrap().unwrap();
+        assert_eq!(kind, wire::EXIT);
+        assert_eq!(data.len(), 4);
+        assert_eq!(i32::from_le_bytes(data.try_into().unwrap()), status);
+    }
+
+    // `wire::In` accepts STDIN records until an empty STDIN_EOF; malformed
+    // STDIN_EOF, wrong kinds, and unfinished streams are errors/EOF.
+    let mut input = Vec::new();
+    wire::put_one(&mut input, wire::STDIN, b"hello ").unwrap();
+    wire::put_one(&mut input, wire::STDIN, b"world").unwrap();
+    wire::put_one(&mut input, wire::STDIN_EOF, b"").unwrap();
+    let mut stdin =
+        wire::In { r: Cursor::new(input), buf: Vec::new(), at: 0, done: false };
+    let mut got = String::new();
+    stdin.read_to_string(&mut got).unwrap();
+    assert_eq!(got, "hello world");
+    assert_eq!(stdin.read(&mut [0u8; 4]).unwrap(), 0);
+
+    let mut malformed_eof = Vec::new();
+    wire::put_one(&mut malformed_eof, wire::STDIN_EOF, b"x").unwrap();
+    let mut stdin =
+        wire::In { r: Cursor::new(malformed_eof), buf: Vec::new(), at: 0, done: false };
+    assert!(stdin.read(&mut [0u8; 4]).is_err());
+
+    let mut wrong_kind = Vec::new();
+    wire::put_one(&mut wrong_kind, wire::STDOUT, b"x").unwrap();
+    let mut stdin =
+        wire::In { r: Cursor::new(wrong_kind), buf: Vec::new(), at: 0, done: false };
+    assert!(stdin.read(&mut [0u8; 4]).is_err());
+
+    // STDIN after STDIN_EOF is rejected when the input is observed again.
+    let mut trailing = Vec::new();
+    wire::put_one(&mut trailing, wire::STDIN, b"a").unwrap();
+    wire::put_one(&mut trailing, wire::STDIN_EOF, b"").unwrap();
+    wire::put_one(&mut trailing, wire::STDIN, b"late").unwrap();
+    let mut stdin = wire::In { r: Cursor::new(trailing), buf: Vec::new(), at: 0, done: false };
+    let mut first = [0u8; 4];
+    assert_eq!(stdin.read(&mut first).unwrap(), 1);
+    assert_eq!(&first[..1], b"a");
+    let err = stdin.read(&mut first).unwrap_err();
+    assert!(err.to_string().contains("after stdin eof"), "{err}");
+
+    let mut stdin = wire::In { r: Cursor::new(Vec::new()), buf: Vec::new(), at: 0, done: false };
+    assert_eq!(stdin.read(&mut [0u8; 4]).unwrap(), 0);
+}
+
+#[test]
+fn stdin_stdout_stderr_separation_exit_status_and_half_close() {
+    let shared: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut out = wire::Out { w: Arc::clone(&shared), kind: wire::STDOUT };
+    let mut err = wire::Out { w: Arc::clone(&shared), kind: wire::STDERR };
+    out.write_all(b"out-1").unwrap();
+    err.write_all(b"err-1").unwrap();
+    out.write_all(&vec![b'o'; wire::MAX]).unwrap();
+    err.write_all(&vec![b'e'; wire::MAX + 1]).unwrap();
+    assert_eq!(out.write(b"").unwrap(), 0);
+    out.flush().unwrap();
+    err.flush().unwrap();
+    let records = shared.lock().unwrap().clone();
+    let mut cursor = Cursor::new(records);
+    let mut kinds = Vec::new();
+    let mut bodies = Vec::new();
+    while let Some((kind, body)) = wire::get(&mut cursor).unwrap() {
+        kinds.push(kind);
+        bodies.push(body.len());
+    }
+    assert_eq!(kinds, vec![wire::STDOUT, wire::STDERR, wire::STDOUT, wire::STDERR, wire::STDERR]);
+    assert_eq!(bodies, vec![5, 5, wire::MAX, wire::MAX, 1]);
+
+    // Broken output writer fails instead of succeeding.
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut broken = wire::Out { w: Arc::new(Mutex::new(Broken)), kind: wire::STDOUT };
+    assert!(broken.write_all(b"data").is_err());
+
+    // Stdin half-close delivers all earlier STDIN data then EOF, independent of
+    // stdout/stderr records written on separate output kinds.
+    let mut input = Vec::new();
+    wire::put_one(&mut input, wire::STDIN, b"half").unwrap();
+    wire::put_one(&mut input, wire::STDIN, b"-close").unwrap();
+    wire::put_one(&mut input, wire::STDIN_EOF, b"").unwrap();
+    let mut half =
+        wire::In { r: Cursor::new(input), buf: Vec::new(), at: 0, done: false };
+    let mut got = Vec::new();
+    half.read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"half-close");
+    assert!(half.done);
+    assert_eq!(half.read(&mut [0u8; 4]).unwrap(), 0);
+}
+
+#[test]
+fn dial_forms_and_wire_records_remain_canonical() {
     assert_eq!(dial_parts("tcp!h!1", 9), Ok(("h".into(), 1)));
     assert_eq!(dial_parts("tcp!h", 9), Ok(("h".into(), 9)));
     assert_eq!(dial_parts("h:2", 9), Ok(("h".into(), 2)));
     assert_eq!(dial_parts("h", 9), Ok(("h".into(), 9)));
+
+    let mut buf = Vec::new();
+    wire::put(&mut buf, wire::CMD, b"echo hi").unwrap();
+    let mut cursor = Cursor::new(buf);
+    assert_eq!(wire::get(&mut cursor).unwrap(), Some((wire::CMD, b"echo hi".to_vec())));
+    assert_eq!(wire::get(&mut cursor).unwrap(), None);
+
+    let ctl = "key proto=mesh_id role=server dom=lab.r9 !priv?\n";
+    assert_eq!(server_domain(ctl).as_deref(), Some("lab.r9"));
+    assert_eq!(server_domain("key proto=mesh_ca dom=lab.r9\n"), None);
+    for bad in [
+        "key proto=mesh_id role=server dom=$dom\n",
+        "key proto=mesh_id role=server dom=a..b\n",
+        "key proto=mesh_id role=server dom=.a\n",
+        "key proto=mesh_id role=server dom=a.\n",
+        "key proto=mesh_id role=server dom=-a\n",
+    ] {
+        assert_eq!(server_domain(bad), None, "{bad:?}");
+    }
+    assert_eq!(REXEXEC_PORT, 17009);
+    assert_eq!(REXEC_ANAME, "rexec");
+    assert_eq!(REXEC_GROUP, "cpu_access");
+    assert_eq!(IMPORT_GROUP, "import");
 }
 
 #[test]
-fn dial_forms() {
+fn dial_port_connects_and_echoes() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     let server = std::thread::spawn(move || {
@@ -594,4 +534,31 @@ fn dial_forms() {
     s.read_exact(&mut out).unwrap();
     assert_eq!(&out, b"abc");
     server.join().unwrap();
+}
+
+#[test]
+fn canonical_source_has_no_legacy_retirement_or_capuse_paths() {
+    let source = include_str!("../exec.rs");
+    assert!(!source.contains("RETIRED"));
+    assert!(!source.contains("capuse"));
+    assert!(!source.contains("mount_factotum"));
+    assert!(!source.contains("r9mesh3"));
+    assert!(!source.contains("dom=lab.r9"));
+    assert!(
+        !source.contains("LiveCrl") && !source.contains("revocation_guard"),
+        "the profile-only client must rely on server-driven closure and not claim an independent CRL guard"
+    );
+}
+
+#[test]
+fn config_accessors_and_alias_parsers_are_canonical() {
+    let rx = RxConfig::parse(&rx_valid(), "glenda").unwrap();
+    assert_eq!(rx.user(), "glenda");
+    let cfg = RexecConfig::parse(&rexec_valid()).unwrap();
+    assert_eq!(cfg.dom(), "consumer.test");
+    assert_eq!(parse_rx_config(&rx_valid(), "glenda").unwrap().claimed_user, "glenda");
+    assert_eq!(parse_rexec_config(&rexec_valid()).unwrap(), cfg);
+    assert_eq!(parse_rexec_args(&rexec_valid()).unwrap(), cfg);
+    assert_eq!(parse_rexexec_config(&rexec_valid()).unwrap(), cfg);
+    assert_eq!(parse_rexexec_args(&rexec_valid()).unwrap(), cfg);
 }

@@ -1,10 +1,10 @@
 # `migration.vm` suite
 
-> **Status:** Planning only; the flow is proposed and unexecuted.
-> **Verified against:** the planning package dated 2026-12-27.
+> **Status:** Planning only; the flow is proposed and unexecuted on minimega.
+> **Reference baseline:** current r9SL microVM, Wayland/v9fs, and host/QEMU migration fixtures as of 2026-12-28.
 > **Scope:** Live migration of a running Linux r9SL microVM. This is distinct from stationary `vm.cluster-windows`.
 
-The proposed subset requires nested r9SL and `/dev/vm/clone` on source and target, plus a Wayland display and v9fs export. Missing `/dev/vm/clone` is a named failure, never a skip or pass.
+The proposed subset requires nested r9SL and `/dev/vm/clone` on source and target, plus a Wayland display and v9fs export. Missing `/dev/vm/clone` is a named failure, never a skip or pass. The microVM path carries its own dirty-page and architectural snapshot state; process-migration identity rules are covered separately in `migration.proc`. Current host `tools/mig-verify` fixtures cover microVM dirty-page pre-copy, register/queue restoration, and resumed console/block I/O; they do not satisfy the minimega run.
 
 ```mermaid
 flowchart LR
@@ -22,7 +22,7 @@ flowchart LR
 
 ## `mig.c7-r9sl-wayland`
 
-**Functional oracle:** Migrate a running Linux microVM with Wayland/v9fs continuity, each dirty GPA copied at most once, monotonic clock preserved, a **≤25 ms specification pause benchmark**, and `RFNOLEGACY` intact. ADR Gate 4c is an alias of this ID.
+**Functional oracle:** Migrate a running Linux microVM with Wayland/v9fs continuity, each dirty GPA copied at most once, monotonic clock preserved, a **≤25 ms specification pause benchmark**, and `RFNOLEGACY` intact.
 
 This **proposed flow** preflights the mandatory clone device, tracks every dirty GPA copy, and drives both Wayland and v9fs after migration. Pause time is recorded separately from functional correctness.
 
@@ -56,7 +56,7 @@ sequenceDiagram
   R->>R: Stop microVM and clean isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#53-migrationvm); [M8 verification plan](../../../r9-m8-cluster-verification-plan.md), line 795; [mandatory `/dev/vm/clone` requirement](../../../minimega-experiments/VERIFICATION.md#5-mandatory-negative-and-adversarial-checks).
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#53-migrationvm); [cluster migration verification plan](../../../r9-m8-cluster-verification-plan.md), line 795; [mandatory `/dev/vm/clone` requirement](../../../minimega-experiments/VERIFICATION.md#5-mandatory-negative-and-adversarial-checks).
 
 ## Benchmarks
 

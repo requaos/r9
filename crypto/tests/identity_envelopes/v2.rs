@@ -1,7 +1,7 @@
-use super::{DOMAIN, ISSUER, TEST_SEED, direct_credential, idset64};
-use crypto::cert::{DalekEd25519, Ed25519Signer};
+use super::{BEACON_SEED, DOMAIN, ISSUER, TEST_SEED, direct_credential, idset64};
+use crypto::key::{DalekEd25519, Ed25519Signer};
 use crypto::identity::{CredentialError as Error, *};
-use crypto::noise_ik::node_id_from_pubkey;
+use crypto::mac::node_id_from_pubkey;
 use ds::idset64::{Error as SetError, IdSet64};
 
 const SUB_SEED: [u8; 32] = [0x53; 32];
@@ -42,6 +42,10 @@ fn fields(issuer: AuthorityKey, subject: Subject) -> CertificateFields {
         valid_from: 1,
         expires: 100,
         static_x25519_pub: peer(),
+        beacon_signing_pub: match subject {
+            Subject::Authority(_) => [0; 32],
+            Subject::Node | Subject::User(_) => DalekEd25519.pubkey_from_seed(&BEACON_SEED),
+        },
         subject,
     }
 }
@@ -99,7 +103,7 @@ fn delegated(groups: &IdSet64, ceiling: &IdSet64) -> ParsedCredential {
 }
 
 #[test]
-fn login_v3_uid_and_serial_boundaries_do_not_share_low_bits() {
+fn login_uid_and_serial_boundaries_do_not_share_low_bits() {
     use crypto::identity::login::{ParsedLogin, SessionId};
     let groups = set(&[0, 63, 64, 1u64 << 32, (1u64 << 32) + 1, u64::MAX]);
     let mut readbacks = std::collections::BTreeSet::new();
@@ -122,7 +126,7 @@ fn login_v3_uid_and_serial_boundaries_do_not_share_low_bits() {
 }
 
 #[test]
-fn login_v3_exact_vectors_and_issuer_qualified_bindings() {
+fn login_exact_vectors_and_issuer_qualified_bindings() {
     use crypto::identity::login::{ParsedLogin, SessionId};
     use crypto::mac::Blake3;
     let sid = SessionId([0x92; 16]);
@@ -132,7 +136,7 @@ fn login_v3_exact_vectors_and_issuer_qualified_bindings() {
         hash.update(b"r9 mesh groups\0");
         hash.update(&domain().0);
         hash.update(&case.wire);
-        let mut golden = b"R9LOGIN3".to_vec();
+        let mut golden = b"R9LOGIN\0".to_vec();
         golden
             .extend_from_slice(&((128 + credential.len() + case.wire.len()) as u32).to_le_bytes());
         golden.extend_from_slice(&(credential.len() as u32).to_le_bytes());
@@ -148,6 +152,9 @@ fn login_v3_exact_vectors_and_issuer_qualified_bindings() {
         let groups = set(&case.ids);
         let encoded = ParsedLogin::encode(&direct(&groups), sid, domain(), &groups).unwrap();
         assert_eq!(encoded, golden, "{}", case.name);
+        let mut old_magic = golden.clone();
+        old_magic[..8].copy_from_slice(b"R9LOGIN3");
+        assert!(ParsedLogin::decode(&old_magic).is_err(), "{}", case.name);
         let parsed = ParsedLogin::decode(&golden).unwrap();
         assert_eq!(parsed.login.sid, sid);
         assert_eq!(parsed.login.uid.get(), USER);
@@ -194,6 +201,13 @@ fn empty_node_grant_is_present_and_distinct_from_user() {
     fields.static_x25519_pub[0] = 10;
     fields.reference.serial = Serial::new(u64::MAX).unwrap();
     let node = BundledCertificate::sign(fields, &IdSet64::new(), &TEST_SEED).unwrap();
+    let beacon = DalekEd25519.pubkey_from_seed(&BEACON_SEED);
+    assert_eq!(node.certificate().beacon_signing_pub(), Some(&beacon));
+    let cert = node.certificate().to_bytes();
+    assert_eq!(cert[4], 0);
+    assert_eq!(cert[5], 1);
+    assert_eq!(&cert[144..176], &beacon);
+    assert_eq!(&cert[176..192], &[0; 16]);
     let bytes = ParsedCredential::new(node, None).unwrap().to_bytes().unwrap();
     assert_eq!(bytes.len(), 304);
     let parsed = ParsedCredential::from_bytes(&bytes).unwrap();
@@ -357,6 +371,11 @@ fn malformed_envelopes_and_authorities_are_rejected() {
         bad[at] ^= 1;
         assert!(ParsedCredential::from_bytes(&bad).is_err(), "{at}");
     }
+    for at in [14, 16 + 4, 16 + 112, 16 + 176, parent + 4, parent + 112] {
+        let mut bad = bytes.clone();
+        bad[at] ^= 1;
+        assert!(ParsedCredential::from_bytes(&bad).is_err(), "{at}");
+    }
     for at in [16 + 192, parent + 192] {
         let mut bad = bytes.clone();
         bad[at] ^= 1;
@@ -383,20 +402,68 @@ fn strict_certificate_fields_and_no_legacy_reader() {
         bad[5] = flags;
         assert!(Certificate::from_bytes(&bad).is_err());
     }
-    for range in [6..8, 32..48, 48..56, 56..64, 80..112] {
+    for range in [6..8, 32..48, 48..56, 56..64, 80..112, 144..176] {
+        let end = range.end;
         let mut bad = cert;
         bad[range].fill(0);
-        assert!(Certificate::from_bytes(&bad).is_err());
+        assert!(Certificate::from_bytes(&bad).is_err(), "{end}");
     }
     let mut bad = cert;
+    bad[144..176].fill(0xff);
+    assert_eq!(Certificate::from_bytes(&bad), Err(Error::InvalidField));
+    bad = cert;
+    bad[176..192].fill(1);
+    assert_eq!(Certificate::from_bytes(&bad), Err(Error::InvalidField));
+    bad = cert;
     bad[10] = 101;
     assert!(Certificate::from_bytes(&bad).is_err());
-    bad = cert;
-    bad[4] = 1;
-    assert_eq!(Certificate::from_bytes(&bad), Err(Error::Unsupported));
+    for version in [1, 2, 255] {
+        bad = cert;
+        bad[4] = version;
+        assert_eq!(Certificate::from_bytes(&bad), Err(Error::Unsupported));
+    }
+    assert_eq!(cert[4], 0);
+    assert_eq!(&cert[144..176], &DalekEd25519.pubkey_from_seed(&BEACON_SEED));
+    assert_eq!(cert[176..192], [0; 16]);
     assert!(Certificate::from_bytes(&[1; 152]).is_err());
     assert!(ParsedCredential::from_bytes(&[1; 152]).is_err());
     assert!(Certificate::from_bytes(&[0; CERT_LEN + 1]).is_err());
+}
+
+#[test]
+fn old_credential_certificate_encodings_are_rejected() {
+    let canonical = direct(&set(&[64, WIDE])).to_bytes().unwrap();
+    assert_eq!(&canonical[..8], b"R9CRED\0\0");
+    assert_eq!(&canonical[16..20], b"R9MC");
+    assert_eq!(canonical[16 + 4], 0);
+    assert_eq!(&canonical[16 + 144..16 + 176], &DalekEd25519.pubkey_from_seed(&BEACON_SEED));
+    assert_eq!(&canonical[16 + 176..16 + 192], &[0; 16]);
+    let mut old_credential = canonical.clone();
+    old_credential[..8].copy_from_slice(b"R9CRED02");
+    assert_eq!(ParsedCredential::from_bytes(&old_credential).err(), Some(Error::Unsupported));
+    let mut old_version = canonical.clone();
+    old_version[16 + 4] = 2;
+    assert_eq!(ParsedCredential::from_bytes(&old_version).err(), Some(Error::Unsupported));
+    let mut old_label = canonical;
+    let tbs = old_label[16..16 + 192].to_vec();
+    let signature = DalekEd25519.sign(&TEST_SEED, b"r9 mesh cert v2\0", &tbs);
+    old_label[16 + 192..16 + 256].copy_from_slice(&signature);
+    let parsed = ParsedCredential::from_bytes(&old_label).unwrap();
+    assert_eq!(parsed.verify(&root(), &peer(), 1, &snapshot()).err(), Some(Error::Signature));
+    let mut legacy = [0u8; 152];
+    legacy[0] = 1;
+    legacy[1] = 1;
+    legacy[2..4].copy_from_slice(&1u16.to_le_bytes());
+    legacy[4..6].copy_from_slice(&100u16.to_le_bytes());
+    legacy[6..8].copy_from_slice(&7u16.to_le_bytes());
+    legacy[8..12].copy_from_slice(&42u32.to_le_bytes());
+    legacy[24..40].copy_from_slice(&domain().0);
+    legacy[56..88].copy_from_slice(&peer());
+    let legacy_tbs = legacy[..88].to_vec();
+    let signature = DalekEd25519.sign(&TEST_SEED, b"r9 mesh cert sig", &legacy_tbs);
+    legacy[88..].copy_from_slice(&signature);
+    assert_eq!(Certificate::from_bytes(&legacy).err(), Some(Error::Length));
+    assert_eq!(ParsedCredential::from_bytes(&legacy).err(), Some(Error::Unsupported));
 }
 
 #[test]

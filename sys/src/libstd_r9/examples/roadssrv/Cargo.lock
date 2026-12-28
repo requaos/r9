@@ -331,7 +331,18 @@ name = "r9-roads"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "ds",
  "r9-rbac",
+]
+
+[[package]]
+name = "r9term-proto"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+ "r9-9p",
+ "zeroize",
 ]
 
 [[package]]
@@ -346,9 +357,11 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "curve25519-dalek",
+ "ds",
  "r9-9p",
  "r9-rbac",
  "r9-roads",
+ "r9term-proto",
  "sha2 0.11.1",
  "zeroize",
 ]

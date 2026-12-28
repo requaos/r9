@@ -100,6 +100,8 @@ dependencies = [
 name = "chat-rs"
 version = "0.1.0"
 dependencies = [
+ "crypto",
+ "ds",
  "r9-9p",
  "r9-desktop-config",
  "r9-draw",
@@ -293,9 +295,13 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "r9-draw",
+ "r9-enroll",
+ "r9-issuer",
  "r9-rbac",
+ "r9term-proto",
  "rnix",
  "rowan",
+ "zeroize",
 ]
 
 [[package]]
@@ -471,6 +477,7 @@ name = "meshsession"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "ds",
  "r9-9p",
  "r9-identity-transport",
  "r9term-proto",
@@ -562,6 +569,14 @@ name = "r9-draw"
 version = "0.1.0"
 
 [[package]]
+name = "r9-enroll"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9term-proto",
+]
+
+[[package]]
 name = "r9-font"
 version = "0.1.0"
 dependencies = [
@@ -593,6 +608,13 @@ name = "r9-identity-transport"
 version = "0.1.0"
 
 [[package]]
+name = "r9-issuer"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
 name = "r9-rbac"
 version = "0.1.0"
 dependencies = [
@@ -605,6 +627,7 @@ name = "r9-roads"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "ds",
  "r9-rbac",
 ]
 
@@ -643,9 +666,11 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "curve25519-dalek",
+ "ds",
  "r9-9p",
  "r9-rbac",
  "r9-roads",
+ "r9term-proto",
  "sha2 0.11.1",
  "zeroize",
 ]
@@ -823,6 +848,8 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 name = "upas"
 version = "0.1.0"
 dependencies = [
+ "crypto",
+ "ds",
  "r9-9p",
  "r9-rbac",
 ]

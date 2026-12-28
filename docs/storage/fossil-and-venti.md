@@ -1,7 +1,7 @@
 # Fossil and Venti
 
 > **Status:** Current implementation; verification boundaries noted below.
-> **Verified against:** `5e2d25a57f0a45b2946e61298e87039cd68fdf5c`.
+> **Verified against:** 2026-12-28 canonical mesh and RBAC cutover source.
 > **Scope:** The storage crates, `fossilsrv` and `ventisrv`, disk-index recovery, image packing, and package realization. Early-boot PAQFS mechanics are covered in [PAQFS and early boot](paqfs-and-boot.md). Large-store and physical acceptance remain explicitly incomplete.
 
 Fossil is r9's mutable, snapshotting filesystem. Venti is its content-addressed block store. The implementation is not a byte-compatible import of historical Venti: scores are 32-byte BLAKE3 digests of plaintext, blocks can be 64 KiB, and the on-disk formats are r9's `R9VENTI1`, `R9VIDX01`, `R9DIR1`, and `R9SNAP1` formats.
@@ -268,21 +268,21 @@ See [`fossil/src/snapshot.rs`](../../fossil/src/snapshot.rs) for the exact bucke
 
 ### 4.4 RBAC and live policy reload
 
-RBAC is optional. Without an attached policy, ordinary path operations remain unrestricted. With one, every distinct scope along a path must grant `WALK`, and the target's longest matching scope must grant the requested mask after role inheritance, guardrail denies, user overrides, and provider ceilings.
+RBAC is optional. Without an attached policy, ordinary path operations remain unrestricted. With one, every distinct scope along a path must grant `WALK`, and the target's longest matching scope must grant the requested mask after canonical role inheritance, guardrail denies, user overrides, and provider ceilings. Fossil consumes the same signed `R9RBAC\0\0` image and evaluator as other r9 consumers; `CompiledPolicy` is `DecodedPolicy`, with explicit providers, principals, projections, scopes, rules, and quota sections. Fossil enforces permissions; exportfs and `quota_enforcer` own quantitative admission and pacing.
 
 ```mermaid
 sequenceDiagram
     participant C as 9P attach and fid
     participant E as RbacEnforcer
     participant H as OpenHandle
-    participant P as Signed R9RBAC01 policy
-    C->>E: resolve native, federated, or anonymous principal
+    participant P as Signed R9RBAC\0\0 policy with verified R9US directory
+    C->>E: resolve RbacCaller (anonymous or explicit provider_slot, Uid, IdSet64)
     E->>E: require WALK on every scope, requested mask at target
-    E->>H: issue handle with requested mask and generation
-    P->>E: verified reload with nondecreasing policy_seq
-    E->>E: atomic policy swap, increment local generation
+    E->>H: issue OpenHandle with HandlePermit (scope_id, requested mask, policy_seq)
+    P->>E: verified reload with nondecreasing full-u64 policy_seq
+    E->>E: atomic Arc swap, increment local generation (even on same sequence)
     C->>H: next read or write
-    H->>E: revalidate if generation changed
+    H->>E: revalidate if local generation changed
     alt permission withdrawn
         E-->>C: PermissionDenied before data access
     else still granted
@@ -290,7 +290,9 @@ sequenceDiagram
     end
 ```
 
-`fossilsrv` accepts a policy only after Ed25519 verification using `--rbac-key` or `<policy>.pub`. Bare decimal and `native:<uid>` attach names select native principals; `federated:<mapped>:<claims>` selects a mapped federated principal; other names fail to anonymous rather than spoofing a UID. See [`fossil/src/rbac.rs`](../../fossil/src/rbac.rs) and [`fossilsrv/src/policy.rs`](../../sys/src/libstd_r9/examples/fossilsrv/src/policy.rs).
+`fossilsrv` accepts a policy only after Ed25519 verification using `--rbac-key` or the sidecar `<policy>.pub` (32 raw bytes or 64 hex digits). It reads sibling `users` and `users.sig` files, verifies the canonical `R9US` serving directory against the trust pin derived from the directory signature, and calls canonical `decode_and_verify` to enforce exact `R9RBAC\0\0` bytes, domain/issuer/KID agreement, signature, body digest, directory label block, limits, and policy freshness against the verified ordering. Older RBAC formats, nonzero former version bytes, old labels or directory blocks, stale sequences, and mismatched directories fail closed.
+
+Bare canonical decimal UIDs, hexadecimal `0x` UIDs, and `native:<uid>` attach names select a serving-domain principal with no credential grants. `anon`, `none`, empty, and every other unverified name (including any `federated:` spelling, which cannot carry explicit verified provider/group evidence) resolve to Tier-0 anonymous rather than spoofing a UID. Foreign `RbacCaller::federated(provider_slot, uid, granted_groups)` values are supplied only by a verified caller path or test fixture; the 9P attach-name parser itself remains native-only. `rbac-reload <path>` verifies and atomically installs a new image, refusing a lower `policy_seq`; `stats` reports the active policy sequence, and reopening after GC restores the enforcer. See [`fossil/src/rbac.rs`](../../fossil/src/rbac.rs), [`fossil/tests/rbac.rs`](../../fossil/tests/rbac.rs), and [`fossilsrv/src/policy.rs`](../../sys/src/libstd_r9/examples/fossilsrv/src/policy.rs).
 
 ### 4.5 Mark-and-sweep GC
 
@@ -432,12 +434,12 @@ The table separates implementation from recorded evidence. QEMU results are hist
 | Area | Implementation | Host evidence | QEMU aarch64 | QEMU x86_64 | minimega | Physical | Remaining work |
 |---|---|---|---|---|---|---|---|
 | Store, tags, dedup, compression, corruption refusal | Current | `cargo test -p venti`; codec, write-order, dedup, and corruption tests | Covered indirectly by root boot | Covered indirectly by root boot | None claimed | None claimed | No current performance claim |
-| Fossil trees, directories, snapshots, cache, GC, RBAC | Current | `cargo test -p fossil`; includes 10,000 entries, 16 KiB names, retention, incomplete-mark, and reload tests | Persistent root gate | Persistent root gate | PERM suites remain separate | None claimed | Cluster permission scenarios are not proven by host tests |
+| Fossil trees, directories, snapshots, cache, GC, RBAC | Current | `cargo test -p fossil` and `cargo test -p fossil --test rbac`; includes directory/snapshot/retention/incomplete-mark/reload and canonical RBAC policy tests | Persistent root gate | Persistent root gate | Permission suites are separate in-process host scenarios | None claimed | Cluster permission scenarios are not proven by host tests |
 | `R9VIDX01` and tail replay | Current | Disk-index overflow, 64-bit offset, crash-tail, and Fossil persistence tests | Two-boot disk-index root gate, two recorded passes | BIOS and OVMF two-boot gates, two recorded passes each | None claimed | None claimed | Full-population large-store soak is not shown |
 | Persistent root and package switching | Current | `mkfossil`, `r9-rebuild`, and package-store tests | Fossil root and package-switch gates, two recorded passes each | Fossil root BIOS/OVMF and package-switch gates, two recorded passes each | None claimed | None claimed | Physical installation/boot acceptance |
-| 300 TiB geometry and long/large names | 64-bit implementation | Sparse 300 TiB format/reopen test; recorded host full 1 TiB + 4 GiB + 1 MiB read-back; 10,000-entry test | No aarch64 scale-gate pass claimed | Manual harness and a probe with `mount 64` + `names 64`; full `scale 64` and `dirs 64` still pending | None claimed | No capable physical venue claimed | **STOR-09, STOR-11, and STOR-12 live gates pending; SCALE-03 remains open** |
+| 300 TiB geometry and long/large names | 64-bit implementation | Sparse 300 TiB format/reopen test; recorded host full 1 TiB + 4 GiB + 1 MiB read-back; 10,000-entry test | No aarch64 scale-gate pass claimed | Manual harness and a probe with `mount 64` + `names 64`; full `scale 64` and `dirs 64` still pending | None claimed | No capable physical venue claimed | **Live very-large-store, long-name, and large-directory gates remain pending.** |
 
-Recorded QEMU commands are `nix run .#r9-vm -- gates/nix/fossil-root-a64.nix`, `.../fossil-root-x64.nix`, and `.../fossil-root-uefi-x64.nix`; their two-run results and capture parity are logged in [`docs/r9-x64-gate-venues.md`](../r9-x64-gate-venues.md). The large-store harness is `boot-r9-venti-scale-x64`, intentionally manual-only. Its sparse host test can skip when the host filesystem cannot represent a 300 TiB file, and it uses the heap index; it is not proof of a fully populated 300 TiB disk index. The authoritative requirement ledger keeps STOR-09/11/12 and SCALE-03 open in [`.planning/REQUIREMENTS.md`](../../.planning/REQUIREMENTS.md).
+Recorded QEMU commands are `nix run .#r9-vm -- gates/nix/fossil-root-a64.nix`, `.../fossil-root-x64.nix`, and `.../fossil-root-uefi-x64.nix`; their two-run results and capture parity are logged in [`docs/r9-x64-gate-venues.md`](../r9-x64-gate-venues.md). The large-store harness is `boot-r9-venti-scale-x64`, intentionally manual-only. Its sparse host test can skip when the host filesystem cannot represent a 300 TiB file, and it uses the heap index; it is not proof of a fully populated 300 TiB disk index. Very-large-store and long-name behavior still lacks live architecture-specific validation; the open storage requirements are recorded in the [storage requirements ledger](../../.planning/REQUIREMENTS.md).
 
 Useful focused checks are:
 

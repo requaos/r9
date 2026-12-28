@@ -15,9 +15,7 @@ use r9term_draw::devdraw_srv::DevDrawServer;
 use zeroize::Zeroizing;
 
 use crate::android_host::AndroidHost;
-use crate::enroll::{
-    build_claim, generate_domain_keypair, preview_json, verify_bundle_json, verify_offline_json,
-};
+use crate::enroll::{build_claim, generate_domain_keypair, preview_json, verify_bundle_json};
 use crate::qr_decode::decode_luma_plane_r9qr;
 use crate::session::{ConnectParams, SessionRuntime};
 use crate::surface_vk::{NativeWindowHandle, WgpuPresenter};
@@ -139,7 +137,8 @@ pub extern "system" fn Java_io_r9_term_NativeBridge_nativeScanLumaQr<'local>(
     env.new_string(uri).unwrap_or_else(|_| null_string())
 }
 
-/// Generate a fresh `private || public` X25519 identity (64 bytes).
+/// Generate a fresh `private || public` X25519 identity (64 bytes) and remember
+/// its public half for the matching canonical verification.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_r9_term_NativeBridge_nativeGenerateDomainKey<'local>(
     env: JNIEnv<'local>,
@@ -162,7 +161,7 @@ pub extern "system" fn Java_io_r9_term_NativeBridge_nativeEnrollmentPreview<'loc
     env.new_string(json).unwrap_or_else(|_| null_string())
 }
 
-/// Build the 80-byte `R9QR1` claim request for an online ticket.
+/// Build the 80-byte canonical claim request for an online `R9QR\0` ticket.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_r9_term_NativeBridge_nativeBuildClaim<'local>(
     mut env: JNIEnv<'local>,
@@ -181,7 +180,7 @@ pub extern "system" fn Java_io_r9_term_NativeBridge_nativeBuildClaim<'local>(
     byte_array(&env, &claim)
 }
 
-/// Verify a 500/532-byte `R9EB1` bundle against the QR anchor.
+/// Verify a canonical `R9ENROL\0` bundle against the scanned `R9QR\0` anchor.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_r9_term_NativeBridge_nativeVerifyBundle<'local>(
     mut env: JNIEnv<'local>,
@@ -199,18 +198,16 @@ pub extern "system" fn Java_io_r9_term_NativeBridge_nativeVerifyBundle<'local>(
     env.new_string(json).unwrap_or_else(|_| null_string())
 }
 
-/// Verify an air-gapped offline bundle.
+/// Canonical offline verification requires the complete file bytes; Kotlin
+/// reads the file once and passes it to `nativeVerifyBundle`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_r9_term_NativeBridge_nativeVerifyOffline<'local>(
-    mut env: JNIEnv<'local>,
+    _env: JNIEnv<'local>,
     _class: JClass<'local>,
-    uri: JString<'local>,
-    current_epoch: jint,
+    _uri: JString<'local>,
+    _current_epoch: jint,
 ) -> JString<'local> {
-    let Some(uri) = java_string(&mut env, &uri) else { return null_string() };
-    let epoch = current_epoch.clamp(0, u16::MAX as jint) as u16;
-    let Ok(json) = verify_offline_json(&uri, epoch) else { return null_string() };
-    env.new_string(json).unwrap_or_else(|_| null_string())
+    null_string()
 }
 
 /// Seal a 32-byte domain key through the Android Keystore callback.
@@ -266,7 +263,8 @@ pub extern "system" fn Java_io_r9_term_NativeBridge_nativeKeystoreSign<'local>(
     }
 }
 
-/// Dial and verify one session.  Returns a positive id or a negative code.
+/// Verify a canonical enrolled profile.  Returns a positive id or a negative
+/// code.  The pinned root is passed as `root_issuer[16] || root_ed25519_pub[32]`.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_io_r9_term_NativeBridge_nativeConnect<'local>(
@@ -276,11 +274,11 @@ pub extern "system" fn Java_io_r9_term_NativeBridge_nativeConnect<'local>(
     domain: JString<'local>,
     uname: JString<'local>,
     private_key: JByteArray<'local>,
-    user_cert: JByteArray<'local>,
-    edge_cert: JByteArray<'local>,
-    ca_kid: jint,
-    ca_pub: JByteArray<'local>,
-    current_epoch: jint,
+    user_cred: JByteArray<'local>,
+    gateway_cred: JByteArray<'local>,
+    root_kid: jint,
+    root_pin: JByteArray<'local>,
+    observed_epoch: jint,
     psk: JByteArray<'local>,
 ) -> jint {
     let Some(runtime) = runtime() else { return -1 };
@@ -299,12 +297,14 @@ pub extern "system" fn Java_io_r9_term_NativeBridge_nativeConnect<'local>(
     let zeros = [0i8; 32];
     let _ = env.set_byte_array_region(&private_key, 0, &zeros);
     private_key_bytes.fill(0);
-    let Some(user_cert) = java_bytes(&env, &user_cert) else { return -3 };
-    let Some(edge_cert) = java_bytes(&env, &edge_cert) else { return -3 };
-    let Some(ca_pub) = java_bytes(&env, &ca_pub) else { return -3 };
-    let Ok(ca_ed25519_pub) = <[u8; 32]>::try_from(ca_pub.as_slice()) else {
+    let Some(user_cred) = java_bytes(&env, &user_cred) else { return -3 };
+    let Some(gateway_cred) = java_bytes(&env, &gateway_cred) else { return -3 };
+    let Some(root_pin) = java_bytes(&env, &root_pin) else { return -3 };
+    let Ok(root_pin) = <[u8; 48]>::try_from(root_pin.as_slice()) else {
         return -3;
     };
+    let root_issuer: [u8; 16] = root_pin[..16].try_into().expect("checked length");
+    let root_ed25519_pub: [u8; 32] = root_pin[16..].try_into().expect("checked length");
     let psk = if psk.as_raw().is_null() {
         [0u8; 32]
     } else {
@@ -317,12 +317,13 @@ pub extern "system" fn Java_io_r9_term_NativeBridge_nativeConnect<'local>(
         domain,
         uname,
         private_key: Zeroizing::new(priv_key),
-        user_cert,
-        edge_cert,
-        ca_kid: ca_kid.clamp(0, u16::MAX as jint) as u16,
-        ca_ed25519_pub,
+        user_cred,
+        gateway_cred,
+        root_kid: root_kid.clamp(0, u16::MAX as jint) as u16,
+        root_issuer,
+        root_ed25519_pub,
+        observed_epoch: observed_epoch.clamp(0, u16::MAX as jint) as u16,
         psk: Zeroizing::new(psk),
-        current_epoch: current_epoch.clamp(0, u16::MAX as jint) as u16,
         msize: 65_536,
     };
     match runtime.connect(params) {

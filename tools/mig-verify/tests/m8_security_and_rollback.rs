@@ -22,6 +22,12 @@ use migctl::discovery::{
 };
 use migd::engine::{MigrationConfig, MigError, SessionState};
 use migd::pager_stage::{MockAeadPager, PAGE_SIZE, PageSeal, SealedPageStager};
+use crypto::identity::{
+    AuthorityKey, CrlFields, CrlState, Domain, IssuerId, KeyId, NodeId, RootPin, Serial,
+    VerifiedCrl,
+};
+use crypto::key::{DalekEd25519, Ed25519Signer};
+use ds::idset64::IdSet64;
 use port::migration_wire::{
     DirtyMapHeader, MigArch, MigWireError, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, ProcSnapHeader,
     RECLAIM_STATUS_ABORTED_CRL, RECLAIM_STATUS_COMMITTED, SnapFdPayload, SnapFdRecord,
@@ -39,6 +45,7 @@ fn config() -> MigrationConfig {
         handoff_key: HANDOFF_KEY,
         handoff_nonce: HANDOFF_NONCE,
         cutover_deadline_ms: 2_000,
+        fail_before_commit: false,
     }
 }
 
@@ -152,7 +159,12 @@ fn factotum_is_refused_at_preflight_and_by_proc_mig() {
         ext: None,
     };
     assert_eq!(
-        port::proc_mig::encode_proc_snap(&snap).unwrap_err(),
+        port::proc_mig::encode_proc_snap(&snap, &[]).unwrap_err(),
+        port::proc_mig::NON_MIGRATABLE
+    );
+    let identity = ProcMigrationSource::new(200, MigArch::X86_64, 8).sim.identity;
+    assert_eq!(
+        port::proc_mig::encode_proc_snap(&snap, &identity).unwrap_err(),
         port::proc_mig::NON_MIGRATABLE
     );
 
@@ -345,47 +357,61 @@ fn writer_swap_preserves_generation_and_dedups_the_sibling() {
     assert_eq!(cluster.fossil.reader_cohort(SHARED_QID), vec![DST_CLIENT_ID]);
 }
 
+fn drain_peer(
+    node: u8,
+    arch: &str,
+    ram_free_mb: u64,
+    serial: u64,
+    health: Health,
+    latency_ms: u32,
+    domain: Domain,
+    issuer: IssuerId,
+) -> Peer {
+    Peer {
+        node: NodeId([node; 16]),
+        domain,
+        issuer,
+        serial: Serial::new(serial).unwrap(),
+        parent_issuer: None,
+        parent_serial: None,
+        req_groups: IdSet64::from_sorted_unique(&[1]).unwrap(),
+        arch: arch.into(),
+        ram_free_mb,
+        health,
+        latency_ms,
+        venus: true,
+        vm: true,
+        revoked: false,
+    }
+}
+
 #[test]
 fn migctl_drain_evacuates_eligible_workloads_and_skips_factotum() {
+    const NOW: u64 = 1_800_000_000;
+    let seed = [0x22; 32];
+    let issuer = IssuerId::new([0x11; 16]).unwrap();
+    let domain = Domain::from_name("mesh");
+    let pin = RootPin {
+        domain,
+        key: AuthorityKey {
+            issuer_id: issuer,
+            kid: KeyId::new(1).unwrap(),
+            ed25519_pub: DalekEd25519.pubkey_from_seed(&seed),
+        },
+    };
+    let revoked = IdSet64::from_sorted_unique(&[104]).unwrap();
+    let fields = CrlFields { seq: 1, min_valid_epoch: 1, current_epoch: 5 };
+    let crl_raw = fields.sign(&pin, &IdSet64::new(), &[(issuer, &revoked)], &seed).unwrap();
+    let verified = VerifiedCrl::verify(&crl_raw, &pin, NOW - 60).unwrap();
+    let mut crl = CrlState::default();
+    crl.publish(verified, NOW).unwrap();
     let mut policy = SelectorPolicy::new("x86_64");
-    policy.revoked_serials.insert(104);
+    policy.local_groups = IdSet64::from_sorted_unique(&[1]).unwrap();
+    policy.set_crl(crl, NOW);
     let peers = vec![
-        Peer {
-            node_hex: "03".into(),
-            arch: "x86_64".into(),
-            ram_free_mb: 4096,
-            groups_mask: 0x1,
-            cert_serial: Some(103),
-            health: Health::Healthy,
-            latency_ms: 4,
-            venus: true,
-            vm: true,
-            revoked: false,
-        },
-        Peer {
-            node_hex: "04".into(),
-            arch: "aarch64".into(),
-            ram_free_mb: 8192,
-            groups_mask: 0x1,
-            cert_serial: Some(104),
-            health: Health::Healthy,
-            latency_ms: 1,
-            venus: true,
-            vm: true,
-            revoked: false,
-        },
-        Peer {
-            node_hex: "06".into(),
-            arch: "x86_64".into(),
-            ram_free_mb: 8192,
-            groups_mask: 0x1,
-            cert_serial: Some(106),
-            health: Health::Dead,
-            latency_ms: 0,
-            venus: true,
-            vm: true,
-            revoked: false,
-        },
+        drain_peer(0x03, "x86_64", 4096, 103, Health::Healthy, 4, domain, issuer),
+        drain_peer(0x04, "aarch64", 8192, 104, Health::Healthy, 1, domain, issuer),
+        drain_peer(0x06, "x86_64", 8192, 106, Health::Dead, 0, domain, issuer),
     ];
     let processes = vec![
         ProcessEntry { pid: 100, sec_flags: 0, arch: Some("x86_64".into()) },
@@ -394,7 +420,7 @@ fn migctl_drain_evacuates_eligible_workloads_and_skips_factotum() {
         ProcessEntry { pid: 400, sec_flags: 0, arch: Some("x86_64".into()) },
     ];
     let plan = plan_drain(&peers, &policy, &processes, None).expect("a healthy peer exists");
-    assert_eq!(plan.target.node_hex, "03", "only cpu03 is eligible");
+    assert_eq!(plan.target.node_hex(), NodeId([0x03; 16]).to_string(), "only cpu03 is eligible");
     assert_eq!(
         plan.pids,
         vec![100, 400],
@@ -413,17 +439,18 @@ fn migctl_drain_evacuates_eligible_workloads_and_skips_factotum() {
     assert_eq!(cluster.counters.ram_pages_sent, 2 * 16);
     assert_eq!(cluster.counters.tlease_revoke_frames, 0);
 
-    let control = migctl::control::format_drain(&plan.target.node_hex);
-    assert_eq!(control, "drain target=03\n");
+    let target_node = plan.target.node_hex();
+    let control = migctl::control::format_drain(&target_node);
+    assert_eq!(control, format!("drain target={target_node}\n"));
     let dir = std::env::temp_dir().join(format!("mig-verify-drain-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp control directory");
-    let lines = migctl::control::request_drain(&dir, &plan.target.node_hex, &plan.pids)
+    let lines = migctl::control::request_drain(&dir, &target_node, &plan.pids)
         .expect("write the drain request");
     let on_disk = std::fs::read_to_string(dir.join("ctl")).expect("read ctl");
     assert_eq!(on_disk, lines);
-    assert!(on_disk.contains("migrate pid=100 target=03"));
-    assert!(on_disk.contains("migrate pid=400 target=03"));
+    assert!(on_disk.contains(&format!("migrate pid=100 target={target_node}")));
+    assert!(on_disk.contains(&format!("migrate pid=400 target={target_node}")));
     assert!(!on_disk.contains("pid=200"), "factotum was never requested to migrate");
     let _ = std::fs::remove_dir_all(&dir);
 }

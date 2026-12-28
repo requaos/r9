@@ -387,9 +387,13 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "r9-draw",
+ "r9-enroll",
+ "r9-issuer",
  "r9-rbac",
+ "r9term-proto",
  "rnix",
  "rowan",
+ "zeroize",
 ]
 
 [[package]]
@@ -683,6 +687,7 @@ name = "meshsession"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "ds",
  "r9-9p",
  "r9-identity-transport",
  "r9term-proto",
@@ -695,6 +700,7 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "domctl",
+ "ds",
  "factotum",
  "r9term-proto",
  "zeroize",
@@ -900,6 +906,14 @@ name = "r9-draw"
 version = "0.1.0"
 
 [[package]]
+name = "r9-enroll"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9term-proto",
+]
+
+[[package]]
 name = "r9-font"
 version = "0.1.0"
 dependencies = [
@@ -929,6 +943,13 @@ dependencies = [
 [[package]]
 name = "r9-identity-transport"
 version = "0.1.0"
+
+[[package]]
+name = "r9-issuer"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
 
 [[package]]
 name = "r9-nixcfg"

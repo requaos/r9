@@ -29,6 +29,7 @@ use crate::chan::msg::Msg;
 use crate::fid::VolatilityClass;
 use crate::mcslock::{Lock, LockNode};
 use crate::smp::LockRank;
+pub use crate::quota_enforcer::ServingAuthorityKey;
 
 /// The pinned `LeaseRecord` wire size.
 pub const LEASE_RECORD_LEN: usize = 64;
@@ -272,6 +273,31 @@ impl DirtyRangeSet {
     }
 }
 
+/// Stable backend object identity for lease coordination.
+/// `qid.vers` is deliberately excluded: it is an object version/generation,
+/// not part of the object's identity.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct LeaseObjectId {
+    /// Backend device id.
+    pub dev: u32,
+    /// Backend device instance number.
+    pub devno: u32,
+    /// Backend qid path.
+    pub qid_path: u64,
+}
+
+impl LeaseObjectId {
+    /// Build a full backend object identity.
+    pub const fn new(dev: u32, devno: u32, qid_path: u64) -> Self {
+        Self { dev, devno, qid_path }
+    }
+
+    /// The legacy qid-path identity `(0, 0, qid_path)`.
+    pub const fn from_qid_path(qid_path: u64) -> Self {
+        Self { dev: 0, devno: 0, qid_path }
+    }
+}
+
 /// The 64-byte lease record that sits inline in the TPHT.
 ///
 /// The inline reader array mirrors [`ClientSet`]'s `Empty`/`Single`/`Inline`
@@ -291,15 +317,16 @@ pub struct LeaseRecord {
     flags: u8,
     _reserved: [u8; 4],
     readers: [u32; 4],
-    roaring_id: u64,
+    dev: u32,
+    devno: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<LeaseRecord>() == LEASE_RECORD_LEN);
 
 impl LeaseRecord {
-    fn new(qid_path: u64) -> LeaseRecord {
+    fn new(object: LeaseObjectId) -> LeaseRecord {
         LeaseRecord {
-            qid_path,
+            qid_path: object.qid_path,
             lease_gen: 1,
             dirty_blocks: 0,
             revoked_start: 0,
@@ -310,8 +337,14 @@ impl LeaseRecord {
             flags: 0,
             _reserved: [0; 4],
             readers: [0; 4],
-            roaring_id: 0,
+            dev: object.dev,
+            devno: object.devno,
         }
+    }
+
+    /// The full backend object identity.
+    pub fn object(&self) -> LeaseObjectId {
+        LeaseObjectId::new(self.dev, self.devno, self.qid_path)
     }
 
     /// The resource path.
@@ -397,7 +430,6 @@ impl LeaseRecord {
         self.readers = [writer, 0, 0, 0];
         self.reader_count = 1;
         self.flags = 0;
-        self.roaring_id = 0;
         self.state = LeaseState::Exclusive as u8;
         self.target_mode = LEASE_MODE_WRITE;
     }
@@ -419,7 +451,7 @@ impl LeaseRecord {
             | (self.flags as u64) << 24;
         words[5] = self.readers[0] as u64 | (self.readers[1] as u64) << 32;
         words[6] = self.readers[2] as u64 | (self.readers[3] as u64) << 32;
-        words[7] = self.roaring_id;
+        words[7] = self.dev as u64 | (self.devno as u64) << 32;
         words
     }
 
@@ -441,7 +473,8 @@ impl LeaseRecord {
                 words[6] as u32,
                 (words[6] >> 32) as u32,
             ],
-            roaring_id: words[7],
+            dev: words[7] as u32,
+            devno: (words[7] >> 32) as u32,
         }
     }
 }
@@ -470,10 +503,13 @@ impl Pending {
 
 struct Inner<S: TphtStore<8>> {
     shard: FlattenedTphtShard<8, NoProbe, S>,
-    roaring: BTreeMap<u64, Box<RoaringBitmap>>,
-    pending: BTreeMap<u64, Pending>,
+    /// Stable TPHT storage keys per full backend object identity.
+    keys: BTreeMap<LeaseObjectId, u64>,
+    key_owners: BTreeMap<u64, LeaseObjectId>,
+    roaring: BTreeMap<LeaseObjectId, Box<RoaringBitmap>>,
+    pending: BTreeMap<LeaseObjectId, Pending>,
     fenced: BTreeSet<u32>,
-    dirty: BTreeMap<u64, DirtyRangeSet>,
+    dirty: BTreeMap<LeaseObjectId, DirtyRangeSet>,
     next_tag: u16,
 }
 
@@ -552,6 +588,8 @@ impl<S: TphtStore<8>> LeaseTable<S> {
                 LockRank::DevMid,
                 Inner {
                     shard,
+                    keys: BTreeMap::new(),
+                    key_owners: BTreeMap::new(),
                     roaring: BTreeMap::new(),
                     pending: BTreeMap::new(),
                     fenced: BTreeSet::new(),
@@ -562,12 +600,20 @@ impl<S: TphtStore<8>> LeaseTable<S> {
         })
     }
 
-    /// A reader joins `qid`; returns the lease generation it observed.
-    /// Exclusive conflicts are surfaced as [`LeaseError::Conflict`]; callers
-    /// that can drive an exclusive-owner downgrade use [`Self::request_read`].
+    /// A reader joins `qid` (`(0, 0, qid)`); returns the lease generation.
     pub fn acquire_read(
         &self,
         qid: u64,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<u64, LeaseError> {
+        self.acquire_read_object(LeaseObjectId::from_qid_path(qid), client_id, now_ms)
+    }
+
+    /// A reader joins a full backend object identity.
+    pub fn acquire_read_object(
+        &self,
+        object: LeaseObjectId,
         client_id: u32,
         _now_ms: u64,
     ) -> Result<u64, LeaseError> {
@@ -579,7 +625,7 @@ impl<S: TphtStore<8>> LeaseTable<S> {
         if inner.fenced.contains(&client_id) {
             return Err(LeaseError::Fenced);
         }
-        let mut record = inner.load(qid).unwrap_or_else(|| LeaseRecord::new(qid));
+        let mut record = inner.load(object).unwrap_or_else(|| LeaseRecord::new(object));
         if record.state() == LeaseState::Exclusive && !inner.contains(&record, client_id) {
             return Err(LeaseError::Conflict);
         }
@@ -594,11 +640,21 @@ impl<S: TphtStore<8>> LeaseTable<S> {
         Ok(record.lease_gen)
     }
 
-    /// Request shared read access, revoking/downgrading an exclusive owner
-    /// when another client holds the lease.
+    /// Request shared read access for `qid` (`(0, 0, qid)`).
     pub fn request_read(
         &self,
         qid: u64,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<ReadRequest, LeaseError> {
+        self.request_read_object(LeaseObjectId::from_qid_path(qid), client_id, now_ms)
+    }
+
+    /// Request shared read access, revoking/downgrading an exclusive owner
+    /// when another client holds the lease.
+    pub fn request_read_object(
+        &self,
+        object: LeaseObjectId,
         client_id: u32,
         now_ms: u64,
     ) -> Result<ReadRequest, LeaseError> {
@@ -610,8 +666,8 @@ impl<S: TphtStore<8>> LeaseTable<S> {
         if inner.fenced.contains(&client_id) {
             return Err(LeaseError::Fenced);
         }
-        let Some(mut record) = inner.load(qid) else {
-            let mut fresh = LeaseRecord::new(qid);
+        let Some(mut record) = inner.load(object) else {
+            let mut fresh = LeaseRecord::new(object);
             fresh.set_shared();
             inner.add_reader(&mut fresh, client_id);
             inner.store(&fresh)?;
@@ -638,7 +694,7 @@ impl<S: TphtStore<8>> LeaseTable<S> {
                 };
                 let plan = RevokePlan {
                     tag,
-                    qid_path: qid,
+                    qid_path: object.qid_path,
                     lease_gen: record.lease_gen,
                     target_mode: LEASE_MODE_READ,
                     revoked_start: 0,
@@ -647,7 +703,7 @@ impl<S: TphtStore<8>> LeaseTable<S> {
                 };
                 record.state = LeaseState::Revoking as u8;
                 record.target_mode = LEASE_MODE_READ;
-                inner.pending.insert(qid, pending);
+                inner.pending.insert(object, pending);
                 inner.store(&record)?;
                 Ok(ReadRequest::Revoke(plan))
             }
@@ -675,12 +731,22 @@ impl<S: TphtStore<8>> LeaseTable<S> {
         }
     }
 
-    /// A writer asks for `qid`.  `Some(plan)` means the caller must send the
-    /// revoke and wait for the acks; `None` means the lease is already
-    /// exclusive to the writer.  A conflicting exclusive owner is revoked.
+    /// A writer asks for `qid` (`(0, 0, qid)`).
     pub fn upgrade_write(
         &self,
         qid: u64,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<Option<RevokePlan>, LeaseError> {
+        self.upgrade_write_object(LeaseObjectId::from_qid_path(qid), client_id, now_ms)
+    }
+
+    /// A writer asks for a full backend object identity. `Some(plan)` means
+    /// the caller must send the revoke and wait for the acks; `None` means the
+    /// lease is already exclusive to the writer.
+    pub fn upgrade_write_object(
+        &self,
+        object: LeaseObjectId,
         client_id: u32,
         now_ms: u64,
     ) -> Result<Option<RevokePlan>, LeaseError> {
@@ -692,8 +758,8 @@ impl<S: TphtStore<8>> LeaseTable<S> {
         if inner.fenced.contains(&client_id) {
             return Err(LeaseError::Fenced);
         }
-        let Some(mut record) = inner.load(qid) else {
-            let mut fresh = LeaseRecord::new(qid);
+        let Some(mut record) = inner.load(object) else {
+            let mut fresh = LeaseRecord::new(object);
             fresh.set_exclusive(client_id);
             inner.store(&fresh)?;
             return Ok(None);
@@ -717,7 +783,7 @@ impl<S: TphtStore<8>> LeaseTable<S> {
             };
             let plan = RevokePlan {
                 tag,
-                qid_path: qid,
+                qid_path: object.qid_path,
                 lease_gen: record.lease_gen,
                 target_mode: LEASE_MODE_WRITE,
                 revoked_start: 0,
@@ -726,12 +792,12 @@ impl<S: TphtStore<8>> LeaseTable<S> {
             };
             record.state = LeaseState::Revoking as u8;
             record.target_mode = LEASE_MODE_WRITE;
-            inner.pending.insert(qid, pending);
+            inner.pending.insert(object, pending);
             inner.store(&record)?;
             return Ok(Some(plan));
         }
         if record.state() == LeaseState::Revoking {
-            return if inner.pending.get(&qid).is_some_and(|pending| {
+            return if inner.pending.get(&object).is_some_and(|pending| {
                 pending.kind == PendingKind::UpgradeWrite(client_id)
             }) {
                 Ok(None)
@@ -743,7 +809,7 @@ impl<S: TphtStore<8>> LeaseTable<S> {
             inner.client_ids(&record).into_iter().filter(|id| *id != client_id).collect();
         if sharers.is_empty() {
             record.set_exclusive(client_id);
-            inner.roaring.remove(&qid);
+            inner.roaring.remove(&object);
             inner.store(&record)?;
             return Ok(None);
         }
@@ -759,21 +825,90 @@ impl<S: TphtStore<8>> LeaseTable<S> {
         };
         let plan = RevokePlan {
             tag,
-            qid_path: qid,
+            qid_path: object.qid_path,
             lease_gen: record.lease_gen,
             target_mode: LEASE_MODE_WRITE,
             revoked_start,
             revoked_end,
             clients: sharers,
         };
-        inner.pending.insert(qid, pending);
+        inner.pending.insert(object, pending);
         inner.store(&record)?;
         Ok(Some(plan))
     }
 
-    fn acknowledge(
+    /// Policy-driven write-to-read downgrade of an exclusive write lease.
+    /// The object transitions to shared read only after the writer
+    /// acknowledges; a timeout fences only the silent writer.
+    pub fn downgrade_write(
         &self,
-        qid: u64,
+        object: LeaseObjectId,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<Option<RevokePlan>, LeaseError> {
+        if client_id == 0 {
+            return Err(LeaseError::Conflict);
+        }
+        let node = LockNode::new();
+        let mut inner = self.inner.lock(&node);
+        if inner.fenced.contains(&client_id) {
+            return Err(LeaseError::Fenced);
+        }
+        let Some(mut record) = inner.load(object) else {
+            return Ok(None);
+        };
+        match record.state() {
+            LeaseState::Shared | LeaseState::Free => Ok(None),
+            LeaseState::Revoking => Err(LeaseError::Conflict),
+            LeaseState::Exclusive => {
+                let owners = inner.client_ids(&record);
+                if owners.is_empty() {
+                    record.set_shared();
+                    inner.add_reader(&mut record, client_id);
+                    inner.store(&record)?;
+                    return Ok(None);
+                }
+                if !owners.contains(&client_id) {
+                    return Err(LeaseError::Permission);
+                }
+                let tag = inner.alloc_tag();
+                let pending = Pending {
+                    kind: PendingKind::DowngradeRead(client_id),
+                    targets: owners.iter().copied().collect(),
+                    deadline_ms: now_ms.saturating_add(LEASE_ACK_TIMEOUT_MS),
+                    lease_gen: record.lease_gen,
+                };
+                let plan = RevokePlan {
+                    tag,
+                    qid_path: object.qid_path,
+                    lease_gen: record.lease_gen,
+                    target_mode: LEASE_MODE_READ,
+                    revoked_start: 0,
+                    revoked_end: u32::MAX,
+                    clients: owners,
+                };
+                record.state = LeaseState::Revoking as u8;
+                record.target_mode = LEASE_MODE_READ;
+                inner.pending.insert(object, pending);
+                inner.store(&record)?;
+                Ok(Some(plan))
+            }
+        }
+    }
+
+    /// Table-level alias for [`Self::downgrade_write`].
+    pub fn request_downgrade_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<Option<RevokePlan>, LeaseError> {
+        self.downgrade_write(object, client_id, now_ms)
+    }
+
+    fn acknowledge_object(
+        &self,
+        object: LeaseObjectId,
         client_id: u32,
         lease_gen: Option<u64>,
         status: u8,
@@ -783,7 +918,7 @@ impl<S: TphtStore<8>> LeaseTable<S> {
         }
         let node = LockNode::new();
         let mut inner = self.inner.lock(&node);
-        let Some(pending) = inner.pending.get(&qid) else {
+        let Some(pending) = inner.pending.get(&object) else {
             return Err(LeaseError::NotFound);
         };
         if lease_gen.is_some_and(|generation| generation != pending.lease_gen) {
@@ -793,26 +928,33 @@ impl<S: TphtStore<8>> LeaseTable<S> {
             return Err(LeaseError::Conflict);
         }
         let complete = {
-            let pending = inner.pending.get_mut(&qid).expect("pending exists");
+            let pending = inner.pending.get_mut(&object).expect("pending exists");
             pending.targets.remove(&client_id);
             pending.targets.is_empty()
         };
         if !complete {
             return Ok(false);
         }
-        let pending = inner.pending.remove(&qid).expect("pending exists");
-        inner.complete_pending(qid, pending)?;
+        let pending = inner.pending.remove(&object).expect("pending exists");
+        inner.complete_pending(object, pending)?;
         Ok(true)
     }
 
-    /// One legacy `Rlease_ack`; `true` when the requester is now granted.
+    /// One legacy `Rlease_ack` for `qid` (`(0, 0, qid)`).
     pub fn on_revoke_ack(&self, qid: u64, client_id: u32) -> Result<bool, LeaseError> {
-        self.acknowledge(qid, client_id, None, LEASE_ACK_ACCEPTED)
+        self.on_revoke_ack_object(LeaseObjectId::from_qid_path(qid), client_id)
     }
 
-    /// Generation- and status-validated `Rlease_ack`; `true` when the
-    /// requester is now granted.  Status other than [`LEASE_ACK_ACCEPTED`]
-    /// is rejected without mutating state.
+    /// Object-scoped legacy `Rlease_ack`; `true` when granted.
+    pub fn on_revoke_ack_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+    ) -> Result<bool, LeaseError> {
+        self.acknowledge_object(object, client_id, None, LEASE_ACK_ACCEPTED)
+    }
+
+    /// Generation- and status-validated `Rlease_ack` for `qid` (`(0, 0, qid)`).
     pub fn validate_revoke_ack(
         &self,
         qid: u64,
@@ -820,48 +962,103 @@ impl<S: TphtStore<8>> LeaseTable<S> {
         lease_gen: u64,
         status: u8,
     ) -> Result<bool, LeaseError> {
-        self.acknowledge(qid, client_id, Some(lease_gen), status)
+        self.validate_revoke_ack_object(
+            LeaseObjectId::from_qid_path(qid),
+            client_id,
+            lease_gen,
+            status,
+        )
+    }
+
+    /// Object-scoped generation- and status-validated `Rlease_ack`.
+    pub fn validate_revoke_ack_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        lease_gen: u64,
+        status: u8,
+    ) -> Result<bool, LeaseError> {
+        self.acknowledge_object(object, client_id, Some(lease_gen), status)
     }
 
     /// Expire every revoke deadline at `now_ms`; only the silent clients are
     /// fenced, and every requester is unblocked with a bumped generation.
     pub fn poll_timeouts(&self, now_ms: u64) -> Vec<TimeoutFence> {
+        self.poll_timeouts_objects(now_ms)
+            .into_iter()
+            .map(|(_, fence)| fence)
+            .collect()
+    }
+
+    fn poll_timeouts_objects(&self, now_ms: u64) -> Vec<(LeaseObjectId, TimeoutFence)> {
         let node = LockNode::new();
         let mut inner = self.inner.lock(&node);
-        let due: Vec<u64> = inner
+        let due: Vec<LeaseObjectId> = inner
             .pending
             .iter()
             .filter(|(_, pending)| now_ms >= pending.deadline_ms)
-            .map(|(qid, _)| *qid)
+            .map(|(object, _)| *object)
             .collect();
         let mut fences = Vec::with_capacity(due.len());
-        for qid in due {
-            let Some(pending) = inner.pending.remove(&qid) else { continue };
+        for object in due {
+            let Some(pending) = inner.pending.remove(&object) else { continue };
             let fenced: Vec<u32> = pending.targets.iter().copied().collect();
             inner.fenced.extend(fenced.iter().copied());
             let requester = pending.requester();
             let applied = match pending.kind {
-                PendingKind::UpgradeWrite(writer) => inner.grant(qid, writer),
-                PendingKind::DowngradeRead(reader) => inner.downgrade_timeout(qid, reader, &fenced),
+                PendingKind::UpgradeWrite(writer) => inner.grant(object, writer),
+                PendingKind::DowngradeRead(reader) => {
+                    inner.downgrade_timeout(object, reader, &fenced)
+                }
             };
             if applied.is_err() {
                 continue;
             }
-            let lease_gen = inner.load(qid).map_or(0, |record| record.lease_gen);
-            fences.push(TimeoutFence {
-                qid_path: qid,
-                lease_gen,
-                writer: requester,
-                fenced,
-            });
+            let lease_gen = inner.load(object).map_or(0, |record| record.lease_gen);
+            fences.push((
+                object,
+                TimeoutFence {
+                    qid_path: object.qid_path,
+                    lease_gen,
+                    writer: requester,
+                    fenced,
+                },
+            ));
         }
         fences
     }
 
-    /// Validate a fenced write/Tsync against the authoritative table state.
+    /// Validate a fenced write/Tsync against `qid` (`(0, 0, qid)`).
     pub fn check_fence(
         &self,
         qid: u64,
+        client_id: u32,
+        lease_gen: u64,
+        write: bool,
+    ) -> Result<(), LeaseError> {
+        self.check_fence_object(
+            LeaseObjectId::from_qid_path(qid),
+            client_id,
+            lease_gen,
+            write,
+        )
+    }
+
+    /// Alias for [`Self::check_fence_object`].
+    pub fn validate_fence_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        lease_gen: u64,
+        write: bool,
+    ) -> Result<(), LeaseError> {
+        self.check_fence_object(object, client_id, lease_gen, write)
+    }
+
+    /// Validate a fenced write/Tsync against the authoritative table state.
+    pub fn check_fence_object(
+        &self,
+        object: LeaseObjectId,
         client_id: u32,
         lease_gen: u64,
         write: bool,
@@ -874,7 +1071,7 @@ impl<S: TphtStore<8>> LeaseTable<S> {
         if inner.fenced.contains(&client_id) {
             return Err(LeaseError::Fenced);
         }
-        let Some(record) = inner.load(qid) else {
+        let Some(record) = inner.load(object) else {
             return if lease_gen == 0 { Ok(()) } else { Err(LeaseError::Stale) };
         };
         if lease_gen < record.lease_gen {
@@ -909,46 +1106,71 @@ impl<S: TphtStore<8>> LeaseTable<S> {
         }
     }
 
-    /// The current generation for `qid`, when a lease record exists.
+    /// The current generation for `qid` (`(0, 0, qid)`), when a lease exists.
     pub fn lease_generation(&self, qid: u64) -> Option<u64> {
-        let node = LockNode::new();
-        self.inner.lock(&node).load(qid).map(|record| record.lease_gen)
+        self.lease_generation_object(LeaseObjectId::from_qid_path(qid))
     }
 
-    /// Mark `[offset, offset + len)` dirty for `qid`.
+    /// The current generation for a full backend object identity.
+    pub fn lease_generation_object(&self, object: LeaseObjectId) -> Option<u64> {
+        let node = LockNode::new();
+        self.inner.lock(&node).load(object).map(|record| record.lease_gen)
+    }
+
+    /// Mark `[offset, offset + len)` dirty for `qid` (`(0, 0, qid)`).
     pub fn mark_dirty_range(&self, qid: u64, offset: u64, len: u64) -> bool {
+        self.mark_dirty_range_object(LeaseObjectId::from_qid_path(qid), offset, len)
+    }
+
+    /// Mark `[offset, offset + len)` dirty for a full backend object identity.
+    pub fn mark_dirty_range_object(
+        &self,
+        object: LeaseObjectId,
+        offset: u64,
+        len: u64,
+    ) -> bool {
         if len == 0 {
             return false;
         }
         let node = LockNode::new();
         let mut inner = self.inner.lock(&node);
-        let set = inner.dirty.entry(qid).or_default();
+        let set = inner.dirty.entry(object).or_default();
         let changed = set.insert(offset, len);
         let summary = dirty_summary(set);
-        if let Some(mut record) = inner.load(qid) {
+        if let Some(mut record) = inner.load(object) {
             record.dirty_blocks = summary;
             let _ = inner.store(&record);
         }
         changed
     }
 
-    /// Snapshot the complete dirty byte ranges of `qid`.
+    /// Snapshot the complete dirty byte ranges of `qid` (`(0, 0, qid)`).
     pub fn dirty_ranges(&self, qid: u64) -> Vec<DirtyRange> {
+        self.dirty_ranges_object(LeaseObjectId::from_qid_path(qid))
+    }
+
+    /// Snapshot the complete dirty byte ranges of a full object identity.
+    pub fn dirty_ranges_object(&self, object: LeaseObjectId) -> Vec<DirtyRange> {
         let node = LockNode::new();
         self.inner
             .lock(&node)
             .dirty
-            .get(&qid)
+            .get(&object)
             .map(DirtyRangeSet::snapshot)
             .unwrap_or_default()
     }
 
-    /// Clear all dirty ranges of `qid`.
+    /// Clear all dirty ranges of `qid` (`(0, 0, qid)`).
     pub fn clear_dirty(&self, qid: u64) {
+        self.clear_dirty_object(LeaseObjectId::from_qid_path(qid));
+    }
+
+    /// Clear all dirty ranges of a full backend object identity.
+    pub fn clear_dirty_object(&self, object: LeaseObjectId) {
         let node = LockNode::new();
         let mut inner = self.inner.lock(&node);
-        inner.dirty.remove(&qid);
-        if let Some(mut record) = inner.load(qid) {
+        inner.dirty.remove(&object);
+        if let Some(mut record) = inner.load(object) {
             record.dirty_blocks = 0;
             let _ = inner.store(&record);
         }
@@ -960,40 +1182,60 @@ impl<S: TphtStore<8>> LeaseTable<S> {
         self.inner.lock(&node).fenced.contains(&client_id)
     }
 
-    /// The reader/writer set, including the Roaring spill.
+    /// The reader/writer set of `qid` (`(0, 0, qid)`), including Roaring spill.
     pub fn readers(&self, qid: u64) -> Option<ClientSet> {
+        self.readers_object(LeaseObjectId::from_qid_path(qid))
+    }
+
+    /// The reader/writer set of a full backend object identity.
+    pub fn readers_object(&self, object: LeaseObjectId) -> Option<ClientSet> {
         let node = LockNode::new();
         let inner = self.inner.lock(&node);
-        let record = inner.load(qid)?;
+        let record = inner.load(object)?;
         if record.is_roaring() {
-            inner.roaring.get(&qid).cloned().map(ClientSet::Roaring)
+            inner.roaring.get(&object).cloned().map(ClientSet::Roaring)
         } else {
             record.inline_readers()
         }
     }
 
-    /// The stored record.
+    /// The stored record for `qid` (`(0, 0, qid)`).
     pub fn record(&self, qid: u64) -> Option<LeaseRecord> {
-        let node = LockNode::new();
-        self.inner.lock(&node).load(qid)
+        self.record_object(LeaseObjectId::from_qid_path(qid))
     }
 
-    /// A client releases its hold; the last release drops the record.
+    /// The stored record for a full backend object identity.
+    pub fn record_object(&self, object: LeaseObjectId) -> Option<LeaseRecord> {
+        let node = LockNode::new();
+        self.inner.lock(&node).load(object)
+    }
+
+    /// A client releases its hold on `qid` (`(0, 0, qid)`).
     pub fn release(&self, qid: u64, client_id: u32) -> Result<(), LeaseError> {
+        self.release_object(LeaseObjectId::from_qid_path(qid), client_id)
+    }
+
+    /// A client releases its hold on a full backend object identity; the
+    /// last release drops the record.
+    pub fn release_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+    ) -> Result<(), LeaseError> {
         let node = LockNode::new();
         let mut inner = self.inner.lock(&node);
         if inner
             .pending
-            .get(&qid)
+            .get(&object)
             .is_some_and(|pending| pending.targets.contains(&client_id))
         {
             drop(inner);
-            let _ = self.on_revoke_ack(qid, client_id)?;
+            let _ = self.on_revoke_ack_object(object, client_id)?;
             return Ok(());
         }
-        let Some(mut record) = inner.load(qid) else { return Err(LeaseError::NotFound) };
+        let Some(mut record) = inner.load(object) else { return Err(LeaseError::NotFound) };
         let empty = if record.is_roaring() {
-            if let Some(bitmap) = inner.roaring.get_mut(&qid) {
+            if let Some(bitmap) = inner.roaring.get_mut(&object) {
                 let _ = bitmap.remove(client_id);
                 let remaining = bitmap.len();
                 record.reader_count = remaining.min(u8::MAX as u64) as u8;
@@ -1015,8 +1257,8 @@ impl<S: TphtStore<8>> LeaseTable<S> {
             record.reader_count == 0
         };
         if empty {
-            let _ = inner.shard.remove(qid, |_| true);
-            inner.roaring.remove(&qid);
+            inner.remove_record(object);
+            inner.roaring.remove(&object);
         } else {
             inner.store(&record)?;
         }
@@ -1061,12 +1303,17 @@ pub struct LeaseReadGrant {
 pub struct LeaseHub<S: TphtStore<8>> {
     table: LeaseTable<S>,
     controls: Lock<BTreeMap<u32, Arc<dyn LeaseControl>>>,
+    wait_objects: Lock<BTreeMap<(u64, u32, u64, u64), LeaseObjectId>>,
 }
 
 impl<S: TphtStore<8>> LeaseHub<S> {
     /// Wrap a lease table.
     pub fn new(table: LeaseTable<S>) -> LeaseHub<S> {
-        LeaseHub { table, controls: Lock::new("lease-hub", BTreeMap::new()) }
+        LeaseHub {
+            table,
+            controls: Lock::new("lease-hub", BTreeMap::new()),
+            wait_objects: Lock::new("lease-hub-waits", BTreeMap::new()),
+        }
     }
 
     /// The underlying table.
@@ -1086,12 +1333,32 @@ impl<S: TphtStore<8>> LeaseHub<S> {
         let _ = self.controls.lock(&node).remove(&client_id);
     }
 
-    /// A read open joins `qid` and returns its lease generation.
+    /// A read open joins `qid` (`(0, 0, qid)`) and returns its generation.
     pub fn acquire_read(&self, qid: u64, client_id: u32, now_ms: u64) -> Result<u64, LeaseError> {
-        self.table.acquire_read(qid, client_id, now_ms)
+        self.acquire_read_object(LeaseObjectId::from_qid_path(qid), client_id, now_ms)
     }
 
-    fn fanout(&self, qid: u64, requester: u32, plan: RevokePlan, now_ms: u64) -> LeaseWait {
+    /// A read open joins a full backend object identity.
+    pub fn acquire_read_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<u64, LeaseError> {
+        self.table.acquire_read_object(object, client_id, now_ms)
+    }
+
+    fn wait_key(wait: &LeaseWait) -> (u64, u32, u64, u64) {
+        (wait.qid_path, wait.writer, wait.lease_gen, wait.deadline_ms)
+    }
+
+    fn fanout(
+        &self,
+        object: LeaseObjectId,
+        requester: u32,
+        plan: RevokePlan,
+        now_ms: u64,
+    ) -> LeaseWait {
         let message = plan.message();
         let controls: Vec<Arc<dyn LeaseControl>> = {
             let node = LockNode::new();
@@ -1101,77 +1368,153 @@ impl<S: TphtStore<8>> LeaseHub<S> {
         for control in controls {
             let _ = control.send_revoke(plan.tag, &message);
         }
-        LeaseWait {
-            qid_path: qid,
+        let wait = LeaseWait {
+            qid_path: object.qid_path,
             writer: requester,
             lease_gen: plan.lease_gen,
             deadline_ms: now_ms.saturating_add(LEASE_ACK_TIMEOUT_MS),
+        };
+        let node = LockNode::new();
+        self.wait_objects.lock(&node).insert(Self::wait_key(&wait), object);
+        wait
+    }
+
+    fn forget_wait(&self, wait: &LeaseWait, object: LeaseObjectId) {
+        let key = Self::wait_key(wait);
+        let node = LockNode::new();
+        let mut waits = self.wait_objects.lock(&node);
+        if waits.get(&key) == Some(&object) {
+            waits.remove(&key);
         }
     }
 
-    /// Request shared read access, revoking/downgrading an exclusive owner
-    /// when needed.
+    fn resolve_wait_object(&self, wait: &LeaseWait) -> LeaseObjectId {
+        let node = LockNode::new();
+        self.wait_objects
+            .lock(&node)
+            .get(&Self::wait_key(wait))
+            .copied()
+            .unwrap_or_else(|| LeaseObjectId::from_qid_path(wait.qid_path))
+    }
+
+    /// Request shared read access for `qid` (`(0, 0, qid)`).
     pub fn request_read(
         &self,
         qid: u64,
         client_id: u32,
         now_ms: u64,
     ) -> Result<LeaseReadGrant, LeaseError> {
-        match self.table.request_read(qid, client_id, now_ms)? {
+        self.request_read_object(LeaseObjectId::from_qid_path(qid), client_id, now_ms)
+    }
+
+    /// Request shared read access, revoking/downgrading an exclusive owner
+    /// when needed.
+    pub fn request_read_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<LeaseReadGrant, LeaseError> {
+        match self.table.request_read_object(object, client_id, now_ms)? {
             ReadRequest::Granted(lease_gen) => Ok(LeaseReadGrant { lease_gen, wait: None }),
             ReadRequest::Revoke(plan) => {
-                let wait = self.fanout(qid, client_id, plan, now_ms);
+                let wait = self.fanout(object, client_id, plan, now_ms);
                 Ok(LeaseReadGrant { lease_gen: wait.lease_gen, wait: Some(wait) })
             }
         }
     }
 
-    /// A write open asks for `qid`.  `Some(wait)` means the revoke frames
-    /// were sent to exactly `sharers \ {writer}` and the caller must
-    /// [`Self::wait`] before replying; `None` means the writer already owns
-    /// the lease.
+    /// A write open asks for `qid` (`(0, 0, qid)`).
     pub fn request_write(
         &self,
         qid: u64,
         writer: u32,
         now_ms: u64,
     ) -> Result<Option<LeaseWait>, LeaseError> {
-        let Some(plan) = self.table.upgrade_write(qid, writer, now_ms)? else {
+        self.request_write_object(LeaseObjectId::from_qid_path(qid), writer, now_ms)
+    }
+
+    /// A write open asks for a full backend object identity. `Some(wait)` means
+    /// the revoke frames were sent to exactly `sharers \ {writer}` and the
+    /// caller must wait before replying; `None` means the writer already owns
+    /// the lease.
+    pub fn request_write_object(
+        &self,
+        object: LeaseObjectId,
+        writer: u32,
+        now_ms: u64,
+    ) -> Result<Option<LeaseWait>, LeaseError> {
+        let Some(plan) = self.table.upgrade_write_object(object, writer, now_ms)? else {
             return Ok(None);
         };
-        // Best-effort fanout: a dead sharer whose socket broke before
-        // `deregister` must not abort revokes to healthy sharers or leave
-        // `LeaseTable` wedged in `Revoking` — `wait` fences silent/dead
-        // sharers at `deadline_ms`.
-        Ok(Some(self.fanout(qid, writer, plan, now_ms)))
+        Ok(Some(self.fanout(object, writer, plan, now_ms)))
+    }
+
+    /// Policy-driven write-to-read downgrade for a full backend object.
+    pub fn request_downgrade_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<Option<LeaseWait>, LeaseError> {
+        let Some(plan) = self.table.downgrade_write(object, client_id, now_ms)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.fanout(object, client_id, plan, now_ms)))
     }
 
     /// Block until the requester is granted or the 5 s deadline fences the
-    /// silent targets.  `now` is the caller's millisecond clock (the kernel
-    /// tick, or a host test's atomic).
+    /// silent targets.
     pub fn wait(&self, wait: &LeaseWait, now: &dyn Fn() -> u64) -> Result<u64, LeaseError> {
+        let object = self.resolve_wait_object(wait);
+        self.wait_for(object, wait, now)
+    }
+
+    /// Object-scoped bounded wait.
+    pub fn wait_object(
+        &self,
+        object: LeaseObjectId,
+        wait: &LeaseWait,
+        now: &dyn Fn() -> u64,
+    ) -> Result<u64, LeaseError> {
+        self.wait_for(object, wait, now)
+    }
+
+    fn wait_for(
+        &self,
+        object: LeaseObjectId,
+        wait: &LeaseWait,
+        now: &dyn Fn() -> u64,
+    ) -> Result<u64, LeaseError> {
         loop {
-            if let Some(record) = self.table.record(wait.qid_path) {
+            if let Some(record) = self.table.record_object(object) {
                 if record.lease_gen != wait.lease_gen {
+                    self.forget_wait(wait, object);
                     return Ok(record.lease_gen);
                 }
-                if record.state() == LeaseState::Exclusive && record.contains(wait.writer) {
+                if record.state() == LeaseState::Exclusive
+                    && record.contains(wait.writer)
+                {
+                    self.forget_wait(wait, object);
                     return Ok(record.lease_gen);
                 }
                 if record.state() == LeaseState::Shared && record.contains(wait.writer) {
+                    self.forget_wait(wait, object);
                     return Ok(record.lease_gen);
                 }
             }
             let now_ms = now();
-            let fences = self.table.poll_timeouts(now_ms);
-            if let Some(fence) = fences.iter().find(|fence| fence.qid_path == wait.qid_path) {
+            let fences = self.table.poll_timeouts_objects(now_ms);
+            if let Some((_, fence)) = fences.iter().find(|(id, _)| *id == object) {
+                self.forget_wait(wait, object);
                 return Ok(fence.lease_gen);
             }
             if now_ms >= wait.deadline_ms {
                 // A coarse clock may already be past the deadline without a
                 // tick landing inside the window; force it deterministically.
-                let fences = self.table.poll_timeouts(wait.deadline_ms);
-                if let Some(fence) = fences.iter().find(|fence| fence.qid_path == wait.qid_path) {
+                let fences = self.table.poll_timeouts_objects(wait.deadline_ms);
+                if let Some((_, fence)) = fences.iter().find(|(id, _)| *id == object) {
+                    self.forget_wait(wait, object);
                     return Ok(fence.lease_gen);
                 }
             }
@@ -1179,12 +1522,21 @@ impl<S: TphtStore<8>> LeaseHub<S> {
         }
     }
 
-    /// Route one `Rlease_ack`; `true` when the requester is granted.
+    /// Route one `Rlease_ack` for `qid` (`(0, 0, qid)`).
     pub fn on_revoke_ack(&self, qid: u64, client_id: u32) -> Result<bool, LeaseError> {
-        self.table.on_revoke_ack(qid, client_id)
+        self.on_revoke_ack_object(LeaseObjectId::from_qid_path(qid), client_id)
     }
 
-    /// Route a generation/status-validated `Rlease_ack`.
+    /// Object-scoped legacy `Rlease_ack`.
+    pub fn on_revoke_ack_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+    ) -> Result<bool, LeaseError> {
+        self.table.on_revoke_ack_object(object, client_id)
+    }
+
+    /// Route a generation/status-validated `Rlease_ack` for `qid`.
     pub fn validate_revoke_ack(
         &self,
         qid: u64,
@@ -1192,10 +1544,26 @@ impl<S: TphtStore<8>> LeaseHub<S> {
         lease_gen: u64,
         status: u8,
     ) -> Result<bool, LeaseError> {
-        self.table.validate_revoke_ack(qid, client_id, lease_gen, status)
+        self.validate_revoke_ack_object(
+            LeaseObjectId::from_qid_path(qid),
+            client_id,
+            lease_gen,
+            status,
+        )
     }
 
-    /// Validate a fenced write/Tsync against the shared table.
+    /// Object-scoped generation/status-validated `Rlease_ack`.
+    pub fn validate_revoke_ack_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        lease_gen: u64,
+        status: u8,
+    ) -> Result<bool, LeaseError> {
+        self.table.validate_revoke_ack_object(object, client_id, lease_gen, status)
+    }
+
+    /// Validate a fenced write/Tsync against `qid`.
     pub fn validate_fence(
         &self,
         qid: u64,
@@ -1203,16 +1571,50 @@ impl<S: TphtStore<8>> LeaseHub<S> {
         lease_gen: u64,
         write: bool,
     ) -> Result<(), LeaseError> {
-        self.table.check_fence(qid, client_id, lease_gen, write)
+        self.validate_fence_object(
+            LeaseObjectId::from_qid_path(qid),
+            client_id,
+            lease_gen,
+            write,
+        )
+    }
+
+    /// Validate a fenced write/Tsync against a full backend object identity.
+    pub fn validate_fence_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        lease_gen: u64,
+        write: bool,
+    ) -> Result<(), LeaseError> {
+        self.table.check_fence_object(object, client_id, lease_gen, write)
     }
 
     /// The current lease generation of `qid`.
     pub fn lease_generation(&self, qid: u64) -> Option<u64> {
-        self.table.lease_generation(qid)
+        self.lease_generation_object(LeaseObjectId::from_qid_path(qid))
     }
 
-    /// The fenced-client set (a sibling on the same pooled connection is
-    /// not in it unless it was itself silent).
+    /// The current lease generation of a full backend object identity.
+    pub fn lease_generation_object(&self, object: LeaseObjectId) -> Option<u64> {
+        self.table.lease_generation_object(object)
+    }
+
+    /// Release a client's hold on `qid`.
+    pub fn release(&self, qid: u64, client_id: u32) -> Result<(), LeaseError> {
+        self.release_object(LeaseObjectId::from_qid_path(qid), client_id)
+    }
+
+    /// Release a client's hold on a full backend object identity.
+    pub fn release_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+    ) -> Result<(), LeaseError> {
+        self.table.release_object(object, client_id)
+    }
+
+    /// The fenced-client set.
     pub fn is_client_fenced(&self, client_id: u32) -> bool {
         self.table.is_client_fenced(client_id)
     }
@@ -1223,6 +1625,15 @@ impl<S: TphtStore<8>> LeaseHub<S> {
 pub trait LeaseBroker: Send + Sync {
     /// A read open joins `qid`.
     fn acquire_read(&self, qid: u64, client_id: u32, now_ms: u64) -> Result<u64, LeaseError>;
+    /// A read open joins a full backend object identity.
+    fn acquire_read_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<u64, LeaseError> {
+        self.acquire_read(object.qid_path, client_id, now_ms)
+    }
     /// Request shared read access, possibly initiating an exclusive-owner
     /// downgrade.  Default preserves the legacy acquire-read behavior.
     fn request_read(
@@ -1234,6 +1645,15 @@ pub trait LeaseBroker: Send + Sync {
         self.acquire_read(qid, client_id, now_ms)
             .map(|lease_gen| LeaseReadGrant { lease_gen, wait: None })
     }
+    /// Object-scoped shared read request.
+    fn request_read_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<LeaseReadGrant, LeaseError> {
+        self.request_read(object.qid_path, client_id, now_ms)
+    }
     /// A write open requests the revoke; `Some` means the caller must wait.
     fn request_write(
         &self,
@@ -1241,11 +1661,58 @@ pub trait LeaseBroker: Send + Sync {
         writer: u32,
         now_ms: u64,
     ) -> Result<Option<LeaseWait>, LeaseError>;
+    /// Object-scoped write open/upgrade request.
+    fn request_write_object(
+        &self,
+        object: LeaseObjectId,
+        writer: u32,
+        now_ms: u64,
+    ) -> Result<Option<LeaseWait>, LeaseError> {
+        self.request_write(object.qid_path, writer, now_ms)
+    }
+    /// Policy-driven write-to-read downgrade for a full backend object.
+    /// Legacy mocks that do not implement leases return `Ok(None)`.
+    fn request_downgrade_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<Option<LeaseWait>, LeaseError> {
+        let _ = (object, client_id, now_ms);
+        Ok(None)
+    }
+    /// Alias for [`Self::request_downgrade_object`].
+    fn request_downgrade(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<Option<LeaseWait>, LeaseError> {
+        self.request_downgrade_object(object, client_id, now_ms)
+    }
     /// Block until the writer is granted or the deadline fences the silent
     /// sharers.
     fn wait(&self, wait: &LeaseWait, now: &dyn Fn() -> u64) -> Result<u64, LeaseError>;
+    /// Object-scoped bounded wait.
+    fn wait_object(
+        &self,
+        object: LeaseObjectId,
+        wait: &LeaseWait,
+        now: &dyn Fn() -> u64,
+    ) -> Result<u64, LeaseError> {
+        let _ = object;
+        self.wait(wait, now)
+    }
     /// Route one `Rlease_ack`.
     fn on_revoke_ack(&self, qid: u64, client_id: u32) -> Result<bool, LeaseError>;
+    /// Object-scoped legacy `Rlease_ack`.
+    fn on_revoke_ack_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+    ) -> Result<bool, LeaseError> {
+        self.on_revoke_ack(object.qid_path, client_id)
+    }
     /// Route a generation/status-validated `Rlease_ack`.
     fn validate_revoke_ack(
         &self,
@@ -1260,6 +1727,16 @@ pub trait LeaseBroker: Send + Sync {
         let _ = lease_gen;
         self.on_revoke_ack(qid, client_id)
     }
+    /// Object-scoped generation/status-validated `Rlease_ack`.
+    fn validate_revoke_ack_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        lease_gen: u64,
+        status: u8,
+    ) -> Result<bool, LeaseError> {
+        self.validate_revoke_ack(object.qid_path, client_id, lease_gen, status)
+    }
     /// Validate a fenced write/Tsync generation and owner.
     fn validate_fence(
         &self,
@@ -1270,12 +1747,34 @@ pub trait LeaseBroker: Send + Sync {
     ) -> Result<(), LeaseError> {
         Ok(())
     }
+    /// Object-scoped fenced write/Tsync validation.
+    fn validate_fence_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        lease_gen: u64,
+        write: bool,
+    ) -> Result<(), LeaseError> {
+        self.validate_fence(object.qid_path, client_id, lease_gen, write)
+    }
     /// The current lease generation of `qid`, when known.
     fn lease_generation(&self, _qid: u64) -> Option<u64> {
         None
     }
+    /// The current lease generation of a full backend object identity.
+    fn lease_generation_object(&self, object: LeaseObjectId) -> Option<u64> {
+        self.lease_generation(object.qid_path)
+    }
     /// Release a client's hold.
     fn release(&self, qid: u64, client_id: u32) -> Result<(), LeaseError>;
+    /// Release a client's hold on a full backend object identity.
+    fn release_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+    ) -> Result<(), LeaseError> {
+        self.release(object.qid_path, client_id)
+    }
     /// Whether the client is fenced at this server epoch.
     fn is_client_fenced(&self, client_id: u32) -> bool;
     /// Install a pooled connection's Control sink.
@@ -1289,6 +1788,15 @@ impl<S: TphtStore<8>> LeaseBroker for LeaseHub<S> {
         LeaseHub::acquire_read(self, qid, client_id, now_ms)
     }
 
+    fn acquire_read_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<u64, LeaseError> {
+        LeaseHub::acquire_read_object(self, object, client_id, now_ms)
+    }
+
     fn request_read(
         &self,
         qid: u64,
@@ -1296,6 +1804,15 @@ impl<S: TphtStore<8>> LeaseBroker for LeaseHub<S> {
         now_ms: u64,
     ) -> Result<LeaseReadGrant, LeaseError> {
         LeaseHub::request_read(self, qid, client_id, now_ms)
+    }
+
+    fn request_read_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<LeaseReadGrant, LeaseError> {
+        LeaseHub::request_read_object(self, object, client_id, now_ms)
     }
 
     fn request_write(
@@ -1307,12 +1824,47 @@ impl<S: TphtStore<8>> LeaseBroker for LeaseHub<S> {
         LeaseHub::request_write(self, qid, writer, now_ms)
     }
 
+    fn request_write_object(
+        &self,
+        object: LeaseObjectId,
+        writer: u32,
+        now_ms: u64,
+    ) -> Result<Option<LeaseWait>, LeaseError> {
+        LeaseHub::request_write_object(self, object, writer, now_ms)
+    }
+
+    fn request_downgrade_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<Option<LeaseWait>, LeaseError> {
+        LeaseHub::request_downgrade_object(self, object, client_id, now_ms)
+    }
+
     fn wait(&self, wait: &LeaseWait, now: &dyn Fn() -> u64) -> Result<u64, LeaseError> {
         LeaseHub::wait(self, wait, now)
     }
 
+    fn wait_object(
+        &self,
+        object: LeaseObjectId,
+        wait: &LeaseWait,
+        now: &dyn Fn() -> u64,
+    ) -> Result<u64, LeaseError> {
+        LeaseHub::wait_object(self, object, wait, now)
+    }
+
     fn on_revoke_ack(&self, qid: u64, client_id: u32) -> Result<bool, LeaseError> {
         LeaseHub::on_revoke_ack(self, qid, client_id)
+    }
+
+    fn on_revoke_ack_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+    ) -> Result<bool, LeaseError> {
+        LeaseHub::on_revoke_ack_object(self, object, client_id)
     }
 
     fn validate_revoke_ack(
@@ -1325,6 +1877,16 @@ impl<S: TphtStore<8>> LeaseBroker for LeaseHub<S> {
         LeaseHub::validate_revoke_ack(self, qid, client_id, lease_gen, status)
     }
 
+    fn validate_revoke_ack_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        lease_gen: u64,
+        status: u8,
+    ) -> Result<bool, LeaseError> {
+        LeaseHub::validate_revoke_ack_object(self, object, client_id, lease_gen, status)
+    }
+
     fn validate_fence(
         &self,
         qid: u64,
@@ -1335,12 +1897,34 @@ impl<S: TphtStore<8>> LeaseBroker for LeaseHub<S> {
         LeaseHub::validate_fence(self, qid, client_id, lease_gen, write)
     }
 
+    fn validate_fence_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+        lease_gen: u64,
+        write: bool,
+    ) -> Result<(), LeaseError> {
+        LeaseHub::validate_fence_object(self, object, client_id, lease_gen, write)
+    }
+
     fn lease_generation(&self, qid: u64) -> Option<u64> {
         LeaseHub::lease_generation(self, qid)
     }
 
+    fn lease_generation_object(&self, object: LeaseObjectId) -> Option<u64> {
+        LeaseHub::lease_generation_object(self, object)
+    }
+
     fn release(&self, qid: u64, client_id: u32) -> Result<(), LeaseError> {
-        self.table.release(qid, client_id)
+        LeaseHub::release(self, qid, client_id)
+    }
+
+    fn release_object(
+        &self,
+        object: LeaseObjectId,
+        client_id: u32,
+    ) -> Result<(), LeaseError> {
+        LeaseHub::release_object(self, object, client_id)
     }
 
     fn is_client_fenced(&self, client_id: u32) -> bool {
@@ -1354,6 +1938,53 @@ impl<S: TphtStore<8>> LeaseBroker for LeaseHub<S> {
     fn deregister(&self, client_id: u32) {
         LeaseHub::deregister(self, client_id)
     }
+}
+
+/// Maximum distinct lease domains retained process-wide.
+pub const MAX_LEASE_DOMAINS: usize = 16;
+
+struct LeaseDomainRegistry {
+    entries: Vec<(ServingAuthorityKey, Arc<dyn LeaseBroker>)>,
+}
+
+static LEASE_DOMAINS: Lock<LeaseDomainRegistry> =
+    Lock::new("lease-domain-hubs", LeaseDomainRegistry { entries: Vec::new() });
+
+/// Retain one hub per lease domain `(domain, issuer_id)`. Repeated calls for
+/// the same domain return the same hub; the bounded registry never evicts or
+/// resets an entry. `make` is invoked at most once per retained domain.
+pub fn retain_domain_hub(
+    key: ServingAuthorityKey,
+    make: impl FnOnce() -> crate::Result<Arc<dyn LeaseBroker>>,
+) -> crate::Result<Arc<dyn LeaseBroker>> {
+    let node = LockNode::new();
+    let mut registry = LEASE_DOMAINS.lock(&node);
+    if let Some((_, hub)) = registry.entries.iter().find(|(entry, _)| *entry == key) {
+        return Ok(Arc::clone(hub));
+    }
+    if registry.entries.len() >= MAX_LEASE_DOMAINS {
+        return Err("lease domain registry full");
+    }
+    let hub = make()?;
+    registry.entries.push((key, Arc::clone(&hub)));
+    Ok(hub)
+}
+
+/// Look up an already retained domain hub without creating one.
+pub fn domain_hub(key: ServingAuthorityKey) -> Option<Arc<dyn LeaseBroker>> {
+    let node = LockNode::new();
+    let registry = LEASE_DOMAINS.lock(&node);
+    registry
+        .entries
+        .iter()
+        .find(|(entry, _)| *entry == key)
+        .map(|(_, hub)| Arc::clone(hub))
+}
+
+/// Number of retained lease domains (diagnostic/tests).
+pub fn lease_domain_count() -> usize {
+    let node = LockNode::new();
+    LEASE_DOMAINS.lock(&node).entries.len()
 }
 
 /// P5B recovery-authority adapter over the shared lease broker.  A proof is
@@ -1427,25 +2058,69 @@ pub(crate) fn wait_once() {
     }
 }
 
+fn lease_object_storage_key(object: LeaseObjectId) -> u64 {
+    if object.dev == 0 && object.devno == 0 {
+        return object.qid_path;
+    }
+    let mut x = object.qid_path
+        ^ (u64::from(object.dev) << 32)
+        ^ u64::from(object.devno);
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
 impl<S: TphtStore<8>> Inner<S> {
-    fn load(&self, qid: u64) -> Option<LeaseRecord> {
+    fn load(&self, object: LeaseObjectId) -> Option<LeaseRecord> {
+        let key = *self.keys.get(&object)?;
         self.shard
-            .lookup(qid, |value| value[0] == qid)
+            .lookup(key, |value| LeaseRecord::from_words(value).object() == object)
             .map(|found| LeaseRecord::from_words(&found.value))
     }
 
+    fn remove_record(&mut self, object: LeaseObjectId) {
+        if let Some(key) = self.keys.remove(&object) {
+            let _ = self.shard.remove(key, |value| {
+                LeaseRecord::from_words(value).object() == object
+            });
+            self.key_owners.remove(&key);
+        }
+    }
+
     fn store(&mut self, record: &LeaseRecord) -> Result<(), LeaseError> {
-        let _ = self.shard.remove(record.qid_path, |_| true);
-        self.shard
-            .insert(record.qid_path, record.to_words(), |_| true)
-            .map_err(LeaseError::Table)?;
+        let object = record.object();
+        let key = match self.keys.get(&object).copied() {
+            Some(key) => key,
+            None => {
+                let mut candidate = lease_object_storage_key(object);
+                while self.key_owners.contains_key(&candidate) {
+                    candidate = candidate.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                }
+                self.keys.insert(object, candidate);
+                self.key_owners.insert(candidate, object);
+                candidate
+            }
+        };
+        let _ = self.shard.remove(key, |value| {
+            LeaseRecord::from_words(value).object() == object
+        });
+        if let Err(error) = self.shard.insert(
+            key,
+            record.to_words(),
+            |value| LeaseRecord::from_words(value).object() == object,
+        ) {
+            self.keys.remove(&object);
+            self.key_owners.remove(&key);
+            return Err(LeaseError::Table(error));
+        }
         Ok(())
     }
 
     fn contains(&self, record: &LeaseRecord, client_id: u32) -> bool {
         if record.is_roaring() {
             self.roaring
-                .get(&record.qid_path)
+                .get(&record.object())
                 .is_some_and(|bitmap| bitmap.contains(client_id))
         } else {
             record.contains(client_id)
@@ -1455,7 +2130,7 @@ impl<S: TphtStore<8>> Inner<S> {
     fn client_ids(&self, record: &LeaseRecord) -> Vec<u32> {
         if record.is_roaring() {
             self.roaring
-                .get(&record.qid_path)
+                .get(&record.object())
                 .map(|bitmap| bitmap.iter().collect())
                 .unwrap_or_default()
         } else {
@@ -1464,10 +2139,11 @@ impl<S: TphtStore<8>> Inner<S> {
     }
 
     fn add_reader(&mut self, record: &mut LeaseRecord, client_id: u32) {
+        let object = record.object();
         if record.is_roaring() {
             let bitmap = self
                 .roaring
-                .entry(record.qid_path)
+                .entry(object)
                 .or_insert_with(|| Box::new(RoaringBitmap::new()));
             if bitmap.insert(client_id) {
                 record.reader_count = record.reader_count.saturating_add(1);
@@ -1484,33 +2160,36 @@ impl<S: TphtStore<8>> Inner<S> {
             bitmap.insert(client_id);
             record.reader_count = 5;
             record.readers = [0; 4];
-            record.roaring_id = record.qid_path;
-            self.roaring.insert(record.qid_path, bitmap);
+            self.roaring.insert(object, bitmap);
         }
     }
 
-    fn grant(&mut self, qid: u64, writer: u32) -> Result<(), LeaseError> {
-        let Some(mut record) = self.load(qid) else { return Err(LeaseError::NotFound) };
+    fn grant(&mut self, object: LeaseObjectId, writer: u32) -> Result<(), LeaseError> {
+        let Some(mut record) = self.load(object) else { return Err(LeaseError::NotFound) };
         record.set_exclusive(writer);
         record.lease_gen = record.lease_gen.saturating_add(1);
         record.dirty_blocks = 0;
-        self.roaring.remove(&qid);
-        self.dirty.remove(&qid);
+        self.roaring.remove(&object);
+        self.dirty.remove(&object);
         self.store(&record)
     }
 
-    fn complete_pending(&mut self, qid: u64, pending: Pending) -> Result<(), LeaseError> {
+    fn complete_pending(
+        &mut self,
+        object: LeaseObjectId,
+        pending: Pending,
+    ) -> Result<(), LeaseError> {
         match pending.kind {
-            PendingKind::UpgradeWrite(writer) => self.grant(qid, writer),
+            PendingKind::UpgradeWrite(writer) => self.grant(object, writer),
             PendingKind::DowngradeRead(reader) => {
-                let Some(mut record) = self.load(qid) else {
+                let Some(mut record) = self.load(object) else {
                     return Err(LeaseError::NotFound);
                 };
                 record.set_shared();
                 self.add_reader(&mut record, reader);
                 record.lease_gen = record.lease_gen.saturating_add(1);
                 record.dirty_blocks = 0;
-                self.dirty.remove(&qid);
+                self.dirty.remove(&object);
                 self.store(&record)
             }
         }
@@ -1518,15 +2197,15 @@ impl<S: TphtStore<8>> Inner<S> {
 
     fn downgrade_timeout(
         &mut self,
-        qid: u64,
+        object: LeaseObjectId,
         reader: u32,
         fenced: &[u32],
     ) -> Result<(), LeaseError> {
-        let Some(mut record) = self.load(qid) else {
+        let Some(mut record) = self.load(object) else {
             return Err(LeaseError::NotFound);
         };
         if record.is_roaring() {
-            if let Some(bitmap) = self.roaring.get_mut(&qid) {
+            if let Some(bitmap) = self.roaring.get_mut(&object) {
                 for client in fenced {
                     let _ = bitmap.remove(*client);
                 }
@@ -1550,14 +2229,12 @@ impl<S: TphtStore<8>> Inner<S> {
             record.reader_count = kept as u8;
         }
         record.set_shared();
-        if record.reader_count == 0 && !record.is_roaring() {
-            self.add_reader(&mut record, reader);
-        } else if !record.contains(reader) {
+        if !fenced.contains(&reader) && !self.contains(&record, reader) {
             self.add_reader(&mut record, reader);
         }
         record.lease_gen = record.lease_gen.saturating_add(1);
         record.dirty_blocks = 0;
-        self.dirty.remove(&qid);
+        self.dirty.remove(&object);
         self.store(&record)
     }
 
@@ -1867,4 +2544,197 @@ impl LeaseCache {
 /// unpadded (RFC §6.2, §7).
 pub fn page_aligned(class: VolatilityClass) -> bool {
     class != VolatilityClass::Volatile
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use ds::tpht::store::BoxedStore;
+
+    type Table = LeaseTable<BoxedStore<8>>;
+    type Hub = LeaseHub<BoxedStore<8>>;
+
+    fn table() -> Table {
+        LeaseTable::new(64).expect("lease table")
+    }
+
+    struct Sink {
+        sent: Arc<std::sync::Mutex<alloc::vec::Vec<(u16, Msg)>>>,
+    }
+
+    impl LeaseControl for Sink {
+        fn send_revoke(&self, tag: u16, message: &Msg) -> Result<(), LeaseError> {
+            self.sent.lock().unwrap().push((tag, message.clone()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn object_leases_are_independent_of_qid_vers_and_dev_devno() {
+        let table = table();
+        let a = LeaseObjectId::new(1, 2, 500);
+        let b = LeaseObjectId::new(1, 3, 500);
+        let c = LeaseObjectId::new(2, 2, 500);
+        table.upgrade_write_object(a, 10, 1_000).expect("exclusive a");
+        // Same qid.path on another device is a different object.
+        assert_eq!(table.acquire_read_object(b, 20, 1_000).expect("read b"), 1);
+        assert_eq!(table.acquire_read_object(c, 30, 1_000).expect("read c"), 1);
+        assert!(table.request_downgrade_object(a, 30, 1_000).is_err());
+        assert_eq!(table.acquire_read_object(a, 20, 1_000), Err(LeaseError::Conflict));
+        let ra = table.record_object(a).expect("a record");
+        let rb = table.record_object(b).expect("b record");
+        assert_eq!(ra.object(), a);
+        assert_eq!(rb.object(), b);
+        assert_eq!(ra.state(), LeaseState::Exclusive);
+        assert_eq!(rb.state(), LeaseState::Shared);
+        assert!(table.readers_object(b).unwrap().contains(20));
+        assert!(!table.readers_object(a).unwrap().contains(20));
+        // The legacy qid wrapper addresses only (0, 0, qid).
+        let legacy = LeaseObjectId::from_qid_path(500);
+        table.acquire_read(500, 40, 1_000).expect("legacy read");
+        assert!(table.record_object(legacy).is_some());
+        assert_eq!(table.lease_generation_object(a), Some(1));
+        assert_eq!(table.lease_generation_object(legacy), Some(1));
+        assert_ne!(table.record_object(legacy).unwrap().object(), a);
+    }
+
+    #[test]
+    fn two_client_shared_exclusive_and_object_revoke_ack() {
+        let table = table();
+        let object = LeaseObjectId::new(7, 9, 0x55);
+        assert_eq!(table.acquire_read_object(object, 10, 1_000).unwrap(), 1);
+        assert_eq!(table.acquire_read_object(object, 20, 1_000).unwrap(), 1);
+        let plan = table
+            .upgrade_write_object(object, 10, 1_000)
+            .unwrap()
+            .expect("revoke other reader");
+        assert_eq!(plan.clients, alloc::vec![20]);
+        assert_eq!(plan.qid_path, 0x55);
+        assert_eq!(plan.target_mode, LEASE_MODE_WRITE);
+        assert!(table
+            .check_fence_object(object, 20, 1, true)
+            .is_err());
+        assert!(table.on_revoke_ack_object(object, 10).is_err(), "only target can ack");
+        assert_eq!(
+            table.validate_revoke_ack_object(object, 20, plan.lease_gen + 1, LEASE_ACK_ACCEPTED),
+            Err(LeaseError::Stale)
+        );
+        assert!(table
+            .validate_revoke_ack_object(object, 20, plan.lease_gen, LEASE_ACK_ACCEPTED)
+            .expect("target ack"));
+        let record = table.record_object(object).expect("record");
+        assert_eq!(record.state(), LeaseState::Exclusive);
+        assert!(record.lease_gen() > plan.lease_gen);
+        assert!(table
+            .validate_fence_object(object, 10, record.lease_gen(), true)
+            .is_ok());
+        assert_eq!(
+            table.validate_fence_object(object, 20, record.lease_gen(), true),
+            Err(LeaseError::Permission)
+        );
+    }
+
+    #[test]
+    fn policy_downgrade_ack_transitions_to_shared_and_timeout_fences_only_writer() {
+        let table = table();
+        let object = LeaseObjectId::new(4, 4, 0x77);
+        assert_eq!(table.upgrade_write_object(object, 11, 1_000).unwrap(), None);
+        let plan = table
+            .downgrade_write(object, 11, 1_000)
+            .unwrap()
+            .expect("write-to-read revoke");
+        assert_eq!(plan.target_mode, LEASE_MODE_READ);
+        assert_eq!(plan.clients, alloc::vec![11]);
+        assert_eq!(table.record_object(object).unwrap().state(), LeaseState::Revoking);
+        assert!(table.on_revoke_ack_object(object, 11).unwrap());
+        let record = table.record_object(object).unwrap();
+        assert_eq!(record.state(), LeaseState::Shared);
+        assert!(record.lease_gen() > 1);
+        assert!(table.readers_object(object).unwrap().contains(11));
+        assert!(table.check_fence_object(object, 11, record.lease_gen(), false).is_ok());
+        assert!(table.check_fence_object(object, 11, record.lease_gen(), true).is_err());
+
+        let silent = LeaseObjectId::new(4, 5, 0x77);
+        assert_eq!(table.upgrade_write_object(silent, 12, 2_000).unwrap(), None);
+        table
+            .downgrade_write(silent, 12, 2_000)
+            .unwrap()
+            .expect("write-to-read revoke");
+        let before = table.lease_generation_object(silent).unwrap();
+        assert!(table.poll_timeouts(2_000 + LEASE_ACK_TIMEOUT_MS - 1).is_empty());
+        let fences = table.poll_timeouts(2_000 + LEASE_ACK_TIMEOUT_MS);
+        assert_eq!(fences.len(), 1);
+        assert_eq!(fences[0].fenced, alloc::vec![12]);
+        assert!(table.is_client_fenced(12));
+        let record = table.record_object(silent).unwrap();
+        assert_eq!(record.state(), LeaseState::Shared);
+        assert!(record.lease_gen() > before);
+        assert!(!table.readers_object(silent).unwrap().contains(12));
+        assert_eq!(
+            table.check_fence_object(silent, 12, record.lease_gen(), false),
+            Err(LeaseError::Fenced)
+        );
+    }
+
+    #[test]
+    fn lease_hub_object_request_write_ack_and_wait() {
+        set_lease_wait_hook(|| core::hint::spin_loop());
+        let hub = Arc::new(Hub::new(table()));
+        let object = LeaseObjectId::new(5, 6, 0x99);
+        hub.acquire_read_object(object, 1, 1_000).expect("reader");
+        let sent = Arc::new(std::sync::Mutex::new(alloc::vec::Vec::new()));
+        hub.register(1, Arc::new(Sink { sent: Arc::clone(&sent) }));
+        let wait = hub
+            .request_write_object(object, 2, 1_000)
+            .expect("request write")
+            .expect("revoke");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(wait.qid_path, 0x99);
+        assert!(hub.validate_revoke_ack_object(object, 1, wait.lease_gen, LEASE_ACK_ACCEPTED).unwrap());
+        let generation = hub
+            .wait_object(object, &wait, &|| 1_000)
+            .expect("wait completes");
+        assert!(generation > wait.lease_gen);
+        assert!(hub
+            .validate_fence_object(object, 2, generation, true)
+            .is_ok());
+        assert_eq!(hub.lease_generation(0x99), None, "default qid object differs");
+    }
+
+    #[test]
+    fn retain_domain_hub_is_shared_bounded_and_retains_on_failure() {
+        let key_a = ServingAuthorityKey::new([0x31; 16], [0x41; 16]);
+        let key_b = ServingAuthorityKey::new([0x32; 16], [0x41; 16]);
+        let made = Arc::new(AtomicUsize::new(0));
+        let make = |made: &Arc<AtomicUsize>| -> crate::Result<Arc<dyn LeaseBroker>> {
+            made.fetch_add(1, Ordering::Relaxed);
+            let hub = Hub::new(table());
+            Ok(Arc::new(hub) as Arc<dyn LeaseBroker>)
+        };
+        let first = retain_domain_hub(key_a, || make(&made)).expect("first hub");
+        let second = retain_domain_hub(key_a, || panic!("must reuse retained hub"))
+            .expect("retained hub");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(made.load(Ordering::Relaxed), 1);
+        let other = retain_domain_hub(key_b, || make(&made)).expect("second domain");
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert!(domain_hub(key_a).is_some());
+        let failed_key = ServingAuthorityKey::new([0x33; 16], [0x41; 16]);
+        assert!(retain_domain_hub(failed_key, || Err("factory failed")).is_err());
+        assert!(domain_hub(failed_key).is_none());
+        let mut filled = lease_domain_count();
+        let mut i = 0u8;
+        while filled < MAX_LEASE_DOMAINS {
+            let key = ServingAuthorityKey::new([i.wrapping_add(0x90); 16], [i.wrapping_add(0x60); 16]);
+            if retain_domain_hub(key, || make(&made)).is_ok() {
+                filled = lease_domain_count();
+            }
+            i = i.wrapping_add(1);
+            assert!(i != 0, "lease domain registry did not fill");
+        }
+        let overflow = ServingAuthorityKey::new([0xEF; 16], [0xEF; 16]);
+        assert!(retain_domain_hub(overflow, || make(&made)).is_err());
+        assert!(domain_hub(key_a).is_some());
+    }
 }

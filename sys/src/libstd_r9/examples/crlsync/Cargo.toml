@@ -12,7 +12,12 @@ description = "auth/crlsync: keep /n/dom/<dom>/revoked.roar in step with the dom
 
 [dependencies]
 crypto = { path = "../../../../../crypto" }
-factotum = { path = "../factotum" }
+
+[dev-dependencies]
+ds = { path = "../../../../../ds" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("r9"))'] }
 
 [profile.dev]
 panic = "abort"

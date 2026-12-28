@@ -1,24 +1,21 @@
-//! Offline enrollment import and the guided `enroll --name` flow.
+//! Canonical offline enrollment import and the guided `enroll --name` flow.
 
 use std::fmt;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crypto::cert::{CertFlags, MeshCert, NoRevocations};
-use crypto::userdir::ANON_UID;
-use r9term_proto::qr_enroll::{
-    QrEnrollmentInvite, QrError, R9_QR_URI_PREFIX, parse_qr_uri, verify_offline_invite,
+use crypto::identity::ParsedCredential;
+use r9term_proto::enrollment::{
+    EnrollmentQr, HEADER_LEN, MAX_BUNDLE_LEN, MAX_URI_LEN, ParsedBundle, QrKind,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::cli::EnrollOptions;
 use crate::profile::{ClientIdentity, EnrolledProfile, ProfileError, ProfileStore, hex_encode};
 use crate::session::{
     EnrolledLogin, SessionError, parse_dial_endpoint, validate_auth_domain, validate_remote_user,
 };
-
-const MAX_ENROLLMENT_FILE: usize = 64 * 1024;
 
 /// A refused enrollment step.  Messages never include invitation bytes, PSKs
 /// or client private keys.
@@ -58,180 +55,233 @@ impl From<SessionError> for EnrollError {
     }
 }
 
-impl From<QrError> for EnrollError {
-    fn from(error: QrError) -> Self {
-        Self::new(format!("enrollment bundle refused: {error:?}"))
-    }
-}
-
-/// The verified contents of an offline `R9QR1` invitation.
+/// The verified contents of a canonical offline enrollment file and its
+/// verification QR.
 #[derive(Clone, Eq, PartialEq)]
 pub struct OfflineInvite {
     pub domain: String,
-    pub ca_kid: u16,
-    pub ca_ed25519_pub: [u8; 32],
-    pub client_cert: MeshCert,
-    pub edge_cert: MeshCert,
+    pub root_kid: u16,
+    pub root_issuer: [u8; 16],
+    pub root_ed25519_pub: [u8; 32],
+    pub user_cred: Vec<u8>,
+    pub gateway_cred: Vec<u8>,
     pub endpoint: String,
     pub psk: Zeroizing<[u8; 32]>,
     pub server_pub: [u8; 32],
     pub sas_digits: u32,
     pub observed_epoch: u16,
+    uid: u64,
+    serial: u64,
+    groups: Vec<u64>,
 }
 
 impl fmt::Debug for OfflineInvite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OfflineInvite")
             .field("domain", &self.domain)
-            .field("ca_kid", &self.ca_kid)
-            .field("ca_ed25519_pub", &hex_encode(&self.ca_ed25519_pub))
-            .field("client_cert", &"MeshCert")
-            .field("edge_cert", &"MeshCert")
+            .field("root_kid", &self.root_kid)
+            .field("root_issuer", &hex_encode(&self.root_issuer))
+            .field("root_ed25519_pub", &hex_encode(&self.root_ed25519_pub))
+            .field("user_cred", &hex_encode(&crypto::mac::blake3_hash(&self.user_cred)))
+            .field("gateway_cred", &hex_encode(&crypto::mac::blake3_hash(&self.gateway_cred)))
             .field("endpoint", &self.endpoint)
             .field("psk", &"<redacted>")
             .field("server_pub", &hex_encode(&self.server_pub))
             .field("sas_digits", &self.sas_digits)
             .field("observed_epoch", &self.observed_epoch)
+            .field("uid", &self.uid)
+            .field("serial", &self.serial)
+            .field("groups", &self.groups)
             .finish()
     }
 }
 
 impl OfflineInvite {
-    /// The client certificate's principal uid.
-    pub fn uid(&self) -> u32 {
-        self.client_cert.principal_uid()
+    /// The client credential's principal uid.
+    pub fn uid(&self) -> u64 {
+        self.uid
     }
 
-    /// The client certificate's serial.
-    pub fn serial(&self) -> u32 {
-        self.client_cert.serial_id()
+    /// The client credential's serial.
+    pub fn serial(&self) -> u64 {
+        self.serial
     }
 
-    /// The client certificate's group mask.
-    pub fn groups(&self) -> u64 {
-        self.client_cert.groups_mask()
+    /// The client credential's full-width granted groups.
+    pub fn groups(&self) -> &[u64] {
+        &self.groups
+    }
+
+    /// Parse the client credential without trusting it.
+    pub fn user_credential(&self) -> Result<ParsedCredential, EnrollError> {
+        ParsedCredential::from_bytes(&self.user_cred)
+            .map_err(|error| EnrollError::new(format!("client credential refused: {error:?}")))
+    }
+
+    /// Parse the gateway credential without trusting it.
+    pub fn gateway_credential(&self) -> Result<ParsedCredential, EnrollError> {
+        ParsedCredential::from_bytes(&self.gateway_cred)
+            .map_err(|error| EnrollError::new(format!("server credential refused: {error:?}")))
     }
 }
 
-/// Parse and verify an offline invitation URI.
-///
-/// The epoch defaults to the certificates' validity start when the caller
-/// does not pin one; the offline bundle carries no live CRL, so local
-/// verification uses an empty revocation view and the server enforces its
-/// own CRL during the handshake.
-pub fn parse_offline_invite(
-    uri: &str,
-    expected_domain: Option<&str>,
-    expected_epoch: Option<u16>,
-) -> Result<OfflineInvite, EnrollError> {
-    let invite = parse_qr_uri(uri)
-        .map_err(|error| EnrollError::new(format!("enrollment URI refused: {error:?}")))?;
-    let QrEnrollmentInvite::OfflineBundle { domain, user_cert, edge_cert, edge_dial, .. } = &invite
-    else {
-        return Err(EnrollError::new(
-            "online enrollment tickets are not supported; use an offline bundle",
-        ));
-    };
-    if let Some(expected) = expected_domain
-        && domain != expected
-    {
-        return Err(EnrollError::new("enrollment bundle is for another domain"));
+fn read_bounded_file(path: &Path, max_len: usize, what: &str) -> Result<Vec<u8>, EnrollError> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| EnrollError::new(format!("{what}: {error}")))?;
+    if !metadata.file_type().is_file() {
+        return Err(EnrollError::new(format!("{what} is not a regular file")));
     }
-    validate_auth_domain(domain)?;
-    if user_cert.cert_flags != (CertFlags::NODE | CertFlags::USER) {
-        return Err(EnrollError::new("client certificate must carry NODE | USER roles"));
+    if metadata.len() > max_len as u64 {
+        return Err(EnrollError::new(format!("{what} is too large")));
     }
-    if edge_cert.cert_flags != CertFlags::NODE {
-        return Err(EnrollError::new("server certificate must carry the NODE role"));
-    }
-    let uid = user_cert.principal_uid();
-    if uid == 0 || uid == ANON_UID {
-        return Err(EnrollError::new("client certificate carries a reserved principal uid"));
-    }
-    if user_cert.serial_id() == 0 {
-        return Err(EnrollError::new("client certificate carries a zero serial"));
-    }
-    let epoch = match expected_epoch {
-        Some(epoch) => epoch,
-        None => user_cert.valid_from_epoch().max(edge_cert.valid_from_epoch()).max(1),
-    };
-    if epoch == 0 {
-        return Err(EnrollError::new("enrollment epoch must be non-zero"));
-    }
-    let _verified = verify_offline_invite(&invite, &NoRevocations, epoch)?;
-    let _endpoint = parse_dial_endpoint(edge_dial)?;
-
-    let QrEnrollmentInvite::OfflineBundle {
-        domain,
-        ca_kid,
-        ca_ed25519_pub,
-        user_cert,
-        edge_cert,
-        edge_dial,
-        sas_digits,
-        domain_psk,
-    } = invite
-    else {
-        unreachable!("checked offline bundle")
-    };
-    let mut raw_psk = domain_psk.unwrap_or([0u8; 32]);
-    let psk = Zeroizing::new(raw_psk);
-    raw_psk.zeroize();
-    let server_pub = edge_cert.static_x25519_pub;
-    if server_pub == [0u8; 32] {
-        return Err(EnrollError::new("server certificate binds an all-zero public key"));
-    }
-    Ok(OfflineInvite {
-        domain,
-        ca_kid,
-        ca_ed25519_pub,
-        client_cert: user_cert,
-        edge_cert,
-        endpoint: edge_dial,
-        psk,
-        server_pub,
-        sas_digits,
-        observed_epoch: epoch,
-    })
-}
-
-fn parse_file_invite(
-    path: &Path,
-    expected_domain: Option<&str>,
-    expected_epoch: Option<u16>,
-) -> Result<OfflineInvite, EnrollError> {
-    let file =
-        File::open(path).map_err(|error| EnrollError::new(format!("enrollment file: {error}")))?;
-    let mut raw = Zeroizing::new(Vec::new());
-    file.take((MAX_ENROLLMENT_FILE + 1) as u64)
+    let file = File::open(path).map_err(|error| EnrollError::new(format!("{what}: {error}")))?;
+    let mut raw = Vec::new();
+    file.take((max_len + 1) as u64)
         .read_to_end(&mut raw)
-        .map_err(|error| EnrollError::new(format!("enrollment file read: {error}")))?;
-    if raw.len() > MAX_ENROLLMENT_FILE {
-        return Err(EnrollError::new("enrollment file is too large"));
+        .map_err(|error| EnrollError::new(format!("{what} read: {error}")))?;
+    if raw.len() > max_len {
+        return Err(EnrollError::new(format!("{what} is too large")));
     }
-    let text =
-        std::str::from_utf8(&raw).map_err(|_| EnrollError::new("enrollment file is not UTF-8"))?;
-    parse_offline_invite(text.trim(), expected_domain, expected_epoch)
+    Ok(raw)
 }
 
-fn parse_invite_source(
-    source: &str,
-    expected_domain: Option<&str>,
-    expected_epoch: Option<u16>,
-) -> Result<OfflineInvite, EnrollError> {
+fn parse_qr_uri(uri: &str) -> Result<EnrollmentQr, EnrollError> {
+    EnrollmentQr::from_uri(uri)
+        .map_err(|error| EnrollError::new(format!("enrollment URI refused: {error:?}")))
+}
+
+fn parse_qr_file(path: &Path) -> Result<EnrollmentQr, EnrollError> {
+    let raw = read_bounded_file(path, MAX_URI_LEN + 2, "enrollment QR file")?;
+    if let Ok(text) = std::str::from_utf8(&raw) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty()
+            && (trimmed.starts_with("r9enroll://")
+                || trimmed.bytes().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace()))
+        {
+            return parse_qr_uri(trimmed);
+        }
+    }
+    EnrollmentQr::from_bytes(&raw)
+        .map_err(|error| EnrollError::new(format!("enrollment QR refused: {error:?}")))
+}
+
+fn parse_qr_source(source: &str) -> Result<EnrollmentQr, EnrollError> {
     let source = source.trim();
     if source.is_empty() {
-        return Err(EnrollError::new("no enrollment URI provided"));
-    }
-    if source.starts_with(R9_QR_URI_PREFIX) || source.starts_with("r9enroll://") {
-        return parse_offline_invite(source, expected_domain, expected_epoch);
+        return Err(EnrollError::new("no enrollment verification QR provided"));
     }
     let source = source
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
         .or_else(|| source.strip_prefix('\'').and_then(|value| value.strip_suffix('\'')))
         .unwrap_or(source);
-    parse_file_invite(Path::new(source), expected_domain, expected_epoch)
+    if source.starts_with("r9enroll://") {
+        parse_qr_uri(source)
+    } else {
+        parse_qr_file(Path::new(source))
+    }
+}
+
+fn parse_offline_bundle(
+    qr: EnrollmentQr,
+    bundle: &[u8],
+    expected_domain: Option<&str>,
+    expected_epoch: Option<u16>,
+) -> Result<OfflineInvite, EnrollError> {
+    let QrKind::OfflineFile { .. } = qr.kind() else {
+        return Err(EnrollError::new(
+            "online enrollment tickets are not supported; use an offline bundle",
+        ));
+    };
+    if let Some(expected) = expected_domain
+        && qr.domain() != expected
+    {
+        return Err(EnrollError::new("enrollment bundle is for another domain"));
+    }
+    validate_auth_domain(qr.domain())?;
+    let endpoint = qr.gateway().to_string();
+    let _ = parse_dial_endpoint(&endpoint)?;
+    let parsed = ParsedBundle::from_bytes(bundle)
+        .map_err(|error| EnrollError::new(format!("enrollment bundle refused: {error:?}")))?;
+    qr.check_file_commitment(bundle)
+        .map_err(|error| EnrollError::new(format!("enrollment bundle refused: {error:?}")))?;
+    let root = *parsed.root();
+    if root != *qr.anchor() {
+        return Err(EnrollError::new("enrollment bundle root does not match verification QR"));
+    }
+    let (user_cred, gateway_cred) = parsed.credential_bytes();
+    if bundle.len() != HEADER_LEN + user_cred.len() + gateway_cred.len() {
+        return Err(EnrollError::new(
+            "offline enrollment bundle carries a wrapped PSK without an online ticket token",
+        ));
+    }
+    let bundle_epoch = parsed.epoch();
+    let epoch = match expected_epoch {
+        Some(0) => return Err(EnrollError::new("enrollment epoch must be non-zero")),
+        Some(epoch) => {
+            if bundle_epoch > epoch {
+                return Err(EnrollError::new("enrollment bundle epoch is in the future"));
+            }
+            epoch
+        }
+        None => bundle_epoch,
+    };
+    let user_pub = parsed.user_credential().leaf().fields.static_x25519_pub;
+    let gateway_pub = parsed.gateway_credential().leaf().fields.static_x25519_pub;
+    if gateway_pub == [0u8; 32] {
+        return Err(EnrollError::new("server credential binds an all-zero public key"));
+    }
+    let pair = crate::canonical::verify_pair(
+        &root,
+        user_cred,
+        gateway_cred,
+        &user_pub,
+        &gateway_pub,
+        epoch,
+    )
+    .map_err(EnrollError::new)?;
+    let psk = Zeroizing::new([0u8; 32]);
+    Ok(OfflineInvite {
+        domain: qr.domain().to_string(),
+        root_kid: root.key.kid.get(),
+        root_issuer: *root.key.issuer_id.as_bytes(),
+        root_ed25519_pub: root.key.ed25519_pub,
+        user_cred: user_cred.to_vec(),
+        gateway_cred: gateway_cred.to_vec(),
+        endpoint,
+        psk,
+        server_pub: gateway_pub,
+        sas_digits: qr.sas_digits(),
+        observed_epoch: epoch,
+        uid: pair.uid,
+        serial: pair.user_serial,
+        groups: pair.user_groups,
+    })
+}
+
+/// Parse and verify a canonical offline enrollment QR URI against the
+/// enrollment file at `bundle_path`.
+pub fn parse_offline_invite(
+    qr_uri: &str,
+    bundle_path: &Path,
+    expected_domain: Option<&str>,
+    expected_epoch: Option<u16>,
+) -> Result<OfflineInvite, EnrollError> {
+    let qr = parse_qr_uri(qr_uri.trim())?;
+    let bundle = read_bounded_file(bundle_path, MAX_BUNDLE_LEN, "enrollment bundle")?;
+    parse_offline_bundle(qr, &bundle, expected_domain, expected_epoch)
+}
+
+/// Parse and verify a canonical offline enrollment QR URI against exact
+/// enrollment file bytes.
+pub fn parse_offline_invite_bytes(
+    qr_uri: &str,
+    bundle: &[u8],
+    expected_domain: Option<&str>,
+    expected_epoch: Option<u16>,
+) -> Result<OfflineInvite, EnrollError> {
+    let qr = parse_qr_uri(qr_uri.trim())?;
+    parse_offline_bundle(qr, bundle, expected_domain, expected_epoch)
 }
 
 /// Build the validated enrolled login from a prepared identity and invite.
@@ -242,15 +292,16 @@ pub fn login_from_invite(
 ) -> Result<EnrolledLogin, EnrollError> {
     let login = EnrolledLogin {
         client_static_secret: identity.static_secret,
-        client_cert: invite.client_cert,
-        edge_cert: invite.edge_cert,
+        user_cred: invite.user_cred,
+        gateway_cred: invite.gateway_cred,
         psk: invite.psk,
         server_pub: invite.server_pub,
         domain: invite.domain,
         uname: user.to_string(),
         endpoint: invite.endpoint,
-        ca_kid: invite.ca_kid,
-        ca_ed25519_pub: invite.ca_ed25519_pub,
+        root_kid: invite.root_kid,
+        root_issuer: invite.root_issuer,
+        root_ed25519_pub: invite.root_ed25519_pub,
         observed_epoch: invite.observed_epoch,
     };
     login.verify()?;
@@ -289,6 +340,14 @@ fn enroll_io(error: io::Error) -> EnrollError {
     EnrollError::new(format!("enrollment I/O: {error}"))
 }
 
+fn trim_path_quotes(text: &str) -> &str {
+    let text = text.trim();
+    text.strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .or_else(|| text.strip_prefix('\'').and_then(|value| value.strip_suffix('\'')))
+        .unwrap_or(text)
+}
+
 /// Run the interactive `enroll --name` flow against a profile store.
 pub fn enroll_interactive(
     options: &EnrollOptions,
@@ -302,23 +361,26 @@ pub fn enroll_interactive(
     writeln!(output, "Client X25519 public key: {public_hex}").map_err(enroll_io)?;
     writeln!(
         output,
-        "Run `meshsetup` on the Pi, give it this public key, then paste the r9enroll://v1/... URI or a file path."
+        "Run `meshsetup` on the Pi, give it this public key, then supply the offline R9ENROL file and the r9enroll:// verification QR."
     )
     .map_err(enroll_io)?;
     output.flush().map_err(enroll_io)?;
 
-    let invite = if let Some(path) = &options.uri_file {
-        parse_file_invite(Path::new(path), options.expected_domain.as_deref(), options.epoch)?
+    let qr = if let Some(path) = &options.qr_file {
+        parse_qr_file(Path::new(path))?
     } else {
-        let line = read_confirmation(input, output, "Enrollment URI or file path: ")?;
-        let source = line.trim();
-        let source = source
-            .strip_prefix('"')
-            .and_then(|value| value.strip_suffix('"'))
-            .or_else(|| source.strip_prefix('\'').and_then(|value| value.strip_suffix('\'')))
-            .unwrap_or(source);
-        parse_invite_source(source, options.expected_domain.as_deref(), options.epoch)?
+        let line = read_confirmation(input, output, "Verification QR URI or QR file path: ")?;
+        parse_qr_source(&line)?
     };
+    let bundle_path: PathBuf = if let Some(path) = &options.bundle {
+        PathBuf::from(path)
+    } else {
+        let line = read_confirmation(input, output, "Enrollment bundle file: ")?;
+        PathBuf::from(trim_path_quotes(&line))
+    };
+    let bundle = read_bounded_file(&bundle_path, MAX_BUNDLE_LEN, "enrollment bundle")?;
+    let invite =
+        parse_offline_bundle(qr, &bundle, options.expected_domain.as_deref(), options.epoch)?;
 
     writeln!(
         output,
@@ -328,13 +390,17 @@ pub fn enroll_interactive(
     .map_err(enroll_io)?;
     writeln!(
         output,
-        "Server public key: {}  uid: {}  serial: {}  groups: 0x{:016x}",
-        hex_encode(&invite.server_pub),
+        "Root: kid={} issuer={} key={}  uid={}  serial={}  groups={:?}",
+        invite.root_kid,
+        hex_encode(&invite.root_issuer),
+        hex_encode(&invite.root_ed25519_pub),
         invite.uid(),
         invite.serial(),
         invite.groups()
     )
     .map_err(enroll_io)?;
+    writeln!(output, "Server public key: {}", hex_encode(&invite.server_pub))
+        .map_err(enroll_io)?;
     writeln!(output, "SAS: {}", format_sas(invite.sas_digits)).map_err(enroll_io)?;
     output.flush().map_err(enroll_io)?;
 

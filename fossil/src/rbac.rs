@@ -15,9 +15,10 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crypto::identity::Uid;
+use ds::idset64::IdSet64;
 use r9_rbac::{
-    ANON_UID, DecodedPolicy, FEDERATED_UID_HIGH_BIT, HandlePermit, PermMask, PolicyScopeIndex,
-    ResolvedPrincipalCtx, ScopeIndex,
+    DecodedPolicy, HandlePermit, PermMask, PolicyScopeIndex, ResolvedPrincipalCtx, ScopeIndex,
 };
 
 use crate::{FossilError, Result};
@@ -25,32 +26,71 @@ use crate::{FossilError, Result};
 /// The active, signature-verified policy image.
 pub type CompiledPolicy = DecodedPolicy;
 
-/// A session principal: a native UID, a mapped federated UID or `ANON_UID`.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct RbacCaller {
-    pub uid: u32,
-    pub claim_bits: u64,
+/// A session principal: explicit local/foreign origin UID and its verified
+/// granted group set. Anonymous is an explicit variant, never a sentinel UID.
+#[derive(Clone)]
+pub enum RbacCaller {
+    Anonymous,
+    User {
+        provider_slot: u16,
+        uid: Uid,
+        granted_groups: IdSet64,
+    },
 }
 
+impl core::fmt::Debug for RbacCaller {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Anonymous => f.write_str("Anonymous"),
+            Self::User { provider_slot, uid, granted_groups } => f
+                .debug_struct("User")
+                .field("provider_slot", provider_slot)
+                .field("uid", uid)
+                .field("granted_groups", &granted_groups.iter().collect::<Vec<_>>())
+                .finish(),
+        }
+    }
+}
+
+impl PartialEq for RbacCaller {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Anonymous, Self::Anonymous) => true,
+            (
+                Self::User { provider_slot: a, uid: b, granted_groups: c },
+                Self::User { provider_slot: d, uid: e, granted_groups: g },
+            ) => a == d && b == e && c.len() == g.len() && c.iter().eq(g.iter()),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for RbacCaller {}
+
 impl RbacCaller {
-    /// A native-domain principal.
-    pub const fn native(uid: u32) -> Self {
-        Self { uid, claim_bits: 0 }
+    /// A serving-domain (provider slot 0) principal with no credential grants.
+    pub fn native(uid: Uid) -> Self {
+        Self::User { provider_slot: 0, uid, granted_groups: IdSet64::new() }
+    }
+
+    /// A serving-domain principal with its verified credential granted groups.
+    pub fn native_with_groups(uid: Uid, granted_groups: IdSet64) -> Self {
+        Self::User { provider_slot: 0, uid, granted_groups }
     }
 
     /// The Tier-0 anonymous principal.
     pub const fn anonymous() -> Self {
-        Self { uid: ANON_UID, claim_bits: 0 }
+        Self::Anonymous
     }
 
-    /// A federated principal already mapped into the high UID partition.
-    pub const fn federated(mapped_local_uid: u32, claim_bits: u64) -> Self {
-        Self { uid: mapped_local_uid, claim_bits }
+    /// A foreign provider principal with explicit slot, origin UID, and grants.
+    pub fn federated(provider_slot: u16, uid: Uid, granted_groups: IdSet64) -> Self {
+        Self::User { provider_slot, uid, granted_groups }
     }
 }
 
-impl From<u32> for RbacCaller {
-    fn from(uid: u32) -> Self {
+impl From<Uid> for RbacCaller {
+    fn from(uid: Uid) -> Self {
         Self::native(uid)
     }
 }
@@ -94,24 +134,14 @@ impl RbacEnforcer {
     }
 
     /// Resolves the caller's roles and ceiling under the active policy.
-    pub fn resolve(&self, caller: RbacCaller) -> Result<ResolvedPrincipalCtx> {
-        if caller.uid == ANON_UID {
-            return Ok(self.active.resolve_anonymous());
-        }
-        let (provider_slot, principal_uid) = if caller.uid >= FEDERATED_UID_HIGH_BIT {
-            let principal = self
+    pub fn resolve(&self, caller: &RbacCaller) -> Result<ResolvedPrincipalCtx> {
+        match caller {
+            RbacCaller::Anonymous => Ok(self.active.resolve_anonymous()),
+            RbacCaller::User { provider_slot, uid, granted_groups } => self
                 .active
-                .principals
-                .iter()
-                .find(|principal| principal.mapped_local_uid == caller.uid)
-                .ok_or(FossilError::PermissionDenied)?;
-            (principal.provider_slot, principal.principal_uid)
-        } else {
-            (0, caller.uid)
-        };
-        self.active
-            .resolve_principal(provider_slot, principal_uid, caller.claim_bits)
-            .ok_or(FossilError::PermissionDenied)
+                .resolve_principal(*provider_slot, *uid, granted_groups)
+                .ok_or(FossilError::PermissionDenied),
+        }
     }
 
     /// Every distinct scope on the walk to `path`, root first.
@@ -151,14 +181,14 @@ impl RbacEnforcer {
     }
 
     /// The effective mask at `path` for the caller.
-    pub fn effective_perms(&self, caller: RbacCaller, path: &[u8]) -> Result<PermMask> {
+    pub fn effective_perms(&self, caller: &RbacCaller, path: &[u8]) -> Result<PermMask> {
         let ctx = self.resolve(caller)?;
         let index = PolicyScopeIndex::new(&self.active);
         Ok(ctx.evaluate_scope(&index, self.scope_for(path)))
     }
 
     /// Checks the WALK chain and one target mask.
-    pub fn check(&self, caller: RbacCaller, path: &[u8], need: PermMask) -> Result<()> {
+    pub fn check(&self, caller: &RbacCaller, path: &[u8], need: PermMask) -> Result<()> {
         let ctx = self.resolve(caller)?;
         let index = PolicyScopeIndex::new(&self.active);
         for scope in self.scopes_along(path) {
@@ -175,7 +205,7 @@ impl RbacEnforcer {
     /// Checks that a requested open mask is fully granted at `path`.
     pub fn check_open(
         &self,
-        caller: RbacCaller,
+        caller: &RbacCaller,
         path: &[u8],
         requested: PermMask,
     ) -> Result<(u16, u64)> {
@@ -198,8 +228,8 @@ impl OpenHandle {
         &self.path
     }
 
-    pub fn caller(&self) -> RbacCaller {
-        self.caller
+    pub fn caller(&self) -> &RbacCaller {
+        &self.caller
     }
 
     pub fn requested_perms(&self) -> PermMask {
@@ -220,7 +250,7 @@ impl OpenHandle {
             return Ok(());
         }
         let (scope_id, policy_seq) =
-            enforcer.check_open(self.caller, &self.path, self.permit.open_req_perms)?;
+            enforcer.check_open(&self.caller, &self.path, self.permit.open_req_perms)?;
         self.permit.scope_id = scope_id;
         self.permit.validated_policy_seq = policy_seq;
         self.generation = enforcer.generation();
@@ -236,7 +266,7 @@ pub fn open_handle(
     path: &[u8],
     requested: PermMask,
 ) -> Result<OpenHandle> {
-    let (scope_id, policy_seq) = enforcer.check_open(caller, path, requested)?;
+    let (scope_id, policy_seq) = enforcer.check_open(&caller, path, requested)?;
     Ok(OpenHandle {
         path: path.to_vec(),
         caller,
@@ -258,7 +288,7 @@ pub fn open_unchecked(path: &[u8], caller: RbacCaller, requested: PermMask) -> O
 /// Re-checks a handle after a policy swap and returns the active mask.
 pub fn revalidate_handle(enforcer: &RbacEnforcer, handle: &mut OpenHandle) -> Result<PermMask> {
     handle.revalidate(enforcer)?;
-    let ctx = enforcer.resolve(handle.caller)?;
+    let ctx = enforcer.resolve(&handle.caller)?;
     let index = PolicyScopeIndex::new(enforcer.policy());
     Ok(ctx.evaluate_scope(&index, handle.scope_id()))
 }

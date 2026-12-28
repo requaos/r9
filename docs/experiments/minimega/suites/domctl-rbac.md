@@ -1,8 +1,16 @@
 # `domctl-rbac` suite
 
-> **Status:** Planning only; all seven flows are proposed and unexecuted.
-> **Verified against:** the planning package dated 2026-12-27.
-> **Scope:** The seven current compound host-test scenarios, converted to live minimega designs without dropping their internal assertions. Older prose counts of six are not used.
+> **Status:** Planning only; all seven flows are proposed and unexecuted on minimega.
+> **Reference baseline:** canonical `R9RBAC\0\0` codec/evaluator, `domctl rbac` CLI, verified `R9US` serving directory, and current host fixtures as of 2026-12-28.
+> **Scope:** The seven current compound host-test scenarios, converted to live minimega designs without dropping their internal assertions.
+
+The canonical policy image is `R9RBAC\0\0`: 208-byte header, 144-byte signed prefix under `r9 rbac hdr sig\0`, body digest under `r9 rbac body\0`, and 64-byte Ed25519 signature. It carries a full-`u64` `policy_seq`, sorted record sections for providers, claims, scopes, rules, principals, quota profiles, quota bindings, and projections, a signed arena of canonical `R9IDSET\0` frames referenced by `SetRef { offset: u32, length: u32 }`, and a `R9GROUP\0` directory block bound to the verified `R9US` serving directory. Limits are 1,048,576 bytes per image, 786,432 bytes of arena, 2,097,152 cumulative referenced arena bytes, and independent per-set and aggregate set budgets. UIDs, GIDs, serials, and sequences remain full width; anonymous and federated principals are explicit rows, never numeric sentinels or packed `(slot << 32) | uid` values.
+
+Current operator surfaces used by these proposed flows are:
+
+- `domctl rbac compile` (or `apply`) takes `--dom`, `--nix`, `--out`, `--key <seed-file>`, `--issuer <32-hex>`, `--users`, and `--users-sig`. It verifies the signed serving directory, reads and verifies any existing policy, compiles the Nix source, increments `policy_seq` with saturating full-`u64` arithmetic, signs, self-checks, then atomically renames the edited Nix (when mutated) and the signed policy. `domctl rbac explain` evaluates without publishing.
+- Lossless CST mutation subcommands include `member-add`/`member-drop`, `role-grant`/`role-ungrant`, `role-narrow`/`role-unnarrow`, `role-guard-deny`/`role-unguard-deny`, `role-include`/`role-uninclude`, `user-allow`/`user-deny`, `user-role-add`/`user-role-drop`, `provider-enable`/`provider-disable`, `set-quota-profile`, `scope-quota`, `provider-ceiling`, and newline-delimited `batch` on stdin. Principal tokens are full-width decimal or verified directory labels.
+- Live consumers verify a canonical image and its sibling `users` and `users.sig`: `#m/ctl` accepts `rbac <policy-path> <64-hex-trust-public-key>` or `rbac-hex <hex-policy-path> <64-hex-trust-public-key>`; Fossil `/adm/ctl` accepts `rbac-reload <path>` with the trust key from `--rbac-key` or sibling `<policy>.pub`. The signing seed file stays secret; its contents must not appear in commands, logs, or documentation.
 
 The proposed subset uses `domctl` CLI clients, a signed-policy authority, and Fossil/exported scopes with open stateful and `QTLEASED` handles. The diagram shows policy publication and affected-client evaluation paths.
 
@@ -23,14 +31,14 @@ flowchart LR
 
 ## `rbac.cst-mutation`
 
-**Functional oracle:** Lossless edits preserve comments, signed policy round-trips, guardrails/provider rules hold, affected epochs advance, and stale policy is rejected.
+**Functional oracle:** Lossless Rowan/Nix edits preserve comments; canonical `R9RBAC\0\0` policy round-trips through compile, sign, decode, and self-check; guardrails and provider rules hold; affected stateless epochs advance; stale signed policy is rejected.
 
-This **proposed flow** compares comments and CST layout around the intended mutation, then tests current and stale signed policies against guardrail and provider constraints.
+This **proposed flow** compares comments and CST layout around the intended mutation, then tests current and stale canonical signed policies against guardrail and provider constraints.
 
 ```mermaid
 sequenceDiagram
   participant R as Runner
-  participant C as domctl CLI
+  participant C as domctl rbac CLI
   participant DA as da01 policy authority
   participant FS as fossil01 scopes
   Note over R,FS: Proposed setup, unexecuted
@@ -38,42 +46,42 @@ sequenceDiagram
   R->>DA: Establish signing key provider rules and initial epochs
   Note over R,FS: Proposed stimulus and messages
   C->>C: Apply lossless mutation while preserving comments
-  C->>DA: Publish signed policy and round-trip parse and emit
+  C->>DA: Compile sign self-check and atomically publish canonical policy
   DA->>FS: Advance only affected scope epochs
   C->>DA: Attempt guardrail and provider-ceiling violations
   DA-->>C: Enforce guardrails and provider rules
   C->>FS: Present stale signed policy sequence
   FS-->>C: Reject stale policy
   Note over R,FS: Proposed assertions
-  R->>R: Verify comments lossless round-trip and valid signature
+  R->>R: Verify comments lossless round-trip and valid canonical signature
   R->>R: Verify guardrails provider rules affected epochs and stale rejection
   Note over R,FS: Proposed teardown
   R->>DA: Preserve CST diffs signatures epochs and denial evidence
   R->>R: Remove policies and isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#7-domctl-rbac); [`rbac_domctl_gates.rs`](../../../../sys/src/libstd_r9/examples/domctl/tests/rbac_domctl_gates.rs), lines 160-245.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#7-domctl-rbac); [`rbac_domctl_gates.rs`](../../../../sys/src/libstd_r9/examples/domctl/tests/rbac_domctl_gates.rs).
 
 ## `rbac.atomic-publish`
 
-**Functional oracle:** Two CLI publications preserve comments and produce verified policy sequences 1 then 2 atomically.
+**Functional oracle:** Two `domctl rbac` CLI publications preserve comments and produce verified canonical policy sequences 1 then 2; each file replacement is atomic even though the Nix and policy pair is not one distributed transaction.
 
 The **proposed flow** observes the policy store during both publications to ensure no partial intermediate policy is visible.
 
 ```mermaid
 sequenceDiagram
   participant R as Runner
-  participant C1 as First domctl CLI
-  participant C2 as Second domctl CLI
+  participant F as First domctl CLI
+  participant S as Second domctl CLI
   participant DA as da01 atomic policy store
   Note over R,DA: Proposed setup, unexecuted
   R->>DA: Initialize empty signed policy and comment-preserving fixtures
   Note over R,DA: Proposed stimulus and messages
-  C1->>DA: Publish first commented policy atomically
-  DA-->>C1: Commit verified sequence 1
+  F->>DA: Publish first commented policy via atomic rename
+  DA-->>F: Commit verified sequence 1
   R->>DA: Read sequence 1 signature comments and complete policy
-  C2->>DA: Publish second commented policy atomically
-  DA-->>C2: Commit verified sequence 2
+  S->>DA: Publish second commented policy via atomic rename
+  DA-->>S: Commit verified sequence 2
   R->>DA: Read sequence 2 signature comments and complete policy
   Note over R,DA: Proposed assertions
   R->>R: Verify exact ordered sequences 1 then 2 and both signatures
@@ -83,7 +91,7 @@ sequenceDiagram
   R->>R: Remove policies and isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#7-domctl-rbac); [`rbac_domctl_gates.rs`](../../../../sys/src/libstd_r9/examples/domctl/tests/rbac_domctl_gates.rs), lines 247-320.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#7-domctl-rbac); [`rbac_domctl_gates.rs`](../../../../sys/src/libstd_r9/examples/domctl/tests/rbac_domctl_gates.rs).
 
 ## `rbac.dag-cycle`
 
@@ -94,13 +102,13 @@ This **proposed flow** constructs a cycle through multiple includes and verifies
 ```mermaid
 sequenceDiagram
   participant R as Runner
-  participant C as domctl CLI
+  participant C as domctl rbac CLI
   participant DA as da01 policy validator
   Note over R,DA: Proposed setup, unexecuted
   R->>DA: Install valid acyclic baseline and record policy sequence
   Note over R,DA: Proposed stimulus and messages
   C->>DA: Submit role includes forming a directed cycle
-  DA->>DA: Traverse role DAG and detect cycle
+  DA->>DA: Fold role DAG and detect cycle
   DA-->>C: Reject with CyclicRoleHierarchy
   R->>DA: Read active policy and sequence after rejection
   DA-->>R: Return unchanged valid baseline
@@ -111,13 +119,13 @@ sequenceDiagram
   R->>R: Remove policies and isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#7-domctl-rbac); [`rbac_domctl_gates.rs`](../../../../sys/src/libstd_r9/examples/domctl/tests/rbac_domctl_gates.rs), lines 322-333.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#7-domctl-rbac); [`rbac_domctl_gates.rs`](../../../../sys/src/libstd_r9/examples/domctl/tests/rbac_domctl_gates.rs).
 
 ## `rbac.stacked-inheritance`
 
-**Functional oracle:** Inherited grants, child narrowing, guardrail deny, and replacement scope semantics evaluate correctly.
+**Functional oracle:** Inherited grants, child narrowing, guardrail deny, and replacement-scope (`replaceParentScope`) semantics evaluate correctly.
 
-The **proposed flow** evaluates four separate access cases against a parent/child role stack and then replaces the child scope to distinguish replacement from accumulation.
+The **proposed flow** evaluates separate access cases against a parent/child role stack and then replaces the child scope to distinguish replacement from accumulation.
 
 ```mermaid
 sequenceDiagram
@@ -135,8 +143,8 @@ sequenceDiagram
   U->>FS: Request otherwise allowed operation blocked by guardrail
   FS-->>U: Deny by guardrail
   R->>DA: Replace child scope definition
-  U->>FS: Request old replaced scope and new replacement scope
-  FS-->>U: Deny old scope and evaluate new scope only
+  U->>FS: Request replaced scope and new replacement scope
+  FS-->>U: Deny replaced scope and evaluate new scope only
   Note over R,FS: Proposed assertions
   R->>R: Verify inherited grant child narrowing guardrail deny and replacement semantics
   Note over R,FS: Proposed teardown
@@ -144,13 +152,13 @@ sequenceDiagram
   R->>R: Remove policies and isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#7-domctl-rbac); [`rbac_domctl_gates.rs`](../../../../sys/src/libstd_r9/examples/domctl/tests/rbac_domctl_gates.rs), lines 335-359.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#7-domctl-rbac); [`rbac_domctl_gates.rs`](../../../../sys/src/libstd_r9/examples/domctl/tests/rbac_domctl_gates.rs).
 
 ## `rbac.precedence-provider-ceiling`
 
-**Functional oracle:** User allow/deny precedence holds and no direct allow escapes a federated provider ceiling.
+**Functional oracle:** User allow/deny precedence holds and no direct allow escapes a trusted provider's permission ceiling.
 
-The **proposed flow** tests conflicting user rules and then combines an explicit direct allow with a restrictive provider ceiling.
+The **proposed flow** tests conflicting user rules and then combines an explicit direct allow with a restrictive signed provider ceiling and explicit foreign-principal mapping.
 
 ```mermaid
 sequenceDiagram
@@ -160,7 +168,7 @@ sequenceDiagram
   participant U as User
   participant FS as fossil01 evaluator
   Note over R,FS: Proposed setup, unexecuted
-  R->>P: Set federated provider ceiling
+  R->>P: Configure trusted Roads provider slot and group ceiling
   R->>DA: Configure conflicting user allow and deny plus direct allow
   Note over R,FS: Proposed stimulus and messages
   U->>FS: Evaluate user allow and deny precedence fixture
@@ -171,17 +179,17 @@ sequenceDiagram
   FS-->>U: Deny despite direct allow
   Note over R,FS: Proposed assertions
   R->>R: Verify user allow deny precedence and within-ceiling behavior
-  R->>R: Verify no direct allow escapes federated provider ceiling
+  R->>R: Verify no direct allow escapes provider permission ceiling
   Note over R,FS: Proposed teardown
-  R->>P: Preserve provider ceiling local rules and access decisions
+  R->>P: Preserve provider slot mapping ceiling local rules and access decisions
   R->>R: Remove policies and isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#7-domctl-rbac); [`rbac_domctl_gates.rs`](../../../../sys/src/libstd_r9/examples/domctl/tests/rbac_domctl_gates.rs), lines 361-404.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#7-domctl-rbac); [`rbac_domctl_gates.rs`](../../../../sys/src/libstd_r9/examples/domctl/tests/rbac_domctl_gates.rs).
 
 ## `rbac.live-member-drop`
 
-**Functional oracle:** Member removal fences only affected open stateful handles and revokes only affected `QTLEASED` clients.
+**Functional oracle:** Member removal fences only affected open stateful handles and revokes only affected `QTLEASED` clients, using full-width provider/UID holder identities.
 
 The **proposed flow** keeps affected and unrelated handles/clients open during one membership update and compares their post-update state.
 
@@ -196,8 +204,8 @@ sequenceDiagram
   A->>FS: Open affected stateful handle and QTLEASED lease
   U->>FS: Open unrelated stateful handle and QTLEASED lease
   Note over R,U: Proposed stimulus and messages
-  R->>DA: Remove member from affected group
-  DA->>FS: Publish live member removal
+  R->>DA: Remove member from affected role
+  DA->>FS: Publish signed policy sequence update
   FS->>A: Fence affected open stateful handle
   FS->>A: Revoke affected QTLEASED client
   A--xFS: Attempt affected handle and lease operations
@@ -211,7 +219,7 @@ sequenceDiagram
   R->>R: Close handles and clean isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#7-domctl-rbac); [`rbac_domctl_gates.rs`](../../../../sys/src/libstd_r9/examples/domctl/tests/rbac_domctl_gates.rs), lines 406-459.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#7-domctl-rbac); [`rbac_domctl_gates.rs`](../../../../sys/src/libstd_r9/examples/domctl/tests/rbac_domctl_gates.rs).
 
 ## `rbac.stateless-epoch`
 
@@ -231,7 +239,7 @@ sequenceDiagram
   U->>FS: Obtain immutable capability in unrelated subtree
   R->>FS: Record both scope epochs and capability identities
   Note over R,U: Proposed stimulus and messages
-  R->>DA: Bump only affected scope epoch
+  R->>DA: Bump only affected scope epoch in signed policy
   DA->>FS: Publish new affected epoch
   A->>FS: Use old immutable subtree capability
   FS-->>A: Revoke affected immutable subtree
@@ -246,7 +254,7 @@ sequenceDiagram
   R->>R: Remove policies and isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#7-domctl-rbac); [`rbac_domctl_gates.rs`](../../../../sys/src/libstd_r9/examples/domctl/tests/rbac_domctl_gates.rs), starting at line 461.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#7-domctl-rbac); [`rbac_domctl_gates.rs`](../../../../sys/src/libstd_r9/examples/domctl/tests/rbac_domctl_gates.rs).
 
 ## Benchmarks
 

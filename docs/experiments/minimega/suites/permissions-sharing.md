@@ -1,10 +1,12 @@
 # `permissions.sharing` suite
 
-> **Status:** Planning only; all five flows are proposed and unexecuted.
-> **Verified against:** the planning package dated 2026-12-27.
+> **Status:** Planning only; all five flows are proposed and unexecuted on minimega.
+> **Reference baseline:** canonical `R9RBAC\0\0` policy, `R9US` directory, `R9CRED\0\0` credentials, `R9CRL\0\0\0` revocation, and host permission fixtures as of 2026-12-28.
 > **Scope:** Pair and team sharing, live RBAC reload, group leadership, and the dynamic Larry/Moe group.
 
 The proposed subset uses the domain authority and Fossil, with Larry, Curly, Moe, and Eve represented by separate guest identities on compute/terminal nodes. Arrows indicate authenticated 9P/policy interactions; native minimega `cc` is the host-to-guest control path in every sequence.
+
+Current host permission fixtures compile canonical `R9RBAC\0\0` images from `mesh.rbac.*` source against a verified `R9US` serving directory, sign them with the canonical encoder, and use canonical `R9MC`/`R9CRED\0\0` credentials and `R9CRL\0\0\0` lists. Membership tokens are full-width decimal UIDs and GIDs or verified directory labels. Live policy mutation uses `domctl rbac` mutation subcommands or `/adm/ctl` `rbac-reload <path>` with sibling `users` and `users.sig`. The current host suite covers pair sharing, explicit team deny, and live policy reload; group leadership and dynamic group scenarios remain proposed live flows.
 
 ```mermaid
 flowchart LR
@@ -23,7 +25,7 @@ flowchart LR
 
 ## `perm.pair-share`
 
-**Functional oracle:** Larry reads and writes owner content; Curly reads but cannot write `pair_ab = 0x0004`; Moe and Eve cannot traverse or read it; unauthorized metadata does not leak.
+**Functional oracle:** Larry reads and writes owner content; Curly reads but cannot write the `pair_ab` group's shared object; Moe and Eve cannot traverse or read it; unauthorized metadata does not leak.
 
 This **proposed flow** checks both allowed and denied operations on the same fixture, including traversal and metadata responses rather than only final file content.
 
@@ -36,7 +38,7 @@ sequenceDiagram
   participant C as Curly
   participant X as Moe and Eve
   Note over R,X: Proposed setup, unexecuted
-  R->>DA: Provision identities and pair_ab 0x0004 through native cc
+  R->>DA: Provision identities and pair_ab group membership through signed policy
   R->>FS: Create owner fixture with Larry and Curly read sharing
   Note over R,X: Proposed stimulus and messages
   L->>FS: Read then write owner content
@@ -55,7 +57,7 @@ sequenceDiagram
   R->>R: Destroy only the run namespace and disks
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#31-permissionssharing); `docs/r9-mesh-permissions-and-test-plan.md:279-299`; `tools/perm-suites/tests/suite1_sharing.rs:25-73`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#31-permissionssharing); [host permission suite](../../../../tools/perm-suites/tests/suite1_sharing.rs); [permission test plan](../../../r9-mesh-permissions-and-test-plan.md), lines 279-299.
 
 ## `perm.team-explicit-deny`
 
@@ -86,19 +88,19 @@ sequenceDiagram
   FS-->>E: Deny all team-object access
   Note over R,E: Proposed assertions
   R->>R: Verify both writers Curly read plus deny and Eve exclusion
-  R->>R: Verify no symmetric Curly-write legacy variant was used
+  R->>R: Verify no symmetric Curly-write rule was used
   Note over R,E: Proposed teardown
   R->>FS: Preserve policy and operation evidence then delete fixtures
   R->>R: Clean isolated namespace and writable disks
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#31-permissionssharing); `tools/perm-suites/tests/suite1_sharing.rs:75-112`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#31-permissionssharing); [host permission suite](../../../../tools/perm-suites/tests/suite1_sharing.rs).
 
 ## `perm.rbac-reload`
 
-**Functional oracle:** Signed policy sequence numbers increase; an already-open fid fails after demotion and works after promotion without reconnect.
+**Functional oracle:** Signed canonical policy sequence numbers increase; an already-open fid fails after demotion and works after promotion without reconnect.
 
-This **proposed flow** retains one fid and one transport across two signed policy transitions. Reconnecting would invalidate the test.
+This **proposed flow** retains one fid and one transport across two signed policy transitions. Reconnecting would invalidate the test. Each image is a canonical `R9RBAC\0\0` file with sibling verified `users` and `users.sig`.
 
 ```mermaid
 sequenceDiagram
@@ -107,33 +109,33 @@ sequenceDiagram
   participant FS as fossil01
   participant C as Curly
   Note over R,C: Proposed setup, unexecuted
-  R->>DA: Publish signed policy sequence N granting Curly read
+  R->>DA: Publish signed canonical policy sequence N granting Curly read
   C->>FS: Connect and open body fid under sequence N
   FS-->>C: Return readable open fid
   Note over R,C: Proposed stimulus and messages
-  R->>DA: Sign and publish demotion at sequence N+1
-  DA->>FS: Hot-reload higher policy sequence
+  R->>DA: Sign and publish demotion at sequence N plus 1
+  DA->>FS: Hot-reload higher policy sequence with verified directory
   C->>FS: Read using the already-open fid
   FS-->>C: Deny after demotion without reconnect
-  R->>DA: Sign and publish promotion at sequence N+2
-  DA->>FS: Hot-reload higher policy sequence
+  R->>DA: Sign and publish promotion at sequence N plus 2
+  DA->>FS: Hot-reload higher policy sequence with verified directory
   C->>FS: Read again on the same fid and transport
   FS-->>C: Return content after promotion
   Note over R,C: Proposed assertions
-  R->>R: Verify N to N+1 to N+2 monotonic signed reload
+  R->>R: Verify N to N plus 1 to N plus 2 monotonic signed reload
   R->>R: Verify deny then allow on unchanged fid and connection
   Note over R,C: Proposed teardown
   R->>FS: Capture policy versions fid results and logs
   R->>R: Remove fixtures and isolated run resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#31-permissionssharing); `tools/perm-suites/tests/suite1_sharing.rs:122-160`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#31-permissionssharing); [host permission suite](../../../../tools/perm-suites/tests/suite1_sharing.rs).
 
 ## `perm.group-leadership-rbac`
 
-**Functional oracle:** A leader performs signed RBAC group/policy mutation; a non-leader receives `Eperm`. Neither legacy `/adm/users` nor the literal error `not group leader` is required.
+**Functional oracle:** A principal holding a signed leadership/admin role performs an RBAC group/policy mutation; a non-leader receives `Eperm`. Neither an unsigned `/adm/users` file nor the literal error `not group leader` is required.
 
-The **proposed flow** submits equivalent mutations with leader and non-leader credentials and checks the signed policy result, not a legacy administrative file interface.
+The **proposed flow** submits equivalent mutations with leader and non-leader credentials and checks the signed policy result, not an administrative file interface.
 
 ```mermaid
 sequenceDiagram
@@ -146,8 +148,8 @@ sequenceDiagram
   R->>DA: Provision leader and non-leader with signed RBAC policy
   R->>FS: Establish target group and record policy epoch
   Note over R,FS: Proposed stimulus and messages
-  L->>DA: Submit signed group and policy mutation
-  DA->>FS: Validate leader role and publish new signed epoch
+  L->>DA: Submit signed group and policy mutation through domctl rbac
+  DA->>FS: Validate leader role and publish new signed sequence
   FS-->>L: Confirm authorized mutation
   N->>DA: Submit signed mutation with non-leader identity
   DA-->>N: Reject with Eperm
@@ -155,19 +157,19 @@ sequenceDiagram
   FS-->>N: Reject unauthorized mutation
   Note over R,FS: Proposed assertions
   R->>R: Verify leader mutation and unchanged non-leader policy state
-  R->>R: Verify Eperm and absence of legacy adm users dependency
+  R->>R: Verify Eperm and absence of unsigned adm users dependency
   Note over R,FS: Proposed teardown
   R->>DA: Preserve signed requests responses and policy epochs
   R->>R: Remove run identities fixtures and namespace
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#31-permissionssharing); owner decision replacing `.planning/r9-permissions-and-test-plan.md:262-270`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#31-permissionssharing); [permission test plan](../../../r9-mesh-permissions-and-test-plan.md), lines 262-270.
 
 ## `perm.dynamic-group-pair-lm`
 
-**Functional oracle:** The DA provisions replacement Larry/Moe certificates for new `pair_lm = 0x0040`, revokes old serials, and grants Moe without Curly or a Fossil restart. `pair_ab` remains `0x0004`.
+**Functional oracle:** The domain authority provisions replacement Larry/Moe canonical credentials carrying the new `pair_lm` group/GID, publishes a signed membership update, and revokes the old full certificate references in a canonical `R9CRL\0\0\0`, granting Moe without Curly or a Fossil restart. `pair_ab` remains separate.
 
-This **proposed flow** records Fossil's process/session identity before and after the update and tests old and replacement certificates as well as Curly's exclusion.
+This **proposed flow** records Fossil's process/session identity before and after the update and tests old and replacement certificate references as well as Curly's exclusion.
 
 ```mermaid
 sequenceDiagram
@@ -178,29 +180,29 @@ sequenceDiagram
   participant M as Replacement Moe
   participant C as Curly
   Note over R,C: Proposed setup, unexecuted
-  R->>DA: Create pair_lm 0x0040 while preserving pair_ab 0x0004
+  R->>DA: Create pair_lm full-width group while preserving pair_ab
   R->>FS: Record storage process identity and initial ACL fixture
   Note over R,C: Proposed stimulus and messages
-  DA->>L: Issue replacement Larry certificate and group grant
-  DA->>M: Issue replacement Moe certificate and group grant
-  DA->>DA: Revoke old Larry and Moe serials
+  DA->>L: Issue replacement Larry credential and group grant
+  DA->>M: Issue replacement Moe credential and group grant
+  DA->>DA: Revoke old Larry and Moe full certificate references
   L->>FS: Authenticate and access pair_lm object
   M->>FS: Authenticate and access pair_lm object
   FS-->>L: Grant replacement Larry
   FS-->>M: Grant replacement Moe
   C->>FS: Attempt pair_lm walk and read
   FS-->>C: Deny because Curly is not a member
-  R->>FS: Retry revoked old serials and inspect pair_ab
-  FS-->>R: Reject old serials and preserve pair_ab behavior
+  R->>FS: Retry revoked old references and inspect pair_ab
+  FS-->>R: Reject old references and preserve pair_ab behavior
   Note over R,C: Proposed assertions
-  R->>R: Verify 0x0040 grants revocation Curly denial and 0x0004 stability
+  R->>R: Verify pair_lm grants revocation Curly denial and pair_ab stability
   R->>R: Verify Fossil process identity never restarted
   Note over R,C: Proposed teardown
-  R->>DA: Collect certificates CRL policy and access evidence
+  R->>DA: Collect credentials CRL policy and access evidence
   R->>R: Remove run fixtures and isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#31-permissionssharing); `docs/r9-mesh-permissions-and-test-plan.md:301-313`, with the owner-approved bit correction.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#31-permissionssharing); [permission test plan](../../../r9-mesh-permissions-and-test-plan.md), lines 301-313.
 
 ## Benchmarks
 

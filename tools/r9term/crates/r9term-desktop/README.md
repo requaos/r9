@@ -31,35 +31,34 @@ Local smoke test with no server:
 tools/r9term/target/release/r9term-desktop --demo
 ```
 
-Pinned drawterm session to an r9 CPU server:
+Protected-profile session to an r9 CPU server:
 
 ```sh
 tools/r9term/target/release/r9term-desktop \
   -h cpu.lab.r9 -p 17010 -u glenda -d lab.r9 \
-  --psk "$(printf '11%.0s' {1..32})" \
-  --server-pub "$(printf '22%.0s' {1..32})"
+  --profile work --factotum-rpc /mnt/agent/rpc
 ```
 
-`--psk` and `--server-pub` are 32-byte hex values.  Remote mode uses the same
-`Noise_IKpsk2` plain exchange and sealed `/mnt/cpu` clone as the Android client,
-then serves the generation-1 reverse `/mnt/term` session from a background
-thread.  The local `/dev/draw` interpreter feeds the wgpu blit pipeline.
+Remote mode uses the canonical enrolled profile or protected Factotum profile
+path.  Legacy pinned empty-certificate compatibility is removed.  The local
+`/dev/draw` interpreter feeds the wgpu blit pipeline.
 
 ## Guided offline enrollment
 
-Enroll a desktop client with the existing `R9QR1` offline bundle:
+Enroll a desktop client from a canonical `R9ENROL\0` enrollment file and its
+`r9enroll://` verification QR:
 
 ```sh
 r9term-desktop enroll --name my-mac
 ```
 
 The client generates its own X25519 static secret locally and prints only its
-public key.  Give that key to `meshsetup` on the Pi, then paste the
-`r9enroll://v1/...` URI (or a path to a file containing it) and confirm the
-six-digit SAS.  Use `--uri-file <path>` and `--sas <six digits>` for
-non-interactive scripts; camera input is not required.  After saving, the
-default flow connects with the enrolled identity.  `--no-connect` stops after
-saving (useful for provisioning and tests).
+public key.  Give that key to `meshsetup` on the Pi, then supply the offline
+`R9ENROL\0` file and its verification QR URI (or a QR file) and confirm the
+six-digit SAS.  Use `--bundle <path>`, `--qr-file <path>` and `--sas <six
+digits>` for non-interactive scripts; camera input is not required.  After
+saving, the default flow connects with the enrolled identity.  `--no-connect`
+stops after saving (useful for provisioning and tests).
 
 Reconnect later without rotating the client key:
 
@@ -73,15 +72,18 @@ on Linux, `~/Library/Application Support/r9term-desktop` on macOS), overridable
 with `R9TERM_CONFIG_DIR`:
 
 ```text
-<config>/profiles/<name>/client.key    # 0600, client X25519 static secret only
-<config>/profiles/<name>/enrollment    # 0600, certs, PSK, endpoint, trust anchor
+<config>/profiles/<name>/client.key     # 0600, client X25519 static secret only
+<config>/profiles/<name>/enrollment     # 0600, canonical profile text fields
+<config>/profiles/<name>/<digest>       # 0600, exact R9CRED\0\0 credential companion
 ```
 
 Directories are `0700`; files are written atomically and kept `0600`.  The
-client private key is never placed in the QR/URI, logged, or passed on the
-command line.  `Debug` output and errors redact the client secret and PSK.
-Pinned (`--psk`/`--server-pub`) and certified (`--profile-v2`) modes are
-unchanged.
+`enrollment` file contains the canonical `domain`, `user`, `endpoint`,
+`root_kid`, `root_issuer`, `root_ed25519_pub`, `observed_epoch`, `user_cred`,
+`gateway_cred`, `psk` and `server_pub` fields and carries no legacy version or
+certificate fields.  Old profiles are rejected without migration.  The client private key is never
+placed in the QR/URI, logged, or passed on the command line.  `Debug` output
+and errors redact the client secret and PSK.
 
 ## Desktop input
 

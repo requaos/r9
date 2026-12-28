@@ -31,6 +31,7 @@ fn config() -> MigrationConfig {
         cutover_deadline_ms: 2_000,
         handoff_key: HANDOFF_KEY,
         handoff_nonce: HANDOFF_NONCE,
+        fail_before_commit: false,
     }
 }
 
@@ -215,10 +216,12 @@ fn target_memory_fds_and_registers_match_the_source_byte_for_byte() {
         }
     }
 
-    // FDs survive the canonical R9PSNAP1 encoding exactly.
+    // FDs survive the canonical R9PSNAP\0 encoding with its R9LOGIN\0 identity exactly.
     assert_eq!(snapshot.fds, fds);
     assert_eq!(snapshot.header.fd_count, 4);
     assert_eq!(snapshot.header.thread_count, 2);
+    assert_eq!(snapshot.identity, source.sim.identity);
+    assert!(snapshot.identity.starts_with(b"R9LOGIN\0"));
 
     // Registers and stacks survive the thread records exactly.
     for (index, (tid, regs, stack)) in source.threads.iter().enumerate() {
@@ -251,24 +254,34 @@ fn target_memory_fds_and_registers_match_the_source_byte_for_byte() {
 #[test]
 fn the_snapshot_decoder_rejects_a_truncated_thread_record() {
     let (_cluster, source, fds) = fixture();
-    let bytes = port::proc_mig::encode_proc_snap(&port::proc_mig::ProcSnapData {
-        arch: port::migration_wire::MigArch::X86_64,
-        pid: source.sim.pid,
-        sec_flags: 0,
-        frozen: true,
-        threads: source
-            .threads
-            .iter()
-            .map(|(slot, regs, stack)| port::proc_mig::ProcSnapThread {
-                slot: *slot,
-                regs: regs.clone(),
-                stack: stack.clone(),
-            })
-            .collect(),
-        fds,
-        ns_mounts: canonical_mounts(),
-        ext: None,
-    })
+    let bytes = port::proc_mig::encode_proc_snap(
+        &port::proc_mig::ProcSnapData {
+            arch: port::migration_wire::MigArch::X86_64,
+            pid: source.sim.pid,
+            sec_flags: 0,
+            frozen: true,
+            threads: source
+                .threads
+                .iter()
+                .map(|(slot, regs, stack)| port::proc_mig::ProcSnapThread {
+                    slot: *slot,
+                    regs: regs.clone(),
+                    stack: stack.clone(),
+                })
+                .collect(),
+            fds,
+            ns_mounts: canonical_mounts(),
+            ext: None,
+        },
+        &source.sim.identity,
+    )
     .expect("snapshot encodes");
     assert!(decode_snapshot(&bytes[..bytes.len() - 1]).is_err());
+    let mut old_magic = bytes.clone();
+    old_magic[..8].copy_from_slice(b"R9PSNAP1");
+    assert!(decode_snapshot(&old_magic).is_err(), "R9PSNAP1 must be rejected");
+    let mut old_login = bytes.clone();
+    let at = bytes.len() - source.sim.identity.len();
+    old_login[at..at + 8].copy_from_slice(b"R9LOGIN3");
+    assert!(decode_snapshot(&old_login).is_err(), "R9LOGIN3 must be rejected");
 }

@@ -208,7 +208,7 @@ pub type SegmentStart<E> =
 pub type ClientFinish = Box<dyn FnOnce(&[u8]) -> Result<Vec<u8>, String> + Send>;
 pub type ServerFinish = Box<dyn FnOnce(&[u8]) -> Result<(Vec<u8>, Vec<u8>), String> + Send>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentRole {
     Client,
     Server,
@@ -241,16 +241,19 @@ impl Transfer {
         start: Option<SegmentStart<E>>,
     ) -> Result<Self, String> {
         let deadline = Instant::now() + Duration::from_secs(60);
-        let line = std::str::from_utf8(request).map_err(|_| "invalid start2")?;
-        let args = line.strip_prefix("start2 proto=noise_ik role=").ok_or("expected start2")?;
-        let (role, params) = args.split_once(' ').ok_or("missing start2 parameters")?;
+        let line = std::str::from_utf8(request).map_err(|_| "invalid start")?;
+        let args = line.strip_prefix("start proto=noise_ik role=").ok_or("expected start")?;
+        let (role, params) = args.split_once(' ').ok_or("missing start parameters")?;
         let role = match role {
             "client" => SegmentRole::Client,
             "server" => SegmentRole::Server,
-            _ => return Err("invalid start2 role".into()),
+            _ => return Err("invalid start role".into()),
         };
         if params.bytes().any(|b| b.is_ascii_control()) {
-            return Err("invalid start2 parameters".into());
+            return Err("invalid start parameters".into());
+        }
+        if !params.starts_with("profile=") {
+            return Err("noise_ik requires profile=<name>".into());
         }
         let mut protocol = start.ok_or("segmented noise_ik unavailable")?(ctx, user, role, params)?;
         let mut output = VecDeque::new();
@@ -260,7 +263,7 @@ impl Transfer {
                 Kind::Msg2
             }
             (Protocol::Server(_), SegmentRole::Server) => Kind::Msg1,
-            _ => return Err("wrong start2 role".into()),
+            _ => return Err("wrong start role".into()),
         };
         Ok(Self {
             deadline,
@@ -433,9 +436,13 @@ pub fn rpc_write(fss: &mut FsState, data: &[u8]) -> Result<u32, String> {
         fss.abort_segments();
         return Err("rpc already pending; read to clear".to_string());
     }
-    if fss.rpc_verb == RpcVerb::Segmented || data.starts_with(b"start2 ") {
+    let segmented_start = data.starts_with(b"start proto=noise_ik");
+    if data.starts_with(b"start2 ") {
+        return Err("unknown verb".into());
+    }
+    if fss.rpc_verb == RpcVerb::Segmented || segmented_start {
         if fss.rpc_verb != RpcVerb::Segmented && fss.phase != Phase::Notstarted {
-            return Err("start2 requires a fresh fid".into());
+            return Err("start requires a fresh fid".into());
         }
         fss.rpc_verb = RpcVerb::Segmented;
         if matches!(fss.phase, Phase::Broken | Phase::Established)
@@ -519,12 +526,12 @@ fn rdwr_check(fss: &mut FsState, out: &mut [u8]) -> Option<Result<usize, String>
     }
 }
 
-/// In-process certified Noise, using the same explicit callback as `FactotumFs::with_noise_v2`.
-pub fn local_noise_v2<E: crate::proto::noise_ik_v2::Provider>(
+/// In-process certified Noise, using the same explicit callback as `FactotumFs::with_noise`.
+pub fn local_noise<E: crate::proto::noise_ik::Provider>(
     ctx: &mut CoreCtx<'_, E>,
     user: String,
 ) -> segments::Rpc<impl FnMut(&[u8]) -> Result<Vec<u8>, String>> {
-    local_segments(ctx, user, crate::proto::noise_ik_v2::start)
+    local_segments(ctx, user, crate::proto::noise_ik::start)
 }
 
 /// In-process login uses the same write/read path as a mounted RPC file.
@@ -817,6 +824,10 @@ pub fn ctl_write<E: Env>(
                     continue;
                 }
                 let full_attr = with_proto_prefix(proto.name(), &pubattr);
+                if let Err(err) = crate::meshkey::validate_key_line(proto, &full_attr, &privattr) {
+                    last_err = Some(err);
+                    continue;
+                }
                 if let Err(err) = proto.add_key(ctx.ring, full_attr, privattr.clone(), atzero) {
                     last_err = Some(err);
                 }
@@ -832,7 +843,8 @@ pub fn ctl_write<E: Env>(
             let result = match attr.find_val("!passphrase") {
                 Some(pass) => {
                     let user = attr.find_val("user").map(str::to_string);
-                    crate::vault::unlock(ctx, &path, pass.as_bytes(), user.as_deref()).map(|_| ())
+                    crate::meshkey::unlock_profile(ctx, &path, pass.as_bytes(), user.as_deref())
+                        .map(|_| ())
                 }
                 None => Err("unlock: no !passphrase=".to_string()),
             };
@@ -936,4 +948,66 @@ pub fn read_proto_list(fss: &mut FsState, out: &mut [u8], legacy: bool) -> usize
         fss.listoff += 1;
     }
     written
+}
+
+#[cfg(test)]
+mod verb_tests {
+    use super::*;
+    use crate::wire::{TICKETLEN, TICKREQLEN};
+
+    struct NeverEnv;
+    impl Env for NeverEnv {
+        fn fill_random(&mut self, dst: &mut [u8]) {
+            dst.fill(0);
+        }
+        fn register_caphash(&mut self, _: &[u8; 20]) -> bool {
+            false
+        }
+        fn get_as_tickets(&mut self, _: &str, _: &[u8; TICKREQLEN]) -> Result<[u8; 2 * TICKETLEN], String> {
+            Err("no auth server".into())
+        }
+    }
+
+    #[test]
+    fn rejects_start2_and_legacy_noise_verbs() {
+        let mut ring = KeyRing::new();
+        let mut env = NeverEnv;
+        let mut vault = None;
+        let mut log = LogBuf::new();
+        let mut err = String::new();
+        let mut debug = false;
+        let mut seqnum = 0;
+        let mut c = CoreCtx {
+            ring: &mut ring,
+            owner: "owner",
+            askforkeys: false,
+            sflag: false,
+            legacy: false,
+            debug: &mut debug,
+            seqnum: &mut seqnum,
+            log: &mut log,
+            last_err: &mut err,
+            env: &mut env,
+            vault: &mut vault,
+        };
+        let mut state = FsState::new("owner".into());
+        assert!(rpc_write(&mut state, b"start2 proto=noise_ik role=server profile=x").is_err());
+
+        let mut legacy = FsState::new("owner".into());
+        rpc_write(&mut legacy, b"start proto=noise_ik role=client dom=lab.r9").unwrap();
+        let mut out = [0u8; 64];
+        assert!(rpc_read(&mut legacy, &mut c, &mut out).is_err());
+        assert_eq!(legacy.phase, Phase::Broken);
+
+        let mut missing = FsState::new("owner".into());
+        rpc_write(&mut missing, b"start proto=noise_ik role=client profile=import").unwrap();
+        let mut out = [0u8; 64];
+        assert!(rpc_read(&mut missing, &mut c, &mut out).is_err());
+        assert_eq!(missing.phase, Phase::Broken);
+
+        let mut plain = FsState::new("owner".into());
+        assert!(rpc_write(&mut plain, b"start proto=noise_ik dom=lab.r9").is_ok());
+        let mut out = [0u8; 64];
+        assert!(rpc_read(&mut plain, &mut c, &mut out).is_err());
+    }
 }

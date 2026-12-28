@@ -740,7 +740,7 @@ pub struct Gfx05Spec {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrincipalSpec {
-    pub uid: u32,
+    pub uid: String,
     pub groups: Vec<String>,
     pub home: String,
 }

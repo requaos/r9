@@ -1,0 +1,78 @@
+#!/usr/bin/env expect -f
+# Guest B half of the canonical export/rexec two-guest fixture.
+source [file join [file dirname [info script]] canonical-export-rexec-common.tcl]
+set timeout 1200
+ce_wait_file B $env(R9_A_READY) 2400
+set bmac [expr {[info exists env(R9_B_MAC)] ? $env(R9_B_MAC) : "52:54:00:09:00:02"}]
+spawn $env(R9_QEMU) {*}[ce_qemu_args "canonical-export-rexec-b" $bmac off]
+set spawn_pid [exp_pid]
+match_max 524288
+log_file -noappend $env(R9_B_LOG)
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+proc b_run {mode marker} {
+    send "/amd64/bin/rc /is4/canonical-export-rexec-guest-b.rc $mode\r"
+    ce_stage B $mode $marker
+}
+set phase_seq 0
+proc a_phase {name {arg ""}} {
+    global phase_seq
+    incr phase_seq
+    set dir $env(R9_PHASE_DIR)
+    set key "${name}--${phase_seq}"
+    set req "$dir/request-$key"
+    set tmp "$req.tmp"
+    set fh [open $tmp w]
+    if {$arg ne ""} {
+        puts -nonewline $fh $arg
+    }
+    close $fh
+    file rename -force $tmp $req
+    ce_wait_file B "$dir/done-$key" 1200
+}
+
+expect_before -re {panic|Unhandled interrupt|uart16550: WARNING: RX byte loss} {
+    puts stderr "B: panic or UART RX loss"
+    cleanup
+    exit 1
+}
+expect_before -re {ce-b: FAIL [^\r\n]+} {
+    puts stderr "B: guest refusal $expect_out(0,string)"
+    cleanup
+    exit 1
+}
+ce_stage B banner {r9 from the Internet}
+ce_stage B prompt {\r?\n% }
+b_run setup {ce-b: SETUP-OK}
+b_run export-initial {ce-b: EXPORT-OK}
+a_phase mutate
+b_run export-after-mutate {ce-b: ISOLATION-OK}
+b_run clients-rebind-ok {ce-b: CLIENTS-REBIND-OK}
+b_run rexec-io {ce-b: REXEC-IO-OK}
+b_run rexec-concurrent {ce-b: REXEC-CONCURRENT-OK}
+b_run rexec-unauthorized {ce-b: UNAUTH-OK}
+a_phase check-absent /tmp/rexec-unauthorized-spawned
+b_run start-parent-active {ce-b: PARENT-ACTIVE-OK}
+b_run start-leaf-active {ce-b: LEAF-ACTIVE-OK}
+a_phase publish successor-quota
+b_run quota {ce-b: QUOTA-OK}
+a_phase publish successor-demote
+b_run demote {ce-b: DEMOTE-OK}
+a_phase publish revocation-leaf
+b_run check-leaf-revoked {ce-b: REV-LEAF-OK}
+a_phase check-kill /tmp/rexec-leaf-active
+a_phase publish revocation-parent
+b_run check-parent-revoked {ce-b: REV-PARENT-OK}
+a_phase check-kill /tmp/rexec-parent-active
+a_phase publish revocation-uid
+b_run check-uid-revoked {ce-b: REV-UID-OK}
+a_phase check-absent /tmp/rexec-uid-spawned
+b_run negative-legacy {ce-b: NEGATIVE-OK}
+send "exit\r"
+after 1000
+cleanup
+puts stderr "B: done"
+exit 0

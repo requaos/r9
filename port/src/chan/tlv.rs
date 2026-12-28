@@ -53,8 +53,8 @@ use ds::bulk::{Layout, MAX_CHUNKS};
 
 use super::{
     EXT_ADVISORY_MASK, EXT_BULK_LAYOUT, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_LEASE_FENCE,
-    EXT_MANDATORY_MASK, EXT_OBINARY, EXT_PAGE_MANIFEST, EXT_QID_VOLATILITY, EXT_SACK_NACK,
-    EXT_STATELESS_CAP, EXT_STREAM_PRIO,
+    EXT_MANDATORY_MASK, EXT_OBINARY, EXT_PAGE_MANIFEST, EXT_QID_VOLATILITY, EXT_RESUME_SELECTOR,
+    EXT_SACK_NACK, EXT_STATELESS_CAP, EXT_STREAM_PRIO,
 };
 
 /// The fixed record header length: `type[1] reserved[1] len[2]`.
@@ -72,6 +72,10 @@ pub const LEN_STREAM_PRIO: usize = 4;
 pub const LEN_OBINARY: usize = 0;
 /// `EXT_STATELESS_CAP`'s fixed value length (DIST-13, RFC §5.2).
 pub const LEN_STATELESS_CAP: usize = 36;
+/// `EXT_RESUME_SELECTOR`'s fixed value length (OD-12): opaque 32-byte selector.
+pub const LEN_RESUME_SELECTOR: usize = 32;
+/// Padded `EXT_RESUME_SELECTOR` TLV record length (40 bytes).
+pub const RECORD_RESUME_SELECTOR: usize = record_len(LEN_RESUME_SELECTOR);
 
 /// The locked `EXT_SACK_NACK` (bit 8) 24-byte value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -335,6 +339,11 @@ impl WireExtensions {
     pub fn parse(&self) -> crate::Result<Exts<'_>> {
         parse(self.mask, &self.tlvs)
     }
+
+    /// The preserved `EXT_RESUME_SELECTOR` value, when present.
+    pub fn resume_selector(&self) -> crate::Result<Option<[u8; LEN_RESUME_SELECTOR]>> {
+        Ok(self.parse()?.resume_selector.copied())
+    }
 }
 
 /// The extension values a packet carries, borrowed from the parsed TLV area.
@@ -363,6 +372,8 @@ pub struct Exts<'a> {
     pub sack_nack: Option<SackNack>,
     /// `EXT_PAGE_MANIFEST`: the locked P4A page-integrity manifest.
     pub page_manifest: Option<PageManifest>,
+    /// `EXT_RESUME_SELECTOR`: the advisory 32-byte detached-session selector.
+    pub resume_selector: Option<&'a [u8; LEN_RESUME_SELECTOR]>,
     /// `EXT_LEASE_FENCE`: the typed P5A write-batch generation fence.
     pub lease_fence: Option<LeaseFence>,
     /// The unknown advisory-zone bits whose records were skipped (RFC §4.5).
@@ -403,6 +414,9 @@ impl Exts<'_> {
         if self.page_manifest.is_some() {
             mask |= EXT_PAGE_MANIFEST;
         }
+        if self.resume_selector.is_some() {
+            mask |= EXT_RESUME_SELECTOR;
+        }
         mask
     }
 
@@ -439,6 +453,9 @@ impl Exts<'_> {
         if let Some(manifest) = self.page_manifest {
             len += record_len(manifest.value_len());
         }
+        if self.resume_selector.is_some() {
+            len += RECORD_RESUME_SELECTOR;
+        }
         len
     }
 }
@@ -459,6 +476,7 @@ const fn fixed_value_len(bit: u16) -> Option<usize> {
         EXT_STATELESS_CAP => Some(LEN_STATELESS_CAP),
         EXT_LEASE_FENCE => Some(LEN_LEASE_FENCE),
         EXT_SACK_NACK => Some(LEN_SACK_NACK),
+        EXT_RESUME_SELECTOR => Some(LEN_RESUME_SELECTOR),
         _ => None,
     }
 }
@@ -603,6 +621,14 @@ pub fn parse(mask: u16, area: &[u8]) -> crate::Result<Exts<'_>> {
             EXT_PAGE_MANIFEST => {
                 exts.page_manifest = Some(PageManifest::from_value(value)?);
             }
+            EXT_RESUME_SELECTOR => {
+                if len != LEN_RESUME_SELECTOR {
+                    return Err("chan: tlv wrong value length");
+                }
+                let bytes: &[u8; LEN_RESUME_SELECTOR] =
+                    value.try_into().map_err(|_| "chan: tlv wrong value length")?;
+                exts.resume_selector = Some(bytes);
+            }
             _ if rec_bit & EXT_ADVISORY_MASK != 0 => {
                 exts.skipped_advisory_mask |= rec_bit;
             }
@@ -705,6 +731,9 @@ pub fn encode(exts: &Exts<'_>, out: &mut Vec<u8>) {
     {
         push_record(out, EXT_PAGE_MANIFEST.trailing_zeros() as u8, &value);
     }
+    if let Some(selector) = exts.resume_selector {
+        push_record(out, EXT_RESUME_SELECTOR.trailing_zeros() as u8, selector);
+    }
 }
 
 /// Append one record: `type[1] reserved[1] len[2] value padding`.
@@ -720,4 +749,87 @@ fn push_record(out: &mut Vec<u8>, type_index: u8, value: &[u8]) {
 /// Split the `EXT_STREAM_PRIO` value into its 2-bit tier and 30-bit credit.
 pub fn stream_prio_parts(value: u32) -> (u8, u32) {
     ((value >> 30) as u8, value & 0x3fff_ffff)
+}
+
+#[cfg(test)]
+mod resume_selector_tests {
+    use super::*;
+
+    fn selector_record(rec_type: u8, reserved: u8, value: &[u8], pad_override: Option<u8>) -> Vec<u8> {
+        let mut out = alloc::vec![rec_type, reserved];
+        out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        out.extend_from_slice(value);
+        let padded = record_len(value.len());
+        out.resize(padded, pad_override.unwrap_or(0));
+        out
+    }
+
+    #[test]
+    fn resume_selector_roundtrips_and_is_strict() {
+        let sel = [0x5Au8; LEN_RESUME_SELECTOR];
+        let mut area = Vec::new();
+        let exts = Exts { resume_selector: Some(&sel), ..Exts::default() };
+        encode(&exts, &mut area);
+        assert_eq!(exts.mask(), EXT_RESUME_SELECTOR);
+        assert_eq!(exts.encoded_len(), RECORD_RESUME_SELECTOR);
+        assert_eq!(area.len(), RECORD_RESUME_SELECTOR);
+        let parsed = parse(EXT_RESUME_SELECTOR, &area).expect("selector parses");
+        assert_eq!(parsed.resume_selector, Some(&sel));
+        assert_eq!(parsed.skipped_advisory_mask, 0);
+        let wire = WireExtensions { mask: EXT_RESUME_SELECTOR, tlvs: area.clone() };
+        assert_eq!(wire.resume_selector().expect("wire selector"), Some(sel));
+
+        let bad_len_short = selector_record(10, 0, &[0x5A; 31], None);
+        assert!(parse(EXT_RESUME_SELECTOR, &bad_len_short).is_err());
+        let bad_len_long = selector_record(10, 0, &[0x5A; 33], None);
+        assert!(parse(EXT_RESUME_SELECTOR, &bad_len_long).is_err());
+        let reserved = selector_record(10, 1, &sel, None);
+        assert!(parse(EXT_RESUME_SELECTOR, &reserved).is_err());
+        let padding = selector_record(10, 0, &sel, Some(1));
+        assert!(parse(EXT_RESUME_SELECTOR, &padding).is_err());
+        let mut duplicate = area.clone();
+        duplicate.extend_from_slice(&area);
+        assert!(parse(EXT_RESUME_SELECTOR, &duplicate).is_err());
+        let mut trailing = area.clone();
+        trailing.push(0);
+        assert!(parse(EXT_RESUME_SELECTOR, &trailing).is_err());
+        assert!(parse(EXT_RESUME_SELECTOR, &area[..area.len() - 1]).is_err());
+        assert!(parse(0, &area).is_err());
+
+        // Out-of-order: deadline (type 0) must precede selector (type 10).
+        let mut wrong_order = selector_record(10, 0, &sel, None);
+        wrong_order.extend_from_slice(&selector_record(0, 0, &5_000_000u64.to_le_bytes(), None));
+        assert!(parse(EXT_RESUME_SELECTOR | EXT_DEADLINE, &wrong_order).is_err());
+        let mut ordered = selector_record(0, 0, &5_000_000u64.to_le_bytes(), None);
+        ordered.extend_from_slice(&area);
+        assert!(parse(EXT_RESUME_SELECTOR | EXT_DEADLINE, &ordered).is_ok());
+    }
+
+    #[test]
+    fn resume_selector_wire_context_is_tattach_ranttach_only() {
+        use crate::chan::wire::{check_header_with_features, Header};
+        use crate::chan::{HEADER_LEN, HEADER_MAC_LEN};
+        let ext_len = RECORD_RESUME_SELECTOR as u16;
+        let size = (HEADER_LEN + RECORD_RESUME_SELECTOR + HEADER_MAC_LEN) as u32;
+        let header = |typ: u8| Header {
+            size,
+            typ,
+            tag: 1,
+            flags: 0,
+            fid_handle: [0; 8],
+            seq: 1,
+            ext_mask: EXT_RESUME_SELECTOR,
+            ext_len,
+        };
+        assert!(check_header_with_features(&header(crate::chan::wire::TATTACH), size as usize, 0).is_ok());
+        assert!(check_header_with_features(&header(crate::chan::wire::RATTACH), size as usize, 0).is_ok());
+        for typ in [
+            crate::chan::wire::TREAD,
+            crate::chan::wire::TWRITE,
+            crate::chan::wire::TSTAT,
+            crate::chan::wire::TCLUNK,
+        ] {
+            assert!(check_header_with_features(&header(typ), size as usize, 0).is_err());
+        }
+    }
 }

@@ -33,7 +33,7 @@ the same counters byte for byte.
 | `tests/m8_gpu_infer_mig.rs` | 1 | `#G` Venus freeze/`state.bin`/`R9VENUS1` replay, `r9-infer` Venti weight skip, bit-identical logits |
 | `tests/m8_vm_r9sl_mig.rs` | 2 | `#V` `r9SL` microVM dirty pre-copy, `R9VMSNP1`, VirtIO queue continuity, resumed I/O |
 | `tests/m8_security_and_rollback.rs` | 6 | `factotum` refusal, CRL rollback, `Trekey` drain, `migctl drain` |
-| library unit tests | 6 | wire round-trips, CAS dedup, zero-counter gate, cluster binding |
+| library unit tests | 7 | wire round-trips, canonical `R9PSNAP\0`/`R9LOGIN\0` identity and legacy rejection, CAS dedup, zero-counter gate, cluster binding |
 
 ---
 
@@ -150,9 +150,9 @@ the Tier-1/2 entries above are the acceptance criteria for the hand-off.
 
 ### 4.1 `m8_proc_live_swap.rs`
 
-* `ProcMigrationSource` builds every `R9DIRTY1` and `R9PSNAP1` stream through
-  `port::proc_mig::encode_proc_dirty` / `encode_proc_snap`, then hands the
-  decoded records to `migd`.  The wire bytes are real, not an in-memory
+* `ProcMigrationSource` builds every `R9DIRTY1` and `R9PSNAP\0` streams (plus the mandatory `R9LOGIN\0` identity
+  block) through `port::proc_mig::encode_proc_dirty` / `encode_proc_snap`, then
+  hands the decoded records to `migd`.  The wire bytes are real, not an in-memory
   shortcut.
 * Three pre-copy rounds (`max_rounds = 3`, `page_threshold = 0`) re-dirty 16
   hot heap pages.  The target reports `overwritten_pages = 32`, `decrypts = 0`
@@ -198,8 +198,9 @@ the Tier-1/2 entries above are the acceptance criteria for the hand-off.
 ### 4.4 `m8_security_and_rollback.rs`
 
 * `factotum` (`PROC_SEC_PRIVATE | PROC_SEC_NOSWAP`) fails at `migd` preflight,
-  at both `port::proc_mig` encoders, at the `R9DIRTY1`/`R9PSNAP1` header
-  validators and in `migctl::discovery` before any plan is built.
+  at both `port::proc_mig` encoders, at the `R9DIRTY1`/`R9PSNAP\0` header and `R9LOGIN\0` identity
+  validators (rejecting legacy `R9PSNAP1` and old login blocks) and in
+  `migctl::discovery` before any plan is built.
 * A revoked destination serial returns `RECLAIM_STATUS_ABORTED_CRL` before any
   store mutation: FID owners and cohorts are unchanged, every staged frame is
   scrubbed, `FreezeRollbackGuard` thaws the source and its RAM is untouched.

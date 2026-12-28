@@ -5,16 +5,23 @@
 //! across policy/profile changes, byte/IOPS/FID receipts with rollback,
 //! actual short-read reconciliation, and current-window shaping snapshots.
 //!
-//! No sleeping, no dynamic allocation, no raw transmutation. Deferred export
-//! pacing is owned by the export integration layer and consumes these verdicts.
+//! No sleeping, no raw transmutation. Deferred export pacing is owned by the
+//! export integration layer and consumes these verdicts; the bounded serving
+//! authority registry retains one table per domain/authority and never resets.
 
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::sync::atomic::fence;
 
+use crypto::identity::{RootPin, Uid};
 use ds::gcra::{
     ClassFeedbackScales, GcraMeter, RateDecision, gcra_increment_ns,
 };
-use r9_rbac::{ANON_UID, FEDERATED_UID_HIGH_BIT, QuotaProfile, QuotaProfileId};
+use ds::idset64::IdSet64;
+use r9_rbac::{OwnerKind, QuotaOwnerKey, QuotaProfile, QuotaProfileId};
+
+use crate::mcslock::{Lock, LockNode};
 
 pub const SHARD_COUNT: usize = 16;
 pub const SLOTS_PER_SHARD: usize = 64;
@@ -24,20 +31,163 @@ pub const MAX_SERVER_PACE_NS: u64 = 25_000_000;
 pub const LOCAL_EXEC_MARGIN_NS: u64 = 5_000_000;
 pub const SYSTEM_AUTH_TIER: u8 = 0xFF;
 
-const KEY_KIND_SHIFT: u32 = 60;
-const KIND_DOMAIN: u64 = 1;
-const KIND_FEDERATED: u64 = 2;
-const KIND_SYSTEM: u64 = 3;
-const KIND_ANON_CHILD: u64 = 4;
-const ANON_PARENT_KEY: u64 = 5u64 << KEY_KIND_SHIFT;
+/// The serving domain/authority identity that scopes shared quota meters.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ServingAuthorityKey {
+    /// The canonical serving domain bytes.
+    pub domain: [u8; 16],
+    /// The authority issuer id bytes.
+    pub issuer_id: [u8; 16],
+}
 
-fn hash_shard(key: u64) -> (usize, usize) {
-    let mut x = key ^ (key >> 33);
+impl ServingAuthorityKey {
+    /// Build a serving authority key from explicit bytes.
+    pub const fn new(domain: [u8; 16], issuer_id: [u8; 16]) -> Self {
+        Self { domain, issuer_id }
+    }
+
+    /// Derive the serving authority key from a trusted root pin.
+    pub fn from_pin(pin: &RootPin) -> Self {
+        Self {
+            domain: pin.domain.0,
+            issuer_id: *pin.key.issuer_id.as_bytes(),
+        }
+    }
+}
+
+impl From<&RootPin> for ServingAuthorityKey {
+    fn from(pin: &RootPin) -> Self {
+        Self::from_pin(pin)
+    }
+}
+
+/// Maximum distinct serving authorities retained process-wide.
+pub const MAX_SERVING_AUTHORITIES: usize = 16;
+
+struct ServingAuthorityRegistry {
+    entries: Vec<(ServingAuthorityKey, Arc<PrincipalMeterTable>)>,
+}
+
+static SERVING_AUTHORITY_REGISTRY: Lock<ServingAuthorityRegistry> =
+    Lock::new("serving-authority-quota", ServingAuthorityRegistry { entries: Vec::new() });
+
+/// Fetch or create the one shared meter table for `key`; `None` when the
+/// bounded registry has no free slot. Entries are never evicted or reset.
+pub fn try_registry_table_for_key(key: ServingAuthorityKey) -> Option<Arc<PrincipalMeterTable>> {
+    let node = LockNode::new();
+    let mut registry = SERVING_AUTHORITY_REGISTRY.lock(&node);
+    if let Some((_, table)) = registry.entries.iter().find(|(entry, _)| *entry == key) {
+        return Some(Arc::clone(table));
+    }
+    if registry.entries.len() >= MAX_SERVING_AUTHORITIES {
+        return None;
+    }
+    let table = Arc::new(PrincipalMeterTable::new());
+    registry.entries.push((key, Arc::clone(&table)));
+    Some(table)
+}
+
+/// Key-based variant of [`registry_table_for`].
+///
+/// # Panics
+/// Panics when more than [`MAX_SERVING_AUTHORITIES`] distinct authorities have
+/// been registered in this process; use [`try_registry_table_for_key`] to
+/// fail closed instead.
+pub fn registry_table_for_key(key: ServingAuthorityKey) -> Arc<PrincipalMeterTable> {
+    try_registry_table_for_key(key).expect("serving authority quota registry full")
+}
+
+/// Fallible root-pin variant. `None` means the bounded registry is full.
+pub fn try_registry_table_for(pin: &RootPin) -> Option<Arc<PrincipalMeterTable>> {
+    try_registry_table_for_key(ServingAuthorityKey::from_pin(pin))
+}
+
+/// The one shared principal meter table for the serving authority `pin`.
+///
+/// Tables are shared by every export/connection under the same authority and
+/// are never reset on reconnect or rebind.
+///
+/// # Panics
+/// Panics when more than [`MAX_SERVING_AUTHORITIES`] distinct authorities have
+/// been registered in this process; use [`try_registry_table_for`] to fail
+/// closed instead.
+pub fn registry_table_for(pin: &RootPin) -> Arc<PrincipalMeterTable> {
+    registry_table_for_key(ServingAuthorityKey::from_pin(pin))
+}
+
+/// Number of registered serving authorities (diagnostic/tests).
+pub fn registry_authority_count() -> usize {
+    let node = LockNode::new();
+    SERVING_AUTHORITY_REGISTRY.lock(&node).entries.len()
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum MeterKey {
+    Empty,
+    Owner(QuotaOwnerKey),
+    AnonChild(u32),
+}
+
+fn meter_key_hash(key: MeterKey) -> u64 {
+    let (tag, slot, uid) = match key {
+        MeterKey::Empty => return 0,
+        MeterKey::Owner(owner) => (owner.kind as u64 + 1, u64::from(owner.provider_slot), owner.uid),
+        MeterKey::AnonChild(bucket) => (8, 0, u64::from(bucket)),
+    };
+    let mut x = uid ^ (slot << 48) ^ (tag << 56) ^ (uid >> 29);
     x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     x ^= x >> 33;
+    x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    x ^ (x >> 33)
+}
+
+fn hash_shard(key: MeterKey) -> (usize, usize) {
+    let x = meter_key_hash(key);
     let shard = ((x >> 32) as usize) & (SHARD_COUNT - 1);
     let start = (x as usize) & (SLOTS_PER_SHARD - 1);
     (shard, start)
+}
+
+fn encode_meter_key(key: MeterKey) -> (u32, u32, u64) {
+    match key {
+        MeterKey::Empty => (0, 0, 0),
+        MeterKey::Owner(owner) => (
+            owner.kind as u32 + 1,
+            u32::from(owner.provider_slot),
+            owner.uid,
+        ),
+        MeterKey::AnonChild(bucket) => (5, 0, u64::from(bucket)),
+    }
+}
+
+fn decode_meter_key(code: u32, slot: u32, uid: u64) -> MeterKey {
+    let provider_slot = u16::try_from(slot).unwrap_or(u16::MAX);
+    let owner = match code {
+        1 => Some(QuotaOwnerKey { kind: OwnerKind::Anonymous, provider_slot, uid }),
+        2 => Some(QuotaOwnerKey { kind: OwnerKind::DomainMember, provider_slot, uid }),
+        3 => Some(QuotaOwnerKey { kind: OwnerKind::Federated, provider_slot, uid }),
+        4 => Some(QuotaOwnerKey { kind: OwnerKind::System, provider_slot, uid }),
+        _ => None,
+    };
+    match code {
+        1..=4 => owner.map_or(MeterKey::Empty, MeterKey::Owner),
+        5 => u32::try_from(uid).ok().map_or(MeterKey::Empty, MeterKey::AnonChild),
+        _ => MeterKey::Empty,
+    }
+}
+
+fn encode_quota_id(id: Option<QuotaProfileId>) -> u32 {
+    match id {
+        None => 0,
+        Some(id) => u32::from(id.0) + 1,
+    }
+}
+
+fn decode_quota_id(raw: u32) -> Option<QuotaProfileId> {
+    if raw == 0 {
+        return None;
+    }
+    u16::try_from(raw - 1).ok().map(QuotaProfileId)
 }
 
 fn encode_iops_rate(rate: u64) -> u32 {
@@ -69,82 +219,112 @@ pub enum QuotaRejectReason {
 
 /// A verified session identity supplied by the authenticated transport/export
 /// layer. Never constructed from unauthenticated names or a UID-only fallback.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+/// Full-width identities and group sets replace numeric sentinels and masks.
+#[derive(Clone)]
 pub struct VerifiedIdentity {
     pub provider_slot: u16,
-    pub principal_uid: u32,
-    pub mapped_local_uid: u32,
+    pub principal_uid: Option<Uid>,
+    pub mapped_uid: Option<Uid>,
     pub auth_tier: u8,
-    pub claims_mask: u64,
+    pub granted_groups: IdSet64,
     pub policy_seq: u64,
     /// Connection-derived anonymous fairness bucket (masked to 32 children).
     pub anon_child_bucket: u32,
 }
 
+impl core::fmt::Debug for VerifiedIdentity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VerifiedIdentity")
+            .field("provider_slot", &self.provider_slot)
+            .field("principal_uid", &self.principal_uid)
+            .field("mapped_uid", &self.mapped_uid)
+            .field("auth_tier", &self.auth_tier)
+            .field("granted_groups", &self.granted_groups.iter().collect::<alloc::vec::Vec<_>>())
+            .field("policy_seq", &self.policy_seq)
+            .field("anon_child_bucket", &self.anon_child_bucket)
+            .finish()
+    }
+}
+
+impl PartialEq for VerifiedIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.provider_slot == other.provider_slot
+            && self.principal_uid == other.principal_uid
+            && self.mapped_uid == other.mapped_uid
+            && self.auth_tier == other.auth_tier
+            && self.granted_groups.len() == other.granted_groups.len()
+            && self.granted_groups.iter().eq(other.granted_groups.iter())
+            && self.policy_seq == other.policy_seq
+            && self.anon_child_bucket == other.anon_child_bucket
+    }
+}
+
+impl Eq for VerifiedIdentity {}
+
 impl VerifiedIdentity {
-    pub const fn domain_member(
+    pub fn domain_member(
         provider_slot: u16,
-        principal_uid: u32,
-        mapped_local_uid: u32,
+        principal_uid: Uid,
+        mapped_uid: Uid,
         policy_seq: u64,
     ) -> Self {
         Self {
             provider_slot,
-            principal_uid,
-            mapped_local_uid,
+            principal_uid: Some(principal_uid),
+            mapped_uid: Some(mapped_uid),
             auth_tier: 2,
-            claims_mask: 0,
+            granted_groups: IdSet64::new(),
             policy_seq,
             anon_child_bucket: 0,
         }
     }
 
-    pub const fn with_claims(mut self, claims_mask: u64) -> Self {
-        self.claims_mask = claims_mask;
+    pub fn with_granted_groups(mut self, granted_groups: IdSet64) -> Self {
+        self.granted_groups = granted_groups;
         self
     }
 
-    pub const fn with_policy_seq(mut self, policy_seq: u64) -> Self {
+    pub fn with_policy_seq(mut self, policy_seq: u64) -> Self {
         self.policy_seq = policy_seq;
         self
     }
 
-    pub const fn federated(
+    pub fn federated(
         provider_slot: u16,
-        principal_uid: u32,
-        mapped_local_uid: u32,
+        principal_uid: Uid,
+        mapped_uid: Uid,
         policy_seq: u64,
     ) -> Self {
         Self {
             provider_slot,
-            principal_uid,
-            mapped_local_uid,
+            principal_uid: Some(principal_uid),
+            mapped_uid: Some(mapped_uid),
             auth_tier: 1,
-            claims_mask: 0,
+            granted_groups: IdSet64::new(),
             policy_seq,
             anon_child_bucket: 0,
         }
     }
 
-    pub const fn anonymous(child_bucket: u32, policy_seq: u64) -> Self {
+    pub fn anonymous(child_bucket: u32, policy_seq: u64) -> Self {
         Self {
             provider_slot: 0,
-            principal_uid: ANON_UID,
-            mapped_local_uid: ANON_UID,
+            principal_uid: None,
+            mapped_uid: None,
             auth_tier: 0,
-            claims_mask: 0,
+            granted_groups: IdSet64::new(),
             policy_seq,
             anon_child_bucket: child_bucket & (MAX_ANON_CHILDREN - 1),
         }
     }
 
-    pub const fn system_pool(policy_seq: u64) -> Self {
+    pub fn system_pool(policy_seq: u64) -> Self {
         Self {
             provider_slot: 0,
-            principal_uid: 0,
-            mapped_local_uid: 0,
+            principal_uid: None,
+            mapped_uid: None,
             auth_tier: SYSTEM_AUTH_TIER,
-            claims_mask: 0,
+            granted_groups: IdSet64::new(),
             policy_seq,
             anon_child_bucket: 0,
         }
@@ -153,8 +333,10 @@ impl VerifiedIdentity {
     pub fn validate(&self) -> Result<(), QuotaRejectReason> {
         match self.auth_tier {
             0 => {
-                if self.principal_uid == ANON_UID && self.mapped_local_uid == ANON_UID
-                    && self.provider_slot == 0
+                if self.provider_slot == 0
+                    && self.principal_uid.is_none()
+                    && self.mapped_uid.is_none()
+                    && self.granted_groups.is_empty()
                 {
                     Ok(())
                 } else {
@@ -162,20 +344,19 @@ impl VerifiedIdentity {
                 }
             }
             1 => {
-                let valid_uid = self.principal_uid >= FEDERATED_UID_HIGH_BIT
-                    && self.principal_uid != ANON_UID;
-                let valid_mapped = self.mapped_local_uid >= FEDERATED_UID_HIGH_BIT
-                    && self.mapped_local_uid != ANON_UID;
-                if valid_uid && valid_mapped {
+                if self.provider_slot != 0
+                    && self.principal_uid.is_some()
+                    && self.mapped_uid.is_some()
+                {
                     Ok(())
                 } else {
                     Err(QuotaRejectReason::InvalidIdentity)
                 }
             }
             2 => {
-                if self.principal_uid < FEDERATED_UID_HIGH_BIT
-                    && self.mapped_local_uid < FEDERATED_UID_HIGH_BIT
-                    && self.mapped_local_uid != ANON_UID
+                if self.provider_slot == 0
+                    && self.principal_uid.is_some()
+                    && self.principal_uid == self.mapped_uid
                 {
                     Ok(())
                 } else {
@@ -183,7 +364,11 @@ impl VerifiedIdentity {
                 }
             }
             SYSTEM_AUTH_TIER => {
-                if self.principal_uid == 0 && self.mapped_local_uid == 0 && self.provider_slot == 0 {
+                if self.provider_slot == 0
+                    && self.principal_uid.is_none()
+                    && self.mapped_uid.is_none()
+                    && self.granted_groups.is_empty()
+                {
                     Ok(())
                 } else {
                     Err(QuotaRejectReason::InvalidIdentity)
@@ -194,29 +379,28 @@ impl VerifiedIdentity {
     }
 
     pub const fn is_anonymous(&self) -> bool {
-        self.auth_tier == 0 && self.principal_uid == ANON_UID
+        self.auth_tier == 0 && self.principal_uid.is_none()
     }
 
-    fn owner_key(&self) -> u64 {
+    fn owner_key(&self) -> Option<QuotaOwnerKey> {
         match self.auth_tier {
-            0 => (KIND_ANON_CHILD << KEY_KIND_SHIFT)
-                | (self.anon_child_bucket as u64 & (MAX_ANON_CHILDREN as u64 - 1)),
-            1 => {
-                (KIND_FEDERATED << KEY_KIND_SHIFT)
-                    | ((self.provider_slot as u64) << 32)
-                    | (self.principal_uid as u64)
-            }
-            2 => {
-                (KIND_DOMAIN << KEY_KIND_SHIFT)
-                    | ((self.provider_slot as u64) << 32)
-                    | (self.principal_uid as u64)
-            }
-            SYSTEM_AUTH_TIER => {
-                (KIND_SYSTEM << KEY_KIND_SHIFT)
-                    | ((self.provider_slot as u64) << 32)
-                    | (self.principal_uid as u64)
-            }
-            _ => 0,
+            0 => Some(QuotaOwnerKey::anonymous()),
+            1 => self
+                .principal_uid
+                .map(|uid| QuotaOwnerKey::federated(self.provider_slot, uid)),
+            2 => self.principal_uid.map(QuotaOwnerKey::domain_member),
+            SYSTEM_AUTH_TIER => Some(QuotaOwnerKey::system()),
+            _ => None,
+        }
+    }
+
+    fn meter_key(&self) -> Option<MeterKey> {
+        if self.is_anonymous() {
+            Some(MeterKey::AnonChild(
+                self.anon_child_bucket & (MAX_ANON_CHILDREN - 1),
+            ))
+        } else {
+            self.owner_key().map(MeterKey::Owner)
         }
     }
 }
@@ -235,12 +419,13 @@ pub enum RequestKind {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct FidToken {
-    owner_key: u64,
+    key: MeterKey,
+    owner_key: QuotaOwnerKey,
     anon_parent: bool,
 }
 
 impl FidToken {
-    pub const fn owner_key(self) -> u64 {
+    pub const fn owner_key(self) -> QuotaOwnerKey {
         self.owner_key
     }
 
@@ -258,7 +443,7 @@ pub struct ChargeReceipt {
     charged_bytes: u32,
     effective_byte_rate: u64,
     fid_token: Option<FidToken>,
-    slot_key: u64,
+    key: MeterKey,
     anon: bool,
 }
 
@@ -272,7 +457,7 @@ impl ChargeReceipt {
             charged_bytes: 0,
             effective_byte_rate: 0,
             fid_token: None,
-            slot_key: 0,
+            key: MeterKey::Empty,
             anon: false,
         }
     }
@@ -313,14 +498,16 @@ pub struct MeterSnapshot {
     pub open_fids: u32,
     pub throttle_events_window: u32,
     pub shaping_active: bool,
-    pub quota_id: u16,
+    pub quota_id: Option<QuotaProfileId>,
     pub last_activity_ms: u64,
 }
 
 #[repr(align(64))]
 pub struct MeterSlot {
     lock: AtomicU32,
-    owner_key: AtomicU64,
+    owner_kind: AtomicU32,
+    owner_slot: AtomicU32,
+    owner_uid: AtomicU64,
     quota_id: AtomicU32,
     open_fids: AtomicU32,
     throttle_events: AtomicU32,
@@ -336,7 +523,9 @@ impl MeterSlot {
     pub const fn new() -> Self {
         Self {
             lock: AtomicU32::new(0),
-            owner_key: AtomicU64::new(0),
+            owner_kind: AtomicU32::new(0),
+            owner_slot: AtomicU32::new(0),
+            owner_uid: AtomicU64::new(0),
             quota_id: AtomicU32::new(0),
             open_fids: AtomicU32::new(0),
             throttle_events: AtomicU32::new(0),
@@ -349,20 +538,31 @@ impl MeterSlot {
         }
     }
 
-    const fn with_owner(owner_key: u64) -> Self {
-        Self {
-            lock: AtomicU32::new(0),
-            owner_key: AtomicU64::new(owner_key),
-            quota_id: AtomicU32::new(0),
-            open_fids: AtomicU32::new(0),
-            throttle_events: AtomicU32::new(0),
-            throttle_tick: AtomicU32::new(0),
-            last_byte_rate: AtomicU64::new(0),
-            last_iops_rate: AtomicU32::new(0),
-            last_activity_ms: AtomicU64::new(0),
-            byte_meter: GcraMeter::new(),
-            iops_meter: GcraMeter::new(),
-        }
+    fn with_key(key: MeterKey) -> Self {
+        let slot = Self::new();
+        slot.store_key(key);
+        slot
+    }
+
+    fn load_key(&self) -> MeterKey {
+        decode_meter_key(
+            self.owner_kind.load(Ordering::Acquire),
+            self.owner_slot.load(Ordering::Relaxed),
+            self.owner_uid.load(Ordering::Relaxed),
+        )
+    }
+
+    fn store_key(&self, key: MeterKey) {
+        let (kind, slot, uid) = encode_meter_key(key);
+        self.owner_slot.store(slot, Ordering::Relaxed);
+        self.owner_uid.store(uid, Ordering::Relaxed);
+        self.owner_kind.store(kind, Ordering::Release);
+    }
+
+    fn clear_key(&self) {
+        self.owner_kind.store(0, Ordering::Release);
+        self.owner_slot.store(0, Ordering::Relaxed);
+        self.owner_uid.store(0, Ordering::Relaxed);
     }
 
     fn lock_slot(&self) -> SlotGuard<'_> {
@@ -387,7 +587,7 @@ impl MeterSlot {
         self.last_activity_ms.store(now_ms, Ordering::Relaxed);
     }
 
-    fn prepare_rates(&self, quota_id: u16, byte_rate: u64, iops_rate: u64, now_ns: u64) {
+    fn prepare_rates(&self, quota_id: Option<QuotaProfileId>, byte_rate: u64, iops_rate: u64, now_ns: u64) {
         let old_byte = self.last_byte_rate.load(Ordering::Relaxed);
         if old_byte != 0 && old_byte != byte_rate {
             self.byte_meter.rebase_debt(now_ns, old_byte, byte_rate);
@@ -398,7 +598,7 @@ impl MeterSlot {
         }
         self.last_byte_rate.store(byte_rate, Ordering::Relaxed);
         self.last_iops_rate.store(encode_iops_rate(iops_rate), Ordering::Relaxed);
-        self.quota_id.store(quota_id as u32, Ordering::Relaxed);
+        self.quota_id.store(encode_quota_id(quota_id), Ordering::Relaxed);
     }
 
     fn acquire_fid(&self, limit: u16) -> bool {
@@ -446,7 +646,7 @@ impl MeterSlot {
             open_fids: self.open_fids.load(Ordering::Relaxed),
             throttle_events_window,
             shaping_active: throttle_events_window > 0 || scales.shaping_active(),
-            quota_id: self.quota_id.load(Ordering::Relaxed) as u16,
+            quota_id: decode_quota_id(self.quota_id.load(Ordering::Relaxed)),
             last_activity_ms: self.last_activity_ms.load(Ordering::Relaxed),
         }
     }
@@ -475,7 +675,7 @@ impl PrincipalMeterTable {
         }
         Self {
             shards: shards.into_boxed_slice(),
-            anon_parent: MeterSlot::with_owner(ANON_PARENT_KEY),
+            anon_parent: MeterSlot::with_key(MeterKey::Owner(QuotaOwnerKey::anonymous())),
         }
     }
 
@@ -486,7 +686,7 @@ impl PrincipalMeterTable {
 
     fn with_existing<R>(
         &self,
-        key: u64,
+        key: MeterKey,
         f: impl FnOnce(&MeterSlot) -> R,
     ) -> Option<R> {
         let (shard_idx, start) = hash_shard(key);
@@ -494,7 +694,7 @@ impl PrincipalMeterTable {
         for offset in 0..SLOTS_PER_SHARD {
             let slot = &shard[(start + offset) & (SLOTS_PER_SHARD - 1)];
             let _guard = slot.lock_slot();
-            if slot.owner_key.load(Ordering::Relaxed) == key {
+            if slot.load_key() == key {
                 return Some(f(slot));
             }
         }
@@ -503,7 +703,7 @@ impl PrincipalMeterTable {
 
     fn with_slot_or_claim<R>(
         &self,
-        key: u64,
+        key: MeterKey,
         now_ns: u64,
         now_ms: u64,
         mut f: impl FnMut(&MeterSlot) -> R,
@@ -514,15 +714,15 @@ impl PrincipalMeterTable {
             for offset in 0..SLOTS_PER_SHARD {
                 let slot = &shard[(start + offset) & (SLOTS_PER_SHARD - 1)];
                 let _guard = slot.lock_slot();
-                let owner = slot.owner_key.load(Ordering::Relaxed);
+                let owner = slot.load_key();
                 if owner == key {
                     return Ok(f(slot));
                 }
-                if owner == 0 {
+                if owner == MeterKey::Empty {
                     slot.clear_metadata(now_ms);
                     let _ = slot.byte_meter.reset_if_idle(now_ns);
                     let _ = slot.iops_meter.reset_if_idle(now_ns);
-                    slot.owner_key.store(key, Ordering::Release);
+                    slot.store_key(key);
                     return Ok(f(slot));
                 }
             }
@@ -535,7 +735,7 @@ impl PrincipalMeterTable {
 
     fn with_anon_slots<R>(
         &self,
-        child_key: u64,
+        child_key: MeterKey,
         now_ns: u64,
         now_ms: u64,
         mut f: impl FnMut(&MeterSlot, &MeterSlot) -> R,
@@ -551,7 +751,7 @@ impl PrincipalMeterTable {
         let mut reclaimed = 0usize;
         for slot in self.shards.iter() {
             let _guard = slot.lock_slot();
-            if slot.owner_key.load(Ordering::Relaxed) == 0 {
+            if slot.load_key() == MeterKey::Empty {
                 continue;
             }
             if slot.open_fids.load(Ordering::Relaxed) != 0 {
@@ -560,7 +760,7 @@ impl PrincipalMeterTable {
             if slot.byte_meter.reset_if_idle(now_ns)
                 && slot.iops_meter.reset_if_idle(now_ns)
             {
-                slot.owner_key.store(0, Ordering::Release);
+                slot.clear_key();
                 slot.clear_metadata(now_ms);
                 reclaimed += 1;
             }
@@ -572,7 +772,7 @@ impl PrincipalMeterTable {
         let mut count = 0usize;
         for slot in self.shards.iter() {
             let _guard = slot.lock_slot();
-            if slot.owner_key.load(Ordering::Relaxed) != 0 {
+            if slot.load_key() != MeterKey::Empty {
                 count += 1;
             }
         }
@@ -586,7 +786,7 @@ impl PrincipalMeterTable {
         &self,
         identity: &VerifiedIdentity,
         profile: &QuotaProfile,
-        quota_id: QuotaProfileId,
+        quota_id: Option<QuotaProfileId>,
         scales: &ClassFeedbackScales,
         kind: RequestKind,
         now_ns: u64,
@@ -627,15 +827,16 @@ impl PrincipalMeterTable {
             MAX_SERVER_PACE_NS
         };
         let (byte_rate, iops_rate) = effective_rates(profile, scales);
-        let quota_raw = quota_id.raw();
-        let owner_key = identity.owner_key();
-        if owner_key == 0 {
+        let Some(meter_key) = identity.meter_key() else {
             return QuotaVerdict::Reject { reason: QuotaRejectReason::InvalidIdentity };
-        }
+        };
+        let Some(owner_key) = identity.owner_key() else {
+            return QuotaVerdict::Reject { reason: QuotaRejectReason::InvalidIdentity };
+        };
         let anon = identity.is_anonymous();
         let result = if anon {
             self.with_anon_slots(
-                owner_key,
+                meter_key,
                 now_ns,
                 now_ms,
                 |parent, child| {
@@ -643,30 +844,32 @@ impl PrincipalMeterTable {
                         Some(parent),
                         child,
                         profile,
-                        quota_raw,
+                        quota_id,
                         byte_rate,
                         iops_rate,
                         kind,
                         now_ns,
                         now_ms,
                         max_pace_ns,
+                        meter_key,
                         owner_key,
                     )
                 },
             )
         } else {
-            self.with_slot_or_claim(owner_key, now_ns, now_ms, |slot| {
+            self.with_slot_or_claim(meter_key, now_ns, now_ms, |slot| {
                 self.charge_on_pair(
                     None,
                     slot,
                     profile,
-                    quota_raw,
+                    quota_id,
                     byte_rate,
                     iops_rate,
                     kind,
                     now_ns,
                     now_ms,
                     max_pace_ns,
+                    meter_key,
                     owner_key,
                 )
             })
@@ -698,14 +901,15 @@ impl PrincipalMeterTable {
         parent: Option<&MeterSlot>,
         child: &MeterSlot,
         profile: &QuotaProfile,
-        quota_id: u16,
+        quota_id: Option<QuotaProfileId>,
         byte_rate: u64,
         iops_rate: u64,
         kind: RequestKind,
         now_ns: u64,
         now_ms: u64,
         max_pace_ns: u64,
-        owner_key: u64,
+        key: MeterKey,
+        owner_key: QuotaOwnerKey,
     ) -> Result<(RateDecision, ChargeReceipt), QuotaRejectReason> {
         if let Some(parent) = parent {
             parent.prepare_rates(quota_id, byte_rate, iops_rate, now_ns);
@@ -714,7 +918,7 @@ impl PrincipalMeterTable {
         child.prepare_rates(quota_id, byte_rate, iops_rate, now_ns);
         child.last_activity_ms.store(now_ms, Ordering::Relaxed);
         let mut receipt = ChargeReceipt::zero();
-        receipt.slot_key = owner_key;
+        receipt.key = key;
         receipt.anon = parent.is_some();
         receipt.effective_byte_rate = byte_rate;
 
@@ -832,7 +1036,7 @@ impl PrincipalMeterTable {
                         cancel_iops_pair(parent, child, parent_charge, &receipt, now_ns);
                         return Err(QuotaRejectReason::StatefulFidLimitExceeded);
                     }
-                    receipt.fid_token = Some(FidToken { owner_key, anon_parent: parent_fid });
+                    receipt.fid_token = Some(FidToken { key, owner_key, anon_parent: parent_fid });
                 }
                 Ok((decision, receipt))
             }
@@ -848,7 +1052,7 @@ impl PrincipalMeterTable {
             self.anon_parent.record_throttle(now_ms);
             return;
         }
-        let key = identity.owner_key();
+        let Some(key) = identity.meter_key() else { return; };
         let _ = self.with_existing(key, |slot| slot.record_throttle(now_ms));
     }
 
@@ -858,7 +1062,7 @@ impl PrincipalMeterTable {
 
     /// Cancels reserved byte/IOPS debt and releases any minted FID.
     pub fn rollback_charge(&self, receipt: ChargeReceipt, now_ns: u64) {
-        if receipt.slot_key == 0 {
+        if receipt.key == MeterKey::Empty {
             return;
         }
         if receipt.anon {
@@ -873,7 +1077,7 @@ impl PrincipalMeterTable {
                     .iops_meter
                     .cancel_committed(now_ns, receipt.parent_iops_delta_ns);
             }
-            let _ = self.with_existing(receipt.slot_key, |slot| {
+            let _ = self.with_existing(receipt.key, |slot| {
                 if receipt.byte_delta_ns != 0 {
                     slot.byte_meter.cancel_committed(now_ns, receipt.byte_delta_ns);
                 }
@@ -888,7 +1092,7 @@ impl PrincipalMeterTable {
                 self.anon_parent.release_fid();
             }
         } else {
-            let _ = self.with_existing(receipt.slot_key, |slot| {
+            let _ = self.with_existing(receipt.key, |slot| {
                 if receipt.byte_delta_ns != 0 {
                     slot.byte_meter.cancel_committed(now_ns, receipt.byte_delta_ns);
                 }
@@ -906,9 +1110,9 @@ impl PrincipalMeterTable {
         if token.anon_parent {
             let _guard = self.anon_parent.lock_slot();
             self.anon_parent.release_fid();
-            let _ = self.with_existing(token.owner_key, |slot| slot.release_fid());
+            let _ = self.with_existing(token.key, |slot| slot.release_fid());
         } else {
-            let _ = self.with_existing(token.owner_key, |slot| slot.release_fid());
+            let _ = self.with_existing(token.key, |slot| slot.release_fid());
         }
     }
 
@@ -934,14 +1138,14 @@ impl PrincipalMeterTable {
             if refund_parent != 0 {
                 self.anon_parent.byte_meter.cancel_committed(now_ns, refund_parent);
             }
-            let _ = self.with_existing(receipt.slot_key, |slot| {
+            let _ = self.with_existing(receipt.key, |slot| {
                 if refund_slot != 0 {
                     slot.byte_meter.cancel_committed(now_ns, refund_slot);
                 }
             });
             receipt.parent_byte_delta_ns = new_parent_delta.min(receipt.parent_byte_delta_ns);
         } else if refund_slot != 0 {
-            let _ = self.with_existing(receipt.slot_key, |slot| {
+            let _ = self.with_existing(receipt.key, |slot| {
                 slot.byte_meter.cancel_committed(now_ns, refund_slot);
             });
         }
@@ -963,7 +1167,7 @@ impl PrincipalMeterTable {
             let _guard = self.anon_parent.lock_slot();
             return Some(self.anon_parent.snapshot_values(scales, now_ms));
         }
-        let key = identity.owner_key();
+        let key = identity.meter_key()?;
         self.with_existing(key, |slot| slot.snapshot_values(scales, now_ms))
     }
 }
@@ -1043,5 +1247,84 @@ fn cancel_iops_pair(
     }
     if receipt.iops_delta_ns != 0 {
         child.iops_meter.cancel_committed(now_ns, receipt.iops_delta_ns);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crypto::identity::{AuthorityKey, Domain, IssuerId};
+    use crypto::identity::KeyId;
+
+    fn pin(domain: &str, issuer: [u8; 16]) -> RootPin {
+        RootPin {
+            domain: Domain::from_name(domain),
+            key: AuthorityKey {
+                issuer_id: IssuerId::new(issuer).unwrap(),
+                kid: KeyId::new(7).unwrap(),
+                ed25519_pub: [9; 32],
+            },
+        }
+    }
+
+    #[test]
+    fn serving_authority_registry_shares_by_domain_and_issuer_and_bounds() {
+        let a = pin("domain-a", [1; 16]);
+        let a2 = pin("domain-a", [1; 16]);
+        let b = pin("domain-a", [2; 16]);
+        let c = pin("domain-b", [1; 16]);
+        let ta = registry_table_for(&a);
+        assert!(Arc::ptr_eq(&ta, &registry_table_for(&a2)), "same authority shares one table");
+        let tb = registry_table_for(&b);
+        let tc = registry_table_for(&c);
+        assert!(!Arc::ptr_eq(&ta, &tb), "issuer separation");
+        assert!(!Arc::ptr_eq(&ta, &tc), "domain separation");
+        assert!(!Arc::ptr_eq(&tb, &tc));
+
+        let identity = VerifiedIdentity::domain_member(
+            0,
+            crypto::identity::Uid::new(1001).unwrap(),
+            crypto::identity::Uid::new(1001).unwrap(),
+            7,
+        );
+        let profile = QuotaProfile {
+            sustained_bps: 1_000_000,
+            burst_bytes: 100_000,
+            max_iops: 100,
+            max_stateful_fids: 4,
+            qos_class: 1,
+            flags: 0,
+        };
+        let scales = ClassFeedbackScales::nominal();
+        let verdict = ta.charge_request(
+            &identity,
+            &profile,
+            Some(QuotaProfileId::UNLIMITED),
+            &scales,
+            RequestKind::Data { bytes: 128, is_bulk_stream_open: false },
+            1_000_000,
+            1,
+            false,
+            None,
+        );
+        assert!(matches!(verdict, QuotaVerdict::Allow { .. }));
+        for port in [0u8, 1, 2, 3] {
+            let key = ServingAuthorityKey::new([0xA0 + port; 16], [port; 16]);
+            assert!(try_registry_table_for_key(key).is_some());
+        }
+        let mut filled = registry_authority_count();
+        let mut i = 0u8;
+        while filled < MAX_SERVING_AUTHORITIES {
+            let key = ServingAuthorityKey::new([i.wrapping_add(0x90); 16], [i.wrapping_add(0x60); 16]);
+            if try_registry_table_for_key(key).is_some() {
+                filled = registry_authority_count();
+            }
+            i = i.wrapping_add(1);
+            assert!(i != 0, "registry did not fill");
+        }
+        assert_eq!(registry_authority_count(), MAX_SERVING_AUTHORITIES);
+        let overflow = ServingAuthorityKey::new([0xEE; 16], [0xEE; 16]);
+        assert!(try_registry_table_for_key(overflow).is_none(), "bounded at 16");
+        assert!(try_registry_table_for_key(ServingAuthorityKey::from_pin(&a)).is_some());
     }
 }

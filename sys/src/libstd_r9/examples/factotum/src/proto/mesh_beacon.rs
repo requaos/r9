@@ -1,53 +1,37 @@
-//! `proto=mesh_beacon_sign` / `proto=mesh_beacon_verify` — the signed
-//! `MeshBeaconV1` RPCs.
+//! `proto=mesh_beacon_sign` / `proto=mesh_beacon_verify` — canonical
+//! `MeshBeacon` signing and verification RPCs.
 //!
-//! `mesh_beacon_sign dom=<d>`: the client writes one 144-byte To-Be-Signed
-//! body and reads `done <64-byte Ed25519 signature>` under
-//! `"r9 mesh beacon sig"`.  The seed is the `mesh_id` key's `!sign`
-//! private attribute (falling back to `!priv`).
+//! Signing requires exactly one enabled certified `mesh_id` for the domain
+//! whose leaf reference and node ID match the canonical TBS, whose stored
+//! `!sign` seed matches the certificate-bound Ed25519 key, and whose live
+//! chain, root pin, fresh CRL and epoch verify. There is no `!priv` fallback.
 //!
-//! `mesh_beacon_verify dom=<d> [node=<node-hex>]`: the client writes one
-//! 208-byte frame and reads `done ok`, `done revoked` or `done bad`.  The
-//! verifier loads the peer's Ed25519 public key from `mesh_peer` (`sign=`
-//! or `pub=`), checks the frame's domain hash against the local domain,
-//! rejects a `cert_serial` asserted in the loaded `mesh_crl`
-//! (inline or `/n/dom/<dom>/revoked.roar`), and verifies the signature.
-//! When the peer key carries `cert=`, the certificate is verified against
-//! the `mesh_ca` root and the same CRL before the beacon signature.
+//! Verification resolves the exact canonical stored peer credential by full
+//! leaf reference and node ID, requires the independently pinned root and a
+//! fresh complete canonical CRL, verifies the full chain and revocations, and
+//! verifies the signature under the certificate-bound key.
 
-use crypto::cert::{
-    CertFlags, CrlChecker, DalekEd25519, Ed25519Signer, Ed25519Verifier, MeshCert, RoaringCrl,
-    hash_auth_domain,
+use crypto::beacon::{BEACON_SIG_LEN, BEACON_SIGN_LABEL, BeaconKeyPop, MeshBeacon};
+use crypto::identity::{
+    CredentialError, Domain, IssuerId, NodeId, ParsedCredential, Serial,
 };
-use r9_cmdlib::quote;
+use crypto::key::{DalekEd25519, Ed25519Signer};
 
+use crate::crlview;
 use crate::env::Env;
 use crate::keyring::{Key, zeroize_bytes};
+use crate::meshkey::{self, PENDING_ROLE};
 use crate::proto::{ProtoKind, ProtoState};
 use crate::rpc::{CoreCtx, FsState, Phase, RpcOutcome};
-
-use super::noise_ik::{find_key, hex32, load_crl, unhex};
-
-/// The `MeshBeaconV1` magic, body and signature lengths.
-pub const BEACON_MAGIC: &[u8; 6] = b"R9MSH1";
-pub const BEACON_TBS_LEN: usize = 144;
-pub const BEACON_LEN: usize = 208;
-/// The signature's domain separator.
-pub const BEACON_SIGN_DOMAIN: &[u8] = b"r9 mesh beacon sig";
 
 /// One running sign/verify request.
 pub enum BeaconState {
     Sign {
-        seed: [u8; 32],
+        dom: String,
         signature: Option<[u8; 64]>,
     },
     Verify {
-        pubkey: [u8; 32],
-        domain_hash: [u8; 16],
-        crl: RoaringCrl,
-        cert: Option<MeshCert>,
-        ca_pub: Option<[u8; 32]>,
-        epoch: u16,
+        dom: String,
         result: Option<&'static str>,
     },
 }
@@ -61,25 +45,20 @@ impl core::fmt::Debug for BeaconState {
     }
 }
 
-impl Drop for BeaconState {
-    fn drop(&mut self) {
-        if let Self::Sign { seed, .. } = self {
-            zeroize_bytes(seed);
-        }
-    }
-}
-
 pub fn phase_name(_phase: u8) -> Option<&'static str> {
     Some("mesh_beacon")
 }
 
-fn key_attr(key: &Key, name: &str) -> Option<[u8; 32]> {
-    hex32(key.attr.find_val(name)).or_else(|| hex32(key.privattr.find_val(name)))
+struct SeedGuard([u8; 32]);
+
+impl Drop for SeedGuard {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
 }
 
-fn find_peer<E: Env>(ctx: &CoreCtx<'_, E>, dom: &str, node: &str) -> Option<Key> {
-    let extra = if node.is_empty() { String::new() } else { format!("node={}", quote(node)) };
-    find_key(ctx, ProtoKind::MeshPeer, dom, &extra)
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
@@ -89,64 +68,13 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
     };
     let name = fss.proto.map(ProtoKind::name).unwrap_or("");
     if name == "mesh_beacon_sign" {
-        let Some(id) = find_key(ctx, ProtoKind::MeshId, &dom, "") else {
-            return fss.fail(ctx, &format!("mesh_beacon_sign: no mesh_id key for dom {dom}"));
-        };
-        let Some(seed) = key_attr(&id, "!sign").or_else(|| key_attr(&id, "!priv")) else {
-            return fss.fail(ctx, "mesh_beacon_sign: mesh_id has no !sign/!priv seed");
-        };
-        fss.ps = Some(ProtoState::MeshBeaconSign(BeaconState::Sign { seed, signature: None }));
-        fss.phase = Phase::Proto(0);
-        return RpcOutcome::Ok;
-    }
-
-    let node = attr.find_val("node").unwrap_or("").to_string();
-    let Some(peer) = find_peer(ctx, &dom, &node) else {
-        return fss.fail(ctx, &format!("mesh_beacon_verify: no mesh_peer key for dom {dom}"));
-    };
-    let Some(pubkey) = key_attr(&peer, "sign").or_else(|| key_attr(&peer, "pub")) else {
-        return fss.fail(ctx, "mesh_beacon_verify: mesh_peer has no sign/pub key");
-    };
-    let cert = match peer.attr.find_val("cert") {
-        Some(hex) => match unhex(hex).and_then(|b| MeshCert::from_bytes(&b).ok()) {
-            Some(cert) => Some(cert),
-            None => return fss.fail(ctx, "mesh_beacon_verify: peer cert is malformed"),
-        },
-        None => None,
-    };
-    let (crl, ca_pub, epoch) = if let Some(ca) = find_key(ctx, ProtoKind::MeshCa, &dom, "") {
-        let Some(ca_pub) = hex32(ca.attr.find_val("pub")) else {
-            return fss.fail(ctx, "mesh_beacon_verify: mesh_ca has no valid pub");
-        };
-        let epoch = ca
-            .attr
-            .find_val("epoch")
-            .and_then(|v| v.parse::<u16>().ok())
-            .unwrap_or(0);
-        let crl = match load_crl(ctx, &dom, &ca_pub) {
-            Ok(crl) => crl,
-            Err(e) => return fss.fail(ctx, &format!("mesh_beacon_verify: {e}")),
-        };
-        (crl, Some(ca_pub), epoch)
+        fss.ps = Some(ProtoState::MeshBeaconSign(BeaconState::Sign {
+            dom,
+            signature: None,
+        }));
     } else {
-        if cert.is_some() {
-            return fss.fail(ctx, "mesh_beacon_verify: peer cert requires mesh_ca");
-        }
-        let crl = match load_crl(ctx, &dom, &[0u8; 32]) {
-            Ok(crl) => crl,
-            Err(e) => return fss.fail(ctx, &format!("mesh_beacon_verify: {e}")),
-        };
-        (crl, None, 0)
-    };
-    fss.ps = Some(ProtoState::MeshBeaconVerify(BeaconState::Verify {
-        pubkey,
-        domain_hash: hash_auth_domain(&dom),
-        crl,
-        cert,
-        ca_pub,
-        epoch,
-        result: None,
-    }));
+        fss.ps = Some(ProtoState::MeshBeaconVerify(BeaconState::Verify { dom, result: None }));
+    }
     fss.phase = Phase::Proto(0);
     RpcOutcome::Ok
 }
@@ -195,35 +123,27 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
         return fss.fail(ctx, "mesh_beacon: no state");
     };
     match ps {
-        ProtoState::MeshBeaconSign(BeaconState::Sign { seed, signature }) => {
-            if data.len() != BEACON_TBS_LEN || signature.is_some() {
+        ProtoState::MeshBeaconSign(BeaconState::Sign { dom, signature }) => {
+            if signature.is_some() {
                 return fss.phase_error("write");
             }
-            *signature = Some(DalekEd25519.sign(seed, BEACON_SIGN_DOMAIN, data));
-            fss.phase = Phase::Proto(1);
-            RpcOutcome::Ok
+            let dom = dom.clone();
+            match sign_tbs(ctx, &dom, data) {
+                Ok(sig) => {
+                    *signature = Some(sig);
+                    fss.phase = Phase::Proto(1);
+                    RpcOutcome::Ok
+                }
+                Err(e) => fss.fail(ctx, &format!("mesh_beacon_sign: {e}")),
+            }
         }
-        ProtoState::MeshBeaconVerify(BeaconState::Verify {
-            pubkey,
-            domain_hash,
-            crl,
-            cert,
-            ca_pub,
-            epoch,
-            result,
-        }) => {
-            if data.len() != BEACON_LEN || result.is_some() {
+        ProtoState::MeshBeaconVerify(BeaconState::Verify { dom, result }) => {
+            if result.is_some() {
                 return fss.phase_error("write");
             }
-            *result = Some(verify_frame(
-                pubkey,
-                domain_hash,
-                crl,
-                cert.as_ref(),
-                ca_pub.as_ref(),
-                *epoch,
-                data,
-            ));
+            let dom = dom.clone();
+            let verdict = verify_frame(ctx, &dom, data);
+            *result = Some(verdict);
             fss.phase = Phase::Proto(1);
             RpcOutcome::Ok
         }
@@ -231,61 +151,230 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn verify_frame(
-    pubkey: &[u8; 32],
-    domain_hash: &[u8; 16],
-    crl: &RoaringCrl,
-    cert: Option<&MeshCert>,
-    ca_pub: Option<&[u8; 32]>,
-    epoch: u16,
-    frame: &[u8],
-) -> &'static str {
-    if &frame[0..6] != BEACON_MAGIC || u16::from_le_bytes([frame[6], frame[7]]) != 1 {
+fn sign_tbs<E: Env>(ctx: &mut CoreCtx<'_, E>, dom: &str, data: &[u8]) -> Result<[u8; 64], String> {
+    let beacon = MeshBeacon::decode_tbs(data).map_err(|e| format!("TBS refused: {e}"))?;
+    if beacon.encode_tbs().map_err(|e| format!("TBS refused: {e}"))? != data {
+        return Err("TBS is not canonical".into());
+    }
+    let domain = Domain::from_name(dom);
+    if beacon.domain_hash != domain.0 {
+        return Err(format!("TBS is not for dom {dom}"));
+    }
+    let keys: Vec<Key> = ctx
+        .ring
+        .keys()
+        .iter()
+        .filter(|k| {
+            k.proto == ProtoKind::MeshId
+                && k.attr.find_val("dom") == Some(dom)
+                && k.attr.find("disabled").is_none()
+                && k.attr.find_val("role") != Some(PENDING_ROLE)
+                && k.attr.find("cred").is_some()
+        })
+        .cloned()
+        .collect();
+    let mut candidates = Vec::new();
+    for key in keys {
+        let (_bytes, parsed) =
+            meshkey::credential_for_key(ctx, &key).map_err(|e| format!("credential refused: {e}"))?;
+        let leaf = parsed.leaf();
+        if leaf.fields.reference.domain != domain {
+            continue;
+        }
+        if leaf.fields.node_id().0 != beacon.node_id {
+            continue;
+        }
+        if leaf.fields.reference.issuer_id.as_bytes() != &beacon.issuer_id {
+            continue;
+        }
+        if leaf.fields.reference.serial.get() != beacon.serial {
+            continue;
+        }
+        candidates.push((key, parsed));
+    }
+    if candidates.is_empty() {
+        return Err(format!("no certified mesh_id matches the TBS for dom {dom}"));
+    }
+    if candidates.len() != 1 {
+        return Err("ambiguous certified mesh_id matches the TBS".into());
+    }
+    let (key, parsed) = candidates.pop().expect("checked one candidate");
+    let leaf = parsed.leaf();
+    let Some(mut seed) = key.privattr.find_val("!sign").and_then(meshkey::key32) else {
+        return Err("matching mesh_id has no !sign seed".into());
+    };
+    let seed = SeedGuard(std::mem::take(&mut seed));
+    let derived = DalekEd25519.pubkey_from_seed(&seed.0);
+    let Some(bound) = leaf.fields.beacon_signing_pub() else {
+        return Err("credential has no beacon signing key".into());
+    };
+    if derived != *bound {
+        return Err("stored !sign does not match the certificate beacon key".into());
+    }
+    if let Some(sign_attr) = key.attr.find_val("sign")
+        && meshkey::key32(sign_attr) != Some(derived)
+    {
+        return Err("mesh_id sign= does not match the certificate beacon key".into());
+    }
+    if let Some(pub_attr) = key.attr.find_val("pub")
+        && meshkey::key32(pub_attr) != Some(leaf.fields.static_x25519_pub)
+    {
+        return Err("mesh_id pub= does not match the credential static key".into());
+    }
+    if let Some(node_attr) = key.attr.find_val("node")
+        && node_attr.parse::<NodeId>().map(|n| n.0).ok() != Some(beacon.node_id)
+    {
+        return Err("mesh_id node= does not match the TBS node ID".into());
+    }
+    let (pin, ca_epoch, view, state) =
+        crlview::load_for(ctx, dom).map_err(|e| format!("trust refused: {e}"))?;
+    let now = ctx.env.now_unix();
+    let fresh = state.fresh(now).map_err(|e| format!("CRL refused: {e:?}"))?;
+    let epoch = view.epoch(ca_epoch);
+    let verified = parsed
+        .verify(&pin, &leaf.fields.static_x25519_pub, epoch, &fresh)
+        .map_err(|e| format!("credential refused: {e:?}"))?;
+    let _ = verified;
+    DalekEd25519
+        .try_sign(&seed.0, BEACON_SIGN_LABEL, data)
+        .ok_or_else(|| "signing failed".into())
+}
+
+fn verify_frame<E: Env>(ctx: &mut CoreCtx<'_, E>, dom: &str, frame: &[u8]) -> &'static str {
+    let Ok(beacon) = MeshBeacon::decode_wire(frame) else {
+        return "bad";
+    };
+    let domain = Domain::from_name(dom);
+    if beacon.domain_hash != domain.0 {
         return "bad";
     }
-    if frame[34..50] != domain_hash[..] {
+    if beacon.encode_wire().map_or(true, |wire| wire != frame) {
         return "bad";
     }
-    let serial = u32::from_le_bytes([frame[90], frame[91], frame[92], frame[93]]);
-    if crl.is_serial_revoked(serial) {
-        return "revoked";
+    let Ok(parsed) = resolve_peer_credential(ctx, dom, &domain, &beacon) else {
+        return "bad";
+    };
+    let leaf = parsed.leaf();
+    if leaf.fields.reference.domain != domain
+        || leaf.fields.node_id().0 != beacon.node_id
+        || leaf.fields.reference.issuer_id.as_bytes() != &beacon.issuer_id
+        || leaf.fields.reference.serial.get() != beacon.serial
+    {
+        return "bad";
     }
-    if let Some(cert) = cert {
-        let Some(ca_pub) = ca_pub else {
-            return "bad";
+    let Some(pubkey) = leaf.fields.beacon_signing_pub() else {
+        return "bad";
+    };
+    let tbs_len = frame.len() - BEACON_SIG_LEN;
+    let mut signature = [0u8; 64];
+    signature.copy_from_slice(&frame[tbs_len..]);
+    if !DalekEd25519.verify_strict_checked(
+        pubkey,
+        BEACON_SIGN_LABEL,
+        &frame[..tbs_len],
+        &signature,
+    ) {
+        return "bad";
+    }
+    let Ok((pin, ca_epoch, view, state)) = crlview::load_for(ctx, dom) else {
+        return "bad";
+    };
+    let now = ctx.env.now_unix();
+    let Ok(fresh) = state.fresh(now) else {
+        return "bad";
+    };
+    let epoch = view.epoch(ca_epoch);
+    match parsed.verify(&pin, &leaf.fields.static_x25519_pub, epoch, &fresh) {
+        Ok(_) => "ok",
+        Err(
+            CredentialError::RevokedCertificate(_)
+            | CredentialError::RevokedUser(..)
+            | CredentialError::BelowEpochFloor,
+        ) => "revoked",
+        Err(_) => "bad",
+    }
+}
+
+fn matches_beacon(parsed: &ParsedCredential, domain: Domain, beacon: &MeshBeacon) -> bool {
+    let leaf = parsed.leaf();
+    leaf.fields.reference.domain == domain
+        && leaf.fields.node_id().0 == beacon.node_id
+        && leaf.fields.reference.issuer_id.as_bytes() == &beacon.issuer_id
+        && leaf.fields.reference.serial.get() == beacon.serial
+}
+
+fn resolve_peer_credential<E: Env>(
+    ctx: &mut CoreCtx<'_, E>,
+    dom: &str,
+    domain: &Domain,
+    beacon: &MeshBeacon,
+) -> Result<ParsedCredential, String> {
+    let keys: Vec<Key> = ctx
+        .ring
+        .keys()
+        .iter()
+        .filter(|k| {
+            k.proto == ProtoKind::MeshPeer
+                && k.attr.find_val("dom") == Some(dom)
+                && k.attr.find("disabled").is_none()
+                && (k.attr.find("cred").is_some() || k.attr.find("path").is_some())
+        })
+        .cloned()
+        .collect();
+    let mut chosen: Option<(Vec<u8>, ParsedCredential)> = None;
+    let mut conflict = false;
+    for key in keys {
+        let Ok((bytes, parsed)) = meshkey::credential_for_key(ctx, &key) else {
+            continue;
         };
-        if frame[18..34] != cert.node_id[..] || serial != cert.serial_id() {
-            return "bad";
-        }
-        if crl.is_serial_revoked(cert.serial_id())
-            || (cert.principal_uid() != 0 && crl.is_principal_revoked(cert.principal_uid()))
-            || cert.valid_from_epoch() < crl.min_valid_epoch()
+        if let Some(node) = key.attr.find_val("node")
+            && node.parse::<NodeId>().map(|n| n.0).ok() != Some(beacon.node_id)
         {
-            return "revoked";
+            continue;
         }
-        if cert
-            .verify(
-                &DalekEd25519,
-                crl,
-                domain_hash,
-                ca_pub,
-                CertFlags::NODE,
-                epoch,
-                None,
-            )
-            .is_err()
+        if let Some(issuer) = key.attr.find_val("issuer")
+            && issuer.parse::<IssuerId>().map(|i| *i.as_bytes()).ok()
+                != Some(beacon.issuer_id)
         {
-            return "bad";
+            continue;
+        }
+        if let Some(serial) = key.attr.find_val("serial")
+            && serial.parse::<Serial>().map(|s| s.get()).ok() != Some(beacon.serial)
+        {
+            continue;
+        }
+        if !matches_beacon(&parsed, *domain, beacon) {
+            continue;
+        }
+        match &chosen {
+            Some((existing, _)) if existing != &bytes => conflict = true,
+            Some(_) => {}
+            None => chosen = Some((bytes, parsed)),
         }
     }
-    let mut sig = [0u8; 64];
-    sig.copy_from_slice(&frame[BEACON_TBS_LEN..BEACON_LEN]);
-    if DalekEd25519.verify_strict(pubkey, BEACON_SIGN_DOMAIN, &frame[..BEACON_TBS_LEN], &sig) {
-        "ok"
-    } else {
-        "bad"
+    if conflict {
+        return Err("conflicting stored peer credentials".into());
     }
+    if let Some((_, parsed)) = chosen {
+        return Ok(parsed);
+    }
+    let path = format!("/n/dom/{dom}/peers/{}.cred", hex(&beacon.node_id));
+    let raw = ctx
+        .env
+        .read_file(&path)
+        .map_err(|e| format!("no stored credential for node: {e}"))?;
+    let (_, parsed) = meshkey::credential_from_bytes(&raw)?;
+    if !matches_beacon(&parsed, *domain, beacon) {
+        return Err("stored credential does not match the beacon".into());
+    }
+    Ok(parsed)
+}
+
+/// Canonical `BeaconKeyPop` helper for a `mesh_id` key: signs the 148-byte
+/// message under `r9 mesh beacon key pop\0`, requiring the key's public
+/// `pub=`/`sign=` fields and stored `!sign` seed to match exactly.
+pub fn sign_key_pop(key: &Key, pop: &BeaconKeyPop) -> Result<[u8; 64], String> {
+    meshkey::sign_beacon_key_pop(key, pop)
 }
 
 fn copy_out(out: &mut [u8], bytes: &[u8]) -> RpcOutcome {

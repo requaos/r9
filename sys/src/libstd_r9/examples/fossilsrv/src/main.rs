@@ -10,7 +10,7 @@
 //! `--index` names an `R9VIDX01` disk index device; `--budget` bounds the
 //! hot RAM index cache and the Fossil block cache together.
 //! `--format` writes a fresh Venti image and an empty Fossil root.
-//! `--rbac` attaches a signed `R9RBAC01` policy whose trust key comes from
+//! `--rbac` attaches a signed `R9RBAC\0\0` policy whose trust key comes from
 //! `--rbac-key` or the sidecar `<policy>.pub`.  `--ctl` names the synthetic
 //! control file (default `/adm/ctl`); `snap`/`gc`/`rbac-reload`/`stats`
 //! are written to it and its read returns the last output.  `--post-srv`
@@ -106,7 +106,10 @@ fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
             "--expected-peer" => {
                 index += 1;
                 let value = args.get(index).ok_or("--expected-peer needs a node id")?;
-                expected_peers.push(meshsession::parse_node_id_hex(value)?);
+                expected_peers.push(
+                    meshsession::crl::hex16(value)
+                        .ok_or_else(|| "node id must be 32 hex digits".to_string())?,
+                );
             }
             "--factotum-ctl" => {
                 index += 1;

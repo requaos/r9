@@ -1,12 +1,11 @@
-//! The domain's revocation list, live: `/n/dom/<dom>/revoked.roar` (the
-//! signed Roaring CRL), verified against the domain authority, re-read when
-//! it changes, and the one freshness rule ([`crl_freshness`]).
+//! Canonical domain revocation list (`R9CRL\0\0\0`), live from
+//! `/n/dom/<dom>/revoked.roar`, verified against the pinned domain authority,
+//! re-read when it changes, and the one freshness rule ([`crl_freshness`]).
 //!
-//! A [`LiveCrl`] is a [`CrlChecker`], so the per-frame checks (cpusrv's
-//! sealed relay, a [`crate::SealedStream`] guard) see each refresh at once.
-//! New sessions call [`LiveCrl::admit_new`] and are refused while the view
-//! is stale; a running session is hung up by [`watch`] when its peer is
-//! revoked.
+//! A [`LiveCrl`] answers full certificate-reference and named-UID revocation
+//! checks from the last verified snapshot. New sessions call
+//! [`LiveCrl::admit_new`] and are refused while the view is stale; a running
+//! session is hung up by [`watch`] when its leaf, parent or user is revoked.
 
 #![forbid(unsafe_code)]
 
@@ -16,8 +15,11 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crypto::cert::{CrlChecker, InlineAuthorityDir, RoaringCrl, SignedCrlHeader};
-use crypto::mac::Blake3;
+use crypto::identity::{
+    AuthorityKey, CertificateRef, CrlError, CrlState, Domain, IssuerId, KeyId, Revocations,
+    RootPin, Uid, VerifiedCrl,
+};
+use crypto::mac::blake3_hash;
 
 use crate::MeshIdentity;
 
@@ -31,16 +33,6 @@ pub fn crl_path(dom: &str) -> String {
 
 /// The freshness rule, the only one (`crypto::crl::freshness`): may a new
 /// mesh session start on this view of the CRL?
-///
-/// * no verified CRL: stale;
-/// * the header publishes no epoch (0): stale (the authority must sign
-///   with `domctl pack-crl epoch=`);
-/// * the epoch is below one already seen: stale (the epoch is monotonic;
-///   an older file is a rollback);
-/// * the wall clock, as a sanity check only: a file dated more than an
-///   epoch in the future, or more than [`MAX_CRL_AGE_EPOCHS`] old, is stale.
-///
-/// The epoch itself comes from the authority, never from the clock.
 pub fn crl_freshness(
     stamp: Option<&CrlStamp>,
     newest_epoch: u16,
@@ -49,23 +41,18 @@ pub fn crl_freshness(
     crypto::crl::freshness(stamp, newest_epoch, now_unix).into_result().map_err(|f| f.to_string())
 }
 
-/// Verify a `revoked.roar` image: the envelope, the authority's signature
-/// (a delegated signer's certificate checked at `current_epoch`) and the
-/// two bitmaps.  `min_seq` refuses a rollback.
+/// Verify one canonical domain CRL image against its pinned root.
 pub fn decode_crl(
     raw: &[u8],
-    dom: &str,
-    authority: &InlineAuthorityDir,
-    current_epoch: u16,
-    min_seq: u64,
-) -> Result<(RoaringCrl, SignedCrlHeader), String> {
-    crypto::crl::decode_crl(raw, dom, authority, current_epoch, min_seq)
-        .map_err(|e| format!("domain CRL: {e:?}"))
+    pin: &RootPin,
+    published_unix: u64,
+) -> Result<VerifiedCrl, String> {
+    VerifiedCrl::verify(raw, pin, published_unix).map_err(|e| format!("domain CRL: {e:?}"))
 }
 
 /// The authority key a factotum `ctl` listing pins for `dom`
-/// (`key proto=mesh_ca dom=<dom> kid=<k> ... pub=<64 hex>`).
-pub fn authority_from_ctl(ctl: &str, dom: &str) -> Option<InlineAuthorityDir> {
+/// (`key proto=mesh_ca dom=<dom> kid=<k> pub=<64 hex> issuer=<32 hex>`).
+pub fn root_pin_from_ctl(ctl: &str, dom: &str) -> Option<RootPin> {
     ctl.lines().find_map(|line| {
         let attr = |name: &str| {
             line.split_whitespace().find_map(|w| w.strip_prefix(name)?.strip_prefix('='))
@@ -73,9 +60,17 @@ pub fn authority_from_ctl(ctl: &str, dom: &str) -> Option<InlineAuthorityDir> {
         if attr("proto") != Some("mesh_ca") || attr("dom") != Some(dom) {
             return None;
         }
-        let kid = attr("kid").and_then(|k| k.parse().ok()).unwrap_or(1);
-        let key = hex32(attr("pub")?)?;
-        Some(InlineAuthorityDir { root_kid: kid, root_ed25519_pub: key, delegated: None })
+        let kid = KeyId::new(attr("kid")?.parse().ok()?).ok()?;
+        let ed25519_pub = hex32(attr("pub")?)?;
+        if ed25519_pub == [0; 32] {
+            return None;
+        }
+        let issuer = hex16(attr("issuer")?)?;
+        let issuer_id = IssuerId::new(issuer).ok()?;
+        Some(RootPin {
+            domain: Domain::from_name(dom),
+            key: AuthorityKey { issuer_id, kid, ed25519_pub },
+        })
     })
 }
 
@@ -95,12 +90,23 @@ pub fn crl_path_from_ctl(ctl: &str, dom: &str) -> Option<String> {
 
 /// 64 hex digits.
 pub fn hex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
+    let bytes = hex_bytes(s)?;
+    bytes.try_into().ok()
+}
+
+/// 32 hex digits.
+pub fn hex16(s: &str) -> Option<[u8; 16]> {
+    let bytes = hex_bytes(s)?;
+    bytes.try_into().ok()
+}
+
+fn hex_bytes(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 || !s.is_ascii() {
         return None;
     }
-    let mut out = [0u8; 32];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for i in (0..s.len()).step_by(2) {
+        out.push(u8::from_str_radix(s.get(i..i + 2)?, 16).ok()?);
     }
     Some(out)
 }
@@ -112,9 +118,8 @@ pub fn wall_clock() -> u64 {
 
 type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
 
-#[derive(Default)]
 struct State {
-    crl: RoaringCrl,
+    crl: CrlState,
     stamp: Option<CrlStamp>,
     newest_epoch: u16,
     digest: [u8; 32],
@@ -122,12 +127,25 @@ struct State {
     generation: u64,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            crl: CrlState::default(),
+            stamp: None,
+            newest_epoch: 0,
+            digest: [0; 32],
+            error: None,
+            generation: 0,
+        }
+    }
+}
+
 /// The domain CRL as a session sees it: the last verified view, refreshed
-/// from the file.  A failed refresh keeps the last good view (and its age).
+/// from the file. A failed refresh keeps the last good view (and its age).
 pub struct LiveCrl {
     path: PathBuf,
     dom: String,
-    authority: InlineAuthorityDir,
+    pin: RootPin,
     clock: Clock,
     state: RwLock<State>,
 }
@@ -145,21 +163,21 @@ impl std::fmt::Debug for LiveCrl {
 impl LiveCrl {
     /// Load `path`; a CRL that cannot be read or verified leaves the view
     /// empty and stale, so no new session is admitted.
-    pub fn open(path: impl AsRef<Path>, dom: &str, authority: InlineAuthorityDir) -> LiveCrl {
-        Self::with_clock(path, dom, authority, Box::new(wall_clock))
+    pub fn open(path: impl AsRef<Path>, dom: &str, pin: RootPin) -> LiveCrl {
+        Self::with_clock(path, dom, pin, Box::new(wall_clock))
     }
 
     /// [`LiveCrl::open`] with another clock (tests).
     pub fn with_clock(
         path: impl AsRef<Path>,
         dom: &str,
-        authority: InlineAuthorityDir,
+        pin: RootPin,
         clock: Clock,
     ) -> LiveCrl {
         let crl = LiveCrl {
             path: path.as_ref().to_path_buf(),
             dom: dom.to_string(),
-            authority,
+            pin,
             clock,
             state: RwLock::new(State::default()),
         };
@@ -168,14 +186,14 @@ impl LiveCrl {
     }
 
     /// The domain's file (factotum's `mesh_crl path=`, else [`crl_path`]),
-    /// and the authority from this process's factotum.
+    /// and the authority pin from this process's factotum.
     pub fn for_domain(dom: &str, factotum_ctl: &str) -> Result<LiveCrl, String> {
         let ctl =
             std::fs::read_to_string(factotum_ctl).map_err(|e| format!("{factotum_ctl}: {e}"))?;
-        let authority = authority_from_ctl(&ctl, dom)
+        let pin = root_pin_from_ctl(&ctl, dom)
             .ok_or_else(|| format!("no mesh_ca key for dom {dom} in {factotum_ctl}"))?;
         let path = crl_path_from_ctl(&ctl, dom).unwrap_or_else(|| crl_path(dom));
-        Ok(LiveCrl::open(path, dom, authority))
+        Ok(LiveCrl::open(path, dom, pin))
     }
 
     pub fn path(&self) -> &Path {
@@ -183,7 +201,7 @@ impl LiveCrl {
     }
 
     /// Re-read the file: `Ok(true)` when a new verified view replaced the
-    /// last.  A file that is older (`crl_seq` or epoch) is refused.
+    /// last. A file with an older sequence or epoch is refused.
     pub fn refresh(&self) -> Result<bool, String> {
         let result = self.reload();
         if let Ok(mut st) = self.state.write() {
@@ -200,30 +218,37 @@ impl LiveCrl {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let mut h = Blake3::new();
-        h.update(&raw);
-        let digest = h.finalize();
-        let (min_seq, newest) = {
+        let digest = blake3_hash(&raw);
+        let newest = {
             let mut st = self.state.write().map_err(|_| "CRL lock poisoned")?;
-            if st.digest == digest
-                && let Some(stamp) = st.stamp.as_mut()
-            {
-                // The same verified bytes, rewritten: auth/crlsync confirmed
-                // them with the authority again, so the date moves on.
-                stamp.published_unix = stamp.published_unix.max(published_unix);
+            if st.digest == digest && st.stamp.is_some() {
+                if let Some(stamp) = st.stamp.as_mut() {
+                    // The same verified bytes, rewritten: auth/crlsync confirmed
+                    // them with the authority again, so the date moves on.
+                    stamp.published_unix = stamp.published_unix.max(published_unix);
+                }
                 return Ok(false);
             }
-            (st.stamp.map(|s| s.seq).unwrap_or(0), st.newest_epoch)
+            st.newest_epoch
         };
-        let (crl, header) = decode_crl(&raw, &self.dom, &self.authority, newest, min_seq)?;
-        let epoch = header.current_epoch();
-        if epoch < newest {
-            return Err(format!("domain CRL epoch {epoch} is behind epoch {newest}"));
+        let verified = VerifiedCrl::verify(&raw, &self.pin, published_unix)
+            .map_err(|e| format!("domain CRL: {e:?}"))?;
+        let fields = verified.fields();
+        if fields.current_epoch < newest {
+            return Err(format!(
+                "domain CRL epoch {} is behind epoch {newest}",
+                fields.current_epoch
+            ));
         }
+        let now = (self.clock)();
         let mut st = self.state.write().map_err(|_| "CRL lock poisoned")?;
-        st.crl = crl;
-        st.stamp = Some(CrlStamp { seq: header.crl_seq(), epoch, published_unix });
-        st.newest_epoch = epoch;
+        st.crl.publish(verified, now).map_err(crl_error)?;
+        st.stamp = Some(CrlStamp {
+            seq: fields.seq,
+            epoch: fields.current_epoch,
+            published_unix,
+        });
+        st.newest_epoch = fields.current_epoch.max(newest);
         st.digest = digest;
         st.generation += 1;
         Ok(true)
@@ -260,8 +285,28 @@ impl LiveCrl {
         self.fresh().map_err(|e| format!("Eperm: {e}"))
     }
 
-    /// Whether the view revokes the peer: its leaf, its principal or the
-    /// authority that delegated it.
+    fn with_revocations<T>(&self, f: impl FnOnce(&crypto::identity::FreshCrl<'_>) -> T) -> Option<T> {
+        let st = self.state.read().ok()?;
+        let stamp = st.stamp?;
+        // The snapshot was accepted at an epoch within the freshness window;
+        // querying with its own publication time avoids re-reading the clock.
+        let at = stamp.published_unix.saturating_add(EPOCH_SECS);
+        let fresh = st.crl.fresh(at).ok()?;
+        Some(f(&fresh))
+    }
+
+    /// Whether the view revokes a full certificate reference.
+    pub fn revokes_reference(&self, reference: CertificateRef) -> bool {
+        self.with_revocations(|v| v.is_certificate_revoked(reference)).unwrap_or(true)
+    }
+
+    /// Whether the view revokes a named user in the domain.
+    pub fn revokes_user(&self, domain: Domain, uid: Uid) -> bool {
+        self.with_revocations(|v| v.is_user_revoked(domain, uid)).unwrap_or(true)
+    }
+
+    /// Whether the view revokes the peer: its leaf, its parent authority or
+    /// its named user.
     pub fn revokes(&self, id: &MeshIdentity) -> bool {
         revoked(self, id)
     }
@@ -269,31 +314,33 @@ impl LiveCrl {
     /// [`LiveCrl::revokes`] as an error.
     pub fn check(&self, id: &MeshIdentity) -> Result<(), String> {
         if self.revokes(id) {
-            return Err(format!("Eperm: certificate serial {} is revoked", id.leaf_serial));
+            return Err(format!("Eperm: certificate {} is revoked", id.leaf.serial));
         }
         Ok(())
     }
 }
 
-/// The leaf, principal and delegating-authority checks of any CRL.
-pub fn revoked<C: CrlChecker + ?Sized>(crl: &C, id: &MeshIdentity) -> bool {
-    (id.leaf_serial != 0 && crl.is_serial_revoked(id.leaf_serial))
-        || (id.principal_uid != 0 && crl.is_principal_revoked(id.principal_uid))
-        || (id.delegated_parent_serial != 0 && crl.is_serial_revoked(id.delegated_parent_serial))
-        || (id.delegated_parent_uid != 0 && crl.is_principal_revoked(id.delegated_parent_uid))
+fn crl_error(error: CrlError) -> String {
+    match error {
+        CrlError::Freshness(f) => format!("domain CRL: {f}"),
+        other => format!("domain CRL: {other:?}"),
+    }
 }
 
-impl CrlChecker for LiveCrl {
-    fn min_valid_epoch(&self) -> u16 {
-        self.state.read().map(|st| st.crl.min_valid_epoch).unwrap_or(u16::MAX)
-    }
-    // A poisoned lock revokes: fail closed.
-    fn is_serial_revoked(&self, serial_id: u32) -> bool {
-        self.state.read().map(|st| st.crl.is_serial_revoked(serial_id)).unwrap_or(true)
-    }
-    fn is_principal_revoked(&self, principal_uid: u32) -> bool {
-        self.state.read().map(|st| st.crl.is_principal_revoked(principal_uid)).unwrap_or(true)
-    }
+/// The leaf, parent and named-UID revocation checks.
+pub fn revoked(crl: &LiveCrl, id: &MeshIdentity) -> bool {
+    crl.revokes_reference(id.leaf)
+        || id.parent.is_some_and(|parent| crl.revokes_reference(parent))
+        || id.uid.is_some_and(|uid| crl.revokes_user(id.leaf.domain, uid))
+}
+
+/// Revocation predicate over a checked `Revocations` snapshot.
+pub fn revoked_in<R: Revocations + ?Sized>(crl: &R, domain: Domain, id: &MeshIdentity) -> bool {
+    id.leaf.domain != crl.domain()
+        || id.leaf.domain != domain
+        || crl.is_certificate_revoked(id.leaf)
+        || id.parent.is_some_and(|parent| crl.is_certificate_revoked(parent))
+        || id.uid.is_some_and(|uid| crl.is_user_revoked(domain, uid))
 }
 
 /// A running revocation watch; dropping it stops the watch.

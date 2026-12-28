@@ -2,8 +2,8 @@
 
 > **Status:** Complete historical feature event; later compiler/self-hosting work is separate.
 > **Planning:** 2026-11-29; execution 2026-11-29 to 2026-12-10; ELF64 decision 2026-12-06, landed 2026-12-07.
-> **Milestone boundary:** `libstd_r9` STD-01..07 and STD-K01..06 complete; USER-05 factotum complete on both architectures.
-> **Verified against:** Phase 9 owner stop, `fe96a74`, and factotum summaries through `b126e144`.
+> **Milestone boundary:** `libstd_r9` native standard library and kernel-support work complete; Rust factotum complete on both architectures.
+> **Verified against:** the native-std owner review record, `fe96a74`, and the factotum execution summaries through `b126e144`.
 
 ## Driving plan and event boundary
 
@@ -24,7 +24,7 @@ The factotum oracles compared 140,920 crypto/wire cases and 22,094 protocol/RPC 
 
 | Evidence class | What was established | Limit |
 |---|---|---|
-| Host | STD overlay lint 9/9, 1,855 tests, factotum donor oracles and mutation pins | Some upstream tests remained architecture-pinned failures by design; not every upstream behavior was declared portable. |
+| Host | Native-std overlay lint 9/9, 1,855 tests, factotum donor oracles and mutation pins | Some upstream tests remained architecture-pinned failures by design; not every upstream behavior was declared portable. |
 | QEMU x86_64 | 355 std stages and 29/29 suite binaries on KVM/TCG; factotum in live drawterm/cpu/auth/services/tier images | One earlier TCG suite run was unsteady before the q35 tick fix; it was recorded rather than hidden. |
 | QEMU aarch64 | Std and suite on HVF/TCG; 12/12 factotumtest twice HVF + once TCG | Host-load timing required a QEMU latency shim on some runs; no tolerance was changed. |
 | Minimega | None | Live two-VM mesh arrived in the distributed event, not here. |
@@ -35,8 +35,8 @@ The ELF64 work also exposed that build paths could change crate metadata and the
 
 ## Deferrals and superseding decisions
 
-- A kill note not waking a rendezvous waiter, `wstat` gaps, and tick-based sleep semantics were recorded kernel limits at the STD stop; later work changed some of them.
-- The aarch64 factotum requirement stayed open until the `#¤` fix on 2026-12-10, even though x86_64 had landed two days earlier.
+- A kill note not waking a rendezvous waiter, `wstat` gaps, and tick-based sleep semantics were recorded kernel limits at the native-std closeout review; later work changed some of them.
+- The aarch64 factotum work stayed open until the `#¤` fix on 2026-12-10, even though x86_64 had landed two days earlier.
 - Native compiler execution, APEX/Clang, and r9 rebuilding itself were not implied by a working standard library; they are covered by the self-hosting event.
 - Current native executables are static ELF64. The former a.out-only native Rust plan and mandatory conversion are superseded.
 
@@ -49,8 +49,8 @@ The ELF64 work also exposed that build paths could change crate metadata and the
 
 ## Original records
 
-- [STD owner stop](../../../.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-OWNER-STOP.md)
-- [STD closeout summary](../../../.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-15-SUMMARY.md)
+- [Native-std owner review record](../../../.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-OWNER-STOP.md)
+- [Native-std closeout summary](../../../.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-15-SUMMARY.md)
 - [Native ELF64 execution summary](../../../.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-18-SUMMARY.md)
 - [x86_64 factotum execution summary](../../../.planning/phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-01-SUMMARY.md)
 - [aarch64 factotum execution summary](../../../.planning/phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-02-SUMMARY.md)

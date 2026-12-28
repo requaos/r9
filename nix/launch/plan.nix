@@ -432,6 +432,7 @@ if builtins.isAttrs loaded && loaded ? nodes then
     allSupply = dedupBy (p: p.attr) (
       lib.concatMap (n: n.flakeSupply) nodeResults
       ++ lib.optional domainEnabled supply.domctl
+      ++ lib.optional domainEnabled supply.meshsetup
     );
     allImages = dedupBy (img: img.drv) (
       filter (img: img != null) (map (n: n.plan.image) nodeResults)
@@ -448,6 +449,8 @@ if builtins.isAttrs loaded && loaded ? nodes then
     inherit link;
     accel = cv.accel;
     domctl = if domainEnabled then "${supply.domctl.package}/bin/domctl" else null;
+    meshsetup =
+      if domainEnabled then "${supply.meshsetup.package}/bin/meshsetup" else null;
     domain = if domainEnabled then domainCfg else null;
     relayTag = cluster.relayTag or null;
     postChecks = cluster.postChecks or [ ];

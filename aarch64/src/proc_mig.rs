@@ -1678,7 +1678,6 @@ impl ProcMigHooks for Hooks {
             };
             let leader = members.remove(pos);
             members.insert(0, leader);
-            let identity = port::principal::for_snapshot(pid)?;
             for p in &members {
                 if p.frozen.load(Ordering::Acquire) == FROZEN_NONE {
                     return Err(SNAP_NOT_FROZEN);
@@ -1692,7 +1691,11 @@ impl ProcMigHooks for Hooks {
                 if p.privatemem || p.is_kproc {
                     return Err(NON_MIGRATABLE);
                 }
-                port::principal::check_member(identity, p.pid, &p.user)?;
+            }
+            let identity = port::principal::for_snapshot(pid)?
+                .ok_or(port::principal::EANONYMOUS)?;
+            for p in &members {
+                port::principal::check_member(Some(identity), p.pid, &p.user)?;
             }
             let Some(leader) = members.first().copied() else {
                 return Err("proc_mig: no such process");
@@ -2096,8 +2099,8 @@ impl ProcMigHooks for Hooks {
         &self,
         pid: u64,
         snap: &ProcSnapData,
-        principal: Option<Principal>,
-        login_bytes: Option<&[u8]>,
+        principal: Principal,
+        login_bytes: &[u8],
     ) -> Result<()> {
         if snap.arch != MigArch::Aarch64 {
             return Err("proc_mig: snapshot architecture mismatch");
@@ -2173,31 +2176,18 @@ impl ProcMigHooks for Hooks {
                 return Err("proc_mig: unknown pipe group");
             }
         }
-        match (principal, login_bytes) {
-            (Some(_), Some(_)) | (None, None) => {}
-            _ => return Err("proc_mig: snapshot principal/login mismatch"),
-        }
-
         let no_legacy = snap.sec_flags & PROC_SEC_RFNOLEGACY != 0;
-        let mut bound_principal = false;
-        let user = if let Some(want) = principal {
-            let login = login_bytes.ok_or("proc_mig: snapshot principal missing login")?;
-            let got = port::principal::bind_migrated(pid, login)?;
-            if got != want {
-                port::principal::exit(pid);
-                return Err("proc_mig: snapshot principal mismatch");
-            }
-            bound_principal = true;
-            if ext.user.is_empty() || ext.user == b"none" {
-                port::principal::exit(pid);
-                return Err("principal: unrepresentable snapshot identity");
-            }
-            ext.user.clone()
-        } else if ext.user.is_empty() {
-            b"glenda".to_vec()
-        } else {
-            ext.user.clone()
-        };
+        let got = port::principal::bind_migrated(pid, login_bytes)?;
+        let bound_principal = true;
+        if got != principal {
+            port::principal::exit(pid);
+            return Err("proc_mig: snapshot principal mismatch");
+        }
+        if ext.user.is_empty() || ext.user == b"none" {
+            port::principal::exit(pid);
+            return Err("principal: unrepresentable snapshot identity");
+        }
+        let user = ext.user.clone();
         {
             let node = LockNode::new();
             let mut table = PROC_TABLE.lock(&node);
@@ -3346,9 +3336,13 @@ mod tests {
             ns_mounts: Vec::new(),
             ext: None,
         };
-        assert_eq!(port::proc_mig::encode_proc_snap(&snap).unwrap_err(), NON_MIGRATABLE);
+        assert_eq!(port::proc_mig::encode_proc_snap(&snap, b"").unwrap_err(), NON_MIGRATABLE);
         let open = ProcSnapData { sec_flags: proc_sec_flags(false, true), ..snap };
-        assert!(port::proc_mig::encode_proc_snap(&open).is_ok());
+        assert_eq!(
+            port::proc_mig::encode_proc_snap(&open, b"")
+                .map_err(|e| e),
+            Err("proc_mig: invalid login block length")
+        );
     }
 
     /// Read-only executable pages are `READ|EXEC` Immutable; the table is

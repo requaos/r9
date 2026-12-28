@@ -397,7 +397,10 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
             .flat_map(|user| user.packages.iter().cloned())
             .collect(),
     };
-    default_system.extend(crate::pkgs::role_system_packages(&role_selection));
+    default_system.extend(crate::pkgs::role_system_packages_with_rexec(
+        &role_selection,
+        spec.services.rexec.enable,
+    ));
     default_system.extend(crate::pkgs::toolchain_system_packages(
         spec.programs.toolchain.enable,
         &spec.programs.toolchain.rustc_backend,
@@ -496,13 +499,6 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
                 string_list(&spec.authority.attenuated_groups)
             ));
         }
-        if spec.authority.groups != default_groups() {
-            out.push_str("    groups = {\n");
-            for (name, bit) in &spec.authority.groups {
-                out.push_str(&format!("      {} = {bit};\n", format_attr_ident(name)));
-            }
-            out.push_str("    };\n");
-        }
         out.push_str("  };\n\n");
     } else if spec.join.enable {
         out.push_str("  mesh.join = {\n    enable = true;\n");
@@ -568,7 +564,7 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
         NixValue::Attrs(map) => !map.is_empty(),
         _ => true,
     };
-    if spec.rbac.policy_seq != 0
+    if spec.rbac.policy_seq != "0"
         || rbac_nonempty(&spec.rbac.quota_profiles)
         || rbac_nonempty(&spec.rbac.roles)
         || rbac_nonempty(&spec.rbac.scopes)
@@ -576,8 +572,11 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
         || rbac_nonempty(&spec.rbac.principal_overrides)
     {
         out.push_str("  mesh.rbac = {\n");
-        if spec.rbac.policy_seq != 0 {
-            out.push_str(&format!("    policySeq = {};\n", spec.rbac.policy_seq));
+        if spec.rbac.policy_seq != "0" {
+            out.push_str(&format!(
+                "    policySeq = {};\n",
+                escape_nix_string(&spec.rbac.policy_seq)
+            ));
         }
         for (key, value) in [
             ("quotaProfiles", &spec.rbac.quota_profiles),
@@ -597,8 +596,6 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
     }
 
     let factotum_custom = spec.security.factotum.vault_path.is_some()
-        || spec.security.factotum.vault_version.as_str() != "v2"
-        || !spec.security.factotum.noise_ik_v2_enable
         || !spec.security.factotum.auto_reload_crl
         || spec.security.factotum.resident_profile.is_some()
         || !spec.security.factotum.supervise;
@@ -606,15 +603,6 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
         out.push_str("  security.factotum = {\n");
         if let Some(path) = &spec.security.factotum.vault_path {
             out.push_str(&format!("    vaultPath = {};\n", escape_nix_string(path)));
-        }
-        if spec.security.factotum.vault_version.as_str() != "v2" {
-            out.push_str(&format!(
-                "    vaultVersion = {};\n",
-                escape_nix_string(spec.security.factotum.vault_version.as_str())
-            ));
-        }
-        if !spec.security.factotum.noise_ik_v2_enable {
-            out.push_str("    noiseIkV2.enable = false;\n");
         }
         if !spec.security.factotum.auto_reload_crl {
             out.push_str("    autoReloadCrl = false;\n");
@@ -747,7 +735,7 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
     if !spec.users.principals.is_empty() {
         let mut map = BTreeMap::new();
         for (name, principal) in &spec.users.principals {
-            let mut fields = vec![("uid", NixValue::Int(principal.uid.into()))];
+            let mut fields = vec![("uid", NixValue::Str(principal.uid.clone()))];
             if !principal.groups.is_empty() {
                 fields.push((
                     "groups",
@@ -836,7 +824,6 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
         || services.cpu.migration.max_pre_copy_rounds != 8
         || services.cpu.migration.stop_and_copy_threshold_pages != 256
         || services.cpu.migration.cutover_deadline_ms != 2000
-        || !services.cpu.migration.allow_v3_principal
         || !services.cpu.migration.evacuate_on_drain;
     let gpu_custom = services.gpu.enable
         || services.gpu.devices != [0]
@@ -857,13 +844,25 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
     let enrollsrv_custom = services.enrollsrv.enable != services.dmz.enroll_enable
         || services.enrollsrv.listen_addr != "tcp!*!17038"
         || services.enrollsrv.ticket_store_path != "/cfg/r9/enroll/tickets"
-        || services.enrollsrv.cert_ttl_hours != 720
-        || !services.enrollsrv.offline_v2_enable;
+        || services.enrollsrv.cert_ttl_hours != 720;
     let crlsync_custom = services.crlsync.enable != spec.join.enable
         || services.crlsync.poll_interval_sec != 60
         || services.crlsync.key_file.is_some()
         || !services.crlsync.sources.is_empty()
         || services.crlsync.target_path != "/cfg/r9/revoked.roar";
+    let rexec_custom = services.rexec.enable
+        || services.rexec.listen_addr != "tcp!*!17009"
+        || services.rexec.service != "rexec"
+        || services.rexec.dom.is_some()
+        || services.rexec.user.is_some()
+        || services.rexec.uid.is_some()
+        || services.rexec.profile.is_some()
+        || services.rexec.rpc.is_some()
+        || services.rexec.publication.is_some()
+        || services.rexec.receipt.is_some()
+        || services.rexec.witness.is_some()
+        || services.rexec.node_digest.is_some()
+        || services.rexec.epoch_floor != 1;
     let webfs_custom = services.webfs.enable != services.desktop.enable
         || services.webfs.mount_point != "/mnt/web"
         || services.webfs.srv_name.as_deref() != Some("webfs")
@@ -894,6 +893,7 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
         || roads_custom
         || enrollsrv_custom
         || crlsync_custom
+        || rexec_custom
         || webfs_custom
         || upas_custom
         || chat_custom
@@ -1095,12 +1095,38 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
                     services.cpu.migration.cutover_deadline_ms
                 ));
             }
-            if !services.cpu.migration.allow_v3_principal {
-                out.push_str("      migration.allowV3Principal = false;\n");
-            }
             if !services.cpu.migration.evacuate_on_drain {
                 out.push_str("      migration.evacuateOnDrain = false;\n");
             }
+            out.push_str("    };\n");
+        }
+        if rexec_custom {
+            out.push_str("    rexec = {\n");
+            out.push_str(&format!("      enable = {};\n", services.rexec.enable));
+            out.push_str(&format!(
+                "      listenAddr = {};\n",
+                escape_nix_string(&services.rexec.listen_addr)
+            ));
+            out.push_str(&format!(
+                "      service = {};\n",
+                escape_nix_string(&services.rexec.service)
+            ));
+            for (key, value) in [
+                ("dom", &services.rexec.dom),
+                ("user", &services.rexec.user),
+                ("uid", &services.rexec.uid),
+                ("profile", &services.rexec.profile),
+                ("rpc", &services.rexec.rpc),
+                ("publication", &services.rexec.publication),
+                ("receipt", &services.rexec.receipt),
+                ("witness", &services.rexec.witness),
+                ("nodeDigest", &services.rexec.node_digest),
+            ] {
+                if let Some(value) = value {
+                    out.push_str(&format!("      {key} = {};\n", escape_nix_string(value)));
+                }
+            }
+            out.push_str(&format!("      epochFloor = {};\n", services.rexec.epoch_floor));
             out.push_str("    };\n");
         }
         if gpu_custom {
@@ -1423,9 +1449,6 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
                     "      certTtlHours = {};\n",
                     services.enrollsrv.cert_ttl_hours
                 ));
-            }
-            if !services.enrollsrv.offline_v2_enable {
-                out.push_str("      offlineV2.enable = false;\n");
             }
             out.push_str("    };\n");
         }
@@ -2198,16 +2221,6 @@ fn desktop_custom_leaves(desktop: &DesktopRole) -> Vec<(String, NixValue)> {
         })
         .map(|(leaf, _)| leaf)
         .collect()
-}
-
-fn default_groups() -> BTreeMap<String, u8> {
-    let mut groups = BTreeMap::new();
-    groups.insert("wheel".to_owned(), 0);
-    groups.insert("compute".to_owned(), 1);
-    groups.insert("storage".to_owned(), 2);
-    groups.insert("gpu".to_owned(), 3);
-    groups.insert("members".to_owned(), 4);
-    groups
 }
 
 fn hardware_driver_enables(

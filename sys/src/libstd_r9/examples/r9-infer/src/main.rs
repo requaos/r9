@@ -4,7 +4,7 @@
 //! r9-infer [--demo | --model <gguf>] [--serve]
 //!          [--prompt <text>] [--stages <n>]
 //!          [--max-tokens <n>] [--temperature <f32>]
-//!          [--bridge-key <64-hex> --capability <80-hex>]
+//!          [--bridge-key <64-hex> --capability <96-hex>]
 //! ```
 //!
 //! Without `--serve`, one prompt is generated and printed.  With
@@ -26,7 +26,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: r9-infer [--demo | --model <gguf>] [--serve] [--prompt <text>]\n\
          \x20                [--stages <n>] [--max-tokens <n>] [--temperature <f32>]\n\
-         \x20                [--bridge-key <64-hex> --capability <80-hex>]"
+         \x20                [--bridge-key <64-hex> --capability <96-hex>]"
     );
     std::process::exit(2);
 }
@@ -97,7 +97,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 index += 1;
                 capability_hex = Some(
                     args.get(index)
-                        .ok_or("--capability needs 80 hex digits")?
+                        .ok_or("--capability needs 96 hex digits")?
                         .clone(),
                 );
             }
@@ -128,7 +128,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         let capability_hex = capability_hex
             .ok_or("--serve requires --bridge-key and --capability")?;
         let bridge_key = parse_hex_array::<32>(&bridge_key_hex, "--bridge-key")?;
-        let capability_bytes = parse_hex_array::<40>(&capability_hex, "--capability")?;
+        let capability_bytes = parse_hex_array::<48>(&capability_hex, "--capability")?;
         let bridge = SealedTransportBridge::new(bridge_key);
         let capability = bridge
             .decode(&capability_bytes)

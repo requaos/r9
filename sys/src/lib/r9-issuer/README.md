@@ -48,10 +48,13 @@ the attempted change failed to reach disk.
 Both files contain the same bounded local format, integers little-endian:
 
 ```text
-R9ISSU01 | domain[16] | issuer_id[16] | last_reserved:u64 |
-count:u16 | retired:u8 | zero:u8 | count * (kid:u16 | public_key[32]) |
+R9ISSU\0\0 | domain[16] | issuer_id[16] | last_reserved:u64 |
+count:u16 | retired:u8 | reserved:u8 (zero) | count * (kid:u16 | public_key[32]) |
 BLAKE3-256(all preceding bytes)
 ```
+
+The magic is the exact 8-byte canonical `R9ISSU\0\0`; the old `R9ISSU01`
+encoding and any nonzero reserved byte are rejected.
 
 The final binding is current. Each update rewrites both histories, so cost is
 linear in installed keys (at most 2,228,274 bytes per file); batch reservations

@@ -10,12 +10,6 @@ description = "Plan r9 dual-mode declarative Nix configuration synthesizer and i
 # `cargo xtask std --arch <arch> --program inst`.
 [workspace]
 
-[features]
-default = []
-# Kept for callers that used the old stub: the graphical frontend is always
-# compiled now, and `--gui` selects it at runtime.
-gui = []
-
 [dependencies]
 r9-nixcfg = { path = "../../../lib/r9-nixcfg" }
 r9-pkgstore = { path = "../../../lib/r9-pkgstore" }

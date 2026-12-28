@@ -2,12 +2,64 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
 use r9_nixcfg::{
     EvaluatedGeneration, MemoryLoader, NixCfgError, NodeSpec, emit_configuration_nix,
     evaluate_node_config, pkgs,
 };
 
 const ENTRY: &str = "/cfg/r9/configuration.nix";
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(4)
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn manifest_files(text: &str) -> Vec<BTreeMap<String, String>> {
+    let mut entries = Vec::new();
+    let mut current: Option<BTreeMap<String, String>> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line == "[[file]]" {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            current = Some(BTreeMap::new());
+            continue;
+        }
+        if line.starts_with("[[") {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            continue;
+        }
+        let Some(entry) = current.as_mut() else { continue };
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(" = ") else { continue };
+        entry.insert(key.trim().to_owned(), value.trim().trim_matches('"').to_owned());
+    }
+    if let Some(entry) = current.take() {
+        entries.push(entry);
+    }
+    entries
+}
+
+fn manifest_entry<'a>(
+    entries: &'a [BTreeMap<String, String>],
+    path: &str,
+) -> &'a BTreeMap<String, String> {
+    entries
+        .iter()
+        .find(|entry| entry.get("path").is_some_and(|candidate| candidate == path))
+        .unwrap_or_else(|| panic!("manifest missing entry {path}"))
+}
 
 fn node(body: &str) -> String {
     format!(
@@ -564,5 +616,247 @@ fn service_role_autowiring_covers_cpu_gpu_plumber_upas_cc_and_autoupgrade_on_bot
         ] {
             assert!(pkgs.iter().any(|p| p == wanted), "{arch}: missing auto-wired {wanted}");
         }
+    }
+}
+
+#[test]
+fn rexec_catalog_preserves_rx_rexexec_aliases_and_capability_bins() {
+    let nettools = pkgs::lookup("nettools").unwrap();
+    assert_eq!(nettools.binary_crate, Some("nettools"));
+    assert_eq!(nettools.allowed_layers, &["system"]);
+    for bin in [
+        "/<objtype>/bin/nettools",
+        "/<objtype>/bin/rx",
+        "/<objtype>/bin/rexexec",
+        "/<objtype>/bin/listen",
+        "/<objtype>/bin/listen1",
+    ] {
+        assert!(nettools.bins.contains(&bin), "nettools bins missing {bin}");
+        assert_eq!(
+            pkgs::package_for_bin(&pkgs::normalized_bin(bin)).map(|record| record.name),
+            Some("nettools"),
+            "{bin} must resolve to nettools"
+        );
+    }
+
+    let cpusrv = pkgs::lookup("cpusrv").unwrap();
+    assert_eq!(cpusrv.binary_crate, Some("cpusrv"));
+    assert_eq!(cpusrv.allowed_layers, &["system"]);
+    for bin in ["/<objtype>/bin/cpusrv", "/<objtype>/bin/cpu", "/<objtype>/bin/import"] {
+        assert!(cpusrv.bins.contains(&bin), "cpusrv bins missing {bin}");
+        assert_eq!(
+            pkgs::package_for_bin(&pkgs::normalized_bin(bin)).map(|record| record.name),
+            Some("cpusrv"),
+            "{bin} must resolve to cpusrv"
+        );
+    }
+
+    let factotum = pkgs::lookup("factotum").unwrap();
+    assert_eq!(factotum.binary_crate, Some("factotum"));
+    assert_eq!(factotum.bins, &["/<objtype>/bin/factotum", "/<objtype>/bin/session"]);
+    assert!(pkgs::is_initrd_package("factotum"));
+    assert!(pkgs::allowed_in_layer("factotum", "system"));
+
+    let nix = std::fs::read_to_string(repo_root().join("nix/pkgs/r9pkgs.nix"))
+        .expect("read r9pkgs.nix");
+    assert!(nix.contains("\"rx\" \"rexexec\""), "r9pkgs.nix must keep the rx/rexexec aliases");
+    assert!(nix.contains("rexec_system_packages"), "r9pkgs.nix must expose rexec_system_packages");
+}
+
+#[test]
+fn rexec_role_packages_are_disabled_by_default_and_stage_canonical_inputs() {
+    assert_eq!(pkgs::REXEC_SYSTEM_PACKAGES, &["nettools", "cpusrv", "factotum"]);
+    assert!(pkgs::rexec_system_packages(false).is_empty());
+    assert_eq!(
+        pkgs::rexec_system_packages(true),
+        vec!["nettools", "cpusrv", "factotum"]
+    );
+    assert!(pkgs::role_system_packages(&pkgs::RoleAutoWire::default()).is_empty());
+    assert!(
+        pkgs::role_system_packages_with_rexec(&pkgs::RoleAutoWire::default(), false).is_empty()
+    );
+    assert_eq!(
+        pkgs::role_system_packages_with_rexec(&pkgs::RoleAutoWire::default(), true),
+        vec!["nettools", "cpusrv", "factotum"]
+    );
+    for name in pkgs::REXEC_SYSTEM_PACKAGES {
+        assert!(pkgs::has_package(name), "rexec package {name} missing from catalog");
+    }
+
+    // The default configuration keeps rexec disabled and must not silently
+    // stage the service packages that would open TCP 17009.
+    let default = spec("");
+    assert!(!default.services.rexec.enable);
+    assert_eq!(default.services.rexec.listen_addr, "tcp!*!17009");
+    assert!(default.environment.system_packages.contains(&"nettools".to_owned()));
+    assert!(!default.environment.system_packages.contains(&"cpusrv".to_owned()));
+    assert!(!default.environment.system_packages.contains(&"factotum".to_owned()));
+    let emitted = emit_configuration_nix(&default);
+    assert!(!emitted.contains("tcp!*!17009"), "default config must not emit rexec 17009 config");
+}
+
+#[test]
+fn manifests_stage_canonical_rexec_factotum_and_export_binaries() {
+    let root = repo_root();
+    let cases: &[(&str, &str, &[(&str, &str)])] = &[
+        (
+            "xtask/manifests/amd64/chain.toml",
+            "x86_64",
+            &[
+                ("/amd64/bin/rx", "nettools.elf"),
+                ("/amd64/bin/rexexec", "nettools.elf"),
+                ("/amd64/bin/listen", "nettools.elf"),
+                ("/amd64/bin/listen1", "nettools.elf"),
+                ("/amd64/bin/cpusrv", "cpusrv.elf"),
+                ("/amd64/bin/exportfs", "exportfs.elf"),
+                ("/amd64/bin/factotum", "factotum.elf"),
+                ("/amd64/bin/session", "factotum.elf"),
+            ],
+        ),
+        (
+            "xtask/manifests/amd64/suite.toml",
+            "x86_64",
+            &[
+                ("/amd64/bin/rx", "nettools.elf"),
+                ("/amd64/bin/rexexec", "nettools.elf"),
+                ("/amd64/bin/listen", "nettools.elf"),
+                ("/amd64/bin/listen1", "nettools.elf"),
+                ("/amd64/bin/cpusrv", "cpusrv.elf"),
+                ("/amd64/bin/exportfs", "exportfs.elf"),
+                ("/amd64/bin/factotum", "factotum.elf"),
+                ("/amd64/bin/session", "factotum.elf"),
+            ],
+        ),
+        (
+            "xtask/manifests/amd64/cpu.toml",
+            "x86_64",
+            &[
+                ("/amd64/bin/rx", "nettools.elf"),
+                ("/amd64/bin/rexexec", "nettools.elf"),
+                ("/amd64/bin/listen", "nettools.elf"),
+                ("/amd64/bin/listen1", "nettools.elf"),
+                ("/amd64/bin/cpusrv", "cpusrv.elf"),
+                ("/amd64/bin/import", "cpusrv.elf"),
+                ("/amd64/bin/factotum", "factotum.elf"),
+                ("/amd64/bin/session", "factotum.elf"),
+                ("/amd64/bin/exportfs", "exportfs.elf"),
+            ],
+        ),
+        (
+            "xtask/manifests/amd64/services.toml",
+            "x86_64",
+            &[
+                ("/amd64/bin/rx", "nettools.elf"),
+                ("/amd64/bin/rexexec", "nettools.elf"),
+                ("/amd64/bin/listen", "nettools.elf"),
+                ("/amd64/bin/listen1", "nettools.elf"),
+                ("/amd64/bin/cpusrv", "cpusrv.elf"),
+                ("/amd64/bin/cpu", "cpusrv.elf"),
+                ("/amd64/bin/import", "cpusrv.elf"),
+                ("/amd64/bin/factotum", "factotum.elf"),
+                ("/amd64/bin/session", "factotum.elf"),
+                ("/amd64/bin/exportfs", "exportfs.elf"),
+            ],
+        ),
+        (
+            "xtask/manifests/arm64/bootfs.toml",
+            "aarch64",
+            &[
+                ("/arm64/bin/rx", "nettools.elf"),
+                ("/arm64/bin/rexexec", "nettools.elf"),
+                ("/arm64/bin/listen", "nettools.elf"),
+                ("/arm64/bin/listen1", "nettools.elf"),
+                ("/arm64/bin/cpusrv", "cpusrv.elf"),
+                ("/arm64/bin/cpu", "cpusrv.elf"),
+                ("/arm64/bin/import", "cpusrv.elf"),
+                ("/arm64/bin/exportfs", "exportfs.elf"),
+                ("/arm64/bin/factotum", "factotum.elf"),
+                ("/arm64/bin/session", "factotum.elf"),
+            ],
+        ),
+        (
+            "xtask/manifests/arm64/suite.toml",
+            "aarch64",
+            &[
+                ("/arm64/bin/rx", "nettools.elf"),
+                ("/arm64/bin/rexexec", "nettools.elf"),
+                ("/arm64/bin/listen", "nettools.elf"),
+                ("/arm64/bin/listen1", "nettools.elf"),
+                ("/arm64/bin/cpusrv", "cpusrv.elf"),
+                ("/arm64/bin/cpu", "cpusrv.elf"),
+                ("/arm64/bin/import", "cpusrv.elf"),
+                ("/arm64/bin/exportfs", "exportfs.elf"),
+                ("/arm64/bin/factotum", "factotum.elf"),
+                ("/arm64/bin/session", "factotum.elf"),
+            ],
+        ),
+    ];
+    for (manifest, arch_dir, expected) in cases {
+        let text = std::fs::read_to_string(root.join(manifest))
+            .unwrap_or_else(|err| panic!("{manifest}: {err}"));
+        let entries = manifest_files(&text);
+        let mut paths = std::collections::BTreeSet::new();
+        for entry in &entries {
+            let path = entry.get("path").expect("manifest entry path");
+            assert!(paths.insert(path.clone()), "{manifest}: duplicate file path {path}");
+        }
+        for (path, elf) in *expected {
+            let entry = manifest_entry(&entries, path);
+            assert_eq!(entry.get("source").map(String::as_str), Some("rust"), "{manifest}: {path}");
+            assert_eq!(
+                entry.get("from").map(String::as_str),
+                Some(format!("target/std/{arch_dir}/{elf}").as_str()),
+                "{manifest}: {path}"
+            );
+        }
+        for forbidden in ["secret=", "password=", "psk=", "witness=", "private_key="] {
+            assert!(!text.contains(forbidden), "{manifest} embeds forbidden secret syntax {forbidden}");
+        }
+    }
+}
+
+#[test]
+fn canonical_publication_and_profile_inputs_are_staged_without_secrets() {
+    let root = repo_root();
+    let canonical = [
+        ("/adm/mesh/login.keys", "xtask/fixtures/desktop/mesh/login.keys", "0644"),
+        ("/adm/mesh/users", "xtask/fixtures/desktop/mesh/users", "0644"),
+        ("/adm/mesh/users.sig", "xtask/fixtures/desktop/mesh/users.sig", "0644"),
+        ("/adm/mesh/revoked.roar", "xtask/fixtures/desktop/mesh/revoked.roar", "0644"),
+        ("/usr/glenda/lib/mesh.vault", "xtask/fixtures/desktop/mesh/glenda.vault", "0600"),
+        (
+            "/usr/glenda/lib/6b70baddf63ae9a4bca00cba2ac9ef2758a7e95db2e0ab91b76a6b4162fe9b6f",
+            "xtask/fixtures/desktop/mesh/6b70baddf63ae9a4bca00cba2ac9ef2758a7e95db2e0ab91b76a6b4162fe9b6f",
+            "0400",
+        ),
+        ("/usr/glenda/lib/profile", "xtask/fixtures/desktop/profile", "0644"),
+    ];
+    for manifest in [
+        "xtask/manifests/amd64/desktop-base.toml",
+        "xtask/manifests/arm64/desktop-base.toml",
+    ] {
+        let text = std::fs::read_to_string(root.join(manifest))
+            .unwrap_or_else(|err| panic!("{manifest}: {err}"));
+        let entries = manifest_files(&text);
+        for (path, source, mode) in canonical {
+            let entry = manifest_entry(&entries, path);
+            assert_eq!(entry.get("source").map(String::as_str), Some("workspace"), "{manifest}: {path}");
+            assert_eq!(entry.get("from").map(String::as_str), Some(source), "{manifest}: {path}");
+            assert_eq!(entry.get("mode").map(String::as_str), Some(mode), "{manifest}: {path}");
+            assert!(root.join(source).is_file(), "missing canonical fixture {source}");
+        }
+    }
+
+    let nix = std::fs::read_to_string(root.join("nix/pkgs/r9pkgs.nix"))
+        .expect("read r9pkgs.nix");
+    for forbidden in [
+        "secret=", "password=", "psk=", "witness=", "private_key=", "!priv", "!sign",
+    ] {
+        assert!(!nix.contains(forbidden), "r9pkgs.nix contains forbidden secret syntax {forbidden}");
+    }
+    let login_keys = std::fs::read_to_string(root.join("xtask/fixtures/desktop/mesh/login.keys"))
+        .expect("read login.keys fixture");
+    for forbidden in ["!priv", "!sign", "!psk", "password="] {
+        assert!(!login_keys.contains(forbidden), "login.keys fixture exposes private secret syntax {forbidden}");
     }
 }

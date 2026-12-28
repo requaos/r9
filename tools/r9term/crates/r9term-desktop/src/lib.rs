@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod canonical;
 pub mod cli;
 pub mod demo;
 pub mod enroll;

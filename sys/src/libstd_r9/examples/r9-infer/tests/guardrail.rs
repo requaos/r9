@@ -1,27 +1,32 @@
 #![forbid(unsafe_code)]
 
+use crypto::identity::Uid;
 use r9_infer::guardrail::{
-    GuardrailError, GuardedInference, InferenceLimits, InferenceScope, PrincipalCapability,
-    SealedPrincipalClaims, SealedTransportBridge,
+    AuthTier, GuardrailError, GuardedInference, InferenceLimits, InferenceScope,
+    PrincipalCapability, SealedPrincipalClaims, SealedTransportBridge,
 };
 use r9_rbac::PermMask;
 
 const BRIDGE_KEY: [u8; 32] = [0x77; 32];
 
+fn uid(value: u64) -> Uid {
+    Uid::new(value).unwrap()
+}
+
 fn claims(
-    auth_tier: u8,
+    auth_tier: AuthTier,
     provider_slot: u16,
-    principal_uid: u32,
-    mapped_local_uid: u32,
+    principal_uid: Option<Uid>,
+    mapped_uid: Option<Uid>,
     policy_seq: u64,
     perms: PermMask,
     scope: InferenceScope,
 ) -> SealedPrincipalClaims {
     SealedPrincipalClaims {
         provider_slot,
-        principal_uid,
-        mapped_local_uid,
         auth_tier,
+        principal_uid,
+        mapped_uid,
         policy_seq,
         scope_id: 7,
         perm_mask: perms.0,
@@ -29,24 +34,36 @@ fn claims(
     }
 }
 
+fn member_claims(uid_value: u64, policy_seq: u64, perms: PermMask, scope: InferenceScope) -> SealedPrincipalClaims {
+    claims(
+        AuthTier::DomainMember,
+        0,
+        Some(uid(uid_value)),
+        Some(uid(uid_value)),
+        policy_seq,
+        perms,
+        scope,
+    )
+}
+
 fn member_cap(
     bridge: &SealedTransportBridge,
-    uid: u32,
+    uid_value: u64,
     policy_seq: u64,
     perms: PermMask,
 ) -> PrincipalCapability {
     bridge
-        .issue(claims(2, 0, uid, uid, policy_seq, perms, InferenceScope::RemoteLlm))
+        .issue(member_claims(uid_value, policy_seq, perms, InferenceScope::RemoteLlm))
         .expect("valid member capability")
 }
 
 fn anon_cap(bridge: &SealedTransportBridge, perms: PermMask) -> PrincipalCapability {
     bridge
         .issue(claims(
+            AuthTier::Anonymous,
             0,
-            0,
-            r9_rbac::ANON_UID,
-            r9_rbac::ANON_UID,
+            None,
+            None,
             1,
             perms,
             InferenceScope::RemoteLlm,
@@ -78,39 +95,92 @@ fn missing_bridge_and_unauthenticated_identity_fail_closed() {
     // A capability minted under a different sealed bridge key is rejected.
     let other_bridge = SealedTransportBridge::new([0x11; 32]);
     let foreign = other_bridge
-        .issue(claims(2, 0, 1000, 1000, 1, admin_perms(), InferenceScope::RemoteLlm))
+        .issue(member_claims(1000, 1, admin_perms(), InferenceScope::RemoteLlm))
         .unwrap();
     assert_eq!(
         service.load_model(Some(&foreign), "demo"),
         Err(GuardrailError::InvalidCapability)
     );
 
-    // Unauthenticated "uname" strings never enter the API; constructing
-    // claims with an anonymous UID at a real member tier fails issuance.
+    // Unauthenticated "uname" strings never enter the API; explicit anonymous
+    // or missing UIDs at a real tier fail issuance.
     let bridge = SealedTransportBridge::new(BRIDGE_KEY);
     assert_eq_issue_err(
         &bridge,
-        claims(2, 0, r9_rbac::ANON_UID, 1000, 1, admin_perms(), InferenceScope::RemoteLlm),
+        claims(
+            AuthTier::DomainMember,
+            0,
+            None,
+            Some(uid(1000)),
+            1,
+            admin_perms(),
+            InferenceScope::RemoteLlm,
+        ),
         GuardrailError::InvalidIdentity,
     );
     assert_eq!(
-        bridge.issue(claims(2, 0, 1000, r9_rbac::ANON_UID, 1, admin_perms(), InferenceScope::RemoteLlm)),
+        bridge.issue(claims(
+            AuthTier::DomainMember,
+            0,
+            Some(uid(1000)),
+            None,
+            1,
+            admin_perms(),
+            InferenceScope::RemoteLlm,
+        )),
         Err(GuardrailError::InvalidIdentity)
     );
     assert_eq!(
-        bridge.issue(claims(3, 0, 1000, 1000, 1, admin_perms(), InferenceScope::RemoteLlm)),
+        bridge.issue(claims(
+            AuthTier::Federated,
+            0,
+            Some(uid(42)),
+            Some(uid(42)),
+            1,
+            admin_perms(),
+            InferenceScope::ExportedGpu,
+        )),
         Err(GuardrailError::InvalidIdentity)
     );
     assert_eq!(
-        bridge.issue(claims(1, 3, 42, 0x8000_0001, 1, admin_perms(), InferenceScope::ExportedGpu)),
+        bridge.issue(claims(
+            AuthTier::Federated,
+            3,
+            Some(uid(42)),
+            Some(uid(0x8000_0001)),
+            1,
+            admin_perms(),
+            InferenceScope::ExportedGpu,
+        ))
+        .is_ok(),
+        true
+    );
+    assert_eq!(
+        bridge.issue(claims(
+            AuthTier::SystemPool,
+            0,
+            Some(uid(1)),
+            None,
+            1,
+            admin_perms(),
+            InferenceScope::RemoteLlm,
+        )),
         Err(GuardrailError::InvalidIdentity)
     );
     assert_eq!(
-        bridge.issue(claims(0xFF, 0, 1, 0, 1, admin_perms(), InferenceScope::RemoteLlm)),
+        bridge.issue(claims(
+            AuthTier::Anonymous,
+            0,
+            Some(uid(1)),
+            None,
+            1,
+            admin_perms(),
+            InferenceScope::RemoteLlm,
+        )),
         Err(GuardrailError::InvalidIdentity)
     );
     // Reserved permission bits are rejected at issuance.
-    let mut raw = claims(2, 0, 1000, 1000, 1, admin_perms(), InferenceScope::RemoteLlm);
+    let mut raw = member_claims(1000, 1, admin_perms(), InferenceScope::RemoteLlm);
     raw.perm_mask = admin_perms().0 | 0x8000;
     assert_eq!(bridge.issue(raw), Err(GuardrailError::InvalidIdentity));
 }
@@ -162,10 +232,10 @@ fn anonymous_and_system_pool_have_no_implicit_model_control() {
     // Shared system pool has no implicit permission: needs explicit READ/DELEGATE.
     let system_plain = bridge
         .issue(claims(
-            0xFF,
+            AuthTier::SystemPool,
             0,
-            0,
-            0,
+            None,
+            None,
             1,
             PermMask::WALK,
             InferenceScope::RemoteLlm,
@@ -292,10 +362,7 @@ fn full_u64_policy_generation_and_scope_admission() {
 
     // Scope admission: ExportedGpu requires STREAM|EXEC; RemoteLlm needs STREAM.
     let gpu_no_exec = bridge
-        .issue(claims(
-            2,
-            0,
-            4000,
+        .issue(member_claims(
             4000,
             1,
             PermMask::READ.union(PermMask::STREAM),
@@ -308,10 +375,7 @@ fn full_u64_policy_generation_and_scope_admission() {
         Err(GuardrailError::PermissionDenied)
     );
     let gpu_ok = bridge
-        .issue(claims(
-            2,
-            0,
-            4000,
+        .issue(member_claims(
             4000,
             1,
             PermMask::READ.union(PermMask::STREAM).union(PermMask::EXEC),
@@ -323,10 +387,10 @@ fn full_u64_policy_generation_and_scope_admission() {
     // Federated identity is preserved in ownership/policy metadata.
     let fed = bridge
         .issue(claims(
-            1,
+            AuthTier::Federated,
             3,
-            0x8000_0001,
-            0x8000_0001,
+            Some(uid(0x8000_0001)),
+            Some(uid(0x8000_0001)),
             9,
             PermMask::READ.union(PermMask::STREAM),
             InferenceScope::RemoteLlm,
@@ -334,11 +398,14 @@ fn full_u64_policy_generation_and_scope_admission() {
         .unwrap();
     assert_eq!(fed.auth_tier(), 1);
     assert_eq!(fed.provider_slot(), 3);
-    assert_eq!(fed.principal_uid(), 0x8000_0001);
+    assert_eq!(fed.principal_uid(), Some(uid(0x8000_0001)));
     service.create_session(Some(&fed), "fed").unwrap();
     let fed_turn = service.submit_prompt(Some(&fed), "fed", b"hi", 1).unwrap();
     assert_eq!(fed_turn.policy_seq, 9);
-    assert_eq!(service.list_sessions(Some(&fed)).unwrap()[0].owner.principal_uid, 0x8000_0001);
+    assert_eq!(
+        service.list_sessions(Some(&fed)).unwrap()[0].owner.principal_uid,
+        Some(uid(0x8000_0001))
+    );
 }
 
 #[test]
@@ -352,7 +419,11 @@ fn anonymous_sessions_are_isolated_and_bounded() {
     assert!(service.submit_prompt(Some(&anon), "anonchat", b"hi", 1).is_ok());
     assert_eq!(service.list_sessions(Some(&anon)).unwrap().len(), 1);
     assert_eq!(service.list_sessions(Some(&admin)).unwrap().len(), 0);
-    assert_eq!(service.list_sessions(Some(&anon)).unwrap()[0].owner.principal_uid, r9_rbac::ANON_UID);
+    assert_eq!(service.list_sessions(Some(&anon)).unwrap()[0].owner.principal_uid, None);
+    assert_eq!(
+        service.list_sessions(Some(&anon)).unwrap()[0].owner.auth_tier,
+        AuthTier::Anonymous
+    );
     assert_eq!(service.read_output(Some(&anon), "anonchat"), Ok(4));
     assert_eq!(service.read_output(Some(&admin), "anonchat"), Err(GuardrailError::SessionNotFound));
     assert_eq!(service.reset_sessions(Some(&anon)).unwrap(), 1);
@@ -361,16 +432,16 @@ fn anonymous_sessions_are_isolated_and_bounded() {
 
 
 #[test]
-fn capability_wire_form_matches_m43_bridge_layout_and_rejects_tamper() {
+fn capability_wire_form_is_full_width_and_rejects_tamper_or_old_layout() {
     let bridge = SealedTransportBridge::new(BRIDGE_KEY);
-    let member = member_cap(&bridge, 1000, 4_294_967_297, admin_perms());
+    let member = member_cap(&bridge, 4_294_967_297, 4_294_967_297, admin_perms());
     let bytes = member.to_bytes();
-    assert_eq!(bytes.len(), 40);
+    assert_eq!(bytes.len(), 48);
     let decoded = bridge.decode(&bytes).expect("compact capability decodes");
     assert_eq!(decoded, member);
     assert_eq!(PrincipalCapability::from_bytes(&bytes).unwrap(), member);
     let mut tampered = bytes;
-    tampered[39] ^= 1;
+    tampered[47] ^= 1;
     assert_eq!(bridge.decode(&tampered), Err(GuardrailError::InvalidCapability));
     assert_eq!(
         SealedTransportBridge::new([0x11; 32]).decode(&bytes),
@@ -379,19 +450,33 @@ fn capability_wire_form_matches_m43_bridge_layout_and_rejects_tamper() {
 
     // Pin the canonical claim/MAC layout independently of the helper.
     let claims = member.claims();
-    let mut canonical = [0u8; 24];
+    let mut canonical = [0u8; 32];
     canonical[0..2].copy_from_slice(&claims.provider_slot.to_le_bytes());
-    canonical[2..6].copy_from_slice(&claims.principal_uid.to_le_bytes());
-    canonical[6..10].copy_from_slice(&claims.mapped_local_uid.to_le_bytes());
-    canonical[10] = claims.auth_tier;
-    canonical[11] = claims.scope as u8;
-    canonical[12..14].copy_from_slice(&claims.scope_id.to_le_bytes());
-    canonical[14..16].copy_from_slice(&claims.perm_mask.to_le_bytes());
-    canonical[16..24].copy_from_slice(&claims.policy_seq.to_le_bytes());
-    assert_eq!(&bytes[..24], &canonical);
+    canonical[2] = claims.auth_tier.as_u8();
+    canonical[3] = claims.scope as u8;
+    canonical[4..12].copy_from_slice(&claims.principal_uid.unwrap().get().to_le_bytes());
+    canonical[12..20].copy_from_slice(&claims.mapped_uid.unwrap().get().to_le_bytes());
+    canonical[20..22].copy_from_slice(&claims.scope_id.to_le_bytes());
+    canonical[22..24].copy_from_slice(&claims.perm_mask.to_le_bytes());
+    canonical[24..32].copy_from_slice(&claims.policy_seq.to_le_bytes());
+    assert_eq!(&bytes[..32], &canonical);
     let mut hasher = crypto::mac::Blake3::new_keyed(&BRIDGE_KEY);
-    hasher.update(b"r9 infer principal capability bridge v1");
+    hasher.update(b"r9 infer principal capability bridge\0");
     hasher.update(&canonical);
     let digest = hasher.finalize();
-    assert_eq!(&bytes[24..], &digest[..16]);
+    assert_eq!(&bytes[32..], &digest[..16]);
+
+    // Unknown tiers and reserved identity encodings are rejected.
+    let mut bad_tier = bytes;
+    bad_tier[2] = 3;
+    assert_eq!(
+        PrincipalCapability::from_bytes(&bad_tier),
+        Err(GuardrailError::InvalidIdentity)
+    );
+    let mut anonymous = anon_cap(&bridge, PermMask::READ).to_bytes();
+    anonymous[4..12].copy_from_slice(&1u64.to_le_bytes());
+    assert_eq!(
+        PrincipalCapability::from_bytes(&anonymous),
+        Err(GuardrailError::InvalidIdentity)
+    );
 }

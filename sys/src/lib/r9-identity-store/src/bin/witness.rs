@@ -1,9 +1,9 @@
 //! Run under the independent witness account. Only public inputs leave the signing process.
 #![forbid(unsafe_code)]
 
-use crypto::cert::{DalekEd25519, Ed25519Signer};
 use crypto::identity::{AuthorityKey, Domain, GROUP_LIMITS, MAX_CRL_LEN, RootPin, directory};
-use crypto::noise_ik::v2::Secret;
+use crypto::key::{DalekEd25519, Ed25519Signer};
+use crypto::noise_ik::Secret;
 use r9_identity_store::{
     Pair, PolicyLimits, Publication, RECEIPT_LEN, Store, Witness, verify_receipt,
 };

@@ -1,10 +1,10 @@
 # `permissions.messaging` suite
 
 > **Status:** Planning only; all seven flows are proposed and unexecuted.
-> **Verified against:** the planning package dated 2026-12-27.
-> **Scope:** Fossil/upas mail, private/public/direct/dual-view chat, and live ACL changes.
+> **Reference baseline:** canonical `R9RBAC\0\0` policy, `R9US` directory, full-width principal identities, and host messaging fixtures as of 2026-12-28.
+> **Scope:** Fossil/upas mail, private/public/direct/dual-view chat, and live signed-policy ACL changes.
 
-The proposed subset separates Larry, Curly, Moe, Bob, Eve, and anonymous identities. Fossil and the upas/chat services hold distinct fixtures; Eve's capture point observes network bytes without receiving plaintext authorization.
+The proposed subset separates Larry, Curly, Moe, Bob, Eve, and anonymous identities. Fossil and the upas/chat services hold distinct fixtures; Eve's capture point observes network bytes without receiving plaintext authorization. Current host fixtures compile canonical `R9RBAC\0\0` images over a verified `R9US` directory using full-width UIDs/GIDs and canonical `R9MC`/`R9CRED\0\0` identities; the host suite covers mailbox ACLs, native upas reload on an open fid, and private/public chat-room visibility. The explicit dual-view fixture remains proposed.
 
 ```mermaid
 flowchart LR
@@ -58,7 +58,7 @@ sequenceDiagram
   R->>R: Clean isolated namespace and disks
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#35-permissionsmessaging); `tools/perm-suites/tests/suite5_mail_chat.rs:16-36`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#35-permissionsmessaging); [host messaging suite](../../../../tools/perm-suites/tests/suite5_mail_chat.rs).
 
 ## `perm.mail-upas-acl`
 
@@ -92,13 +92,13 @@ sequenceDiagram
   R->>R: Clean isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#35-permissionsmessaging); `tools/perm-suites/tests/suite5_mail_chat.rs:38-57`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#35-permissionsmessaging); [host messaging suite](../../../../tools/perm-suites/tests/suite5_mail_chat.rs).
 
 ## `perm.mail-live-reload`
 
 **Functional oracle:** An open upas body fid is denied after demotion and readable after promotion without reconnect.
 
-This **proposed flow** keeps the body fid and transport unchanged across two live ACL updates.
+This **proposed flow** keeps the body fid and transport unchanged across two live signed-policy updates, each carrying an incremented full-`u64` policy sequence and verified `R9US` directory.
 
 ```mermaid
 sequenceDiagram
@@ -107,16 +107,16 @@ sequenceDiagram
   participant U as upas service
   participant C as Curly
   Note over R,C: Proposed setup, unexecuted
-  R->>DA: Grant Curly mail read at initial policy generation
+  R->>DA: Grant Curly mail read at initial signed policy generation
   C->>U: Connect and open message body fid
   U-->>C: Return readable body fid
   Note over R,C: Proposed stimulus and messages
-  R->>DA: Demote Curly and hot-reload upas policy
-  DA->>U: Apply demotion to open state
+  R->>DA: Demote Curly and publish next signed policy generation
+  DA->>U: Hot-reload demotion into open state
   C->>U: Read existing body fid
   U-->>C: Deny read after demotion
-  R->>DA: Promote Curly and hot-reload policy
-  DA->>U: Apply promotion to same open state
+  R->>DA: Promote Curly and publish next signed policy generation
+  DA->>U: Hot-reload promotion into same open state
   C->>U: Read same body fid without reconnect
   U-->>C: Return expected body
   Note over R,C: Proposed assertions
@@ -126,7 +126,7 @@ sequenceDiagram
   R->>R: Remove fixture and isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#35-permissionsmessaging); `tools/perm-suites/tests/suite5_mail_chat.rs:59-81`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#35-permissionsmessaging); [host messaging suite](../../../../tools/perm-suites/tests/suite5_mail_chat.rs).
 
 ## `perm.chat-private-room`
 
@@ -160,7 +160,7 @@ sequenceDiagram
   R->>R: Remove room and isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#35-permissionsmessaging); `tools/perm-suites/tests/suite5_mail_chat.rs:83-112`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#35-permissionsmessaging); [host messaging suite](../../../../tools/perm-suites/tests/suite5_mail_chat.rs).
 
 ## `perm.chat-public-live-demotion`
 
@@ -181,12 +181,12 @@ sequenceDiagram
   Note over R,C: Proposed stimulus and messages
   E->>U: Read and post permitted public-lobby content
   U-->>E: Allow public lobby use
-  R->>DA: Remove Curly and push live membership update
-  DA->>U: Apply removal to open post state
+  R->>DA: Remove Curly and publish next signed membership policy
+  DA->>U: Hot-reload removal into open post state
   C->>U: Post through already-open fid
   U-->>C: Deny immediately after removal
-  R->>DA: Re-add Curly and push membership update
-  DA->>U: Restore Curly posting rights
+  R->>DA: Re-add Curly and publish next signed membership policy
+  DA->>U: Hot-reload restored posting rights
   C->>U: Post through the same open fid
   U-->>C: Accept restored post
   Note over R,C: Proposed assertions
@@ -196,7 +196,7 @@ sequenceDiagram
   R->>R: Remove lobby and isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#35-permissionsmessaging); `tools/perm-suites/tests/suite5_mail_chat.rs:114-156`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#35-permissionsmessaging); [host messaging suite](../../../../tools/perm-suites/tests/suite5_mail_chat.rs).
 
 ## `perm.chat-direct-privacy`
 
@@ -233,7 +233,7 @@ sequenceDiagram
   R->>R: Remove channel fixtures and isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#35-permissionsmessaging); `docs/r9-mesh-permissions-and-test-plan.md:397-408`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#35-permissionsmessaging); [permission test plan](../../../r9-mesh-permissions-and-test-plan.md), lines 397-408.
 
 ## `perm.chat-dual-visibility`
 
@@ -271,7 +271,7 @@ sequenceDiagram
   R->>R: Remove fixture and isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#35-permissionsmessaging); `.planning/r9-permissions-and-test-plan.md:367-372`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#35-permissionsmessaging); [permission test plan](../../../../.planning/r9-permissions-and-test-plan.md), lines 367-372.
 
 ## Benchmarks
 

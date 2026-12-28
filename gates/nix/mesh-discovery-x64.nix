@@ -1,6 +1,5 @@
 # gates/nix/mesh-discovery-x64.nix — two-guest mesh discovery, lifecycle and
-# roaming gate on x86_64 (DRAFT — blocked by port/src/mesh.rs:1278 RootVfs;
-# x86_64-linux venue).
+# roaming gate on x86_64 (two-guest QEMU stream venue).
 {
   cluster = {
     link = "stream";
@@ -10,12 +9,12 @@
       kid = 1;
       epoch = 1;
       nodes = [
-        { name = "a"; serial = 1; role = "server"; groups = "0x4"; signPub = true; }
-        { name = "b"; serial = 2; role = "client"; groups = "0x4"; signPub = true; }
+        { name = "a"; serial = 1; role = "server"; groups = [ "4" ]; }
+        { name = "b"; serial = 2; role = "client"; groups = [ "4" ]; }
       ];
       feeds = {
         a = { ca = true; id = "a"; psk = true; };
-        b = { ca = true; id = "b"; peers = [ "a" ]; peerSign = true; psk = true; };
+        b = { ca = true; id = "b"; peers = [ "a" ]; psk = true; };
       };
     };
   };

@@ -1,13 +1,13 @@
 //! Which mesh node a host is: the `node=<hex>` a client's factotum needs
 //! for the server's pinned key, found from the domain's tree.
 //!
-//! `domctl issue-cert` names a peer `/n/dom/<dom>/peers/<node>.cert` by its
+//! Canonical issuance names a peer `/n/dom/<dom>/peers/<node>.cred` by its
 //! node id alone, and `discover` projects every beacon it has verified
-//! (factotum checked the beacon's signature, certificate and the CRL) as
+//! (factotum checked the beacon's signature, credential and the CRL) as
 //! `/n/dom/<dom>/services/<class>/<instance>/<node>`, a file of
 //! `node=`, `endpoint=<ip>!<port>`, `status=` and `serial=` lines.  A host
 //! is resolved to its addresses, the projections whose endpoint is one of
-//! them name the node, and the node must have a certificate in `peers/`.
+//! them name the node, and the node must have a credential in `peers/`.
 
 #![forbid(unsafe_code)]
 

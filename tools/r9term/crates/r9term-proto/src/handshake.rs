@@ -1,5 +1,6 @@
-//! The `r9cpu` initiator: plain 9P bootstrap, `Noise_IKpsk2` Message 1/2,
-//! and the generation-1 role-cutover key derivation.
+//! The canonical `r9cpu` initiator: `r9mesh\0\0` raw bootstrap, canonical
+//! Noise/grant authentication, and the generation-1 role-cutover key
+//! derivation.
 //!
 //! This is the host-testable protocol core.  It owns no socket and adds no
 //! syscall; the Android service hands it a `Read + Write` connection.
@@ -8,64 +9,74 @@
 
 use std::io::{Read, Write};
 
-use crypto::cert::{
-    CertError, CertFlags, CrlChecker, DalekEd25519, InlineAuthorityDir, MeshCert,
-    VerifiedChainOutcome, hash_auth_domain,
+use crypto::identity::{
+    CredentialError, CrlError, Domain, ParsedCredential, Principal, Revocations, RootPin, Uid,
 };
+use crypto::kdf::{hkdf_expand, hkdf_extract};
+use crypto::key::{Dh25519, X25519};
 use crypto::lane::{Direction, MeshLane};
-use crypto::mac::{Blake3, blake3_keyed};
+use crypto::mac::{Blake3, blake3_keyed, ct_eq};
 use crypto::noise_ik::{
-    AUTH_FLAG_HAS_CERT, CapGrant, ClientAuthPayload, Dh25519, InitiatorHandshake, MSG1_LEN,
-    MSG2_LEN, NoiseError, X25519,
+    self, Error as NoiseError, Grant, MAX_MSG1, MAX_MSG2, MIN_MSG1, MIN_MSG2, PROLOGUE,
 };
-use r9_9p::{Msg, NOFID, NOTAG, Qid, read_message, write_message};
-use zeroize::Zeroizing;
+use crypto::page::chacha20_xor;
+use r9_9p::{Msg, NOFID, Qid};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::mux::{self, Extensions, MuxError, SealedAeadMux, read_lane_frame, write_lane_frame};
 
 /// The negotiated dialect.
 pub const DIALECT_AEAD: &[u8] = b"9P2000.aead";
-/// The Noise prologue both endpoints use.
-pub const NOISE_PROLOGUE: &[u8] = b"9P2000.aead/factotum";
+/// The canonical Noise prologue both endpoints use.
+pub const NOISE_PROLOGUE: &[u8] = PROLOGUE;
 /// The successful reverse-session prefix.
 pub const R9CPU_ACK_PREFIX: &[u8] = b"OK R9CPU1 ";
 
 const BOOTSTRAP_TAG: u16 = 1;
-const BOOTSTRAP_AFID: u32 = 1;
 const CPU_ROOT_FID: u32 = 2;
 const CLONE_WORK_FID: u32 = 3;
 const COMPOUND_TAG: u16 = 2;
 const FID_CURRENT: u32 = 0xFFFF_FFFE;
+const RAW_MAGIC: &[u8; 8] = b"r9mesh\0\0";
+const MAX_STR: usize = 256;
+const TERMINAL_MSIZE: u32 = 65_536;
+const CLIENT_AUTH_FLAG_HAS_CERT: u8 = 0x01;
+const CLIENT_AUTH_FLAG_HAS_CHAIN: u8 = 0x02;
+const AEAD_LABEL: &[u8] = b"r9 noise aead";
 
-/// The credentials a scanned invitation yields.
-pub struct TerminalDialCredentials {
+/// Canonical credentials for an enrolled client dialing a mesh service.
+///
+/// The local static secret is generated and retained by the client profile;
+/// the two credential envelopes are the exact canonical `R9CRED\0\0` bytes.
+#[derive(Clone)]
+pub struct EnrolledCredentials {
     /// The auth domain.
     pub domain: String,
     /// The remote Plan 9 username.
     pub uname: String,
-    /// The command to launch on the CPU server.
-    pub remote_cmd: String,
     /// The domain-unique X25519 private key.
     pub local_static_priv: [u8; 32],
-    /// The domain PSK, or zeros in certificate-only mode.
+    /// The domain PSK (all zero when the offline bundle carries none).
     pub psk: [u8; 32],
     /// A fresh ephemeral scalar.
     pub ephemeral_secret: [u8; 32],
     /// Fresh per-mount entropy.
     pub nonce_salt: [u8; 8],
-    /// The user's `NODE | USER` certificate.
-    pub user_cert: MeshCert,
-    /// The entry gateway's `NODE` certificate.
-    pub edge_cert: MeshCert,
-    /// The root and optional delegated authority.
-    pub trust_dir: InlineAuthorityDir,
+    /// Exact canonical `R9CRED\0\0` bytes for the client `User` credential.
+    pub user_cred: Vec<u8>,
+    /// Exact canonical `R9CRED\0\0` bytes for the gateway `Node` credential.
+    pub gateway_cred: Vec<u8>,
+    /// The independently pinned domain authority.
+    pub root: RootPin,
+    /// The gateway's X25519 static public key.
+    pub server_pub: [u8; 32],
     /// The observed domain epoch.
     pub observed_epoch: u16,
     /// The requested plain-frame size.
     pub requested_msize: u32,
 }
 
-impl Drop for TerminalDialCredentials {
+impl Drop for EnrolledCredentials {
     fn drop(&mut self) {
         self.local_static_priv.fill(0);
         self.psk.fill(0);
@@ -73,22 +84,42 @@ impl Drop for TerminalDialCredentials {
     }
 }
 
+impl std::fmt::Debug for EnrolledCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrolledCredentials")
+            .field("domain", &self.domain)
+            .field("uname", &self.uname)
+            .field("local_static_priv", &"<redacted>")
+            .field("psk", &"<redacted>")
+            .field("ephemeral_secret", &"<redacted>")
+            .field("user_cred_len", &self.user_cred.len())
+            .field("gateway_cred_len", &self.gateway_cred.len())
+            .field("root", &self.root)
+            .field("server_pub", &self.server_pub)
+            .field("observed_epoch", &self.observed_epoch)
+            .field("requested_msize", &self.requested_msize)
+            .finish()
+    }
+}
+
 /// A refused bootstrap.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum HandshakeError {
-    /// A certificate chain or its CRL check failed.
-    Cert(CertError),
-    /// The server is not the QR-pinned gateway.
+    /// A canonical credential chain or key binding failed.
+    Credential(CredentialError),
+    /// A canonical CRL check failed.
+    Crl(CrlError),
+    /// The gateway credential does not match the pinned gateway key.
     EdgeKeyMismatch,
     /// The server answered another dialect or msize.
     VersionDowngradeRejected,
-    /// A plain 9P reply was malformed.
+    /// A bootstrap frame was malformed.
     MalformedPlainFrame,
     /// The server answered an error.
     ServerReturnedRerror,
-    /// `Msg2` did not decrypt.
+    /// Canonical Noise or grant processing failed.
     Noise(NoiseError),
-    /// The grant names another principal, serial or group mask.
+    /// The grant names another principal, serial or group set.
     GrantMismatch,
     /// The transport failed.
     Io,
@@ -102,50 +133,76 @@ pub enum HandshakeError {
     ReverseAttachCapMismatch,
 }
 
-impl From<CertError> for HandshakeError {
-    fn from(e: CertError) -> Self {
-        Self::Cert(e)
+impl From<CredentialError> for HandshakeError {
+    fn from(error: CredentialError) -> Self {
+        Self::Credential(error)
+    }
+}
+
+impl From<CrlError> for HandshakeError {
+    fn from(error: CrlError) -> Self {
+        Self::Crl(error)
+    }
+}
+
+impl From<noise_ik::NoiseError> for HandshakeError {
+    fn from(error: noise_ik::NoiseError) -> Self {
+        Self::Noise(NoiseError::Noise(error))
     }
 }
 
 impl From<NoiseError> for HandshakeError {
-    fn from(e: NoiseError) -> Self {
-        Self::Noise(e)
+    fn from(error: NoiseError) -> Self {
+        Self::Noise(error)
     }
 }
 
 impl From<MuxError> for HandshakeError {
-    fn from(e: MuxError) -> Self {
-        Self::Mux(e)
+    fn from(error: MuxError) -> Self {
+        Self::Mux(error)
     }
 }
 
-/// What the bootstrap authenticates.
-#[derive(Clone, Debug)]
-pub struct Phase1Outcome {
+/// The canonical authenticated session secrets that complete the sealed
+/// `/mnt/cpu` clone and reverse `/mnt/term` cutover.
+pub struct BootstrapSecrets {
     /// The Noise session secret.
-    pub session_secret: [u8; 32],
-    /// The transcript hash over every plain frame.
+    pub session_secret: Zeroizing<[u8; 32]>,
+    /// The transcript hash over every raw handshake frame.
     pub h0: [u8; 32],
-    /// The grant carried in Message 2.
-    pub cap_grant: CapGrant,
+    /// The capability token bound into the grant.
+    pub cap_token: Zeroizing<[u8; 32]>,
     /// The server's transport NodeId.
     pub peer_node_id: [u8; 16],
     /// The negotiated plain-frame size.
     pub negotiated_msize: u32,
-    /// The verified user chain.
-    pub user: VerifiedChainOutcome,
-    /// The verified gateway chain.
-    pub edge: VerifiedChainOutcome,
+    /// The authenticated server epoch from the grant.
+    pub server_epoch: u16,
+    /// The authenticated user principal id (full width).
+    pub uid: u64,
+    /// The authenticated client credential serial (full width).
+    pub serial: u64,
+    /// The effective group set carried by the grant (full width).
+    pub effective_groups: Vec<u64>,
 }
 
-impl Drop for Phase1Outcome {
-    fn drop(&mut self) {
-        self.session_secret.fill(0);
+impl std::fmt::Debug for BootstrapSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootstrapSecrets")
+            .field("session_secret", &"<redacted>")
+            .field("h0", &self.h0)
+            .field("cap_token", &"<redacted>")
+            .field("peer_node_id", &self.peer_node_id)
+            .field("negotiated_msize", &self.negotiated_msize)
+            .field("server_epoch", &self.server_epoch)
+            .field("uid", &self.uid)
+            .field("serial", &self.serial)
+            .field("effective_groups", &self.effective_groups)
+            .finish()
     }
 }
 
-/// The generation-1 keys a reversed session starts from.
+/// Why the reverse cutover keys cannot be derived.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReverseCutover {
     /// `BLAKE3("r9cpu reverse cutover" || H_0 || sid || epoch)`.
@@ -160,144 +217,194 @@ impl Drop for ReverseCutover {
     }
 }
 
-/// Verify the certificates before any frame is written.
-pub fn verify_dial_credentials(
-    creds: &TerminalDialCredentials,
-    crl: &impl CrlChecker,
-    current_epoch: u16,
-) -> Result<(VerifiedChainOutcome, VerifiedChainOutcome), HandshakeError> {
-    if (creds.edge_cert.cert_flags & CertFlags::NODE) == 0
-        || creds.edge_cert.static_x25519_pub == [0u8; 32]
-    {
-        return Err(HandshakeError::EdgeKeyMismatch);
-    }
-    let local_pub = X25519.pubkey_from_secret(&creds.local_static_priv);
-    let domain_hash = hash_auth_domain(&creds.domain);
-    let user = creds.user_cert.verify_chain(
-        &DalekEd25519,
-        crl,
-        &creds.trust_dir,
-        &domain_hash,
-        CertFlags::NODE | CertFlags::USER,
-        current_epoch,
-        Some(&local_pub),
-    )?;
-    let edge = creds.edge_cert.verify_chain(
-        &DalekEd25519,
-        crl,
-        &creds.trust_dir,
-        &domain_hash,
-        CertFlags::NODE,
-        current_epoch,
-        None,
-    )?;
-    Ok((user, edge))
+/// The offline profile trust view.  Offline profiles carry no independently
+/// published CRL snapshot; chain signatures, validity, principal bindings and
+/// delegated ceilings are still checked, and the live serving session enforces
+/// revocation.
+struct OfflineRevocations {
+    domain: Domain,
 }
 
-/// Run Phase 1 over a connected stream.
-pub fn run_initiator_phase1<RW: Read + Write>(
-    creds: &TerminalDialCredentials,
-    crl: &impl CrlChecker,
+impl Revocations for OfflineRevocations {
+    fn domain(&self) -> Domain {
+        self.domain
+    }
+
+    fn min_valid_epoch(&self) -> u16 {
+        0
+    }
+
+    fn is_certificate_revoked(&self, _reference: crypto::identity::CertificateRef) -> bool {
+        false
+    }
+
+    fn is_user_revoked(&self, _domain: Domain, _uid: Uid) -> bool {
+        false
+    }
+}
+
+/// Run the canonical enrolled-client bootstrap over a connected stream.
+///
+/// Long-lived private material stays in the local profile; only the canonical
+/// `R9CRED\0\0` credential and the Noise message cross the wire.
+pub fn run_enrolled_phase1<RW: Read + Write>(
+    creds: &EnrolledCredentials,
     conn: &mut RW,
-) -> Result<Phase1Outcome, HandshakeError> {
-    let (user, edge) = verify_dial_credentials(creds, crl, creds.observed_epoch)?;
-    let mut transcript = Blake3::new();
-
-    // Tversion: the D-05 optional epoch rides after the dialect and is
-    // absorbed whole into H_0.
-    let msize = creds.requested_msize.max(16_384);
-    let reply = exchange_version(
-        conn,
-        &mut transcript,
-        Msg::Tversion { tag: NOTAG, msize, version: DIALECT_AEAD.to_vec() },
-        creds.observed_epoch,
-    )?;
-    let Msg::Rversion { msize: server_msize, version, .. } = reply else {
-        return Err(reply_error(reply));
-    };
-    if version != DIALECT_AEAD {
-        return Err(HandshakeError::VersionDowngradeRejected);
-    }
-    let negotiated_msize = msize.min(server_msize);
-
-    // Tauth
-    let reply = exchange(
-        conn,
-        &mut transcript,
-        Msg::Tauth {
-            tag: BOOTSTRAP_TAG,
-            afid: BOOTSTRAP_AFID,
-            uname: creds.uname.as_bytes().to_vec(),
-            aname: b"/mnt/cpu".to_vec(),
-        },
-    )?;
-    if !matches!(reply, Msg::Rauth { .. }) {
-        return Err(reply_error(reply));
-    }
-
-    // Twrite(Msg1)
-    let mut handshake = InitiatorHandshake::new(
-        &X25519,
-        NOISE_PROLOGUE,
-        creds.local_static_priv,
-        creds.ephemeral_secret,
-        creds.edge_cert.static_x25519_pub,
-        creds.psk,
-    );
-    let auth = ClientAuthPayload {
-        auth_flags: AUTH_FLAG_HAS_CERT,
-        reserved: [0; 3],
-        client_epoch_le: creds.observed_epoch.to_le_bytes(),
-        mount_flags_le: [0; 2],
-        nonce_salt: creds.nonce_salt,
-        cert: creds.user_cert,
-    };
-    let mut msg1 = [0u8; MSG1_LEN];
-    handshake.write_msg1(&X25519, &auth, &mut msg1)?;
-    let reply = exchange(
-        conn,
-        &mut transcript,
-        Msg::Twrite { tag: 2, fid: BOOTSTRAP_AFID, offset: 0, data: msg1.to_vec() },
-    )?;
-    match reply {
-        Msg::Rwrite { count, .. } if count as usize == MSG1_LEN => {}
-        other => return Err(reply_error(other)),
-    }
-
-    // Tread(Msg2)
-    let reply = exchange(
-        conn,
-        &mut transcript,
-        Msg::Tread { tag: 3, fid: BOOTSTRAP_AFID, offset: 0, count: MSG2_LEN as u32 },
-    )?;
-    let Msg::Rread { data, .. } = reply else {
-        return Err(reply_error(reply));
-    };
-    if data.len() != MSG2_LEN {
+) -> Result<BootstrapSecrets, HandshakeError> {
+    if creds.observed_epoch == 0
+        || creds.server_pub == [0u8; 32]
+        || Domain::from_name(&creds.domain) != creds.root.domain
+    {
         return Err(HandshakeError::MalformedPlainFrame);
     }
-    let msg2: [u8; MSG2_LEN] = data.try_into().expect("checked length");
-    let outcome = handshake.read_msg2(&X25519, &msg2)?;
+    let revocations = OfflineRevocations { domain: creds.root.domain };
+    let user_cred = ParsedCredential::from_bytes(&creds.user_cred)
+        .map_err(HandshakeError::Credential)?;
+    let local_pub = X25519.pubkey_from_secret(&creds.local_static_priv);
+    let user = user_cred
+        .verify(&creds.root, &local_pub, creds.observed_epoch, &revocations)
+        .map_err(HandshakeError::Credential)?;
+    let Principal::User(domain, uid) = user.principal() else {
+        return Err(HandshakeError::Credential(CredentialError::InvalidField));
+    };
+    if domain != creds.root.domain {
+        return Err(HandshakeError::Credential(CredentialError::DomainMismatch));
+    }
+    let gateway_cred = ParsedCredential::from_bytes(&creds.gateway_cred)
+        .map_err(HandshakeError::Credential)?;
+    if gateway_cred.leaf().fields.static_x25519_pub != creds.server_pub {
+        return Err(HandshakeError::EdgeKeyMismatch);
+    }
+    let gateway = gateway_cred
+        .verify(&creds.root, &creds.server_pub, creds.observed_epoch, &revocations)
+        .map_err(HandshakeError::Credential)?;
+    if !matches!(gateway.principal(), Principal::Node(..)) {
+        return Err(HandshakeError::Credential(CredentialError::InvalidField));
+    }
 
-    if outcome.cap_grant.principal_uid_le != user.principal_uid.to_le_bytes()
-        || outcome.cap_grant.cert_serial_le != user.leaf_serial.to_le_bytes()
-        || u64::from_le_bytes(outcome.cap_grant.groups_mask_le) & !user.effective_groups_mask != 0
+    let flags = CLIENT_AUTH_FLAG_HAS_CERT
+        | if user_cred.authority().is_some() { CLIENT_AUTH_FLAG_HAS_CHAIN } else { 0 };
+    let mut auth = Zeroizing::new(vec![0u8; 16 + creds.user_cred.len()]);
+    auth[0] = flags;
+    auth[4..6].copy_from_slice(&creds.observed_epoch.to_le_bytes());
+    auth[8..16].copy_from_slice(&creds.nonce_salt);
+    auth[16..].copy_from_slice(&creds.user_cred);
+
+    let msg1_len = 144usize
+        .checked_add(creds.user_cred.len())
+        .ok_or(HandshakeError::Noise(NoiseError::Length))?;
+    if !(MIN_MSG1..=MAX_MSG1).contains(&msg1_len) {
+        return Err(HandshakeError::Noise(NoiseError::Length));
+    }
+    let mut msg1 = vec![0u8; msg1_len];
+    let mut sym = SymmetricState::initialize(PROLOGUE);
+    sym.mix_hash(&creds.server_pub);
+    sym.send_first(
+        &X25519,
+        &creds.ephemeral_secret,
+        &creds.local_static_priv,
+        &local_pub,
+        &creds.server_pub,
+        &mut msg1,
+    )?;
+    sym.encrypt_and_hash(&auth[..], &mut msg1[96..])?;
+
+    let mut transcript = Blake3::new();
+    let mut hello = RAW_MAGIC.to_vec();
+    put_str(&mut hello, "/mnt/cpu")?;
+    put_str(&mut hello, &creds.uname)?;
+    let msg1_len = u32::try_from(msg1.len()).map_err(|_| HandshakeError::MalformedPlainFrame)?;
+    hello.extend_from_slice(&msg1_len.to_le_bytes());
+    transcript.update(&hello);
+    transcript.update(&msg1);
+    conn.write_all(&hello).and_then(|_| conn.write_all(&msg1)).and_then(|_| conn.flush()).map_err(|_| HandshakeError::Io)?;
+
+    let mut status = [0u8; 1];
+    read_exact_hash(conn, &mut status, &mut transcript)?;
+    let msg2 = match status[0] {
+        0 => {
+            let mut len = [0u8; 4];
+            read_exact_hash(conn, &mut len, &mut transcript)?;
+            let len = usize::try_from(u32::from_le_bytes(len))
+                .map_err(|_| HandshakeError::MalformedPlainFrame)?;
+            if !(MIN_MSG2..=MAX_MSG2).contains(&len) {
+                return Err(HandshakeError::MalformedPlainFrame);
+            }
+            let mut data = vec![0u8; len];
+            read_exact_hash(conn, &mut data, &mut transcript)?;
+            data
+        }
+        1 => {
+            let mut len = [0u8; 2];
+            read_exact_hash(conn, &mut len, &mut transcript)?;
+            let len = usize::from(u16::from_le_bytes(len));
+            if len > MAX_STR {
+                return Err(HandshakeError::MalformedPlainFrame);
+            }
+            let mut reason = vec![0u8; len];
+            read_exact_hash(conn, &mut reason, &mut transcript)?;
+            return Err(HandshakeError::ServerReturnedRerror);
+        }
+        _ => return Err(HandshakeError::MalformedPlainFrame),
+    };
+    if !(MIN_MSG2..=MAX_MSG2).contains(&msg2.len()) {
+        return Err(HandshakeError::MalformedPlainFrame);
+    }
+
+    let re: [u8; 32] = msg2[..32].try_into().map_err(|_| HandshakeError::MalformedPlainFrame)?;
+    sym.second(
+        &X25519,
+        &re,
+        (&creds.ephemeral_secret, &re),
+        (&creds.local_static_priv, &re),
+        &creds.psk,
+    )?;
+    let mut grant = Zeroizing::new(vec![0u8; msg2.len() - 64]);
+    sym.decrypt_and_hash(&msg2[32..], &mut grant[..])?;
+    let parsed = Grant::check(&grant[..], &user, creds.root.domain)
+        .map_err(HandshakeError::Noise)?;
+    if parsed.server_epoch < creds.observed_epoch {
+        return Err(HandshakeError::GrantMismatch);
+    }
+    if gateway_cred
+        .verify(&creds.root, &creds.server_pub, parsed.server_epoch, &revocations)
+        .is_err()
     {
         return Err(HandshakeError::GrantMismatch);
     }
-    if outcome.peer_static_pub != creds.edge_cert.static_x25519_pub {
-        return Err(HandshakeError::EdgeKeyMismatch);
-    }
-
-    Ok(Phase1Outcome {
-        session_secret: *outcome.session_secret,
+    let effective_groups: Vec<u64> = parsed.effective.iter().collect();
+    let session_secret = sym.split_session_secret();
+    let peer_node_id = crypto::mac::node_id_from_pubkey(&creds.server_pub);
+    Ok(BootstrapSecrets {
+        session_secret,
         h0: transcript.finalize(),
-        cap_grant: outcome.cap_grant,
-        peer_node_id: outcome.peer_node_id,
-        negotiated_msize,
-        user,
-        edge,
+        cap_token: Zeroizing::new(*parsed.token),
+        peer_node_id,
+        negotiated_msize: TERMINAL_MSIZE,
+        server_epoch: parsed.server_epoch,
+        uid: uid.get(),
+        serial: user_cred.leaf().fields.reference.serial.get(),
+        effective_groups,
     })
+}
+
+fn put_str(out: &mut Vec<u8>, text: &str) -> Result<(), HandshakeError> {
+    if text.len() > MAX_STR {
+        return Err(HandshakeError::MalformedPlainFrame);
+    }
+    out.extend_from_slice(&(text.len() as u16).to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+fn read_exact_hash<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    transcript: &mut Blake3,
+) -> Result<(), HandshakeError> {
+    reader.read_exact(buf).map_err(|_| HandshakeError::Io)?;
+    transcript.update(buf);
+    Ok(())
 }
 
 /// Derive the generation-1 role-cutover keys after a granted session id.
@@ -325,9 +432,8 @@ pub fn derive_reverse_cutover(
     ReverseCutover { h_rev, s_role_flip }
 }
 
-/// Decode one plain 9P frame.  The D-05 optional 2-byte epoch after a version
-/// string is accepted and ignored here; the caller hashes the whole frame into
-/// `H_0` either way.
+/// Decode one plain 9P frame (including a version reply with an optional
+/// trailing epoch word).
 pub fn decode_plain_frame(bytes: &[u8]) -> Option<Msg> {
     if bytes.len() >= 7 && (bytes[4] == 100 || bytes[4] == 101) {
         if bytes.len() < 13 {
@@ -356,49 +462,6 @@ pub fn decode_plain_frame(bytes: &[u8]) -> Option<Msg> {
     (used == bytes.len()).then_some(message)
 }
 
-fn exchange<RW: Read + Write>(
-    conn: &mut RW,
-    transcript: &mut Blake3,
-    msg: Msg,
-) -> Result<Msg, HandshakeError> {
-    let out = msg.to_vec().ok_or(HandshakeError::MalformedPlainFrame)?;
-    exchange_bytes(conn, transcript, &out)
-}
-
-fn exchange_version<RW: Read + Write>(
-    conn: &mut RW,
-    transcript: &mut Blake3,
-    msg: Msg,
-    epoch: u16,
-) -> Result<Msg, HandshakeError> {
-    let mut out = msg.to_vec().ok_or(HandshakeError::MalformedPlainFrame)?;
-    out.extend_from_slice(&epoch.to_le_bytes());
-    let size = u32::try_from(out.len()).map_err(|_| HandshakeError::MalformedPlainFrame)?;
-    out[0..4].copy_from_slice(&size.to_le_bytes());
-    exchange_bytes(conn, transcript, &out)
-}
-
-fn exchange_bytes<RW: Read + Write>(
-    conn: &mut RW,
-    transcript: &mut Blake3,
-    out: &[u8],
-) -> Result<Msg, HandshakeError> {
-    transcript.update(out);
-    write_message(conn, out).map_err(|_| HandshakeError::Io)?;
-    let bytes =
-        read_message(conn, 65536).map_err(|_| HandshakeError::Io)?.ok_or(HandshakeError::Io)?;
-    transcript.update(&bytes);
-    let reply = decode_plain_frame(&bytes).ok_or(HandshakeError::MalformedPlainFrame)?;
-    Ok(reply)
-}
-
-fn reply_error(reply: Msg) -> HandshakeError {
-    match reply {
-        Msg::Rerror { .. } => HandshakeError::ServerReturnedRerror,
-        _ => HandshakeError::MalformedPlainFrame,
-    }
-}
-
 /// A qid a bootstrap reply can carry.
 pub fn bootstrap_qid() -> Qid {
     Qid::new(Qid::QTAUTH, 0, 1)
@@ -407,59 +470,6 @@ pub fn bootstrap_qid() -> Qid {
 // -----------------------------------------------------------------------------
 // Phase 2 and Phase 3: the sealed `/mnt/cpu` clone and reverse `/mnt/term`
 // -----------------------------------------------------------------------------
-
-/// The authenticated Phase 1 secrets a caller can complete itself.
-///
-/// Certificate-verifying dialers build this from [`Phase1Outcome`]; a pinned
-/// PSK caller that ran the same plain exchange without a certificate can
-/// build it directly and share the sealed Phase 2/3 path.
-pub struct BootstrapSecrets {
-    /// The Noise session secret.
-    pub session_secret: Zeroizing<[u8; 32]>,
-    /// The transcript hash over every plain frame.
-    pub h0: [u8; 32],
-    /// The grant carried in Message 2.
-    pub cap_grant: CapGrant,
-    /// The server's transport NodeId.
-    pub peer_node_id: [u8; 16],
-    /// The negotiated plain-frame size.
-    pub negotiated_msize: u32,
-}
-
-impl BootstrapSecrets {
-    /// Copy the secrets out of a verified Phase 1 outcome.
-    pub fn from_phase1(outcome: &Phase1Outcome) -> Self {
-        Self {
-            session_secret: Zeroizing::new(outcome.session_secret),
-            h0: outcome.h0,
-            cap_grant: outcome.cap_grant,
-            peer_node_id: outcome.peer_node_id,
-            negotiated_msize: outcome.negotiated_msize,
-        }
-    }
-}
-
-/// Drives the complete outbound `r9cpu` bootstrap: the plain `Noise_IKpsk2`
-/// exchange, the sealed `/mnt/cpu` attach and 1-RTT clone, then the
-/// generation-1 reverse `/mnt/term` cutover.
-pub struct R9CpuBootstrapDriver;
-
-impl R9CpuBootstrapDriver {
-    /// Run all three phases over one connected stream.
-    pub fn run<RW: Read + Write>(
-        creds: TerminalDialCredentials,
-        crl: &impl CrlChecker,
-        conn: &mut RW,
-    ) -> Result<ReverseTermSession, HandshakeError> {
-        let uname = creds.uname.clone();
-        let remote_cmd = creds.remote_cmd.clone();
-        let outcome = run_initiator_phase1(&creds, crl, conn)?;
-        let secrets = BootstrapSecrets::from_phase1(&outcome);
-        drop(outcome);
-        drop(creds);
-        complete_sealed_bootstrap(&secrets, &uname, &remote_cmd, conn)
-    }
-}
 
 /// Run the sealed `/mnt/cpu` clone and the generation-1 reverse cutover.
 pub fn complete_sealed_bootstrap<RW: Read + Write>(
@@ -491,21 +501,18 @@ pub fn complete_sealed_bootstrap_ctl<RW: Read + Write>(
     TerminalBootstrap {
         secret: &secrets.session_secret,
         transcript: &secrets.h0,
-        token: &secrets.cap_grant.cap_token,
+        token: &secrets.cap_token,
         peer: secrets.peer_node_id,
         msize: secrets.negotiated_msize,
-        identity: TerminalIdentity::Legacy {
-            uid: u32::from_le_bytes(secrets.cap_grant.principal_uid_le),
-            groups: u64::from_le_bytes(secrets.cap_grant.groups_mask_le),
-        },
+        identity: TerminalIdentity::Certified,
     }
     .finish(uname, ctl, conn)
 }
 
-/// The protected client RPC returns no numeric UID or membership assertion.
+/// The protected canonical session identity.  Canonical sessions do not carry
+/// a legacy numeric mask or a separate legacy principal assertion on the wire.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TerminalIdentity {
-    Legacy { uid: u32, groups: u64 },
     Certified,
 }
 
@@ -869,167 +876,336 @@ fn parse_hex_16(text: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn ct_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut acc = 0u8;
-    for (a, b) in left.iter().zip(right) {
-        acc |= a ^ b;
-    }
-    acc == 0
+/// Canonical Noise symmetric state (IKpsk2) used by the offline enrolled
+/// profile path, which validates the peer against its local credential view
+/// before the serving session enforces live revocation.
+struct SymmetricState {
+    ck: Zeroizing<[u8; 32]>,
+    h: [u8; 32],
+    k: Option<Zeroizing<[u8; 32]>>,
+    n: u64,
 }
+
+impl Drop for SymmetricState {
+    fn drop(&mut self) {
+        self.h.zeroize();
+    }
+}
+
+impl SymmetricState {
+    fn initialize(prologue: &[u8]) -> Self {
+        let init_h = pair(noise_ik::NOISE_PROTOCOL_NAME, b"");
+        let h = pair(&init_h, prologue);
+        Self { ck: Zeroizing::new(init_h), h, k: None, n: 0 }
+    }
+
+    fn mix_hash(&mut self, data: &[u8]) {
+        self.h = pair(&self.h, data);
+    }
+
+    fn send_first(
+        &mut self,
+        dh: &dyn Dh25519,
+        ephemeral: &[u8; 32],
+        secret: &[u8; 32],
+        public: &[u8; 32],
+        remote: &[u8; 32],
+        out: &mut [u8],
+    ) -> Result<(), noise_ik::NoiseError> {
+        let e = dh.pubkey_from_secret(ephemeral);
+        out[..32].copy_from_slice(&e);
+        self.mix_hash(&e);
+        self.mix_key(&*dh.dh(ephemeral, remote).ok_or(noise_ik::NoiseError::LowOrderPoint)?);
+        self.encrypt_and_hash(public, &mut out[32..96])?;
+        self.mix_key(&*dh.dh(secret, remote).ok_or(noise_ik::NoiseError::LowOrderPoint)?);
+        Ok(())
+    }
+
+    fn second(
+        &mut self,
+        dh: &dyn Dh25519,
+        responder_public: &[u8; 32],
+        ee: (&[u8; 32], &[u8; 32]),
+        se: (&[u8; 32], &[u8; 32]),
+        psk: &[u8; 32],
+    ) -> Result<(), noise_ik::NoiseError> {
+        self.mix_hash(responder_public);
+        self.mix_key(&*dh.dh(ee.0, ee.1).ok_or(noise_ik::NoiseError::LowOrderPoint)?);
+        self.mix_key(&*dh.dh(se.0, se.1).ok_or(noise_ik::NoiseError::LowOrderPoint)?);
+        self.mix_key_and_hash(psk);
+        Ok(())
+    }
+
+    fn mix_key(&mut self, ikm: &[u8; 32]) {
+        let prk = Zeroizing::new(hkdf_extract(&self.ck[..], ikm));
+        let mut next_ck = Zeroizing::new([0u8; 32]);
+        let mut next_k = Zeroizing::new([0u8; 32]);
+        expand(&prk, b"noise ck", &mut next_ck);
+        expand(&prk, b"noise k", &mut next_k);
+        self.ck = next_ck;
+        self.k = Some(next_k);
+        self.n = 0;
+    }
+
+    fn mix_key_and_hash(&mut self, psk: &[u8; 32]) {
+        let prk = Zeroizing::new(hkdf_extract(&self.ck[..], psk));
+        let mut next_ck = Zeroizing::new([0u8; 32]);
+        let mut temp_h = Zeroizing::new([0u8; 32]);
+        let mut next_k = Zeroizing::new([0u8; 32]);
+        expand(&prk, b"noise psk ck", &mut next_ck);
+        expand(&prk, b"noise psk h", &mut temp_h);
+        expand(&prk, b"noise psk k", &mut next_k);
+        self.ck = next_ck;
+        self.mix_hash(&temp_h[..]);
+        self.k = Some(next_k);
+        self.n = 0;
+    }
+
+    fn encrypt_and_hash(
+        &mut self,
+        plaintext: &[u8],
+        out_ct_and_tag: &mut [u8],
+    ) -> Result<(), noise_ik::NoiseError> {
+        let Some(k) = self.k.as_ref() else {
+            return Err(noise_ik::NoiseError::InvalidStateTransition);
+        };
+        if out_ct_and_tag.len() != plaintext.len() + 32 {
+            return Err(noise_ik::NoiseError::BufferSizeMismatch);
+        }
+        let nonce = self.nonce();
+        let (ct, tag_out) = out_ct_and_tag.split_at_mut(plaintext.len());
+        ct.copy_from_slice(plaintext);
+        chacha20_xor(k, &nonce, 1, ct).map_err(|_| noise_ik::NoiseError::BufferSizeMismatch)?;
+
+        let mut mac_subkey = Zeroizing::new([0u8; 32]);
+        chacha20_xor(k, &nonce, 0, &mut mac_subkey[..])
+            .map_err(|_| noise_ik::NoiseError::BufferSizeMismatch)?;
+        let digest = pair(&self.h, ct);
+        let tag = keyed_tag(&mac_subkey, AEAD_LABEL, &digest);
+        tag_out.copy_from_slice(&tag);
+        self.mix_hash(out_ct_and_tag);
+        self.n += 1;
+        Ok(())
+    }
+
+    fn decrypt_and_hash(
+        &mut self,
+        ct_and_tag: &[u8],
+        out_plain: &mut [u8],
+    ) -> Result<(), noise_ik::NoiseError> {
+        let Some(k) = self.k.as_ref() else {
+            return Err(noise_ik::NoiseError::InvalidStateTransition);
+        };
+        if ct_and_tag.len() < 32 || out_plain.len() != ct_and_tag.len() - 32 {
+            return Err(noise_ik::NoiseError::BufferSizeMismatch);
+        }
+        let nonce = self.nonce();
+        let (ct, wire_tag) = ct_and_tag.split_at(out_plain.len());
+        let mut mac_subkey = Zeroizing::new([0u8; 32]);
+        chacha20_xor(k, &nonce, 0, &mut mac_subkey[..])
+            .map_err(|_| noise_ik::NoiseError::BufferSizeMismatch)?;
+        let digest = pair(&self.h, ct);
+        let expected = keyed_tag(&mac_subkey, AEAD_LABEL, &digest);
+        if !ct_eq(&expected, wire_tag) {
+            return Err(noise_ik::NoiseError::MacVerificationFailed);
+        }
+        out_plain.copy_from_slice(ct);
+        chacha20_xor(k, &nonce, 1, out_plain).map_err(|_| noise_ik::NoiseError::BufferSizeMismatch)?;
+        self.mix_hash(ct_and_tag);
+        self.n += 1;
+        Ok(())
+    }
+
+    fn split_session_secret(&mut self) -> Zeroizing<[u8; 32]> {
+        let mut session = Zeroizing::new([0u8; 32]);
+        expand(&self.ck, b"9P2000.aead S_session", &mut session);
+        self.ck.zeroize();
+        if let Some(k) = &mut self.k {
+            k.zeroize();
+        }
+        session
+    }
+
+    fn nonce(&self) -> [u8; 12] {
+        let mut nonce = [0u8; 12];
+        nonce[4..12].copy_from_slice(&self.n.to_le_bytes());
+        nonce
+    }
+}
+
+fn pair(left: &[u8], right: &[u8]) -> [u8; 32] {
+    let mut hasher = Blake3::new();
+    hasher.update(left);
+    hasher.update(right);
+    hasher.finalize()
+}
+
+fn keyed_tag(key: &[u8; 32], domain: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut hasher = Blake3::new_keyed(key);
+    hasher.update(domain);
+    hasher.update(data);
+    hasher.finalize()
+}
+
+fn expand(prk: &[u8; 32], info: &[u8], out: &mut [u8; 32]) {
+    hkdf_expand(prk, info, out).expect("a 32-byte HKDF-SHA256 expand is within the RFC 5869 limit");
+}
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crypto::cert::{Ed25519Signer, NoRevocations};
-    use crypto::noise_ik::{ResponderHandshake, node_id_from_pubkey};
+    use crypto::identity::{
+        AuthorityKey, BundledCertificate, CertificateFields, CertificateRef, IssuerId, KeyId,
+        Serial, Subject, VerifiedCrl,
+    };
+    use crypto::key::{DalekEd25519, Ed25519Signer};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
 
     const ROOT_SEED: [u8; 32] = [0x11; 32];
+    const ROOT_ISSUER: [u8; 16] = [0x11; 16];
     const CLIENT_STATIC: [u8; 32] = [0x01; 32];
-    const CLIENT_EPHEM: [u8; 32] = [0x02; 32];
     const SERVER_STATIC: [u8; 32] = [0x03; 32];
-    const SERVER_EPHEM: [u8; 32] = [0x04; 32];
     const PSK: [u8; 32] = [0x09; 32];
     const DOMAIN: &str = "lab.r9";
+    const UID: u64 = (1u64 << 53) + 1;
+    const WIDE_GID: u64 = (1u64 << 32) + 1;
 
-    fn root_pub() -> [u8; 32] {
-        DalekEd25519.pubkey_from_seed(&ROOT_SEED)
+    fn root() -> RootPin {
+        RootPin {
+            domain: Domain::from_name(DOMAIN),
+            key: AuthorityKey {
+                issuer_id: IssuerId::new(ROOT_ISSUER).unwrap(),
+                kid: KeyId::new(1).unwrap(),
+                ed25519_pub: DalekEd25519.pubkey_from_seed(&ROOT_SEED),
+            },
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn mint(
-        issuer_seed: &[u8; 32],
-        issuer_kid: u16,
-        serial: u32,
-        uid: u32,
-        flags: u8,
-        groups: u64,
-        public: [u8; 32],
-        binding: Option<&[u8; 32]>,
-    ) -> MeshCert {
-        let mut cert = MeshCert::empty();
-        cert.version = crypto::cert::MESH_CERT_VERSION;
-        cert.cert_flags = flags;
-        cert.valid_from_epoch_le = 1u16.to_le_bytes();
-        cert.expires_epoch_le = 100u16.to_le_bytes();
-        cert.issuer_key_id_le = issuer_kid.to_le_bytes();
-        cert.serial_id_le = serial.to_le_bytes();
-        cert.principal_uid_le = uid.to_le_bytes();
-        cert.groups_mask_le = groups.to_le_bytes();
-        cert.domain_hash = hash_auth_domain(DOMAIN);
-        cert.node_id = match binding {
-            Some(pubkey) => crypto::cert::authority_binding_id(&public, pubkey),
-            None => node_id_from_pubkey(&public),
+    fn set(ids: &[u64]) -> ds::idset64::IdSet64 {
+        ds::idset64::IdSet64::from_sorted_unique(ids).unwrap()
+    }
+
+    fn credential(subject: Subject, serial: u64, public: [u8; 32]) -> ParsedCredential {
+        let pin = root();
+        let fields = CertificateFields {
+            reference: CertificateRef {
+                domain: pin.domain,
+                issuer_id: pin.key.issuer_id,
+                serial: Serial::new(serial).unwrap(),
+            },
+            issuer_kid: pin.key.kid,
+            valid_from: 1,
+            expires: 100,
+            static_x25519_pub: public,
+            beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[0x55; 32]),
+            subject,
         };
-        cert.static_x25519_pub = public;
-        cert.sign_in_place(&DalekEd25519, issuer_seed);
-        cert
+        let groups = if matches!(subject, Subject::User(_)) {
+            set(&[0, 2, WIDE_GID, UID])
+        } else {
+            set(&[])
+        };
+        let leaf = BundledCertificate::sign(fields, &groups, &ROOT_SEED).unwrap();
+        ParsedCredential::new(leaf, None).unwrap()
     }
 
-    fn creds() -> TerminalDialCredentials {
+    fn creds() -> EnrolledCredentials {
         let client_pub = X25519.pubkey_from_secret(&CLIENT_STATIC);
         let server_pub = X25519.pubkey_from_secret(&SERVER_STATIC);
-        let user_cert = mint(
-            &ROOT_SEED,
-            1,
-            701,
-            1001,
-            CertFlags::NODE | CertFlags::USER,
-            0x05,
-            client_pub,
-            None,
-        );
-        let edge_cert = mint(&ROOT_SEED, 1, 7, 0, CertFlags::NODE, 0, server_pub, None);
-        TerminalDialCredentials {
+        EnrolledCredentials {
             domain: DOMAIN.to_string(),
             uname: "alice".to_string(),
-            remote_cmd: "rio".to_string(),
             local_static_priv: CLIENT_STATIC,
             psk: PSK,
-            ephemeral_secret: CLIENT_EPHEM,
+            ephemeral_secret: [0x02; 32],
             nonce_salt: [0x0A; 8],
-            user_cert,
-            edge_cert,
-            trust_dir: InlineAuthorityDir {
-                root_kid: 1,
-                root_ed25519_pub: root_pub(),
-                delegated: None,
-            },
+            user_cred: credential(Subject::User(Uid::new(UID).unwrap()), 701, client_pub)
+                .to_bytes()
+                .unwrap(),
+            gateway_cred: credential(Subject::Node, 7, server_pub).to_bytes().unwrap(),
+            root: root(),
+            server_pub,
             observed_epoch: 1,
             requested_msize: 65_536,
         }
     }
 
-    fn server(listener: TcpListenerSentinel) {
-        let TcpListenerSentinel { listener } = listener;
-        let (mut conn, _) = listener.accept().unwrap();
-        let first = read_message(&mut conn, 65536).unwrap().unwrap();
-        let msg = decode_plain_frame(&first).unwrap();
-        assert!(matches!(msg, Msg::Tversion { .. }));
-        send(
-            &mut conn,
-            Msg::Rversion { tag: NOTAG, msize: 65_536, version: DIALECT_AEAD.to_vec() },
+    fn snapshot_crl() -> (crypto::identity::CrlState, Vec<u8>) {
+        let pin = root();
+        let fields = crypto::identity::CrlFields { seq: 1, current_epoch: 1, min_valid_epoch: 1 };
+        let bytes = fields
+            .sign(&pin, &set(&[]), &[], &ROOT_SEED)
+            .expect("crl sign");
+        let state = crypto::identity::CrlState::restore(
+            VerifiedCrl::verify(&bytes, &pin, 1_000_000).unwrap(),
         );
+        (state, bytes)
+    }
 
-        let bytes = read_message(&mut conn, 65536).unwrap().unwrap();
-        let (msg, _) = Msg::decode(&bytes).unwrap();
-        let Msg::Tauth { tag, afid, .. } = msg else { panic!("auth") };
-        send(&mut conn, Msg::Rauth { tag, aqid: bootstrap_qid() });
-        assert_eq!(afid, BOOTSTRAP_AFID);
+    fn server(listener: TcpListener) {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut magic = [0u8; 8];
+        conn.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, RAW_MAGIC);
+        let read_str = |conn: &mut TcpStream| -> String {
+            let mut len = [0u8; 2];
+            conn.read_exact(&mut len).unwrap();
+            let len = u16::from_le_bytes(len) as usize;
+            let mut bytes = vec![0u8; len];
+            conn.read_exact(&mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        let aname = read_str(&mut conn);
+        let uname = read_str(&mut conn);
+        assert_eq!((aname.as_str(), uname.as_str()), ("/mnt/cpu", "alice"));
+        let mut len = [0u8; 4];
+        conn.read_exact(&mut len).unwrap();
+        let len = u32::from_le_bytes(len) as usize;
+        let mut msg1 = vec![0u8; len];
+        conn.read_exact(&mut msg1).unwrap();
 
-        let bytes = read_message(&mut conn, 65536).unwrap().unwrap();
-        let (msg, _) = Msg::decode(&bytes).unwrap();
-        let Msg::Twrite { tag, data, .. } = msg else { panic!("msg1") };
-        assert_eq!(data.len(), MSG1_LEN);
-        let msg1: [u8; MSG1_LEN] = data.try_into().unwrap();
-        let mut responder =
-            ResponderHandshake::new(&X25519, NOISE_PROLOGUE, SERVER_STATIC, SERVER_EPHEM, PSK);
-        let (peer, auth) = responder.read_msg1(&X25519, &msg1).unwrap();
-        assert!(auth.has_cert());
-        let domain_hash = hash_auth_domain(DOMAIN);
-        let dir = InlineAuthorityDir { root_kid: 1, root_ed25519_pub: root_pub(), delegated: None };
-        let user = auth
-            .cert
-            .verify_chain(
-                &DalekEd25519,
-                &NoRevocations,
-                &dir,
-                &domain_hash,
-                CertFlags::NODE | CertFlags::USER,
-                1,
-                Some(&peer),
+        let (state, _) = snapshot_crl();
+        let pin = root();
+        let server_pub = X25519.pubkey_from_secret(&SERVER_STATIC);
+        let server_cred = credential(Subject::Node, 7, server_pub).to_bytes().unwrap();
+        let trust = noise_ik::Trust { pin: &pin, crl: &state, epoch_floor: 1 };
+        let token_key = noise_ik::Secret::new([0x44; 32]);
+        let server = noise_ik::Server {
+            local: noise_ik::Local {
+                secret: &SERVER_STATIC,
+                psk: &PSK,
+                credential: &server_cred,
+                trust,
+            },
+            foreign: None,
+            policy: noise_ik::Policy { domain: pin.domain, sequence: 1, provider_slot: 0 },
+        };
+        let (msg2, _) = server
+            .respond(
+                1_000_000,
+                noise_ik::Secret::new([0x04; 32]),
+                token_key,
+                &msg1,
+                |request| {
+                    let peer = request.peer();
+                    let certificates =
+                        (peer.leaf().fields.reference, peer.authority().map(|c| c.fields.reference));
+                    request.allow(
+                        peer.principal(),
+                        certificates,
+                        0,
+                        1,
+                        (pin.domain, peer.granted_groups()),
+                    )
+                },
             )
             .unwrap();
-        let grant = CapGrant {
-            cap_token: [0x33; 32],
-            principal_uid_le: user.principal_uid.to_le_bytes(),
-            cert_serial_le: user.leaf_serial.to_le_bytes(),
-            groups_mask_le: user.effective_groups_mask.to_le_bytes(),
-        };
-        let mut msg2 = [0u8; MSG2_LEN];
-        let outcome = responder.write_msg2(&X25519, &grant, &mut msg2).unwrap();
-        send(&mut conn, Msg::Rwrite { tag, count: MSG1_LEN as u32 });
-
-        let bytes = read_message(&mut conn, 65536).unwrap().unwrap();
-        let (msg, _) = Msg::decode(&bytes).unwrap();
-        let Msg::Tread { tag, .. } = msg else { panic!("msg2 read") };
-        send(&mut conn, Msg::Rread { tag, data: msg2.to_vec() });
-        // Hold the session secret where the test can compare it through the grant.
-        assert_eq!(outcome.cap_grant, grant);
-    }
-
-    fn send(conn: &mut TcpStream, msg: Msg) {
-        let mut buf = vec![0u8; 4096];
-        let n = msg.encode_into(&mut buf).unwrap();
-        write_message(conn, &buf[..n]).unwrap();
-    }
-
-    struct TcpListenerSentinel {
-        listener: TcpListener,
+        let mut reply = vec![0u8];
+        reply.extend_from_slice(&(msg2.len() as u32).to_le_bytes());
+        reply.extend_from_slice(&msg2);
+        conn.write_all(&reply).unwrap();
     }
 
     #[test]
@@ -1054,27 +1230,62 @@ mod tests {
     fn loopback_bootstrap_and_cutover_derive() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let join = thread::spawn(move || server(TcpListenerSentinel { listener }));
+        let join = thread::spawn(move || server(listener));
         let mut conn = TcpStream::connect(addr).unwrap();
         let c = creds();
-        let outcome = run_initiator_phase1(&c, &NoRevocations, &mut conn).expect("bootstrap");
-        assert_eq!(outcome.negotiated_msize, 65_536);
-        assert_eq!(outcome.user.principal_uid, 1001);
-        assert_eq!(outcome.user.leaf_serial, 701);
-        assert_eq!(outcome.peer_node_id, node_id_from_pubkey(&c.edge_cert.static_x25519_pub));
-        let cutover = derive_reverse_cutover(&outcome.session_secret, &outcome.h0, 7, 4);
-        assert_ne!(cutover.s_role_flip, outcome.session_secret);
-        assert_ne!(cutover.h_rev, outcome.h0);
+        let secrets = run_enrolled_phase1(&c, &mut conn).expect("bootstrap");
+        assert_eq!(secrets.negotiated_msize, 65_536);
+        assert_eq!(secrets.uid, UID);
+        assert_eq!(secrets.serial, 701);
+        assert_eq!(secrets.effective_groups, vec![0, 2, WIDE_GID, UID]);
+        assert_eq!(secrets.peer_node_id, crypto::mac::node_id_from_pubkey(&c.server_pub));
+        let cutover = derive_reverse_cutover(&secrets.session_secret, &secrets.h0, 7, 4);
+        assert_ne!(cutover.s_role_flip, *secrets.session_secret);
+        assert_ne!(cutover.h_rev, secrets.h0);
         join.join().unwrap();
+    }
+
+    #[test]
+    fn old_credential_magic_and_certificate_version_are_rejected() {
+        let mut c = creds();
+        c.user_cred[..8].copy_from_slice(b"R9CRED02");
+        assert_eq!(
+            run_enrolled_phase1(&c, &mut std::io::Cursor::new(Vec::<u8>::new())).unwrap_err(),
+            HandshakeError::Credential(CredentialError::Unsupported)
+        );
+        let mut c = creds();
+        let cert_at = 16;
+        assert_eq!(&c.user_cred[cert_at..cert_at + 4], b"R9MC");
+        c.user_cred[cert_at + 4] = 2;
+        assert_eq!(
+            run_enrolled_phase1(&c, &mut std::io::Cursor::new(Vec::<u8>::new())).unwrap_err(),
+            HandshakeError::Credential(CredentialError::Unsupported)
+        );
+    }
+
+    #[test]
+    fn old_grant_magic_is_rejected() {
+        let c = creds();
+        let pin = root();
+        let user = ParsedCredential::from_bytes(&c.user_cred).unwrap();
+        let local_pub = X25519.pubkey_from_secret(&c.local_static_priv);
+        let revocations = OfflineRevocations { domain: pin.domain };
+        let verified = user.verify(&pin, &local_pub, 1, &revocations).unwrap();
+        let mut grant = vec![0u8; 176];
+        grant[..8].copy_from_slice(b"R9GRANT2");
+        assert_eq!(
+            Grant::check(&grant, &verified, pin.domain).err(),
+            Some(NoiseError::Grant)
+        );
     }
 
     #[test]
     fn wrong_gateway_key_is_refused_before_dial() {
         let mut c = creds();
-        c.edge_cert.static_x25519_pub = [0x77; 32];
+        c.server_pub = [0x77; 32];
         assert_eq!(
-            verify_dial_credentials(&c, &NoRevocations, 1),
-            Err(HandshakeError::Cert(CertError::NodeIdMismatch))
+            run_enrolled_phase1(&c, &mut std::io::Cursor::new(Vec::<u8>::new())).unwrap_err(),
+            HandshakeError::EdgeKeyMismatch
         );
     }
 }

@@ -3,9 +3,7 @@ use std::io::{Read, Write};
 use crypto::mac::Blake3;
 
 use super::{Body, Exchange, Kind};
-use crate::raw::{get_str, put_str, read_exact, send};
-
-const MAGIC: &[u8; 8] = b"r9mesh3\0";
+use crate::raw::{MAGIC, get_str, put_str, read_exact, send};
 
 fn receive(io: &mut impl Read, kind: Kind, t: &mut Blake3) -> Result<Body, String> {
     let mut size = [0; 4];
@@ -57,7 +55,7 @@ impl<S: Read + Write> Exchange<'_, S> {
         let mut magic = [0; 8];
         read_exact(&mut self, &mut magic, &mut t)?;
         if &magic != MAGIC {
-            return Err("expected r9mesh3".into());
+            return Err("expected r9mesh".into());
         }
         let aname = get_str(&mut self, &mut t)?;
         let uname = get_str(&mut self, &mut t)?;

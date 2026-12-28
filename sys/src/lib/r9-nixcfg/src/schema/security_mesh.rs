@@ -7,9 +7,44 @@ use crate::error::NixCfgError;
 use crate::value::{AnnotatedValue, NixValue};
 
 use super::{
-    DefaultRule, LeafType, OptionNode, get_submap, group, leaf, opt_bool, opt_str, opt_str_list,
-    opt_u32,
+    DefaultRule, LeafType, OptionNode, get_submap, group, is_canonical_uid_text, leaf, opt_bool,
+    opt_str, opt_str_list, opt_u32,
 };
+
+pub const REXEC_SERVICE: &str = "rexec";
+pub const REXEC_EXECUTABLE: &str = "/bin/rexexec";
+
+const REXEC_OPTION_KEYS: &[&str] = &[
+    "enable",
+    "listenAddr",
+    "service",
+    "dom",
+    "user",
+    "uid",
+    "profile",
+    "rpc",
+    "publication",
+    "receipt",
+    "witness",
+    "nodeDigest",
+    "epochFloor",
+];
+
+pub(super) const REXEC: OptionNode = group(&[
+    ("enable", leaf(LeafType::Bool, DefaultRule::Bool(false))),
+    ("listenAddr", leaf(LeafType::Str, DefaultRule::Str("tcp!*!17009"))),
+    ("service", leaf(LeafType::Enum(&["rexec"]), DefaultRule::Str("rexec"))),
+    ("dom", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("user", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("uid", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("profile", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("rpc", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("publication", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("receipt", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("witness", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("nodeDigest", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("epochFloor", leaf(LeafType::Int, DefaultRule::Int(1))),
+]);
 
 const CPU_MIGRATION: OptionNode = group(&[
     ("enable", leaf(LeafType::Bool, DefaultRule::Bool(true))),
@@ -19,7 +54,6 @@ const CPU_MIGRATION: OptionNode = group(&[
     ("maxPreCopyRounds", leaf(LeafType::Int, DefaultRule::Int(8))),
     ("stopAndCopyThresholdPages", leaf(LeafType::Int, DefaultRule::Int(256))),
     ("cutoverDeadlineMs", leaf(LeafType::Int, DefaultRule::Int(2000))),
-    ("allowV3Principal", leaf(LeafType::Bool, DefaultRule::Bool(true))),
     ("evacuateOnDrain", leaf(LeafType::Bool, DefaultRule::Bool(true))),
 ]);
 
@@ -56,7 +90,6 @@ pub(super) const AUTHORITY: OptionNode = group(&[
     ("clusterPskRef", leaf(LeafType::NullOrStr, DefaultRule::Null)),
     ("crlValidityHours", leaf(LeafType::Int, DefaultRule::Int(168))),
     ("fleetNodesDir", leaf(LeafType::NullOrStr, DefaultRule::Null)),
-    ("groups", leaf(LeafType::AttrsOfInt, DefaultRule::GroupsDefault)),
     ("attenuatedGroups", leaf(LeafType::ListOfStr, DefaultRule::List(&[]))),
 ]);
 
@@ -90,8 +123,6 @@ pub(super) const DISCOVER: OptionNode = group(&[
 
 pub(super) const FACTOTUM: OptionNode = group(&[
     ("vaultPath", leaf(LeafType::NullOrStr, DefaultRule::Null)),
-    ("vaultVersion", leaf(LeafType::Enum(&["v1", "v2"]), DefaultRule::Str("v2"))),
-    ("noiseIkV2", group(&[("enable", leaf(LeafType::Bool, DefaultRule::Bool(true)))])),
     ("autoReloadCrl", leaf(LeafType::Bool, DefaultRule::Bool(true))),
     ("residentProfile", leaf(LeafType::NullOrStr, DefaultRule::Null)),
     ("supervise", leaf(LeafType::Bool, DefaultRule::Bool(true))),
@@ -119,7 +150,6 @@ pub(super) const ENROLLSRV: OptionNode = group(&[
     ("listenAddr", leaf(LeafType::Str, DefaultRule::Str("tcp!*!17038"))),
     ("ticketStorePath", leaf(LeafType::Str, DefaultRule::Str("/cfg/r9/enroll/tickets"))),
     ("certTtlHours", leaf(LeafType::Int, DefaultRule::Int(720))),
-    ("offlineV2", group(&[("enable", leaf(LeafType::Bool, DefaultRule::Bool(true)))])),
 ]);
 
 pub(super) const CRLSYNC: OptionNode = group(&[
@@ -173,7 +203,6 @@ pub struct AuthoritySpec {
     pub cluster_psk_ref: Option<String>,
     pub crl_validity_hours: u32,
     pub fleet_nodes_dir: Option<String>,
-    pub groups: BTreeMap<String, u8>,
     pub attenuated_groups: Vec<String>,
 }
 
@@ -205,29 +234,6 @@ pub struct DmzRoles {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FactotumVaultVersion {
-    V1,
-    V2,
-}
-
-impl FactotumVaultVersion {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::V1 => "v1",
-            Self::V2 => "v2",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "v1" => Some(Self::V1),
-            "v2" => Some(Self::V2),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MigrationMode {
     Live,
     Sim,
@@ -253,8 +259,6 @@ impl MigrationMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FactotumSpec {
     pub vault_path: Option<String>,
-    pub vault_version: FactotumVaultVersion,
-    pub noise_ik_v2_enable: bool,
     pub auto_reload_crl: bool,
     pub resident_profile: Option<String>,
     pub supervise: bool,
@@ -289,7 +293,6 @@ pub struct EnrollsrvSpec {
     pub listen_addr: String,
     pub ticket_store_path: String,
     pub cert_ttl_hours: u32,
-    pub offline_v2_enable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,6 +309,266 @@ pub struct IdentityServicesSpec {
     pub roads: RoadsSpec,
     pub enrollsrv: EnrollsrvSpec,
     pub crlsync: CrlsyncSpec,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RexecSpec {
+    pub enable: bool,
+    pub listen_addr: String,
+    pub service: String,
+    pub dom: Option<String>,
+    pub user: Option<String>,
+    pub uid: Option<String>,
+    pub profile: Option<String>,
+    pub rpc: Option<String>,
+    pub publication: Option<String>,
+    pub receipt: Option<String>,
+    pub witness: Option<String>,
+    pub node_digest: Option<String>,
+    pub epoch_floor: u32,
+}
+
+impl Default for RexecSpec {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            listen_addr: "tcp!*!17009".to_owned(),
+            service: REXEC_SERVICE.to_owned(),
+            dom: None,
+            user: None,
+            uid: None,
+            profile: None,
+            rpc: None,
+            publication: None,
+            receipt: None,
+            witness: None,
+            node_digest: None,
+            epoch_floor: 1,
+        }
+    }
+}
+
+impl RexecSpec {
+    /// The frozen per-call `rexexec` configuration words.
+    pub fn rexexec_args(&self) -> Vec<String> {
+        let text = |value: &Option<String>| value.clone().unwrap_or_default();
+        vec![
+            format!("dom={}", text(&self.dom)),
+            format!("service={REXEC_SERVICE}"),
+            format!("user={}", text(&self.user)),
+            format!("uid={}", text(&self.uid)),
+            format!("profile={}", text(&self.profile)),
+            format!("rpc={}", text(&self.rpc)),
+            format!("publication={}", text(&self.publication)),
+            format!("receipt={}", text(&self.receipt)),
+            format!("witness={}", text(&self.witness)),
+            format!("node_digest={}", text(&self.node_digest)),
+            format!("epoch_floor={}", self.epoch_floor),
+        ]
+    }
+
+    /// Trusted `listen1 -t` accepting on `listenAddr` and exec'ing the per-call `rexexec`.
+    pub fn listen_command(&self) -> Vec<String> {
+        let mut command = vec![
+            "listen1".to_owned(),
+            "-t".to_owned(),
+            self.listen_addr.clone(),
+            REXEC_EXECUTABLE.to_owned(),
+        ];
+        command.extend(self.rexexec_args());
+        command
+    }
+}
+
+fn rexec_config(message: impl Into<String>) -> NixCfgError {
+    invariant("E_REXEC_CONFIG", message)
+}
+
+fn is_rexec_domain(value: &str) -> bool {
+    if value.is_empty() || value.len() > 253 {
+        return false;
+    }
+    value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+        && value.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                && label.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+                && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn is_rexec_account(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 27
+        && bytes[0].is_ascii_alphabetic()
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+        })
+        && value != "none"
+        && value != "root"
+}
+
+fn is_rexec_profile(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn is_rexec_listen_addr(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("tcp!") else {
+        return false;
+    };
+    let Some((host, port)) = rest.rsplit_once('!') else {
+        return false;
+    };
+    let host_ok = !host.is_empty()
+        && host.len() <= 255
+        && host.bytes().all(|byte| byte > b' ' && byte != 0x7f && byte != b'!');
+    let port_ok = !port.is_empty()
+        && port.len() <= 5
+        && !port.starts_with('0')
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port != "0"
+        && port.parse::<u16>().is_ok();
+    host_ok && port_ok
+}
+
+fn is_absolute_clean_path(value: &str) -> bool {
+    value.starts_with('/')
+        && !value.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+        && !value.split('/').any(|part| part == "..")
+}
+
+fn is_nonzero_hex_pin(value: &str) -> bool {
+    is_hex_64(value) && !value.bytes().all(|byte| byte == b'0')
+}
+
+pub(super) fn extract_rexec(root: &NixValue) -> Result<RexecSpec, NixCfgError> {
+    let top = root_attrs(root)?;
+    let services = get_submap(top, "services")?;
+    let rexec = get_submap(&services, "rexec")?;
+    for (key, annotated) in &rexec {
+        if !REXEC_OPTION_KEYS.contains(&key.as_str()) {
+            return Err(NixCfgError::UnknownOption {
+                attr_path: format!("services.rexec.{key}"),
+                span: Some(annotated.span.clone()),
+            });
+        }
+    }
+    let spec = RexecSpec {
+        enable: opt_bool(&rexec, "services.rexec.enable", "enable")?.unwrap_or(false),
+        listen_addr: opt_str(&rexec, "services.rexec.listenAddr", "listenAddr")?
+            .unwrap_or_else(|| "tcp!*!17009".to_owned()),
+        service: opt_str(&rexec, "services.rexec.service", "service")?
+            .unwrap_or_else(|| REXEC_SERVICE.to_owned()),
+        dom: opt_str(&rexec, "services.rexec.dom", "dom")?,
+        user: opt_str(&rexec, "services.rexec.user", "user")?,
+        uid: opt_str(&rexec, "services.rexec.uid", "uid")?,
+        profile: opt_str(&rexec, "services.rexec.profile", "profile")?,
+        rpc: opt_str(&rexec, "services.rexec.rpc", "rpc")?,
+        publication: opt_str(&rexec, "services.rexec.publication", "publication")?,
+        receipt: opt_str(&rexec, "services.rexec.receipt", "receipt")?,
+        witness: opt_str(&rexec, "services.rexec.witness", "witness")?,
+        node_digest: opt_str(&rexec, "services.rexec.nodeDigest", "nodeDigest")?,
+        epoch_floor: opt_u32(&rexec, "services.rexec.epochFloor", "epochFloor")?.unwrap_or(1),
+    };
+    validate_rexec(&spec)?;
+    Ok(spec)
+}
+
+pub(super) fn validate_rexec(spec: &RexecSpec) -> Result<(), NixCfgError> {
+    if spec.service != REXEC_SERVICE {
+        return Err(rexec_config(format!(
+            "services.rexec.service must be {REXEC_SERVICE:?}"
+        )));
+    }
+    if !is_rexec_listen_addr(&spec.listen_addr) {
+        return Err(rexec_config(
+            "services.rexec.listenAddr must be a canonical tcp!<host>!<port> address with port 1..=65535",
+        ));
+    }
+    if let Some(dom) = &spec.dom
+        && !is_rexec_domain(dom)
+    {
+        return Err(rexec_config(
+            "services.rexec.dom must be a canonical domain name (1..=253 chars, labels 1..=63)",
+        ));
+    }
+    if let Some(user) = &spec.user
+        && !is_rexec_account(user)
+    {
+        return Err(rexec_config(
+            "services.rexec.user must be a mapped service account name (valid directory name, not none or root)",
+        ));
+    }
+    if let Some(uid) = &spec.uid
+        && !is_canonical_uid_text(uid)
+    {
+        return Err(invariant(
+            "E_INVALID_UID",
+            format!(
+                "services.rexec.uid must be a canonical unsigned decimal string in 1..=18446744073709551615, got '{uid}'"
+            ),
+        ));
+    }
+    if let Some(profile) = &spec.profile
+        && !is_rexec_profile(profile)
+    {
+        return Err(rexec_config(
+            "services.rexec.profile must be 1..=64 characters of [A-Za-z0-9_-]",
+        ));
+    }
+    for (field, path) in [
+        ("rpc", &spec.rpc),
+        ("publication", &spec.publication),
+        ("receipt", &spec.receipt),
+    ] {
+        if let Some(path) = path
+            && !is_absolute_clean_path(path)
+        {
+            return Err(invariant(
+                "E_INLINE_SECRET_FORBIDDEN",
+                format!(
+                    "services.rexec.{field} must be an absolute path without '..', never an inline secret"
+                ),
+            ));
+        }
+    }
+    if let Some(witness) = &spec.witness
+        && !is_nonzero_hex_pin(witness)
+    {
+        return Err(rexec_config(
+            "services.rexec.witness must be a nonzero 64-hex public witness pin",
+        ));
+    }
+    if let Some(node_digest) = &spec.node_digest
+        && !is_nonzero_hex_pin(node_digest)
+    {
+        return Err(rexec_config(
+            "services.rexec.nodeDigest must be a nonzero 64-hex public BLAKE3 digest",
+        ));
+    }
+    if !(1..=65535).contains(&spec.epoch_floor) {
+        return Err(rexec_config("services.rexec.epochFloor must be in 1..=65535"));
+    }
+    if spec.enable
+        && (spec.dom.is_none()
+            || spec.user.is_none()
+            || spec.uid.is_none()
+            || spec.profile.is_none()
+            || spec.rpc.is_none()
+            || spec.publication.is_none()
+            || spec.receipt.is_none()
+            || spec.witness.is_none()
+            || spec.node_digest.is_none())
+    {
+        return Err(rexec_config(
+            "services.rexec requires complete canonical protected-profile/trust configuration when enabled",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,7 +590,6 @@ pub struct MigrationSpec {
     pub max_pre_copy_rounds: u32,
     pub stop_and_copy_threshold_pages: u32,
     pub cutover_deadline_ms: u32,
-    pub allow_v3_principal: bool,
     pub evacuate_on_drain: bool,
 }
 
@@ -362,31 +624,30 @@ fn is_hex_64(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn reject_removed_option(
+    map: &BTreeMap<String, AnnotatedValue>,
+    prefix: &str,
+    key: &str,
+) -> Result<(), NixCfgError> {
+    if let Some(annotated) = map.get(key) {
+        return Err(NixCfgError::UnknownOption {
+            attr_path: format!("{prefix}.{key}"),
+            span: Some(annotated.span.clone()),
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn extract_security(root: &NixValue) -> Result<SecuritySpec, NixCfgError> {
     let top = root_attrs(root)?;
     let security = get_submap(top, "security")?;
     let factotum = get_submap(&security, "factotum")?;
-    let noise_ik_v2 = get_submap(&factotum, "noiseIkV2")?;
-    let version_text = opt_str(&factotum, "security.factotum.vaultVersion", "vaultVersion")?
-        .unwrap_or_else(|| "v2".to_owned());
-    let vault_version =
-        FactotumVaultVersion::parse(&version_text).ok_or_else(|| NixCfgError::TypeMismatch {
-            attr_path: "security.factotum.vaultVersion".to_owned(),
-            expected: "enum string (v1, v2)",
-            found: format!("string({version_text})"),
-            span: None,
-        })?;
+    reject_removed_option(&factotum, "security.factotum", "vaultVersion")?;
+    reject_removed_option(&factotum, "security.factotum", "noiseIkV2")?;
     let rbac_map = get_submap(&security, "rbac")?;
     let spec = SecuritySpec {
         factotum: FactotumSpec {
             vault_path: opt_str(&factotum, "security.factotum.vaultPath", "vaultPath")?,
-            vault_version,
-            noise_ik_v2_enable: opt_bool(
-                &noise_ik_v2,
-                "security.factotum.noiseIkV2.enable",
-                "enable",
-            )?
-            .unwrap_or(true),
             auto_reload_crl: opt_bool(
                 &factotum,
                 "security.factotum.autoReloadCrl",
@@ -457,7 +718,7 @@ pub(super) fn extract_identity_services(
     let dmz_enroll_enable =
         opt_bool(&dmz_enroll_map, "services.dmz.enroll.enable", "enable")?.unwrap_or(false);
     let enrollsrv_map = get_submap(&services, "enrollsrv")?;
-    let offline_v2_map = get_submap(&enrollsrv_map, "offlineV2")?;
+    reject_removed_option(&enrollsrv_map, "services.enrollsrv", "offlineV2")?;
     let mesh = get_submap(top, "mesh")?;
     let join_map = get_submap(&mesh, "join")?;
     let join_enable = opt_bool(&join_map, "mesh.join.enable", "enable")?.unwrap_or(false);
@@ -494,12 +755,6 @@ pub(super) fn extract_identity_services(
                 "certTtlHours",
             )?
             .unwrap_or(720),
-            offline_v2_enable: opt_bool(
-                &offline_v2_map,
-                "services.enrollsrv.offlineV2.enable",
-                "enable",
-            )?
-            .unwrap_or(true),
         },
         crlsync: CrlsyncSpec {
             enable: opt_bool(&crlsync_map, "services.crlsync.enable", "enable")?
@@ -579,6 +834,7 @@ pub(super) fn extract_migration(root: &NixValue) -> Result<MigrationSpec, NixCfg
     let services = get_submap(top, "services")?;
     let cpu = get_submap(&services, "cpu")?;
     let migration = get_submap(&cpu, "migration")?;
+    reject_removed_option(&migration, "services.cpu.migration", "allowV3Principal")?;
     let mode_text = opt_str(&migration, "services.cpu.migration.mode", "mode")?
         .unwrap_or_else(|| "live".to_owned());
     let mode = MigrationMode::parse(&mode_text).ok_or_else(|| NixCfgError::TypeMismatch {
@@ -616,12 +872,6 @@ pub(super) fn extract_migration(root: &NixValue) -> Result<MigrationSpec, NixCfg
             "cutoverDeadlineMs",
         )?
         .unwrap_or(2000),
-        allow_v3_principal: opt_bool(
-            &migration,
-            "services.cpu.migration.allowV3Principal",
-            "allowV3Principal",
-        )?
-        .unwrap_or(true),
         evacuate_on_drain: opt_bool(
             &migration,
             "services.cpu.migration.evacuateOnDrain",
@@ -725,26 +975,9 @@ mod tests {
         let factotum = child(&SECURITY, "factotum");
         assert_child_names(
             factotum,
-            &[
-                "vaultPath",
-                "vaultVersion",
-                "noiseIkV2",
-                "autoReloadCrl",
-                "residentProfile",
-                "supervise",
-            ],
+            &["vaultPath", "autoReloadCrl", "residentProfile", "supervise"],
         );
         assert_leaf(child(factotum, "vaultPath"), LeafType::NullOrStr, DefaultRule::Null);
-        assert_leaf(
-            child(factotum, "vaultVersion"),
-            LeafType::Enum(&["v1", "v2"]),
-            DefaultRule::Str("v2"),
-        );
-        assert_leaf(
-            child(child(factotum, "noiseIkV2"), "enable"),
-            LeafType::Bool,
-            DefaultRule::Bool(true),
-        );
         assert_leaf(child(factotum, "autoReloadCrl"), LeafType::Bool, DefaultRule::Bool(true));
         assert_leaf(child(factotum, "residentProfile"), LeafType::NullOrStr, DefaultRule::Null);
         assert_leaf(child(factotum, "supervise"), LeafType::Bool, DefaultRule::Bool(true));
@@ -768,7 +1001,7 @@ mod tests {
 
         assert_child_names(
             &ENROLLSRV,
-            &["enable", "listenAddr", "ticketStorePath", "certTtlHours", "offlineV2"],
+            &["enable", "listenAddr", "ticketStorePath", "certTtlHours"],
         );
         assert_eq!(child(&ENROLLSRV, "enable").kind, OptionKind::Leaf(LeafType::Bool));
         assert_leaf(
@@ -782,11 +1015,6 @@ mod tests {
             DefaultRule::Str("/cfg/r9/enroll/tickets"),
         );
         assert_leaf(child(&ENROLLSRV, "certTtlHours"), LeafType::Int, DefaultRule::Int(720));
-        assert_leaf(
-            child(child(&ENROLLSRV, "offlineV2"), "enable"),
-            LeafType::Bool,
-            DefaultRule::Bool(true),
-        );
 
         assert_child_names(
             &CRLSYNC,
@@ -830,7 +1058,6 @@ mod tests {
                 "maxPreCopyRounds",
                 "stopAndCopyThresholdPages",
                 "cutoverDeadlineMs",
-                "allowV3Principal",
                 "evacuateOnDrain",
             ],
         );
@@ -858,15 +1085,119 @@ mod tests {
             DefaultRule::Int(2000),
         );
         assert_leaf(
-            child(&CPU_MIGRATION, "allowV3Principal"),
-            LeafType::Bool,
-            DefaultRule::Bool(true),
-        );
-        assert_leaf(
             child(&CPU_MIGRATION, "evacuateOnDrain"),
             LeafType::Bool,
             DefaultRule::Bool(true),
         );
+
+        assert_child_names(
+            &REXEC,
+            &[
+                "enable",
+                "listenAddr",
+                "service",
+                "dom",
+                "user",
+                "uid",
+                "profile",
+                "rpc",
+                "publication",
+                "receipt",
+                "witness",
+                "nodeDigest",
+                "epochFloor",
+            ],
+        );
+        assert_leaf(child(&REXEC, "enable"), LeafType::Bool, DefaultRule::Bool(false));
+        assert_leaf(
+            child(&REXEC, "listenAddr"),
+            LeafType::Str,
+            DefaultRule::Str("tcp!*!17009"),
+        );
+        assert_leaf(
+            child(&REXEC, "service"),
+            LeafType::Enum(&["rexec"]),
+            DefaultRule::Str("rexec"),
+        );
+        for field in ["dom", "user", "uid", "profile", "rpc", "publication", "receipt", "witness", "nodeDigest"] {
+            assert_leaf(child(&REXEC, field), LeafType::NullOrStr, DefaultRule::Null);
+        }
+        assert_leaf(child(&REXEC, "epochFloor"), LeafType::Int, DefaultRule::Int(1));
+    }
+
+    #[test]
+    fn rexec_defaults_disabled_and_validates_full_width_config() {
+        let root = eval_config(
+            r#"
+            { ... }:
+            {
+              networking = { sysname = "node"; domain = "acme.r9"; };
+              mesh.authority.enable = true;
+              system.stateVersion = "2026.12";
+            }
+            "#,
+        );
+        let rexec = extract_rexec(&root).expect("rexec defaults");
+        assert_eq!(rexec, RexecSpec::default());
+        assert_eq!(
+            rexec.rexexec_args(),
+            vec![
+                "dom=".to_owned(),
+                "service=rexec".to_owned(),
+                "user=".to_owned(),
+                "uid=".to_owned(),
+                "profile=".to_owned(),
+                "rpc=".to_owned(),
+                "publication=".to_owned(),
+                "receipt=".to_owned(),
+                "witness=".to_owned(),
+                "node_digest=".to_owned(),
+                "epoch_floor=1".to_owned(),
+            ]
+        );
+        assert_eq!(
+            rexec.listen_command(),
+            vec![
+                "listen1".to_owned(),
+                "-t".to_owned(),
+                "tcp!*!17009".to_owned(),
+                "/bin/rexexec".to_owned(),
+                "dom=".to_owned(),
+                "service=rexec".to_owned(),
+                "user=".to_owned(),
+                "uid=".to_owned(),
+                "profile=".to_owned(),
+                "rpc=".to_owned(),
+                "publication=".to_owned(),
+                "receipt=".to_owned(),
+                "witness=".to_owned(),
+                "node_digest=".to_owned(),
+                "epoch_floor=1".to_owned(),
+            ]
+        );
+
+        let full = field_config(
+            r#"
+            services.rexec = {
+              enable = true;
+              dom = "acme.r9";
+              user = "rexecsvc";
+              uid = "18446744073709551615";
+              profile = "rexec";
+              rpc = "/mnt/factotum/rpc";
+              publication = "/n/dom/acme.r9/publication";
+              receipt = "/n/dom/acme.r9/publication/current.ack";
+              witness = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+              nodeDigest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+              epochFloor = 7;
+            };
+            "#,
+        );
+        let spec = extract_rexec(&full).expect("full rexec");
+        assert!(spec.enable);
+        assert_eq!(spec.uid.as_deref(), Some("18446744073709551615"));
+        assert_eq!(spec.rexexec_args()[3], "uid=18446744073709551615");
+        assert_eq!(spec.rexexec_args()[1], "service=rexec");
     }
 
     #[test]
@@ -875,8 +1206,6 @@ mod tests {
 
         let security = extract_security(&root).expect("security");
         assert_eq!(security.factotum.vault_path.as_deref(), Some("/cfg/r9/factotum.vault"));
-        assert_eq!(security.factotum.vault_version, FactotumVaultVersion::V2);
-        assert!(security.factotum.noise_ik_v2_enable);
         assert!(security.factotum.auto_reload_crl);
         assert_eq!(security.factotum.resident_profile.as_deref(), Some("mesh-authority"));
         assert!(security.factotum.supervise);
@@ -895,7 +1224,6 @@ mod tests {
         assert_eq!(identity.enrollsrv.listen_addr, "tcp!*!17038");
         assert_eq!(identity.enrollsrv.ticket_store_path, "/cfg/r9/enroll/tickets");
         assert_eq!(identity.enrollsrv.cert_ttl_hours, 720);
-        assert!(identity.enrollsrv.offline_v2_enable);
         assert!(identity.crlsync.enable);
         assert_eq!(identity.crlsync.poll_interval_sec, 60);
         assert_eq!(identity.crlsync.key_file.as_deref(), Some("/adm/mesh/login.keys"));
@@ -918,7 +1246,6 @@ mod tests {
         assert_eq!(migration.max_pre_copy_rounds, 4);
         assert_eq!(migration.stop_and_copy_threshold_pages, 128);
         assert_eq!(migration.cutover_deadline_ms, 1500);
-        assert!(migration.allow_v3_principal);
         assert!(migration.evacuate_on_drain);
     }
 
@@ -937,8 +1264,6 @@ mod tests {
 
         let security = extract_security(&root).expect("security defaults");
         assert_eq!(security.factotum.vault_path, None);
-        assert_eq!(security.factotum.vault_version, FactotumVaultVersion::V2);
-        assert!(security.factotum.noise_ik_v2_enable);
         assert!(security.factotum.auto_reload_crl);
         assert_eq!(security.factotum.resident_profile, None);
         assert!(security.factotum.supervise);
@@ -957,7 +1282,6 @@ mod tests {
         assert_eq!(identity.enrollsrv.listen_addr, "tcp!*!17038");
         assert_eq!(identity.enrollsrv.ticket_store_path, "/cfg/r9/enroll/tickets");
         assert_eq!(identity.enrollsrv.cert_ttl_hours, 720);
-        assert!(identity.enrollsrv.offline_v2_enable);
         assert!(!identity.crlsync.enable);
         assert_eq!(identity.crlsync.poll_interval_sec, 60);
         assert_eq!(identity.crlsync.key_file, None);
@@ -980,7 +1304,6 @@ mod tests {
         assert_eq!(migration.max_pre_copy_rounds, 8);
         assert_eq!(migration.stop_and_copy_threshold_pages, 256);
         assert_eq!(migration.cutover_deadline_ms, 2000);
-        assert!(migration.allow_v3_principal);
         assert!(migration.evacuate_on_drain);
 
         let dynamic_enroll = eval_config(
@@ -1010,6 +1333,34 @@ mod tests {
         let identity = extract_identity_services(&dynamic_crl).expect("crl dynamic default");
         assert!(!identity.enrollsrv.enable);
         assert!(identity.crlsync.enable);
+    }
+
+    #[test]
+    fn removed_version_selectors_are_unknown_options() {
+        for (binding, attr_path) in [
+            (r#"security.factotum.vaultVersion = "v2";"#, "security.factotum.vaultVersion"),
+            (r#"security.factotum.noiseIkV2.enable = true;"#, "security.factotum.noiseIkV2"),
+            (r#"services.enrollsrv.offlineV2.enable = true;"#, "services.enrollsrv.offlineV2"),
+            (
+                r#"services.cpu.migration.allowV3Principal = true;"#,
+                "services.cpu.migration.allowV3Principal",
+            ),
+        ] {
+            let root = field_config(binding);
+            let error = if binding.starts_with("security.") {
+                extract_security(&root).expect_err(binding)
+            } else if binding.starts_with("services.enrollsrv.") {
+                extract_identity_services(&root).expect_err(binding)
+            } else {
+                extract_migration(&root).expect_err(binding)
+            };
+            match error {
+                NixCfgError::UnknownOption { attr_path: actual, .. } => {
+                    assert_eq!(actual, attr_path, "{binding}");
+                }
+                other => panic!("{binding}: expected UnknownOption, got {other:?}"),
+            }
+        }
     }
 
     #[test]

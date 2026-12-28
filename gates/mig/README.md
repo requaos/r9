@@ -61,8 +61,9 @@ unset) because its q35 channel boots a GRUB ISO with the bootconf append
    ICMP round-trip from B to A over the L2 stream link.
 2. Node A: spawn `rhello read` on `/dev/cons`, `dirtylog on`, `freeze`,
    read `/proc/<pid>/dirty` and `/proc/<pid>/snap`, then `thaw`. The
-   gate requires the `R9DIRTY1` and `R9PSNAP1` magics (captured while
-   frozen and re-read with `get_file`).
+   gate requires the `R9DIRTY1` and `R9PSNAP\0` magics and the mandatory
+   `R9LOGIN\0` identity block (captured while frozen and re-read with
+   `get_file`); legacy `R9PSNAP1` is rejected.
 3. Node A: mark the same process `private` + `noswap`, freeze it, and
    require `/proc/<pid>/snap` and `/proc/<pid>/dirty` to fail closed with
    the `non-migratable` rule.
@@ -86,9 +87,9 @@ unset) because its q35 channel boots a GRUB ISO with the bootconf append
    completes with `MIGWORK-COMPUTE-PASS` on Node A, and Node B PID count
    returns to baseline (0 leaked containers).
 9. `check_security_fail_closed`: retain the `private+noswap` refusal,
-   open `/proc/migclone` on Node B, write a corrupt/truncated `R9PSNAP1`
-   to `/proc/<cid>/snap` asserting an error, `reap` the container via
-   ctl, and assert 0 leaked PIDs.
+   open `/proc/migclone` on Node B, write a corrupt/legacy `R9PSNAP1`
+   to `/proc/<cid>/snap` asserting an error (legacy snapshot magic fails
+   closed), `reap` the container via ctl, and assert 0 leaked PIDs.
 
 On success the driver prints:
 

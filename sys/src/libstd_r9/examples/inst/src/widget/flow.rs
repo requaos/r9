@@ -763,7 +763,7 @@ impl FlowState {
         self.join_sas_verified = core.join_sas_verified;
 
         self.username = core.first_user.username.clone();
-        self.uid = core.first_user.uid.to_string();
+        self.uid = core.first_user.uid.clone();
         self.password_set = core.user_password_set();
 
         self.nics = core.network.nics.iter().map(NicConfig::from_model).collect();
@@ -1215,8 +1215,8 @@ impl FlowState {
             }
             FieldId::Uid => {
                 self.uid = value.to_owned();
-                if let Ok(uid) = value.parse::<u32>() {
-                    let _ = core.set_first_user_uid(uid);
+                if WizardCore::validate_uid(value).is_ok() {
+                    let _ = core.set_first_user_uid(value);
                 }
                 self.revalidate_fields(core);
             }
@@ -1527,6 +1527,8 @@ impl FlowState {
                     let path = core.join_bundle_path.as_deref().unwrap_or("");
                     if path.trim().is_empty() {
                         Some("offline enrollment bundle/URI is required".to_owned())
+                    } else if path.starts_with("r9enroll://v1/") || path.starts_with("r9enroll://v2/") {
+                        Some("legacy enrollment URIs are rejected; use r9enroll://".to_owned())
                     } else if !(path.starts_with("r9enroll://")
                         || path.starts_with('/')
                         || path.starts_with("file:"))
@@ -1540,10 +1542,7 @@ impl FlowState {
                 }
             }
             FieldId::Username => WizardCore::validate_username(&self.username).err(),
-            FieldId::Uid => match self.uid.parse::<u32>() {
-                Ok(uid) => WizardCore::validate_uid(uid).err(),
-                Err(_) => Some("UID must be an integer in 1..=65535".to_owned()),
-            },
+            FieldId::Uid => WizardCore::validate_uid(&self.uid).err(),
             FieldId::Password => {
                 if self.password.is_empty() && !self.password_set {
                     Some("password is required".to_owned())
@@ -2597,6 +2596,13 @@ pub fn apply_desktop_leaf(
         "input.scroll.invert" => raw.scroll_invert = parse_bool(value)?,
         "input.scroll.followsPointer" => raw.scroll_follows_pointer = parse_bool(value)?,
         "input.scroll.wheel.enable" => raw.scroll_wheel_enable = parse_bool(value)?,
+        "ornaments.enable" => raw.ornaments_enable = parse_bool(value)?,
+        "ornaments.dwellDelayMs" => raw.ornaments_dwell_delay_ms = parse_int(value)?,
+        "ornaments.growthTickMs" => raw.ornaments_growth_tick_ms = parse_int(value)?,
+        "ornaments.defaultTheme" => raw.ornaments_default_theme = value.trim().to_owned(),
+        "ornaments.pillarLedges" => raw.ornaments_pillar_ledges = value.trim().to_owned(),
+        "ornaments.pillarFade" => raw.ornaments_pillar_fade = value.trim().to_owned(),
+        "ornaments.vineSway" => raw.ornaments_vine_sway = parse_bool(value)?,
         _ => return Err(format!("unknown services.desktop leaf {path}")),
     }
     Ok(())

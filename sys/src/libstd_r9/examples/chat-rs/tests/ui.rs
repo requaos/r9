@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use chat_rs::ui::{ChatAction, ChatColors, ChatWorkspace, PAD, poll_theme};
 use chat_rs::{MemberPerms, Message, Principal, RoomInfo, RoomMode};
+use crypto::identity::Uid;
 use r9_desktop_config::{
     ColorRole, DesktopFile, DesktopSettings, LaunchMeta, Preset, ResolvedDesktop, encode,
 };
@@ -12,7 +13,8 @@ use r9_draw::{Color, Rectangle};
 use r9_gpui::scene::{Quad, ScenePrimitive};
 use r9_gpui::theme::{Theme, ThemeWatcher};
 use r9_gpui::{
-    Chord, KeyDownEvent, Keystroke, PresentedFrame, PresenterError, Scene, ScenePresenter,
+    Chord, KeyDownEvent, Keystroke, PresentedFrame, Presentation, PresenterError, Scene,
+    ScenePresenter,
     ScrollDelta, ScrollWheelEvent, SoftwareScenePresenter, SoftwareSurface, TouchPhase,
 };
 
@@ -20,17 +22,17 @@ fn room(name: &str, mode: RoomMode, messages: usize) -> RoomInfo {
     RoomInfo {
         name: name.to_owned(),
         mode,
-        owner: 1001,
-        members: [1001, 1002].into_iter().collect(),
+        owner: Uid::new(1001).unwrap(),
+        members: [Uid::new(1001).unwrap(), Uid::new(1002).unwrap()].into_iter().collect(),
         messages,
     }
 }
 
-fn message(id: u64, sender: &str, uid: u32, body: &str) -> Message {
+fn message(id: u64, sender: &str, uid: u64, body: &str) -> Message {
     Message {
         id,
         room: String::from("lobby"),
-        uid,
+        uid: Uid::new(uid).unwrap(),
         sender: sender.to_owned(),
         timestamp: id,
         body: body.to_owned(),
@@ -38,7 +40,7 @@ fn message(id: u64, sender: &str, uid: u32, body: &str) -> Message {
 }
 
 fn workspace() -> ChatWorkspace {
-    let mut ui = ChatWorkspace::new(Principal::native(1001), 1024, 720);
+    let mut ui = ChatWorkspace::new(Principal::native(Uid::new(1001).unwrap()), 1024, 720);
     ui.set_rooms(vec![room("lobby", RoomMode::Public, 2), room("pair_ab", RoomMode::Private, 0)]);
     ui.set_transcript(
         "lobby",
@@ -122,7 +124,7 @@ fn assert_theme_scene(theme: Theme) {
     for row in &layout.message_rows {
         let message = &ui.active_messages()[row.index];
         let quad = find_quad(&scene, row.rect);
-        if message.uid == ui.local_user.uid {
+        if ui.local_user.uid() == Some(message.uid) {
             assert_eq!(quad.background, colors.card_self);
             assert_eq!(quad.border, colors.accent);
         } else {
@@ -217,7 +219,7 @@ fn switching_theme_changes_scene_colors() {
     );
 
     let light = theme_for(Preset::Light);
-    let ui = ChatWorkspace::new(Principal::native(1001), 1024, 720).with_theme(light.clone());
+    let ui = ChatWorkspace::new(Principal::native(Uid::new(1001).unwrap()), 1024, 720).with_theme(light.clone());
     assert_eq!(ui.theme, light);
     let light_scene = ui.build_scene();
     let light_sidebar = find_quad(&light_scene, layout.sidebar).background;
@@ -426,10 +428,12 @@ fn a_recording_presenter_captures_scene_batches() {
 
         fn render(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
             self.scenes.push(scene.clone());
+            let width = scene.bounds.dx().max(1) as u32;
+            let height = scene.bounds.dy().max(1) as u32;
             Ok(PresentedFrame {
-                gpu_res_id: None,
-                width: scene.bounds.dx().max(1) as u32,
-                height: scene.bounds.dy().max(1) as u32,
+                presentation: Presentation::SoftwareFrame { width, height },
+                width,
+                height,
                 fence: None,
                 software: true,
                 primitives: scene.len(),

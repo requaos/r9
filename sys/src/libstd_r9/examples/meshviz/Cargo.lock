@@ -319,6 +319,7 @@ name = "meshsession"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "ds",
  "r9-9p",
  "r9-identity-transport",
  "r9term-proto",

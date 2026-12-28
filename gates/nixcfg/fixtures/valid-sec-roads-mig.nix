@@ -23,8 +23,6 @@
 
   security.factotum = {
     vaultPath = "/cfg/r9/factotum.vault";
-    vaultVersion = "v2";
-    noiseIkV2.enable = true;
     autoReloadCrl = true;
     residentProfile = "mesh-authority";
     supervise = true;
@@ -50,7 +48,6 @@
     listenAddr = "tcp!*!17038";
     ticketStorePath = "/cfg/r9/enroll/tickets";
     certTtlHours = 720;
-    offlineV2.enable = true;
   };
 
   services.crlsync = {
@@ -70,7 +67,6 @@
     maxPreCopyRounds = 4;
     stopAndCopyThresholdPages = 128;
     cutoverDeadlineMs = 1500;
-    allowV3Principal = true;
     evacuateOnDrain = true;
   };
 

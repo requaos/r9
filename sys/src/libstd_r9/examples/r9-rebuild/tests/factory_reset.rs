@@ -6,6 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crypto::identity::{
+    AuthorityKey, BundledCertificate, CertificateFields, CertificateRef, CrlFields, Domain,
+    IssuerId, KeyId, ParsedCredential, RootPin, Serial, Subject,
+};
+use crypto::key::{DalekEd25519, Dh25519, Ed25519Signer, X25519};
+use crypto::mac::node_id_from_pubkey;
 use r9_nixcfg::schema::UnlockPolicy;
 use r9_nixcfg::{StdFsLoader, evaluate_node_config};
 use r9_pkgstore::{
@@ -293,6 +299,68 @@ fn write_root_file(root: &Path, rel: &str, bytes: &[u8]) {
     let path = root.join(rel);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, bytes).unwrap();
+}
+
+struct StagedAuthority {
+    ca_pub: [u8; 32],
+    issuer_id: [u8; 16],
+    cred_hex: String,
+}
+
+fn write_staged_authority(root: &Path, domain: &str) -> StagedAuthority {
+    let ca_seed = [0x66u8; 32];
+    let issuer_id = [0x44u8; 16];
+    let server_seed = [0x77u8; 32];
+    let beacon_seed = [0x88u8; 32];
+    let psk = [0xaau8; 32];
+    let serial = 1u64;
+    let ca_pub = DalekEd25519.pubkey_from_seed(&ca_seed);
+    let server_pub = X25519.pubkey_from_secret(&server_seed);
+    let server_node = node_id_from_pubkey(&server_pub);
+    let dir = root.join(format!("adm/mesh/{domain}"));
+    fs::create_dir_all(dir.join("peers")).unwrap();
+    let pin = RootPin {
+        domain: Domain::from_name(domain),
+        key: AuthorityKey {
+            issuer_id: IssuerId::new(issuer_id).unwrap(),
+            kid: KeyId::new(1).unwrap(),
+            ed25519_pub: ca_pub,
+        },
+    };
+    let fields = CertificateFields {
+        reference: CertificateRef {
+            domain: pin.domain,
+            issuer_id: pin.key.issuer_id,
+            serial: Serial::new(serial).unwrap(),
+        },
+        issuer_kid: pin.key.kid,
+        valid_from: 1,
+        expires: u16::MAX,
+        static_x25519_pub: server_pub,
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&beacon_seed),
+        subject: Subject::Node,
+    };
+    let leaf = BundledCertificate::sign(fields, &Default::default(), &ca_seed).unwrap();
+    let credential = ParsedCredential::new(leaf, None).unwrap().to_bytes().unwrap();
+    let cred_hex = encode_hex(&credential);
+    fs::write(dir.join("peers").join(format!("{}.cred", encode_hex(&server_node))), &credential)
+        .unwrap();
+    let crl = CrlFields { seq: 1, min_valid_epoch: 0, current_epoch: 1 }
+        .sign(&pin, &Default::default(), &[], &ca_seed)
+        .unwrap();
+    fs::write(dir.join("revoked.roar"), &crl).unwrap();
+    fs::write(dir.join("ca.key"), format!("{}\n", encode_hex(&ca_seed))).unwrap();
+    fs::write(dir.join("ca.pub"), format!("{}\n", encode_hex(&ca_pub))).unwrap();
+    fs::write(dir.join("dom.psk"), format!("{}\n", encode_hex(&psk))).unwrap();
+    fs::write(dir.join("server.x25519"), format!("{}\n", encode_hex(&server_seed))).unwrap();
+    fs::write(dir.join("server.ed25519"), format!("{}\n", encode_hex(&beacon_seed))).unwrap();
+    let state = format!(
+        "kind=authority\ndomain={domain}\nissuer={}\nkid=1\nepoch=1\nendpoint=10.0.0.2\nport=17010\nnic=\nuser=glenda\nuid=1000\ngroups=0,1\nfirst_node=\nfirst_vault=0\nserver_node={}\n",
+        encode_hex(&issuer_id),
+        encode_hex(&server_node),
+    );
+    fs::write(dir.join("state"), state).unwrap();
+    StagedAuthority { ca_pub, issuer_id, cred_hex }
 }
 
 struct PopulatedNode {
@@ -802,6 +870,7 @@ fn populated_node_factory_reset_erases_and_seeds_clean_root_with_real_disk_forma
         "x86_64",
     )
     .unwrap();
+    let staged = write_staged_authority(&node.root, "glenda.r9");
     let mut entropy = DeterministicEntropy::from_label(b"factory-new-genesis");
     let inputs = GenesisInputs {
         primary: PrimarySecret::Passphrase(NEW_SECRET.to_vec()),
@@ -831,6 +900,7 @@ fn populated_node_factory_reset_erases_and_seeds_clean_root_with_real_disk_forma
     .unwrap();
     assert_eq!(report.scenario, "1B");
     assert_eq!(report.primary_seq, 1);
+    assert_eq!(report.root_ca_pub, encode_hex(&staged.ca_pub));
     let mut store = FileBlockStore::open(node.nvram.to_str().unwrap()).unwrap();
     let (seq, plain) = read_latest_vault_record_with_params(
         &mut store,
@@ -840,7 +910,11 @@ fn populated_node_factory_reset_erases_and_seeds_clean_root_with_real_disk_forma
     )
     .unwrap();
     assert_eq!(seq, 1);
-    assert!(String::from_utf8_lossy(&plain).contains("key proto=mesh_peer"));
+    let text = String::from_utf8_lossy(&plain);
+    assert!(text.contains(&format!("key proto=mesh_ca dom=glenda.r9 kid=1 epoch=1 pub={} issuer={}", encode_hex(&staged.ca_pub), encode_hex(&staged.issuer_id))), "{text}");
+    assert!(text.contains("key proto=mesh_peer"));
+    assert!(text.contains(&format!("cred={}", staged.cred_hex)), "{text}");
+    assert!(!text.contains(" cert="), "legacy certificate ctl line rejected");
     assert!(read_latest_vault_record_with_params(
         &mut store,
         VaultKind::PrimaryNodeKeys,

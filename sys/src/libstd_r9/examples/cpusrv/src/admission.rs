@@ -1,22 +1,25 @@
-//! Explicit v2 admission after Tauth. No conversion to a legacy session or grant.
+//! Canonical admission after the authenticated exchange. No conversion to a
+//! legacy session or grant.
 
 use crate::session::{EXPORT_ANAME, export_tree};
 use crypto::identity::{CertificateRef, Domain, Gid, ParsedCredential, Principal};
-use crypto::noise_ik::v2 as noise;
+use crypto::noise_ik as noise;
 use meshsession::segmented::{Body, Rpc, user_result};
 use r9_identity_store::{Checkpoint, Current, Source};
 use zeroize::Zeroizing;
 
 mod registry;
 pub use registry::{Login, Registry};
-mod live;
 pub mod listener;
+mod live;
+pub use listener::{ByteSession, Guards, Handshake, SessionGuard};
 pub use live::{FileWatch, Live, Watch};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Service {
     Cpu,
     Import,
+    Rexec,
 }
 
 impl Service {
@@ -24,13 +27,14 @@ impl Service {
         match aname {
             "/mnt/cpu" | "cpu" => Ok(Self::Cpu),
             EXPORT_ANAME => Ok(Self::Import),
-            _ => Err("unknown v2 service".into()),
+            "rexec" => Ok(Self::Rexec),
+            _ => Err("unknown service".into()),
         }
     }
 
     fn group(self) -> &'static str {
         match self {
-            Self::Cpu => "cpu_access",
+            Self::Cpu | Self::Rexec => "cpu_access",
             Self::Import => "import",
         }
     }
@@ -53,8 +57,8 @@ pub struct View<'a, S> {
 }
 
 /// The immutable binding of one login. The frame is the entire canonical effective
-/// R9IDSET1, distinct from the grants retained in the credential.
-#[derive(Debug, Eq, PartialEq)]
+/// R9IDSET\0, distinct from the grants retained in the credential.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Identity {
     pub origin: Principal,
     pub mapped: Principal,
@@ -91,7 +95,7 @@ fn resolve(
 ) -> Result<Identity, String> {
     let groups = current
         .resolve_local(credential, peer, min_valid_epoch)
-        .map_err(|_| "v2 credential or policy refused")?;
+        .map_err(|_| "credential or policy refused")?;
     let (domain, effective) = groups.effective();
     let required_gid = current.group_id(service.group()).ok_or("missing service group")?;
     if !groups.contains(domain, required_gid) {
@@ -184,7 +188,7 @@ impl<S: Source> View<'_, S> {
             resolve(&current, &credential, &peer, request.min_valid_epoch, request.service)
         })?;
         if !request.claimed_user.is_empty() && request.claimed_user != identity.user {
-            return Err("wrong v2 user".into());
+            return Err("wrong user".into());
         }
         Ok(Session {
             identity,
@@ -207,6 +211,11 @@ impl Session {
         self.state
     }
 
+    /// The authenticated peer static X25519 public key.
+    pub fn peer(&self) -> [u8; 32] {
+        self.peer
+    }
+
     pub fn detach(&mut self) {
         if self.state == State::Active {
             self.state = State::Detached;
@@ -225,23 +234,25 @@ impl Session {
 
     fn check_binding(&mut self, current: &Current<'_>) -> Result<(), String> {
         if self.state == State::Closed {
-            return Err("v2 session closed".into());
+            return Err("session closed".into());
         }
         let next = current.checkpoint();
         if next != self.checkpoint {
             next.check_successor(self.checkpoint).map_err(|_| "publication rollback")?;
-            let identity = resolve(
-                current,
-                &self.credential,
-                &self.peer,
-                self.min_valid_epoch,
-                self.identity.service,
-            )?;
-            if identity != self.identity {
-                return Err("v2 session binding changed".into());
-            }
-            self.checkpoint = next;
         }
+        // Recompute the unified-policy binding on every check, not only on a
+        // publication change: guards are the revocation linearization point.
+        let identity = resolve(
+            current,
+            &self.credential,
+            &self.peer,
+            self.min_valid_epoch,
+            self.identity.service,
+        )?;
+        if identity != self.identity {
+            return Err("session binding changed".into());
+        }
+        self.checkpoint = next;
         Ok(())
     }
 
@@ -261,7 +272,7 @@ impl Session {
             || self.identity.service != service
             || self.identity.user != user
         {
-            return Err("v2 session mismatch".into());
+            return Err("session mismatch".into());
         }
         Ok(&self.identity)
     }
@@ -283,6 +294,25 @@ pub struct Accepted {
     pub cap_token: Zeroizing<[u8; 32]>,
 }
 
+/// Fail closed before a zero or inconsistent peer/session secret material is
+/// published to a CPU, import, or rexec connection.
+pub(crate) fn validate_session_material(
+    session_secret: &[u8; 32],
+    cap_token: &[u8; 32],
+    peer: &[u8; 32],
+    peer_node: &[u8; 16],
+) -> Result<(), String> {
+    if *session_secret == [0; 32]
+        || *cap_token == [0; 32]
+        || *peer == [0; 32]
+        || *peer_node == [0; 16]
+        || noise::node_id_from_pubkey(peer) != *peer_node
+    {
+        return Err("invalid Factotum session material".into());
+    }
+    Ok(())
+}
+
 /// Callback for `Exchange::auth_server`. Complete the trusted local RPC before
 /// acquiring a publication, then release all locks before the first Msg2 byte.
 pub fn respond<'a, S: Source + 'a>(
@@ -297,11 +327,15 @@ pub fn respond<'a, S: Source + 'a>(
     if result.serving != request.domain
         || result.epoch != request.server_epoch
         || msg2.len() != 64 + 144 + result.effective_frame.len()
+        || result.identity.serving_domain != request.domain
+        || result.identity.server_epoch != request.server_epoch
     {
         return Err("wrong Factotum grant domain, epoch or length".into());
     }
-    // Factotum verified possession; user_result checked its peer node against this key.
+    // Factotum verified possession; user_result checked its full identity.
     let peer = result.credential.leaf().fields.static_x25519_pub;
+    let peer_node = result.identity.peer_node_id.0;
+    validate_session_material(result.session_secret, result.cap_token, &peer, &peer_node)?;
     let session = current()?.admit(request, result.credential, peer)?;
     if result.effective_frame != session.identity.effective_frame {
         return Err("wrong Factotum effective groups".into());

@@ -58,7 +58,7 @@ from = "target/std/aarch64/factotum.elf"
 replaces = "arm64/bin/auth/factotum"
 mode = "0755"
 
-# Login step 6: claim a domain MeshCert for a key factotum makes, prove
+# Login step 6: claim a canonical domain credential for a key factotum makes, prove
 # possession to the gateway, and seal it in the vault.  No Harvey donor.
 [[file]]
 path = "/arm64/bin/auth/enroll"
@@ -1088,13 +1088,65 @@ source = "rust"
 from = "target/std/aarch64/factotum.elf"
 mode = "0755"
 
+# Canonical remote execution and export deployment: nettools supplies rx,
+# rexexec, listen and listen1; cpusrv supplies the canonical admission
+# handoff and userland exportfs is available for local exports.  Trust and
+# publication inputs come from canonical config/fixtures, never inline secrets.
+[[file]]
+path = "/arm64/bin/rx"
+source = "rust"
+from = "target/std/aarch64/nettools.elf"
+mode = "0755"
+
+[[file]]
+path = "/arm64/bin/rexexec"
+source = "rust"
+from = "target/std/aarch64/nettools.elf"
+mode = "0755"
+
+[[file]]
+path = "/arm64/bin/listen"
+source = "rust"
+from = "target/std/aarch64/nettools.elf"
+mode = "0755"
+
+[[file]]
+path = "/arm64/bin/listen1"
+source = "rust"
+from = "target/std/aarch64/nettools.elf"
+mode = "0755"
+
+[[file]]
+path = "/arm64/bin/cpusrv"
+source = "rust"
+from = "target/std/aarch64/cpusrv.elf"
+mode = "0755"
+
+[[file]]
+path = "/arm64/bin/cpu"
+source = "rust"
+from = "target/std/aarch64/cpusrv.elf"
+mode = "0755"
+
+[[file]]
+path = "/arm64/bin/import"
+source = "rust"
+from = "target/std/aarch64/cpusrv.elf"
+mode = "0755"
+
+[[file]]
+path = "/arm64/bin/exportfs"
+source = "rust"
+from = "target/std/aarch64/exportfs.elf"
+mode = "0755"
+
 # Plan 06-05 (DIST-14): the Domain Authority CLI.
 [[file]]
 path = "/arm64/bin/domctl"
 source = "rust"
 from = "target/std/aarch64/domctl.elf"
 
-# Plan 06-13 (DIST-09/10/11): the signed MeshBeaconV1 broadcaster and the
+# Plan 06-13 (DIST-09/10/11): the signed canonical MeshBeacon (R9BEACON) broadcaster and the
 # discovery listener.
 [[file]]
 path = "/arm64/bin/beacon"
@@ -1105,6 +1157,12 @@ from = "target/std/aarch64/beacon.elf"
 path = "/arm64/bin/discover"
 source = "rust"
 from = "target/std/aarch64/discover.elf"
+
+# M5.4/M6.1: native mesh telemetry visualizer and live probe client.
+[[file]]
+path = "/arm64/bin/meshviz"
+source = "rust"
+from = "target/std/aarch64/meshviz.elf"
 
 [[file]]
 path = "/arm64/bin/factotumtest"

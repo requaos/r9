@@ -290,6 +290,61 @@ source = "rust"
 from = "target/std/x86_64/factotum.elf"
 replaces = "amd64/bin/auth/factotum"
 
+# Canonical factotum and protected-profile session names, plus the
+# nettools/cpusrv binaries used by canonical rexec deployment.
+[[file]]
+path = "/amd64/bin/factotum"
+source = "rust"
+from = "target/std/x86_64/factotum.elf"
+
+[[file]]
+path = "/amd64/bin/session"
+source = "rust"
+from = "target/std/x86_64/factotum.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/cpusrv"
+source = "rust"
+from = "target/std/x86_64/cpusrv.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/cpu"
+source = "rust"
+from = "target/std/x86_64/cpusrv.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/import"
+source = "rust"
+from = "target/std/x86_64/cpusrv.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/rx"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/rexexec"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/listen"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/listen1"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+mode = "0755"
+
 # Plan 06-07 (DIST-07): the std gate's factotum leg, carried into the
 # services image for the legacy interop gate's in-guest
 # TEST_MMU_RFNOLEGACY probe (`factotumtest --probe-rfno-legacy`).

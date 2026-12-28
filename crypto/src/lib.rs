@@ -1,7 +1,7 @@
 #![cfg_attr(not(any(test)), no_std)]
 #![forbid(unsafe_code)]
 
-//! Cryptographic primitives, mesh certificates, Noise handshakes and
+//! Cryptographic primitives, canonical mesh identity, Noise handshakes and
 //! transport keys for r9.
 //!
 //! The public API hides backend types so known-answer tests exercise the
@@ -12,7 +12,7 @@
 
 extern crate alloc;
 
-pub mod cert;
+pub mod beacon;
 pub mod crl;
 pub mod identity;
 pub mod kdf;
@@ -22,7 +22,6 @@ pub mod noise_ik;
 pub mod mac;
 pub mod page;
 pub mod session;
-pub mod userdir;
 
 /// Errors returned by crypto's fallible operations.
 ///

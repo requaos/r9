@@ -1,4 +1,4 @@
-//! Persistent `/adm/mesh/<domain>/` layout, metadata, and validation helpers.
+//! Persistent `/adm/mesh/<domain>/` layout, canonical metadata, and validation.
 
 #![forbid(unsafe_code)]
 
@@ -7,34 +7,108 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-use crypto::cert::{
-    CertFlags, DalekEd25519, Ed25519Signer, InlineAuthorityDir, MeshCert, SignedCrlHeader,
+use crypto::identity::{
+    AuthorityKey, CrlFields, CrlState, Domain, IssuerId, KeyId, ParsedCredential, RootPin, Serial,
+    Subject, Uid, VerifiedCrl,
 };
-use crypto::crl::decode_crl;
-use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
-use crypto::userdir::{UserDirectory, verify_signed};
+use crypto::identity::directory::VerifiedDirectory;
+use crypto::key::{DalekEd25519, Dh25519, Ed25519Signer, X25519};
+use crypto::mac::node_id_from_pubkey;
+use ds::idset64::IdSet64;
 use zeroize::Zeroizing;
 
+use crate::directory::{Directory, valid_name};
 use crate::fsutil::{
     PUBLIC_MODE, hex_encode, parse_hex16, parse_hex32, read_bytes, read_hex32, read_text,
-    root_path, write_if_changed,
+    root_path, write_atomic, write_if_changed,
 };
 
 pub const DEFAULT_DOMAIN: &str = "glenda.r9";
 pub const DEFAULT_USER: &str = "glenda";
-pub const DEFAULT_UID: u32 = 1000;
+pub const DEFAULT_UID: u64 = 1000;
 pub const DEFAULT_PORT: u16 = 17010;
 pub const DEFAULT_KID: u16 = 1;
 pub const DEFAULT_EPOCH: u16 = 1;
+pub const DEFAULT_FACTOTUM_RPC: &str = "/mnt/factotum/rpc";
+pub const DEFAULT_SERVICE_PROFILE: &str = "cpu";
 
-pub const CPU_ACCESS_BIT: u8 = 0;
-pub const COMPUTE_BIT: u8 = 1;
-pub const CPU_ACCESS_GROUP: u64 = 1 << CPU_ACCESS_BIT;
-pub const COMPUTE_GROUP: u64 = 1 << COMPUTE_BIT;
-/// Both the legacy `cpu_access` bit and the Nix `compute` bit.
-pub const DEFAULT_USER_GROUPS: u64 = CPU_ACCESS_GROUP | COMPUTE_GROUP;
-pub const GROUP_LABELS: [(u8, &str); 2] =
-    [(CPU_ACCESS_BIT, "cpu_access"), (COMPUTE_BIT, "compute")];
+pub const CPU_ACCESS_GID: u64 = 0;
+pub const COMPUTE_GID: u64 = 1;
+pub const GROUP_LABELS: [(u64, &str); 2] =
+    [(CPU_ACCESS_GID, "cpu_access"), (COMPUTE_GID, "compute")];
+
+pub fn group_label(gid: u64) -> String {
+    GROUP_LABELS
+        .iter()
+        .find_map(|(id, label)| (*id == gid).then_some((*label).to_string()))
+        .unwrap_or_else(|| format!("g{gid}"))
+}
+
+#[derive(Clone, Default)]
+pub struct Groups {
+    inner: IdSet64,
+}
+
+impl Groups {
+    pub fn new() -> Self {
+        Self { inner: IdSet64::new() }
+    }
+
+    pub fn insert(&mut self, gid: u64) -> bool {
+        self.inner.insert(gid)
+    }
+
+    pub fn contains(&self, gid: u64) -> bool {
+        self.inner.contains(gid)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.inner.iter()
+    }
+
+    pub fn difference(&self, other: &Self) -> Self {
+        Self { inner: self.inner.difference(&other.inner) }
+    }
+
+    pub(crate) fn inner(&self) -> &IdSet64 {
+        &self.inner
+    }
+
+    pub(crate) fn from_idset(inner: IdSet64) -> Self {
+        Self { inner }
+    }
+}
+
+impl std::fmt::Debug for Groups {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.inner.iter()).finish()
+    }
+}
+
+impl PartialEq for Groups {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner.iter().eq(other.inner.iter())
+    }
+}
+
+impl Eq for Groups {}
+
+impl From<IdSet64> for Groups {
+    fn from(inner: IdSet64) -> Self {
+        Self { inner }
+    }
+}
+
+pub fn default_user_groups() -> Groups {
+    let mut groups = Groups::new();
+    groups.insert(CPU_ACCESS_GID);
+    groups.insert(COMPUTE_GID);
+    groups
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum StateKind {
@@ -75,9 +149,7 @@ pub fn validate_domain(domain: &str) -> Result<(), String> {
 }
 
 pub fn validate_name(name: &str) -> Result<(), String> {
-    crypto::userdir::valid_name(name)
-        .then_some(())
-        .ok_or_else(|| format!("invalid user/client name {name:?}"))
+    valid_name(name).then_some(()).ok_or_else(|| format!("invalid user/client name {name:?}"))
 }
 
 pub fn validate_endpoint_address(address: &str) -> Result<String, String> {
@@ -96,12 +168,34 @@ pub fn validate_port(port: u16) -> Result<u16, String> {
     Ok(port)
 }
 
-pub fn parse_groups(text: &str) -> Result<u64, String> {
+pub fn parse_groups(text: &str) -> Result<Groups, String> {
+    let mut groups = Groups::new();
     let text = text.trim();
-    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        Some(hex) => u64::from_str_radix(hex, 16).map_err(|_| "not a group mask".to_string()),
-        None => text.parse().map_err(|_| "not a group mask".to_string()),
+    if text.is_empty() {
+        return Ok(groups);
     }
+    for token in text.split(',') {
+        let token = token.trim();
+        let gid = match token {
+            "cpu_access" => CPU_ACCESS_GID,
+            "compute" => COMPUTE_GID,
+            other => {
+                if other.is_empty()
+                    || (other.len() > 1 && other.starts_with('0'))
+                    || !other.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(format!("invalid group id {other:?}"));
+                }
+                other.parse::<u64>().map_err(|_| format!("invalid group id {other:?}"))?
+            }
+        };
+        groups.insert(gid);
+    }
+    Ok(groups)
+}
+
+pub fn format_groups(groups: &Groups) -> String {
+    groups.iter().map(|gid| gid.to_string()).collect::<Vec<_>>().join(",")
 }
 
 pub(crate) fn hex16(bytes: &[u8; 16]) -> String {
@@ -128,8 +222,8 @@ pub(crate) fn clients_dir(root: &Path, domain: &str) -> PathBuf {
     state_path(root, domain, "clients")
 }
 
-pub(crate) fn peer_cert_path(root: &Path, domain: &str, node: &str) -> PathBuf {
-    peers_dir(root, domain).join(format!("{node}.cert"))
+pub(crate) fn peer_cred_path(root: &Path, domain: &str, node: &str) -> PathBuf {
+    peers_dir(root, domain).join(format!("{node}.cred"))
 }
 
 pub(crate) fn client_meta_path(root: &Path, domain: &str, name: &str) -> PathBuf {
@@ -144,12 +238,43 @@ pub(crate) fn login_keys_path(root: &Path) -> PathBuf {
     root_path(root, "/adm/mesh/login.keys")
 }
 
+pub fn publication_dir(domain: &str) -> String {
+    format!("/n/dom/{domain}")
+}
+
+pub fn receipt_path(domain: &str) -> String {
+    format!("/n/dom/{domain}/receipt")
+}
+
 pub(crate) fn active_path(root: &Path) -> PathBuf {
     adm_mesh_dir(root).join("active")
 }
 
 pub(crate) fn vault_path(root: &Path, user: &str) -> PathBuf {
     root_path(root, &format!("/usr/{user}/lib/mesh.vault"))
+}
+
+pub(crate) fn published_unix(path: &Path) -> Result<u64, String> {
+    let modified = fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
+}
+
+pub(crate) fn root_pin(
+    domain: &str,
+    issuer_id: [u8; 16],
+    kid: u16,
+    ca_pub: [u8; 32],
+) -> Result<RootPin, String> {
+    Ok(RootPin {
+        domain: Domain::from_name(domain),
+        key: AuthorityKey {
+            issuer_id: IssuerId::new(issuer_id).map_err(|_| "root issuer id must be nonzero")?,
+            kid: KeyId::new(kid).map_err(|_| "root key id must be nonzero")?,
+            ed25519_pub: ca_pub,
+        },
+    })
 }
 
 pub fn resolve_domain(root: &Path, requested: Option<&str>) -> Result<String, String> {
@@ -197,14 +322,15 @@ pub(crate) fn write_active_domain(root: &Path, domain: &str) -> Result<(), Strin
 pub struct StateMeta {
     pub kind: StateKind,
     pub domain: String,
+    pub issuer_id: [u8; 16],
     pub kid: u16,
     pub epoch: u16,
     pub endpoint: String,
     pub port: u16,
     pub nic: Option<String>,
     pub user: String,
-    pub uid: u32,
-    pub groups: u64,
+    pub uid: u64,
+    pub groups: Groups,
     pub first_node: Option<[u8; 16]>,
     pub first_vault: bool,
     pub server_node: [u8; 16],
@@ -213,9 +339,10 @@ pub struct StateMeta {
 impl StateMeta {
     pub fn render(&self) -> String {
         format!(
-            "version=1\nkind={}\ndomain={}\nkid={}\nepoch={}\nendpoint={}\nport={}\nnic={}\nuser={}\nuid={}\ngroups=0x{:016x}\nfirst_node={}\nfirst_vault={}\nserver_node={}\n",
+            "kind={}\ndomain={}\nissuer={}\nkid={}\nepoch={}\nendpoint={}\nport={}\nnic={}\nuser={}\nuid={}\ngroups={}\nfirst_node={}\nfirst_vault={}\nserver_node={}\n",
             self.kind.as_str(),
             self.domain,
+            hex16(&self.issuer_id),
             self.kid,
             self.epoch,
             self.endpoint,
@@ -223,7 +350,7 @@ impl StateMeta {
             self.nic.as_deref().unwrap_or(""),
             self.user,
             self.uid,
-            self.groups,
+            format_groups(&self.groups),
             self.first_node.as_ref().map(hex16).unwrap_or_default(),
             u8::from(self.first_vault),
             hex16(&self.server_node),
@@ -244,17 +371,27 @@ impl StateMeta {
                 return Err(format!("state: duplicate field {key}"));
             }
         }
+        if fields.contains_key("version") {
+            return Err("state: legacy versioned state rejected; re-provision".to_string());
+        }
         let get = |name: &str| -> Result<&str, String> {
             fields.get(name).map(String::as_str).ok_or_else(|| format!("state: missing {name}"))
         };
-        if get("version")? != "1" {
-            return Err("state: unsupported version".to_string());
-        }
         let kind = StateKind::parse(get("kind")?)?;
         let domain = get("domain")?.to_string();
         validate_domain(&domain)?;
+        let issuer_id = parse_hex16(get("issuer")?).map_err(|e| format!("state: issuer: {e}"))?;
+        if issuer_id == [0u8; 16] {
+            return Err("state: zero issuer id".to_string());
+        }
         let kid = get("kid")?.parse::<u16>().map_err(|_| "state: bad kid".to_string())?;
+        if kid == 0 {
+            return Err("state: zero kid".to_string());
+        }
         let epoch = get("epoch")?.parse::<u16>().map_err(|_| "state: bad epoch".to_string())?;
+        if epoch == 0 {
+            return Err("state: zero epoch".to_string());
+        }
         let endpoint = validate_endpoint_address(get("endpoint")?)?;
         let port =
             validate_port(get("port")?.parse::<u16>().map_err(|_| "state: bad port".to_string())?)?;
@@ -267,10 +404,8 @@ impl StateMeta {
         }
         let user = get("user")?.to_string();
         validate_name(&user)?;
-        let uid = get("uid")?.parse::<u32>().map_err(|_| "state: bad uid".to_string())?;
-        if uid == 0 || uid == u32::MAX {
-            return Err("state: reserved uid".to_string());
-        }
+        let uid = get("uid")?.parse::<u64>().map_err(|_| "state: bad uid".to_string())?;
+        Uid::new(uid).map_err(|_| "state: reserved uid".to_string())?;
         let groups = parse_groups(get("groups")?)?;
         let first_node_text = get("first_node")?.trim();
         let first_node = if first_node_text.is_empty() {
@@ -294,9 +429,9 @@ impl StateMeta {
             return Err("state: zero server_node".to_string());
         }
         let expected = [
-            "version",
             "kind",
             "domain",
+            "issuer",
             "kid",
             "epoch",
             "endpoint",
@@ -315,6 +450,7 @@ impl StateMeta {
         Ok(Self {
             kind,
             domain,
+            issuer_id,
             kid,
             epoch,
             endpoint,
@@ -354,25 +490,25 @@ pub struct ClientMeta {
     pub domain: String,
     pub client: String,
     pub user: String,
-    pub uid: u32,
-    pub groups: u64,
-    pub serial: u32,
+    pub uid: u64,
+    pub groups: Groups,
+    pub serial: u64,
     pub node: [u8; 16],
-    pub cert: String,
+    pub cred: String,
 }
 
 impl ClientMeta {
     pub fn render(&self) -> String {
         format!(
-            "version=1\ndomain={}\nclient={}\nuser={}\nuid={}\ngroups=0x{:016x}\nserial={}\nnode={}\ncert={}\n",
+            "domain={}\nclient={}\nuser={}\nuid={}\ngroups={}\nserial={}\nnode={}\ncred={}\n",
             self.domain,
             self.client,
             self.user,
             self.uid,
-            self.groups,
+            format_groups(&self.groups),
             self.serial,
             hex16(&self.node),
-            self.cert,
+            self.cred,
         )
     }
 
@@ -390,8 +526,11 @@ impl ClientMeta {
                 return Err(format!("invite metadata: duplicate field {key}"));
             }
         }
+        if fields.contains_key("version") {
+            return Err("invite metadata: legacy versioned metadata rejected".to_string());
+        }
         let expected =
-            ["version", "domain", "client", "user", "uid", "groups", "serial", "node", "cert"];
+            ["domain", "client", "user", "uid", "groups", "serial", "node", "cred"];
         if let Some(unknown) = fields.keys().find(|k| !expected.contains(&k.as_str())) {
             return Err(format!("invite metadata: unknown field {unknown}"));
         }
@@ -401,36 +540,29 @@ impl ClientMeta {
                 .map(String::as_str)
                 .ok_or_else(|| format!("invite metadata: missing {name}"))
         };
-        if get("version")? != "1" {
-            return Err("invite metadata: unsupported version".to_string());
-        }
         let domain = get("domain")?.to_string();
         validate_domain(&domain)?;
         let client = get("client")?.to_string();
         validate_name(&client)?;
         let user = get("user")?.to_string();
         validate_name(&user)?;
-        let uid = get("uid")?.parse::<u32>().map_err(|_| "invite metadata: bad uid".to_string())?;
-        if uid == 0 || uid == u32::MAX {
-            return Err("invite metadata: reserved uid".to_string());
-        }
+        let uid = get("uid")?.parse::<u64>().map_err(|_| "invite metadata: bad uid".to_string())?;
+        Uid::new(uid).map_err(|_| "invite metadata: reserved uid".to_string())?;
         let groups = parse_groups(get("groups")?)?;
         let serial =
-            get("serial")?.parse::<u32>().map_err(|_| "invite metadata: bad serial".to_string())?;
-        if serial == 0 {
-            return Err("invite metadata: zero serial".to_string());
-        }
+            get("serial")?.parse::<u64>().map_err(|_| "invite metadata: bad serial".to_string())?;
+        Serial::new(serial).map_err(|_| "invite metadata: zero serial".to_string())?;
         let node = parse_hex16(get("node")?).map_err(|e| format!("invite metadata: node: {e}"))?;
-        let cert = get("cert")?.to_string();
-        if cert != format!("peers/{}.cert", hex16(&node)) {
-            return Err("invite metadata: cert path does not match node".to_string());
+        let cred = get("cred")?.to_string();
+        if cred != format!("peers/{}.cred", hex16(&node)) {
+            return Err("invite metadata: credential path does not match node".to_string());
         }
-        Ok(Self { domain, client, user, uid, groups, serial, node, cert })
+        Ok(Self { domain, client, user, uid, groups, serial, node, cred })
     }
 }
 
 /// A fully parsed, signature-verified domain state. Secrets are zeroized on drop.
-pub(crate) struct LoadedState {
+pub struct LoadedState {
     pub meta: StateMeta,
     pub ca_pub: [u8; 32],
     pub ca_seed: Option<Zeroizing<[u8; 32]>>,
@@ -438,14 +570,15 @@ pub(crate) struct LoadedState {
     pub server_x25519: Zeroizing<[u8; 32]>,
     pub server_ed25519: Zeroizing<[u8; 32]>,
     pub server_pub: [u8; 32],
-    pub server_cert: MeshCert,
+    pub server_cred: Vec<u8>,
     pub crl: Vec<u8>,
-    pub crl_header: SignedCrlHeader,
+    pub crl_fields: CrlFields,
+    crl_state: CrlState,
     pub users_body: Vec<u8>,
     pub users_sig: Vec<u8>,
     pub users_seq: u64,
-    pub directory: UserDirectory,
-    pub peers: BTreeMap<String, (Vec<u8>, MeshCert)>,
+    pub directory: Directory,
+    pub peers: BTreeMap<String, Vec<u8>>,
     pub clients: Vec<ClientMeta>,
 }
 
@@ -454,28 +587,60 @@ impl LoadedState {
         self.ca_seed.as_ref().ok_or_else(|| "joined node has no local authority key".to_string())
     }
 
-    pub fn authority_dir(&self) -> InlineAuthorityDir {
-        InlineAuthorityDir {
-            root_kid: self.meta.kid,
-            root_ed25519_pub: self.ca_pub,
-            delegated: None,
-        }
+    pub fn root_pin(&self) -> Result<RootPin, String> {
+        root_pin(&self.meta.domain, self.meta.issuer_id, self.meta.kid, self.ca_pub)
     }
 
-    pub fn crl_checker(&self) -> Result<crypto::cert::RoaringCrl, String> {
-        let (crl, _) = decode_crl(
-            &self.crl,
-            &self.meta.domain,
-            &self.authority_dir(),
-            self.crl_header.current_epoch(),
-            0,
-        )
-        .map_err(|e| format!("CRL verification failed: {e:?}"))?;
-        Ok(crl)
+    pub fn fresh_crl(&self, now_unix: u64) -> Result<crypto::identity::FreshCrl<'_>, String> {
+        self.crl_state.fresh(now_unix).map_err(|e| format!("CRL freshness: {e:?}"))
     }
 
-    pub fn peer(&self, node: &[u8; 16]) -> Option<&(Vec<u8>, MeshCert)> {
+    pub fn verify_credential(
+        &self,
+        raw: &[u8],
+        expected_pub: Option<&[u8; 32]>,
+        now_unix: u64,
+    ) -> Result<ParsedCredential, String> {
+        self.verify_credential_info(raw, expected_pub, now_unix).map(|(parsed, _, _)| parsed)
+    }
+
+    pub fn verify_credential_info(
+        &self,
+        raw: &[u8],
+        expected_pub: Option<&[u8; 32]>,
+        now_unix: u64,
+    ) -> Result<(ParsedCredential, Groups, crypto::identity::Principal), String> {
+        let parsed =
+            ParsedCredential::from_bytes(raw).map_err(|e| format!("credential: {e:?}"))?;
+        let fresh = self.fresh_crl(now_unix)?;
+        let pubkey = expected_pub.copied().unwrap_or(parsed.leaf().fields.static_x25519_pub);
+        let verified = parsed
+            .verify(&self.root_pin()?, &pubkey, fresh.fields().current_epoch, &fresh)
+            .map_err(|e| format!("credential refused: {e:?}"))?;
+        let groups = Groups::from_idset(verified.granted_groups().clone());
+        let principal = verified.principal();
+        Ok((parsed, groups, principal))
+    }
+
+    pub fn server_credential(&self) -> Result<ParsedCredential, String> {
+        ParsedCredential::from_bytes(&self.server_cred)
+            .map_err(|e| format!("server credential: {e:?}"))
+    }
+
+    pub fn peer_credential(&self, node: &[u8; 16]) -> Option<&Vec<u8>> {
         self.peers.get(&hex16(node))
+    }
+
+    pub fn node_digest_hex(&self) -> String {
+        hex_encode(&crypto::mac::blake3_hash(&self.server_cred))
+    }
+
+    pub fn witness_public_hex(&self) -> String {
+        hex_encode(&DalekEd25519.pubkey_from_seed(&self.server_ed25519))
+    }
+
+    pub fn epoch_floor(&self) -> u16 {
+        self.crl_fields.current_epoch
     }
 }
 
@@ -484,6 +649,57 @@ fn reject_zero32(value: &[u8; 32], what: &str) -> Result<(), String> {
         return Err(format!("{what}: zero key material"));
     }
     Ok(())
+}
+
+pub(crate) fn credential_node(raw: &[u8]) -> Result<[u8; 16], String> {
+    let parsed = ParsedCredential::from_bytes(raw).map_err(|e| format!("credential: {e:?}"))?;
+    let leaf = parsed.leaf();
+    let node = leaf.fields.node_id().0;
+    if leaf.fields.static_x25519_pub == [0u8; 32] {
+        return Err("credential binds a zero static key".to_string());
+    }
+    Ok(node)
+}
+
+pub(crate) fn max_serial_in_peers(root: &Path, domain: &str) -> Result<u64, String> {
+    let dir = peers_dir(root, domain);
+    let mut max = 0u64;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".cred") {
+                continue;
+            }
+            let raw = read_bytes(&entry.path())?;
+            let parsed =
+                ParsedCredential::from_bytes(&raw).map_err(|e| format!("{}: {e:?}", entry.path().display()))?;
+            max = max.max(parsed.leaf().fields.reference.serial.get());
+        }
+    }
+    Ok(max)
+}
+
+pub(crate) fn allocate_serial(root: &Path, domain: &str) -> Result<u64, String> {
+    let max = max_serial_in_peers(root, domain)?;
+    let next = max.checked_add(1).ok_or_else(|| "certificate serial space exhausted".to_string())?;
+    Serial::new(next).map(|serial| serial.get()).map_err(|_| "certificate serial space exhausted".to_string())
+}
+
+pub(crate) fn write_peer_credential(root: &Path, domain: &str, raw: &[u8]) -> Result<PathBuf, String> {
+    let node = credential_node(raw)?;
+    let dir = peers_dir(root, domain);
+    crate::fsutil::ensure_dir(&dir, crate::fsutil::SECRET_DIR_MODE)?;
+    let node_hex = hex16(&node);
+    let path = peer_cred_path(root, domain, &node_hex);
+    if path.exists() {
+        if read_bytes(&path)? != raw {
+            return Err(format!("{}: existing credential differs", path.display()));
+        }
+        let _ = write_if_changed(&path, raw, PUBLIC_MODE)?;
+        return Ok(path);
+    }
+    write_atomic(&path, raw, PUBLIC_MODE)?;
+    Ok(path)
 }
 
 pub(crate) fn load_state(root: &Path, domain: &str) -> Result<LoadedState, String> {
@@ -524,26 +740,41 @@ pub(crate) fn load_state(root: &Path, domain: &str) -> Result<LoadedState, Strin
     if server_node != meta.server_node {
         return Err("server.x25519 does not match state server_node".to_string());
     }
-    let server_cert_raw = read_bytes(&peer_cert_path(root, domain, &hex16(&meta.server_node)))?;
-    let server_cert = domctl::decode_cert_file(&server_cert_raw)
-        .map_err(|e| format!("server certificate: {e}"))?;
+    let pin = root_pin(domain, meta.issuer_id, meta.kid, ca_pub)?;
+    let server_cred_path = peers_dir(root, domain).join(format!("{}.cred", hex16(&server_node)));
+    let server_cred = read_bytes(&server_cred_path)?;
+    let server_parsed = ParsedCredential::from_bytes(&server_cred)
+        .map_err(|e| format!("server credential: {e:?}"))?;
+    let server_leaf = server_parsed.leaf();
+    if server_leaf.fields.subject != Subject::Node
+        || server_leaf.fields.node_id().0 != server_node
+        || server_leaf.fields.static_x25519_pub != server_pub
+    {
+        return Err("server credential does not bind server identity".to_string());
+    }
+    if server_leaf.fields.beacon_signing_pub() != Some(&DalekEd25519.pubkey_from_seed(&server_ed25519)) {
+        return Err("server credential beacon key does not match server.ed25519".to_string());
+    }
 
-    let crl = read_bytes(&dir.join("revoked.roar"))?;
-    let authority =
-        InlineAuthorityDir { root_kid: meta.kid, root_ed25519_pub: ca_pub, delegated: None };
-    let (_crl_checker, crl_header) = decode_crl(&crl, domain, &authority, 0, 0)
+    let crl_path = dir.join("revoked.roar");
+    let crl = read_bytes(&crl_path)?;
+    let published = published_unix(&crl_path)?;
+    let verified_crl = VerifiedCrl::verify(&crl, &pin, published)
         .map_err(|e| format!("CRL verification failed: {e:?}"))?;
-    if crl_header.current_epoch() == 0 {
+    let crl_fields = verified_crl.fields();
+    if crl_fields.current_epoch == 0 {
         return Err("CRL publishes no epoch".to_string());
     }
+    let crl_state = CrlState::restore(verified_crl);
+
     let users_body = read_bytes(&dir.join("users"))?;
     let users_sig = read_bytes(&dir.join("users.sig"))?;
-    let verified = verify_signed(&DalekEd25519, &users_sig, &users_body, domain, 0, |kid| {
-        (kid == meta.kid).then_some(ca_pub)
-    })
-    .map_err(|e| format!("signed users directory: {e}"))?;
-    let users_seq = verified.seq;
-    let directory = verified.directory;
+    let verified = VerifiedDirectory::verify(&users_sig, &users_body, &pin, 0)
+        .map_err(|e| format!("signed users directory: {e:?}"))?;
+    let users_seq = verified.sequence();
+    let directory = Directory::parse(
+        std::str::from_utf8(&users_body).map_err(|_| "users: not UTF-8".to_string())?,
+    )?;
 
     let mut peers = BTreeMap::new();
     let peers_path = peers_dir(root, domain);
@@ -552,31 +783,34 @@ pub(crate) fn load_state(root: &Path, domain: &str) -> Result<LoadedState, Strin
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.ends_with(".cert") {
+                return Err(format!(
+                    "{}: legacy peer certificate rejected; re-provision",
+                    entry.path().display()
+                ));
+            }
+            if name.ends_with(".cred") {
                 names.push(name);
             }
         }
         names.sort();
         for name in names {
-            let node_text = name.trim_end_matches(".cert");
+            let node_text = name.trim_end_matches(".cred");
             let node = parse_hex16(node_text)
                 .map_err(|_| format!("{}: bad peer node id", peers_path.join(&name).display()))?;
             let raw = read_bytes(&peers_path.join(&name))?;
-            if raw.len() != crypto::cert::MESH_CERT_LEN {
-                return Err(format!(
-                    "{}: wrong certificate length",
-                    peers_path.join(&name).display()
-                ));
-            }
-            let cert = MeshCert::from_bytes(&raw)
+            let parsed = ParsedCredential::from_bytes(&raw)
                 .map_err(|e| format!("{}: {e:?}", peers_path.join(&name).display()))?;
-            if cert.node_id != node {
+            if parsed.leaf().fields.node_id().0 != node {
                 return Err(format!(
-                    "{}: node id does not match certificate",
+                    "{}: node id does not match credential",
                     peers_path.join(&name).display()
                 ));
             }
-            peers.insert(node_text.to_string(), (raw, cert));
+            peers.insert(node_text.to_string(), raw);
         }
+    }
+    if !peers.contains_key(&hex16(&server_node)) {
+        return Err("server credential is missing from peers".to_string());
     }
 
     let mut clients = Vec::new();
@@ -602,7 +836,7 @@ pub(crate) fn load_state(root: &Path, domain: &str) -> Result<LoadedState, Strin
                 return Err(format!("{}: invite metadata names another domain", path.display()));
             }
             if !peers.contains_key(&hex16(&meta.node)) {
-                return Err(format!("{}: referenced peer certificate is missing", path.display()));
+                return Err(format!("{}: referenced peer credential is missing", path.display()));
             }
             clients.push(meta);
         }
@@ -616,9 +850,10 @@ pub(crate) fn load_state(root: &Path, domain: &str) -> Result<LoadedState, Strin
         server_x25519,
         server_ed25519,
         server_pub,
-        server_cert,
+        server_cred,
         crl,
-        crl_header,
+        crl_fields,
+        crl_state,
         users_body,
         users_sig,
         users_seq,
@@ -626,31 +861,6 @@ pub(crate) fn load_state(root: &Path, domain: &str) -> Result<LoadedState, Strin
         peers,
         clients,
     })
-}
-
-/// Validate that a peer certificate binds the expected key, role, CA, CRL and epoch.
-pub(crate) fn verify_peer_cert(
-    cert: &MeshCert,
-    expected_pub: Option<&[u8; 32]>,
-    required_flags: u8,
-    state: &LoadedState,
-    crl: &crypto::cert::RoaringCrl,
-) -> Result<(), String> {
-    if cert.cert_flags & CertFlags::AUTHORITY != 0 {
-        return Err("certificate asserts AUTHORITY".to_string());
-    }
-    let authority = state.authority_dir();
-    cert.verify_chain(
-        &DalekEd25519,
-        crl,
-        &authority,
-        &crypto::cert::hash_auth_domain(&state.meta.domain),
-        required_flags,
-        state.crl_header.current_epoch(),
-        expected_pub,
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    Ok(())
 }
 
 /// Parse a 64-hex public key argument or file.

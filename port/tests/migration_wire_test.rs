@@ -368,13 +368,8 @@ fn mig_wire_rejects_nonzero_reserved_padding_on_every_struct() {
     }
 
     let snap = encoded(&proc_snap(), 64, ProcSnapHeader::encode);
-    for off in (22..28).chain(44..64) {
+    for off in (8..10).chain(22..28).chain(48..64) {
         expect_nonzero_reserved_at(&snap, off, ProcSnapHeader::decode);
-    }
-    let mut v1 = vec![0u8; 64];
-    proc_snap().encode_as(&mut v1, PSNAP_WIRE_V1).unwrap();
-    for off in (26..28).chain(36..64) {
-        expect_nonzero_reserved_at(&v1, off, ProcSnapHeader::decode);
     }
 
     // 62..64 is the mount slot's high half (wire v2), not reserved.
@@ -828,46 +823,68 @@ fn mig_wire_proc_snap_enforces_counts_and_alignments() {
     assert_eq!(hdr.validate(), Err(MigWireError::UnknownFlags(hdr.proc_sec_flags)));
 }
 
-/// Snapshot wire v2 (u32 fd/mount counts and mount slots): v2 is written,
-/// v1 is still read, both layouts are pinned, and a v1 header refuses
-/// counts it cannot carry.
+/// Canonical identity-bearing snapshot header: reserved-zero version bytes,
+/// u32 fd/mount counts, mandatory trailing identity length, and rejection of
+/// every old `R9PSNAP1` v1/v2/v3 header and malformed reserved/length fields.
 #[test]
-fn mig_wire_proc_snap_v2_writes_u32_counts_and_still_reads_v1() {
-    assert_eq!((PSNAP_WIRE_V1, PSNAP_WIRE_VERSION), (1, 2));
+fn mig_wire_proc_snap_identity_header_is_canonical_and_rejects_legacy_versions() {
+    assert_eq!(PSNAP_IDENTITY_MAGIC, *b"R9PSNAP\0");
     let hdr = proc_snap();
-    let v2 = encoded(&hdr, 64, ProcSnapHeader::encode);
-    assert_eq!(&v2[8..10], &2u16.to_le_bytes());
-    assert_eq!(&v2[36..40], &hdr.fd_count.to_le_bytes());
-    assert_eq!(&v2[40..44], &hdr.ns_mount_count.to_le_bytes());
-    assert!(v2[22..28].iter().all(|&b| b == 0));
-    assert_eq!(ProcSnapHeader::decode_versioned(&v2), Ok((hdr, 2)));
+    let bytes = encoded(&hdr, 64, ProcSnapHeader::encode);
+    assert_eq!(&bytes[..8], b"R9PSNAP\0");
+    assert_eq!(&bytes[8..10], &0u16.to_le_bytes());
+    assert_eq!(&bytes[36..40], &hdr.fd_count.to_le_bytes());
+    assert_eq!(&bytes[40..44], &hdr.ns_mount_count.to_le_bytes());
+    assert_eq!(&bytes[44..48], &128u32.to_le_bytes());
+    assert_eq!(&bytes[10..22], &[
+        (hdr.arch as u16).to_le_bytes()[0], (hdr.arch as u16).to_le_bytes()[1],
+        hdr.proc_sec_flags.to_le_bytes()[0], hdr.proc_sec_flags.to_le_bytes()[1],
+        hdr.proc_sec_flags.to_le_bytes()[2], hdr.proc_sec_flags.to_le_bytes()[3],
+        hdr.pid.to_le_bytes()[0], hdr.pid.to_le_bytes()[1],
+        hdr.pid.to_le_bytes()[2], hdr.pid.to_le_bytes()[3],
+        hdr.thread_count.to_le_bytes()[0], hdr.thread_count.to_le_bytes()[1],
+    ]);
+    assert_eq!(&bytes[22..28], &[0; 6]);
+    assert_eq!(&bytes[48..64], &[0; 16]);
+    assert_eq!(ProcSnapHeader::decode(&bytes), Ok(hdr));
+    assert_eq!(ProcSnapHeader::decode_identity(&bytes), Ok(hdr));
 
-    let mut v1 = vec![0u8; 64];
-    hdr.encode_as(&mut v1, PSNAP_WIRE_V1).unwrap();
-    assert_eq!(&v1[8..10], &1u16.to_le_bytes());
-    assert_eq!(&v1[22..24], &(hdr.fd_count as u16).to_le_bytes());
-    assert_eq!(&v1[24..26], &(hdr.ns_mount_count as u16).to_le_bytes());
-    assert!(v1[36..64].iter().all(|&b| b == 0));
-    assert_eq!(ProcSnapHeader::decode_versioned(&v1), Ok((hdr, 1)));
-    assert_eq!((&v1[..8], &v1[10..22]), (&v2[..8], &v2[10..22]), "the rest of the prefix is unchanged");
-
-    let mut v3 = v2.clone();
-    v3[8] = 3;
-    assert_eq!(ProcSnapHeader::decode(&v3), Err(MigWireError::UnsupportedVersion(3)));
-    assert_eq!(hdr.encode_as(&mut [0u8; 64], 3), Err(MigWireError::UnsupportedVersion(3)));
-
-    for version in [PSNAP_WIRE_V1, PSNAP_WIRE_VERSION] {
-        let mut over = hdr;
-        over.ns_mount_count = MAX_SNAP_NS_MOUNTS as u32 + 1;
-        assert!(matches!(over.encode_as(&mut [0u8; 64], version), Err(MigWireError::CountExceedsCeiling { .. })));
-        let mut forged = vec![0u8; 64];
-        hdr.encode_as(&mut forged, version).unwrap();
-        match version {
-            PSNAP_WIRE_V1 => forged[24..26].copy_from_slice(&(MAX_SNAP_NS_MOUNTS + 1).to_le_bytes()),
-            _ => forged[40..44].copy_from_slice(&(70_000u32).to_le_bytes()),
-        }
-        assert!(matches!(ProcSnapHeader::decode(&forged), Err(MigWireError::CountExceedsCeiling { .. })));
+    for version in [1u16, 2, 3] {
+        let mut old = bytes.clone();
+        old[..8].copy_from_slice(b"R9PSNAP1");
+        old[8..10].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(ProcSnapHeader::decode(&old), Err(MigWireError::BadMagic));
+        assert_eq!(ProcSnapHeader::decode_identity(&old), Err(MigWireError::BadMagic));
     }
+    for version in [1u16, 2, 3, 0xFFFF] {
+        let mut bad = bytes.clone();
+        bad[8..10].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(ProcSnapHeader::decode(&bad), Err(MigWireError::NonZeroReserved));
+    }
+    for len in [0u32, 1, 127, PSNAP_MAX_IDENTITY_BYTES + 1] {
+        let mut bad = bytes.clone();
+        bad[44..48].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(
+            ProcSnapHeader::decode(&bad),
+            Err(MigWireError::CountExceedsCeiling { count: len, max: PSNAP_MAX_IDENTITY_BYTES })
+        );
+    }
+    let mut over = hdr;
+    over.ns_mount_count = MAX_SNAP_NS_MOUNTS as u32 + 1;
+    assert!(matches!(over.validate(), Err(MigWireError::CountExceedsCeiling { .. })));
+    assert!(matches!(over.encode(&mut [0u8; 64]), Err(MigWireError::CountExceedsCeiling { .. })));
+    let mut forged = bytes.clone();
+    forged[40..44].copy_from_slice(&(MAX_SNAP_NS_MOUNTS as u32 + 1).to_le_bytes());
+    assert!(matches!(ProcSnapHeader::decode(&forged), Err(MigWireError::CountExceedsCeiling { .. })));
+    assert_eq!(
+        hdr.encode_identity(&mut [0u8; 64], 0),
+        Err(MigWireError::CountExceedsCeiling { count: 0, max: PSNAP_MAX_IDENTITY_BYTES })
+    );
+    let mut out = [0u8; 64];
+    assert_eq!(hdr.encode_identity(&mut out, 464), Ok(64));
+    assert_eq!(&out[44..48], &464u32.to_le_bytes());
+    assert_eq!(ProcSnapHeader::decode(&out), Ok(hdr));
+    assert_eq!(ProcSnapHeader::decode_with_identity(&out), Ok((hdr, 464)));
 }
 
 /// An fd record's mount slot is u32: the high half lives in bytes 62..64,

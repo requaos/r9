@@ -255,8 +255,8 @@ fn venus_state_replay_and_venti_weight_skip_produce_identical_logits() {
         .expect("destination dummy a");
     GpuBlob::alloc(&dst_venus.context, 4096, VenusBlobUsage::HostMappableStaging)
         .expect("destination dummy b");
-    assert_eq!(dummy_a.gpu_res_id, 1);
-    assert_eq!(dummy_b.gpu_res_id, 2);
+    assert_eq!(dummy_a.gpu_res_id, 2);
+    assert_eq!(dummy_b.gpu_res_id, 4);
 
     let mut pairs = Vec::new();
     for desc in &descriptors {

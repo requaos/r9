@@ -1,13 +1,16 @@
 # Installer acceptance checklist and negative test matrix
 
 This page records the verification layers for the first-boot installer and
-mesh enrollment work, the exact host checks available now, the composed checks
-that become runnable as the implementing workstreams land, and the bare-metal
-Pi/client evidence that remains **hardware-pending**. Machine-readable copies
-of the tables live in:
+canonical mesh enrollment work, the exact host checks available now, the
+composed checks that require guest fixtures, and the bare-metal Pi/client
+evidence that remains **hardware-pending**. Machine-readable copies of the
+tables live in:
 
 - [`xtask/fixtures/installer/acceptance-checklist.tsv`](../../xtask/fixtures/installer/acceptance-checklist.tsv)
 - [`xtask/fixtures/installer/negative-matrix.tsv`](../../xtask/fixtures/installer/negative-matrix.tsv)
+
+Keep those fixtures aligned with this checklist whenever canonical test
+wording or behavior changes.
 
 Run the host-side gate and fixture validator from the repository root:
 
@@ -19,14 +22,15 @@ gates/installer/validate-fixtures.sh
 
 `host-checks.sh` runs focused host tests; `composed-checks.sh` composes
 non-destructive `inst --dry-run` configurations and checks staged Nix safety.
-Neither claims a QEMU guest or bare-metal pass.
+Neither claims a QEMU guest or bare-metal pass. Host test claims in this page
+are reproducible checks, not evidence for guest or hardware venues.
 
 ## 1. Status vocabulary
 
 | Plane | Meaning now |
 | :--- | :--- |
 | `host` | Deterministic host checks runnable in this branch (`automated`). |
-| `composed` | QEMU guest/composed acceptance that requires WS-A/WS-B/WS-C/WS-D/WS-E/WS-G implementations to land (`pending-integration`). |
+| `composed` | QEMU guest/composed acceptance that requires the installer, factory-reset, networking, GUI, and mesh-enrollment guest fixtures (`pending-integration`). |
 | `bare-metal` | Raspberry Pi 4B + serial console + macOS/Linux desktop run (`pending-hardware`). **No bare-metal pass is claimed.** |
 
 ## 2. Acceptance checklist
@@ -36,77 +40,75 @@ carries the full procedure/evidence columns.
 
 ### Host checks (automated now)
 
-- **A01** — Installer host safety tests pass:
+- **A01** — Installer host safety tests:
   `cargo test --manifest-path sys/src/libstd_r9/examples/inst/Cargo.toml`.
-  Evidence: all unit/integration tests pass, including dry-run stages no
-  inline secret material and dry-run never invokes `r9-rebuild`.
+  Expected evidence: all unit/integration tests pass, including dry-run stages
+  no inline secret material and dry-run never invokes `r9-rebuild`; canonical
+  join staging consumes an offline `R9ENROL\0` file, verification QR, and
+  material without creating a local CA and rejects old state.
 - **A02** — `inst` is in the standard userland test and shell lists:
   `cargo test -p xtask testuser::tests && cargo check --manifest-path xtask/Cargo.toml`.
-  Evidence: `inst` listed in `USER_CORES` and `USER_SHELLS`; preflight finds
-  `Cargo.toml`, `src/lib.rs`, `src/main.rs`.
+  Expected evidence: `inst` (and `meshsetup`) listed in the standard userland
+  lists; preflight finds `Cargo.toml`, `src/lib.rs`, `src/main.rs`.
 - **A03** — Non-destructive `r9-rebuild` CLI stays green:
   `cargo test --manifest-path sys/src/libstd_r9/examples/r9-rebuild/Cargo.toml --test cli`.
-  Evidence: install/switch/rollback CLI tests pass without wiping identity.
+  Expected evidence: install/switch/rollback CLI tests pass without wiping identity.
 - **A04** — Host dry-run composition:
-  `gates/installer/composed-checks.sh`. Evidence: standalone and join dry-runs
-  produce valid staged Nix deterministically with no secret markers and no
-  fake rebuild invocation.
+  `gates/installer/composed-checks.sh`. Expected evidence: standalone and join
+  dry-runs produce valid staged Nix deterministically with no secret markers and
+  no fake rebuild invocation.
 - **A05** — Documentation/fixture contract:
-  `gates/installer/validate-fixtures.sh`. Evidence: required docs, scripts,
-  checklist and negative-matrix fixture structure valid.
-
+  `gates/installer/validate-fixtures.sh`. Expected evidence: required docs,
+  scripts, checklist and negative-matrix fixture structure valid and aligned
+  with canonical enrollment/profile wording.
 - **A32** — Factory-reset staging and reset primitives:
   `TMPDIR=/tmp cargo test --manifest-path sys/src/libstd_r9/examples/inst/Cargo.toml --test factory_flow`
-  and `cargo test --manifest-path sys/src/libstd_r9/examples/r9-rebuild/Cargo.toml --test factory_reset`.
-  Evidence: `r9-rebuild` accepts the stage produced by `inst` and seeds its
-  config/packages/staged mesh identity/vault; bad package signatures never
-  invoke the destructive command; full NVRAM erase, old-passphrase rejection,
-  real partition/Fossil/Venti formatting, power-loss checkpoints and staged
-  mesh/live-genesis identity agreement pass.
-- **A33** — Mesh and enrolled desktop login:
+  and
+  `cargo test --manifest-path sys/src/libstd_r9/examples/r9-rebuild/Cargo.toml --test factory_reset`.
+  Expected evidence: `r9-rebuild` accepts the stage produced by `inst` and seeds
+  its config/packages/staged canonical mesh identity/vault; bad package
+  signatures never invoke the destructive command; full NVRAM erase,
+  old-passphrase rejection, real partition/Fossil/Venti formatting,
+  power-loss checkpoints, and staged mesh/live-genesis identity agreement pass.
+- **A33** — Canonical mesh provisioning and enrolled r9term sessions:
   `cargo test --manifest-path sys/src/libstd_r9/examples/meshsetup/Cargo.toml`,
-  `cargo test --manifest-path tools/r9term/Cargo.toml -p r9term-desktop -p r9term-proto`
-  and `cargo test --manifest-path sys/src/libstd_r9/examples/cpusrv/Cargo.toml e2e::`.
-  Evidence: idempotent create/invite/activate/verify/join, restrictive modes,
-  secret redaction, enrolled handshake presents stored cert/static secret,
-  pinned and `profile-v2` unchanged; `enrolled_cpusrv.rs` composes a stored
-  desktop enrolled profile against the real cpusrv responder, factotum core,
-  sealed Phase 2 and shell launch; real cpusrv e2e handshake suite passes.
+  `cargo test --manifest-path tools/r9term/Cargo.toml -p r9term-desktop -p r9term-proto`,
+  and
+  `cargo test --manifest-path sys/src/libstd_r9/examples/cpusrv/Cargo.toml e2e::`.
+  Expected evidence: `meshsetup` idempotent create/show/invite/verify/activate/join
+  uses canonical `R9MC`/`R9CRED\0\0`/`R9US`/`R9CRL\0\0\0`/`R9ENROL\0`/`R9QR\0`/
+  `R9VAULT\0`/`mesh_id` artifacts, restrictive modes, secret redaction, offline
+  file+verification-QR+SAS, no-local-CA join, and old-state rejection; desktop
+  enrolled profile enrolls from an offline file/QR/SAS and reconnects without
+  key rotation; `enrolled_cpusrv.rs` composes a stored desktop enrolled profile
+  against the real cpusrv responder, Factotum core, sealed role inversion, and
+  shell launch; real cpusrv e2e handshake suite passes. Android FFI host tests
+  pass; Kotlin is not host-compiled.
 - **A34** — Networking and remote package negatives:
   `TMPDIR=/tmp cargo test --manifest-path sys/src/libstd_r9/examples/inst/Cargo.toml --test network --test remote_pkg`.
-  Evidence: per-NIC DHCPv4, IPv6 SLAAC/RA, wired+wireless coexistence, route
-  precedence, distinct connectivity stages, signed `R9PKG01` verification,
+  Expected evidence: per-NIC DHCPv4, IPv6 SLAAC/RA, wired+wireless coexistence,
+  route precedence, distinct connectivity stages, signed `R9PKG01` verification,
   bad signature/trust/architecture/BLAKE3/source-tree, unreachable source,
   insufficient space, `.part` resume and manifest verification. The gen-0000
   image stages `nettools` as `ipconfig`/`ip/ipconfig`, and the live backend
   lazily binds `#l`/`#I` to `/net` before configuring interfaces.
 - **A35** — GUI/TUI/catalog/layout host coverage:
   `TMPDIR=/tmp cargo test --manifest-path sys/src/libstd_r9/examples/inst/Cargo.toml --test widget --test gui --test tui --test layout_editor`.
-  Evidence: shared catalog/reverse index/provenance/cascade warnings, masked
-  secrets, real glyph sprites, desktop review/reset, nine steps, mouse/keyboard,
-  pure mock-rio layout normalized geometry/multi-resolution/schema validation.
-- **Image build evidence** — `nix build --cores 6 --no-link --print-out-paths
-  .#packages.aarch64-darwin.rpi4b-installer-full` and the same command for
-  `rpi4b-installer-tiny` succeeded:
-  `/nix/store/cgd69w9cg9mvvphysiq8j3srpms3479a-r9-image-arm64-desktop-base-0`
-  (`installerMode=full`) and
-  `/nix/store/768jyjlxqfa06l811xl9hdjmymfvnimm-r9-image-arm64-desktop-base-0`
-  (`installerMode=tiny`), both 1 GiB `root.img`, `installerGeneration=gen-0000`,
-  `bootstrap=true`, same publisher key. Inspecting the staged roots confirmed
-  both carry `gen-0000/sw/arm64/bin/{inst,factotum,meshsetup,r9-rebuild,nettools,ipconfig,ip/ipconfig}`,
-  `installer.manifest` `pkg_pubkey=...`, and no `current`, `install-complete`,
-  or `gen-0001`. Full carries `pkgs.idx` + 44 `pkgs-store` blobs; tiny carries
-  neither (`mode=tiny`, zero store files), so it must fetch the verified
-  remote closure after networking succeeds.
-- **Composed QEMU partial evidence** — `R9_ACCEL=tcg nix run .#boot-r9-installer`
-  stage 1 passed in 98 s: the paqfs install medium booted, `r9-install-root`
-  ran `inst --non-interactive --yes` against a blank virtio-blk Fossil disk,
-  `r9-rebuild install` produced `gen-0001` digest
-  `45796fbf7fdb195d2aa07d4242b775a9335d10409abdef95ee35771c2699832b`,
-  `/n/target/cfg/r9/current` was `gen-0001`, and `BOOT1-INSTALL-OK` was
-  captured (`target/gates/installer-r9/installer-r9-boot1.log`). Stage 2
-  (target boot through `boot-fossil.paq`) was not completed in the final
-  session; full-`gen-0000`/tiny guest rows below remain `pending-integration`.
+  Expected evidence: shared catalog/reverse index/provenance/cascade warnings,
+  masked secrets, real glyph sprites, desktop review/reset, nine steps,
+  mouse/keyboard, pure mock-rio layout normalized geometry/multi-resolution/
+  schema validation.
+- **Image and partial composed build record** — Staged `rpi4b-installer-full`
+  and `rpi4b-installer-tiny` roots carry `gen-0000`, the installer manifest,
+  `inst`/`factotum`/`meshsetup`/`r9-rebuild`/`nettools`/`ipconfig`, no `current`,
+  no `install-complete`, and no `gen-0001`; full carries local `pkgs.idx` +
+  `pkgs-store` blobs while tiny carries none and fetches the verified remote
+  closure after networking. An earlier partial stage-1
+  `R9_ACCEL=tcg nix run .#boot-r9-installer` run booted the install medium and
+  produced `gen-0001` on a blank virtio-blk Fossil disk; stage 2 was not
+  completed in that session. These are historical/composed build records, not
+  a canonical full-image guest pass; the composed rows below remain
+  `pending-integration`.
 
 ### First-boot routing (`first-boot`)
 
@@ -127,10 +129,10 @@ carries the full procedure/evidence columns.
 - **A11** Composed — Nix/dependency validation failure before erase preserves
   the old node.
 - **A12** Composed — reinstall on a populated node erases the complete 4 MiB
-  NVRAM, generations/current, users/passwords, vaults, mesh identities/
-  CA/server/user keys/PSKs/CRLs/tickets, Wi-Fi credentials, service state and
-  user data. Old passphrase cannot unseal anything; new commit sequence starts
-  at 1; fresh `gen-0001` activates.
+  NVRAM, generations/current, users/passwords, vaults, mesh identities/CA/
+  server/user keys/PSKs/CRLs/tickets, Wi-Fi credentials, service state and user
+  data. Old passphrase cannot unseal anything; new commit sequence starts at 1;
+  fresh `gen-0001` activates with canonical re-provisioned mesh state.
 - **A13** Composed — power loss at every apply stage: pre-erase leaves old
   node intact; post-erase boots `gen-0000` recovery; never a half-promoted
   generation.
@@ -165,15 +167,25 @@ carries the full procedure/evidence columns.
 
 ### Mesh enrollment and r9term (`mesh-enrollment`)
 
-- **A22** Composed — `meshsetup` idempotent create/show/invite/verify/activate;
-  secrets `0600`, public `0644`; no secrets in logs/status/args; `activate`
-  restores runtime projection before `cpusrv` accepts sessions.
-- **A23** Composed — enrolled handshake presents saved certificate/static
-  secret, reverse `/mnt/term` session works, reconnect after restart without
-  rotation, second client invite leaves first client intact, wrong PSK/CA/
-  server pub/malformed URI/mismatched secret refused.
-- **A24** Composed — existing pinned and `profile-v2` modes unchanged; mixed
-  flags still refused; `Login::Enrolled` is additive.
+- **A22** Composed — `meshsetup` idempotent create/show/invite/verify/activate/join
+  with canonical artifacts (`state` without a version line, `R9MC`/`R9CRED\0\0`/
+  `R9US`/`R9CRL\0\0\0`/`R9VAULT\0`/`mesh_id`/`R9ENROL\0`/`R9QR\0`); secrets
+  `0600`, public `0644`; no secrets in logs/status/args; repeated runs/invites
+  never rotate CA/PSK/server keys; `activate` restores runtime projection,
+  `/adm/mesh/login.keys`, and Factotum ctl before `cpusrv` accepts sessions;
+  join uses offline bundle+QR+SAS and authority material with no local CA;
+  legacy persisted state is rejected without reset.
+- **A23** Composed — desktop enrolled handshake presents the saved canonical
+  client key and `R9CRED\0\0` credentials, reverse `/mnt/term` session works,
+  reconnect after restart works without rotation, second client invite leaves
+  first client intact; malformed/old URI, wrong domain/root/PSK/server public
+  key, altered bundle/QR, SAS mismatch, and mismatched client secret are
+  refused. Offline desktop profiles carry no local CRL snapshot; the server
+  enforces live CRL/session checks.
+- **A24** Composed — canonical profile modes remain separate and explicit:
+  enrolled saved profile and protected Factotum profile (`--profile` +
+  `--factotum-rpc`) work; legacy pinned flags, old profile selectors, and mixed
+  or incompatible flags are rejected; no empty-certificate fallback.
 
 ### Bare-metal evidence (hardware-pending)
 
@@ -208,21 +220,23 @@ evidence separately.
   ```
 
   The marker `/cfg/r9/install-complete` is `R9INSTALL01` + passed gen-NNNN +
-  generation digest. Expected:
-  new password login succeeds, selected `services.desktop` settings and
-  auto-start windows appear in saved workspaces at scaled positions/sizes on
-  the real desktop.
+  generation digest. Expected: new password login succeeds, selected
+  `services.desktop` settings and auto-start windows appear in saved
+  workspaces at scaled positions/sizes on the real desktop. For a guided mesh
+  node, `meshsetup verify` succeeds with canonical state, signed directory,
+  canonical CRL, public `login.keys`, and listener readiness.
 
 - **A27** Select `gen-0000` again, type `ERASE`, reinstall with new
-  credentials; old users/data/credentials are gone and old passphrase cannot
-  unseal anything.
+  credentials; old users/data/credentials are gone, old passphrase cannot
+  unseal anything, and old canonical mesh state is not reused.
 
 - **A28** Tiny-image remote acquisition on a real network: verified signed
   `R9PKG01` downloads/progress, selected packages/source work after boot, no
   secrets in Nix/log/URL, pull-network failure before apply leaves old node
   intact.
 
-- **A29** `meshsetup` + desktop enrolled login/reconnect/UART scan:
+- **A29** `meshsetup` + desktop canonical offline enrollment/reconnect/UART
+  scan:
 
   ```rc
   # Pi
@@ -233,22 +247,26 @@ evidence separately.
   ```sh
   # macOS/Linux desktop
   tools/r9term/target/release/r9term-desktop enroll --name my-mac
-  # paste r9enroll://v1/... URI, confirm six-digit SAS matches Pi
+  # supply the exact R9ENROL offline file and r9enroll:// verification QR;
+  # confirm six-digit SAS matches Pi
   # reboot Pi, then:
   tools/r9term/target/release/r9term-desktop connect --name my-mac
   ```
 
   Expected: enrollment/remote rio works; profile dirs `0700`, secret files
-  `0600`; `/adm/mesh/glenda.r9/{ca.key,dom.psk,server.x25519}` `0600`; no
-  private key or PSK in QR/UART/logs/URLs/argv; reconnect after reboot works
-  without key reissue; second client and negative refusals observed.
+  `0600`, digest-named `R9CRED\0\0` companions present;
+  `/adm/mesh/glenda.r9/{ca.key,dom.psk,server.x25519,server.ed25519}` `0600`,
+  public files `0644`, `state` without version line; no private key or PSK in
+  QR/URI/UART/logs/URLs/argv; reconnect after reboot works without key reissue;
+  second client and negative refusals observed; stale/missing CRL fails closed
+  and recovers only via canonical signed CRL restore + `activate` + `verify`.
 
 - **A30** Real wired + Wi-Fi networking: both NICs DHCPv4, per-NIC IPv6
   SLAAC/RA/link-local (no stateful DHCPv6 claim), wired default route preferred
   with wireless fallback, stage-specific failure reporting.
 
-- **A31** Real rio desktop honors review settings and saved `startupWindows`
-  on target resolution.
+- **A31** Real rio desktop honors review settings and saved
+  `startupWindows` on target resolution.
 
 ## 3. Negative test matrix
 
@@ -282,15 +300,15 @@ behavior, and preserved state/recovery.
 | N23 | networking | Gateway unreachable or DNS fails | Stage 3 fails; remote source blocked; local offline install may continue. |
 | N24 | networking | Wired+wireless both default routes | Deterministic wired precedence; wireless fallback on wired removal. |
 | N25 | networking | Expect stateful DHCPv6 | No stateful DHCPv6 claim; SLAAC/RA and link-local only. |
-| N26 | networking | Wi-Fi credential storage/listing/logging | Sealed factotum/vault tuple; ctl masks `!password?`; never Nix/log/argv. |
-| N27 | mesh-enrollment | `meshsetup` repeated on existing state | Idempotent; never overwrite/rotate CA/PSK/server key. |
-| N28 | mesh-enrollment | Secret in status/list/invite/log | Forbidden; modes `0600`/`0644`; no secret output. |
-| N29 | mesh-enrollment | `meshsetup invite` second client | Adds client only; first client unchanged. |
-| N30 | mesh-enrollment | Malformed URI / wrong domain / bad cert chain | Refuse before save/connect. |
+| N26 | networking | Wi-Fi credential storage/listing/logging | Sealed canonical vault/factotum tuple; ctl masks `!password?`; never Nix/log/argv. |
+| N27 | mesh-enrollment | `meshsetup` repeated on existing state | Idempotent; never overwrite/rotate CA/PSK/server keys; reuse existing credential/vault. |
+| N28 | mesh-enrollment | Secret in status/list/invite/log | Forbidden; modes `0600`/`0644`; no secret output; `login.keys` public only. |
+| N29 | mesh-enrollment | `meshsetup invite` second client | Adds client only; first client unchanged; reused same-key invite does not reissue. |
+| N30 | mesh-enrollment | Malformed/old URI, wrong domain/anchor, bad cert chain, altered file/QR | Refuse before save/connect; no legacy fallback. |
 | N31 | mesh-enrollment | SAS mismatch/rejection | Abort; no saved profile/connection. |
-| N32 | mesh-enrollment | Wrong PSK/CA/server pub/mismatched secret | Handshake refused; no empty-cert fallback. |
-| N33 | mesh-enrollment | Missing/stale CRL | Fail closed; restore signed current CRL + `meshsetup activate`; never bypass. |
-| N34 | mesh-enrollment | Existing pinned/`profile-v2` invocation | Unchanged behavior; mixed/dump flags still refused. |
+| N32 | mesh-enrollment | Wrong PSK/CA/server pub/mismatched client secret | Handshake refused; no empty-cert fallback or pinned legacy mode. |
+| N33 | mesh-enrollment | Missing/stale/corrupt CRL or rollback | Fail closed; restore canonical signed CRL + `meshsetup activate`; never bypass. |
+| N34 | mesh-enrollment | Old pinned flags or versioned profile selectors / mixed profile flags | Rejected by CLI; canonical enrolled and protected-profile modes remain distinct; no silent downgrade. |
 | N35 | gui-layout | Layout move/resize out of bounds/min size | Clamp/reject to usable on-screen/schema-valid geometry; no real app launch. |
 | N36 | gui-layout | Deselect required program with dependent services | Exact warning names all affected services; cascade; reselect restores explicit choices. |
 | N37 | gui-layout | Remove package with auto-start entries | Warn and remove/disable entries; no missing-program launch command. |
@@ -298,22 +316,32 @@ behavior, and preserved state/recovery.
 
 ## 4. Evidence separation and remaining blockers
 
-- **Host evidence** can be reproduced now with `gates/installer/host-checks.sh`
-  and `gates/installer/composed-checks.sh`; host dry-run success is not guest
-  or hardware success.
-- **Composed evidence** requires the implementing workstreams' QEMU/guest
-  fixtures: WS-A boot routing/gen-0000 marker, WS-D factory reset and
-  power-loss injection, WS-G networking/remote package matrix, WS-B/WS-C
-  catalog/GUI/layout, WS-A/WS-B/WS-E mesh enrollment and r9term enrolled handshake,
-  and the existing two-stage installer gate as regression. Rows marked
-  `pending-integration` must not be reported as passed until those land.
-  Host-level composed seams (stage → verify → seed → genesis, package staging
-  negatives, meshsetup, layout editor, enrolled handshake, route/connectivity
-  models) are exercised by the focused host suites; guest/QEMU rows remain
-  pending until run.
+- **Host evidence** is reproducible with `gates/installer/host-checks.sh` and
+  focused tests in A01–A05 and A32–A35; host dry-run success is not guest or
+  hardware success. Run and record these suites at the target commit before
+  marking host rows verified for that revision.
+- **Composed evidence** requires the guest fixtures for boot routing/gen-0000
+  marker, factory reset and power-loss injection, networking/remote-package
+  matrix, catalog/GUI/layout, and mesh enrollment/r9term composition. Rows
+  marked `pending-integration` must not be reported as passed until those
+  fixtures run. Host-level seams (stage → verify → seed → genesis, package
+  staging negatives, meshsetup, layout editor, enrolled handshake,
+  route/connectivity models) are exercised by focused host suites; guest/QEMU
+  rows remain pending until run.
 - **Bare-metal evidence** (A25–A31) is **hardware-pending**: no Pi 4B or
-  macOS/Linux enrolled-client run is recorded in this branch. Exact commands
-  and expected serial/console/rc evidence are above; the implemented flags are
-  `--installer full|tiny`, `/cfg/r9/install-complete`, `meshsetup` endpoint
-  override (`--address`/`--nic`/`--wireless`/`--wired`) and
-  `r9term-desktop enroll --name`/`connect --name`.
+  macOS/Linux enrolled-client run is recorded against the canonical artifacts
+  in this branch. Exact commands and expected serial/console/rc evidence are
+  above; the implemented flags are `--installer full|tiny`,
+  `/cfg/r9/install-complete`, `meshsetup` endpoint override
+  (`--address`/`--nic`/`--wireless`/`--wired`), and `r9term-desktop enroll
+  --name`/`connect --name` with canonical offline file + verification QR + SAS.
+- **Android platform boundary:** Android FFI host tests are automated, but the
+  Kotlin app (including Keystore/profile/QR UI and the online-ticket HTTP POST
+  path) is not host-compiled and no physical Android/camera run is claimed.
+  The canonical `enrollsrv` in this tree serves the 9P claim/pop route, not an
+  HTTP claim endpoint.
+- **Guest and minimega evidence:** isolated synthetic guest scenarios and
+  minimega suites from earlier implementations are historical for this cutover;
+  do not transfer them to canonical enrollment, discovery, CPU/import, or
+  mount/export claims. Re-run the corresponding canonical venues before making
+  those claims.

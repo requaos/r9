@@ -71,6 +71,7 @@ pub const POSITIVE_FIXTURES: &[&str] = &[
     "valid-desktop-ornaments-bounds.nix",
     "valid-desktop-ornaments-dormant.nix",
     "valid-mesh-rbac-quotas.nix",
+    "valid-rexec.nix",
 ];
 
 pub const NEGATIVE_FIXTURES: &[(&str, &str)] = &[
@@ -296,7 +297,6 @@ pub const FLEET_NEGATIVE_CASES: &[(&str, &str)] = &[
     ("domain-mismatch", "E_FLEET_DOMAIN_MISMATCH"),
     ("authority-pin-mismatch", "E_FLEET_CA_PIN_MISMATCH"),
     ("join-pin-mismatch", "E_FLEET_CA_PIN_MISMATCH"),
-    ("unknown-group", "E_FLEET_UNKNOWN_GROUP"),
     ("orphan-fossil", "E_FLEET_NO_VENTI_PROVIDER"),
 ];
 

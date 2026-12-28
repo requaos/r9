@@ -6,16 +6,29 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 use core::ops::Deref;
 
-pub const MAX_MSG1: usize = 131_744;
-pub const MAX_MSG2: usize = 65_744;
-pub const MAX_SERVER_DONE: usize = 197_360;
+const SHARED: usize = 80;
+const GRANT_PREFIX: usize = 144;
+const CRED_HEADER: usize = 16;
+const CERT_LEN: usize = 256;
+const MIN_SET_FRAME: usize = 32;
+const MAX_SET_FRAME: usize = 65_536;
+const GRANT_MAGIC: &[u8; 8] = b"R9GRANT\0";
+const CRED_MAGIC: &[u8; 8] = b"R9CRED\0\0";
+const GRANT_FLAGS_NODE: u8 = 1;
+const GRANT_FLAGS_NODE_USER: u8 = 3;
+
+pub const MIN_GRANT: usize = GRANT_PREFIX + MIN_SET_FRAME;
+pub const MAX_GRANT: usize = GRANT_PREFIX + MAX_SET_FRAME;
+pub const MIN_CRED: usize = CRED_HEADER + CERT_LEN + MIN_SET_FRAME;
+pub const MAX_CRED: usize = CRED_HEADER + 2 * (CERT_LEN + MAX_SET_FRAME);
+pub const MIN_MSG1: usize = 144 + MIN_CRED;
+pub const MAX_MSG1: usize = 144 + MAX_CRED;
+pub const MIN_MSG2: usize = 64 + MIN_GRANT;
+pub const MAX_MSG2: usize = 64 + MAX_GRANT;
+pub const MIN_SERVER_DONE: usize = SHARED + MIN_GRANT + MIN_CRED;
+pub const MAX_SERVER_DONE: usize = SHARED + MAX_GRANT + MAX_CRED;
 pub const MAX_PART: usize = 4000;
 pub const MAX_RPC: usize = 4096;
-const SHARED: usize = 80;
-const MIN_GRANT: usize = 144 + 32;
-const MAX_GRANT: usize = 144 + 65_536;
-const MIN_CRED: usize = 16 + 256 + 32;
-const MAX_CRED: usize = 16 + 2 * (256 + 65_536);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -28,10 +41,10 @@ pub enum Kind {
 impl Kind {
     pub fn check(self, size: usize) -> Result<(), &'static str> {
         let range = match self {
-            Self::Msg1 => 144 + MIN_CRED..=MAX_MSG1,
-            Self::Msg2 => 64 + MIN_GRANT..=MAX_MSG2,
+            Self::Msg1 => MIN_MSG1..=MAX_MSG1,
+            Self::Msg2 => MIN_MSG2..=MAX_MSG2,
             Self::ClientDone => SHARED..=SHARED,
-            Self::ServerDone => SHARED + MIN_GRANT + MIN_CRED..=MAX_SERVER_DONE,
+            Self::ServerDone => MIN_SERVER_DONE..=MAX_SERVER_DONE,
         };
         range.contains(&size).then_some(()).ok_or("invalid identity message length")
     }
@@ -82,29 +95,51 @@ pub struct ServerDone<'a> {
     pub credential: &'a [u8],
 }
 
-fn word(bytes: &[u8]) -> usize {
-    u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize
+fn word(bytes: &[u8]) -> Result<usize, &'static str> {
+    let bytes: [u8; 4] = bytes
+        .get(..4)
+        .ok_or("truncated length word")?
+        .try_into()
+        .map_err(|_| "truncated length word")?;
+    usize::try_from(u32::from_le_bytes(bytes)).map_err(|_| "length word overflow")
 }
 
 pub fn server_done(body: &[u8]) -> Result<ServerDone<'_>, &'static str> {
     Kind::ServerDone.check(body.len())?;
     let (shared, rest) = body.split_at(SHARED);
-    let size = word(&rest[8..]);
-    if !rest.starts_with(b"R9GRANT2") || !(MIN_GRANT..=MAX_GRANT.min(rest.len())).contains(&size) {
+    if rest.len() < MIN_GRANT + MIN_CRED || &rest[..8] != GRANT_MAGIC {
+        return Err("invalid grant framing");
+    }
+    let size = word(&rest[8..])?;
+    if !(MIN_GRANT..=MAX_GRANT).contains(&size) || size > rest.len() {
         return Err("invalid grant framing");
     }
     let (grant, credential) = rest.split_at(size);
+    if word(&grant[8..])? != grant.len()
+        || !matches!(grant[12], GRANT_FLAGS_NODE | GRANT_FLAGS_NODE_USER)
+        || grant[13] != 0
+        || grant[14..16] == [0, 0]
+    {
+        return Err("invalid grant header");
+    }
     if !(MIN_CRED..=MAX_CRED).contains(&credential.len())
-        || !credential.starts_with(b"R9CRED02")
-        || word(&credential[8..]) != credential.len()
+        || &credential[..8] != CRED_MAGIC
+        || word(&credential[8..])? != credential.len()
         || !matches!(credential[12], 1 | 2)
         || credential[13..16] != [0; 3]
-        || grant[13] != 0
     {
         return Err("invalid result framing");
     }
     let count = credential[12] as usize;
-    if !(16 + count * (256 + 32)..=16 + count * (256 + 65_536)).contains(&credential.len()) {
+    let pair_min = CERT_LEN.checked_add(MIN_SET_FRAME).ok_or("invalid credential size")?;
+    let pair_max = CERT_LEN.checked_add(MAX_SET_FRAME).ok_or("invalid credential size")?;
+    let min = CRED_HEADER
+        .checked_add(count.checked_mul(pair_min).ok_or("invalid credential size")?)
+        .ok_or("invalid credential size")?;
+    let max = CRED_HEADER
+        .checked_add(count.checked_mul(pair_max).ok_or("invalid credential size")?)
+        .ok_or("invalid credential size")?;
+    if !(min..=max).contains(&credential.len()) {
         return Err("invalid credential size");
     }
     let mismatch = shared[32..64].iter().zip(&grant[112..144]).fold(0, |d, (a, b)| d | (a ^ b));
@@ -135,7 +170,8 @@ impl Assembly {
     }
 
     fn append(&mut self, data: &[u8]) -> Result<Option<Body>, &'static str> {
-        if data.len() > self.total - self.bytes.0.len() {
+        let remaining = self.total.checked_sub(self.bytes.0.len()).ok_or("message overrun")?;
+        if data.len() > remaining {
             return Err("excess message bytes");
         }
         if self.bytes.0.is_empty() {
@@ -178,7 +214,7 @@ impl Framed {
                 self.message = Some(message);
                 return Ok(None);
             }
-            message.declare(word(&self.header))?;
+            message.declare(word(&self.header)?)?;
         }
         let result = message.append(&data[n..])?;
         if result.is_none() {
@@ -196,14 +232,16 @@ pub fn fragment(
     limit: usize,
 ) -> Result<Vec<u8>, &'static str> {
     kind.check(bytes.len())?;
-    if offset >= bytes.len() + 4 || limit == 0 {
+    let total = u32::try_from(bytes.len()).map_err(|_| "invalid fragment range")?;
+    let wire_len = bytes.len().checked_add(4).ok_or("invalid fragment range")?;
+    if offset >= wire_len || limit == 0 {
         return Err("invalid fragment range");
     }
-    let end = offset.saturating_add(limit).min(bytes.len() + 4);
+    let end = offset.saturating_add(limit).min(wire_len);
     let mut data = Vec::new();
     data.try_reserve_exact(end - offset).map_err(|_| "fragment allocation failed")?;
     if offset < 4 {
-        data.extend_from_slice(&(bytes.len() as u32).to_le_bytes()[offset..end.min(4)]);
+        data.extend_from_slice(&total.to_le_bytes()[offset..end.min(4)]);
     }
     data.extend_from_slice(&bytes[offset.saturating_sub(4)..end.saturating_sub(4)]);
     Ok(data)
@@ -236,9 +274,11 @@ impl Part {
             return Err("invalid RPC part range");
         }
         let n = (out.len() - header).min(MAX_PART).min(body.len() - offset);
+        let total = u32::try_from(body.len()).map_err(|_| "invalid RPC part range")?;
+        let offset_u32 = u32::try_from(offset).map_err(|_| "invalid RPC part range")?;
         out[..prefix.len()].copy_from_slice(prefix);
-        out[prefix.len()..header - 4].copy_from_slice(&(body.len() as u32).to_le_bytes());
-        out[header - 4..header].copy_from_slice(&(offset as u32).to_le_bytes());
+        out[prefix.len()..header - 4].copy_from_slice(&total.to_le_bytes());
+        out[header - 4..header].copy_from_slice(&offset_u32.to_le_bytes());
         out[header..header + n].copy_from_slice(&body[offset..offset + n]);
         Ok((header + n, n))
     }
@@ -257,10 +297,11 @@ impl Parts {
     pub fn push(&mut self, rpc: &[u8]) -> Result<Option<Body>, &'static str> {
         let mut message = self.message.take().ok_or("closed RPC message")?;
         let data = rpc.strip_prefix(self.direction.prefix()).ok_or("expected RPC part")?;
-        if !(9..=8 + MAX_PART).contains(&data.len()) || word(&data[4..]) != message.bytes.0.len() {
+        let part_max = 8usize.checked_add(MAX_PART).ok_or("invalid RPC part")?;
+        if !(9..=part_max).contains(&data.len()) || word(&data[4..])? != message.bytes.0.len() {
             return Err("invalid RPC part");
         }
-        message.declare(word(data))?;
+        message.declare(word(data)?)?;
         let result = message.append(&data[8..])?;
         if result.is_none() {
             self.message = Some(message);
@@ -324,7 +365,7 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Rpc<F> {
         if params.len() >= self.limit || params.bytes().any(|b| b.is_ascii_control()) {
             return Err("invalid RPC parameters".into());
         }
-        self.ok(alloc::format!("start2 proto=noise_ik role={role} {params}").as_bytes())
+        self.ok(alloc::format!("start proto=noise_ik role={role} {params}").as_bytes())
     }
 
     pub fn client(mut self, params: &str) -> Result<(Pending<F>, Body), String> {

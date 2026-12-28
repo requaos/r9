@@ -6,7 +6,6 @@ pub mod con;
 pub mod dialtools;
 pub mod exec;
 pub mod listen;
-pub mod ninep;
 pub mod rlogin;
 pub mod ssh2;
 pub mod telnet;

@@ -55,7 +55,7 @@ let
       enable = mkOption {
         type = types.bool;
         default = true;
-        description = "Broadcast signed MeshBeaconV1 heartbeats for this service.";
+        description = "Broadcast signed MeshBeacon heartbeats for this service.";
       };
       instance = mkOption {
         type = types.str;
@@ -65,12 +65,12 @@ let
       requiredGroups = mkOption {
         type = types.listOf types.str;
         default = [ ];
-        description = "Symbolic group names required in client MeshCert.groups.";
+        description = "Group directory labels or canonical decimal GIDs required for admission.";
       };
       tags = mkOption {
         type = types.listOf types.str;
         default = defaultTags;
-        description = "Capability tags advertised in MeshBeaconV1.";
+        description = "Capability tags advertised in MeshBeacon.";
       };
     };
   };

@@ -390,7 +390,7 @@ fn forget_removes_only_the_matching_wifi_key() {
 #[test]
 fn vault_persists_wifi_add_replace_and_forget_across_restarts() {
     let shared = Shared::default();
-    let mesh_line = "key proto=mesh_ca dom=lab.r9 kid=1 epoch=1 pub=0000000000000000000000000000000000000000000000000000000000000000\n";
+    let mesh_line = "key proto=mesh_ca dom=lab.r9 issuer=11111111111111111111111111111111 kid=1 epoch=1 pub=2222222222222222222222222222222222222222222222222222222222222222\n";
     let vault_bytes = seal_vault(&format!("{mesh_line}{}", wifi_line("Existing", "existingpw")), "vault-pass");
     shared.files.borrow_mut().insert("/v/keys".into(), vault_bytes);
 

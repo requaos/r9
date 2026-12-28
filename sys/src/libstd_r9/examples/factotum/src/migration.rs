@@ -1,7 +1,7 @@
-//! Dedicated v3 migration transport. The endpoint keeps all long-lived keys in Factotum.
-use crate::proto::noise_ik_v2::{Profile, Resident};
-use crypto::identity::login::Login;
-use crypto::noise_ik::v2::{Salt, Secret};
+//! Canonical identity-bearing migration transport. The endpoint keeps all long-lived keys in Factotum.
+use crate::proto::noise_ik::{DestinationGrant, Profile, Resident};
+use crypto::identity::login::{HEADER as LOGIN_HEADER, Login, MAX_BYTES as MAX_LOGIN_BYTES, ParsedLogin};
+use crypto::noise_ik::{Salt, Secret};
 use meshsession::{
     Role, SealedStream,
     segmented::{Body, Exchange, Kind},
@@ -13,9 +13,13 @@ use std::process::Child;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-const SERVICE: &str = "/mnt/mig/v3";
+const SERVICE: &str = "/mnt/mig";
 const DENIED: &str = "migration authentication refused";
 const LIMIT: usize = 1_048_552;
+const PSNAP_MAGIC: &[u8; 8] = b"R9PSNAP\0";
+const PSNAP_HEADER: usize = 64;
+const MIN_IDENTITY: usize = LOGIN_HEADER;
+const MAX_IDENTITY: usize = MAX_LOGIN_BYTES;
 
 pub const IMAGE: &str = "/bin/migsum";
 
@@ -68,7 +72,8 @@ impl Drop for Job {
 }
 
 pub fn progress(snapshot: &[u8], origin: u64) -> Result<u64, String> {
-    if snapshot.len() < 64 + 16 + 808 + 16
+    snapshot_parts(snapshot)?;
+    if snapshot.len() < PSNAP_HEADER + 16 + 808 + 16
         || snapshot[10..12] != [2, 0]
         || snapshot[20..22] != [1, 0]
         || snapshot[64..68] != [0; 4]
@@ -163,15 +168,19 @@ impl Link {
         agent: &'a Resident,
         snapshot: &[u8],
         live: Login,
-    ) -> Result<crate::proto::noise_ik_v2::DestinationGrant<'a>, String> {
-        let grant = agent.grant_transfer(snapshot, live, self.peer)?;
-        let n = u32::from_le_bytes(snapshot[44..48].try_into().unwrap()) as usize;
-        let block = &snapshot[snapshot.len() - n..];
-        let len = u32::from_le_bytes(block[12..16].try_into().unwrap()) as usize;
-        if self.credential != Some(crypto::mac::blake3_hash(&block[128..128 + len])) {
+    ) -> Result<DestinationGrant<'a>, String> {
+        let (login, block) = snapshot_parts(snapshot)?;
+        if login != live {
             return Err(DENIED.into());
         }
-        Ok(grant)
+        let n = u32::from_le_bytes(block[12..16].try_into().unwrap()) as usize;
+        let credential = block
+            .get(LOGIN_HEADER..LOGIN_HEADER.checked_add(n).ok_or(DENIED)?)
+            .ok_or(DENIED)?;
+        if self.credential != Some(crypto::mac::blake3_hash(credential)) {
+            return Err(DENIED.into());
+        }
+        agent.grant_transfer(snapshot, live, self.peer)
     }
 
     pub fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
@@ -207,17 +216,95 @@ impl Link {
     }
 }
 
-pub fn snapshot_login(snapshot: &[u8]) -> Result<Login, String> {
-    if snapshot.len() < 64
-        || snapshot.len() > LIMIT
-        || &snapshot[..8] != b"R9PSNAP1"
-        || snapshot[8..10] != 3u16.to_le_bytes()
+fn snapshot_parts(snapshot: &[u8]) -> Result<(Login, &[u8]), String> {
+    if snapshot.len() < PSNAP_HEADER || snapshot.len() > LIMIT || &snapshot[..8] != PSNAP_MAGIC {
+        return Err(DENIED.into());
+    }
+    if snapshot[8..10] != [0, 0]
+        || snapshot[22..28] != [0; 6]
+        || snapshot[48..64] != [0; 16]
     {
         return Err(DENIED.into());
     }
-    let n = u32::from_le_bytes(snapshot[44..48].try_into().unwrap()) as usize;
-    let start = snapshot.len().checked_sub(n).filter(|&n| n >= 64).ok_or(DENIED)?;
-    let login =
-        crypto::identity::login::ParsedLogin::decode(&snapshot[start..]).map_err(|_| DENIED)?;
-    Ok(login.login)
+    let word = |at: usize| u32::from_le_bytes(snapshot[at..at + 4].try_into().unwrap());
+    let identity_len = word(44) as usize;
+    if !(MIN_IDENTITY..=MAX_IDENTITY).contains(&identity_len)
+        || word(16) == 0
+        || word(12) & !3 != 0
+        || !matches!(u16::from_le_bytes(snapshot[10..12].try_into().unwrap()), 1 | 2)
+        || !(1..=256).contains(&u16::from_le_bytes(snapshot[20..22].try_into().unwrap()))
+        || word(28) % 8 != 0
+        || word(32) % 8 != 0
+        || word(36) > 4096
+        || word(40) > 8192
+    {
+        return Err(DENIED.into());
+    }
+    let data_end = PSNAP_HEADER
+        .checked_add(word(28) as usize)
+        .and_then(|n| n.checked_add(64usize.checked_mul(word(36) as usize)?))
+        .and_then(|n| n.checked_add(word(32) as usize))
+        .ok_or(DENIED)?;
+    if data_end.checked_add(identity_len) != Some(snapshot.len()) {
+        return Err(DENIED.into());
+    }
+    let block = &snapshot[data_end..];
+    let parsed = ParsedLogin::decode(block).map_err(|_| DENIED)?;
+    parsed.login.validate().map_err(|_| DENIED)?;
+    Ok((parsed.login, block))
+}
+
+pub fn snapshot_login(snapshot: &[u8]) -> Result<Login, String> {
+    snapshot_parts(snapshot).map(|(login, _)| login)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(magic: &[u8; 8], version: u16, identity_len: u32) -> Vec<u8> {
+        let mut out = vec![0u8; PSNAP_HEADER];
+        out[..8].copy_from_slice(magic);
+        out[8..10].copy_from_slice(&version.to_le_bytes());
+        out[10..12].copy_from_slice(&2u16.to_le_bytes());
+        out[16..20].copy_from_slice(&7u32.to_le_bytes());
+        out[20..22].copy_from_slice(&1u16.to_le_bytes());
+        out[28..32].copy_from_slice(&24u32.to_le_bytes());
+        out[44..48].copy_from_slice(&identity_len.to_le_bytes());
+        out
+    }
+
+    fn with_identity(magic: &[u8; 8], version: u16, block: &[u8]) -> Vec<u8> {
+        let mut out = header(magic, version, block.len() as u32);
+        out.extend_from_slice(&[0u8; 24]);
+        out.extend_from_slice(block);
+        out
+    }
+
+    #[test]
+    fn rejects_old_snapshot_and_login_blocks() {
+        let block = vec![0u8; MIN_IDENTITY];
+        for version in [1u16, 2, 3] {
+            let old = with_identity(b"R9PSNAP1", version, &block);
+            assert!(snapshot_login(&old).is_err());
+        }
+        let valid = with_identity(PSNAP_MAGIC, 0, &block);
+        assert_eq!(&valid[8..10], &[0, 0]);
+        let mut version = valid.clone();
+        version[8..10].copy_from_slice(&3u16.to_le_bytes());
+        assert!(snapshot_login(&version).is_err());
+        let mut old_login = valid.clone();
+        old_login[PSNAP_HEADER + 24..PSNAP_HEADER + 32].copy_from_slice(b"R9LOGIN3");
+        assert!(snapshot_login(&old_login).is_err());
+        let mut zero = valid.clone();
+        zero[44..48].copy_from_slice(&0u32.to_le_bytes());
+        assert!(snapshot_login(&zero).is_err());
+        let mut reserved = valid.clone();
+        reserved[48] = 1;
+        assert!(snapshot_login(&reserved).is_err());
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert!(snapshot_login(&trailing).is_err());
+        assert!(progress(&valid, 0).is_err());
+    }
 }

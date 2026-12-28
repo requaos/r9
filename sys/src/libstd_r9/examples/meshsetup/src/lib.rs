@@ -9,6 +9,7 @@
 #![allow(unexpected_cfgs)]
 
 pub mod cpusrv;
+pub mod directory;
 pub mod fsutil;
 pub mod net;
 pub mod provision;
@@ -32,10 +33,15 @@ pub use crate::runtime::{
     project_factotum, project_runtime, show, verify,
 };
 pub use crate::state::{
-    COMPUTE_BIT, COMPUTE_GROUP, CPU_ACCESS_BIT, CPU_ACCESS_GROUP, DEFAULT_DOMAIN, DEFAULT_EPOCH,
-    DEFAULT_KID, DEFAULT_PORT, DEFAULT_UID, DEFAULT_USER, DEFAULT_USER_GROUPS, StateKind,
+    COMPUTE_GID, CPU_ACCESS_GID, DEFAULT_DOMAIN, DEFAULT_EPOCH, DEFAULT_KID, DEFAULT_PORT,
+    DEFAULT_UID, DEFAULT_USER, Groups, StateKind, default_user_groups, format_groups, parse_groups,
     read_public_key, validate_domain, validate_endpoint_address, validate_name, validate_port,
 };
+
+/// Atomically publish canonical offline enrollment file bytes.
+pub fn write_enrollment_bundle(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    crate::fsutil::write_atomic(path, bytes, crate::fsutil::PUBLIC_MODE)
+}
 
 /// Fills caller-provided buffers with random bytes.
 pub trait RandomSource {

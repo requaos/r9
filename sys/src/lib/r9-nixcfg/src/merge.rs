@@ -1222,15 +1222,15 @@ mod tests {
                   networking.sysname = "node";
                   networking.domain = "test.r9";
                   mesh.authority.enable = true;
-                  mesh.authority.groups = { wheel = 9; };
+                  environment.variables = { PATH = "/bin"; };
                   system.stateVersion = "2026.12";
                 }
                 "#,
         )]);
-        match attr(&root, &["mesh", "authority", "groups"]) {
+        match attr(&root, &["environment", "variables"]) {
             NixValue::Attrs(map) => {
                 assert_eq!(map.len(), 1);
-                assert_eq!(int(map.get("wheel").unwrap().value.clone()), 9);
+                assert_eq!(string(map.get("PATH").unwrap().value.clone()), "/bin");
             }
             other => panic!("expected attrset, got {other:?}"),
         }
@@ -1304,5 +1304,39 @@ mod tests {
         let err = ModuleFixpoint::load_closure(&loader, "/cfg/r9/configuration.nix", "mips64")
             .expect_err("bad arch");
         assert!(matches!(err, NixCfgError::SchemaInvariant { code: "E_INVALID_ARCH", .. }));
+    }
+
+    #[test]
+    fn rexec_options_merge_and_materialize_defaults() {
+        let root = evaluate(&[(
+            "/cfg/r9/configuration.nix",
+            r#"
+                { lib, ... }:
+                {
+                  networking.sysname = "rexec01";
+                  networking.domain = "acme.r9";
+                  mesh.authority.enable = true;
+                  services.rexec = {
+                    enable = true;
+                    dom = "acme.r9";
+                    user = lib.mkDefault "rexecsvc";
+                    uid = "18446744073709551615";
+                    profile = "rexec";
+                    rpc = "/mnt/factotum/rpc";
+                    publication = "/n/dom/acme.r9/publication";
+                    receipt = "/n/dom/acme.r9/publication/current.ack";
+                    witness = "1111111111111111111111111111111111111111111111111111111111111111";
+                    nodeDigest = "2222222222222222222222222222222222222222222222222222222222222222";
+                  };
+                  system.stateVersion = "2026.12";
+                }
+                "#,
+        )]);
+        assert!(boolean(attr(&root, &["services", "rexec", "enable"])));
+        assert_eq!(string(attr(&root, &["services", "rexec", "listenAddr"])), "tcp!*!17009");
+        assert_eq!(string(attr(&root, &["services", "rexec", "service"])), "rexec");
+        assert_eq!(string(attr(&root, &["services", "rexec", "user"])), "rexecsvc");
+        assert_eq!(string(attr(&root, &["services", "rexec", "uid"])), "18446744073709551615");
+        assert_eq!(int(attr(&root, &["services", "rexec", "epochFloor"])), 1);
     }
 }

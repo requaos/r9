@@ -1,20 +1,20 @@
 # `vm` suite
 
 > **Status:** Planning only; the flow is proposed and unexecuted.
-> **Verified against:** the planning package dated 2026-12-27.
-> **Scope:** Stationary multi-node r9SL window creation. It does not test C7 migration continuity.
+> **Reference baseline:** the canonical experiment catalog and r9SL/virtual-machine design notes as of 2026-12-28.
+> **Scope:** Stationary multi-node r9SL window creation. It does not test live microVM migration continuity (`mig.c7-r9sl-wayland`).
 
 The proposed subset runs Linux microVMs on multiple compute nodes while a terminal hosts remote X11/Wayland display and dynamic `/dev/wsys` windows. Nested r9SL and graphical capabilities are mandatory preflights.
 
 ```mermaid
 flowchart LR
   T[term01<br/>rio display and dynamic dev wsys]
-  C1[cpu01<br/>r9SL Linux microVM]
-  C2[cpu02<br/>r9SL Linux microVM]
+  CPU1[cpu01<br/>r9SL Linux microVM]
+  CPU2[cpu02<br/>r9SL Linux microVM]
   X[X11 remote application]
   W[Wayland remote application]
-  C1 --- X
-  C2 --- W
+  CPU1 --- X
+  CPU2 --- W
   X -->|remote window protocol| T
   W -->|remote window protocol| T
 ```
@@ -28,19 +28,19 @@ This **proposed flow** starts workloads on at least two compute nodes, creates b
 ```mermaid
 sequenceDiagram
   participant R as Runner
-  participant C1 as cpu01 r9SL
-  participant C2 as cpu02 r9SL
+  participant CPU1 as cpu01 r9SL
+  participant CPU2 as cpu02 r9SL
   participant X as Remote X11 app
   participant W as Remote Wayland app
   participant T as term01 dev wsys
   Note over R,T: Proposed setup, unexecuted
-  R->>C1: Require nested r9SL and boot stationary Linux microVM
-  R->>C2: Require nested r9SL and boot second stationary Linux microVM
+  R->>CPU1: Require nested r9SL and boot stationary Linux microVM
+  R->>CPU2: Require nested r9SL and boot second stationary Linux microVM
   R->>T: Start rio with dynamic dev wsys instrumentation
   Note over R,T: Proposed stimulus and messages
-  C1->>X: Launch remote X11 application
+  CPU1->>X: Launch remote X11 application
   X->>T: Create dynamic dev wsys X11 window
-  C2->>W: Launch remote Wayland application
+  CPU2->>W: Launch remote Wayland application
   W->>T: Create dynamic dev wsys Wayland window
   T->>X: Inject X11 input and resize
   X-->>T: Render updated X11 frame
@@ -56,7 +56,7 @@ sequenceDiagram
   R->>R: Stop applications microVMs and isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#10-fleet-vm-and-inference); [virtual machines and Linux subsystem design](../../../r9-virtual-machines-and-linux-subsystem.md), lines 311-320.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#10-fleet-vm-and-inference); [virtual machines and Linux subsystem design notes](../../../r9-virtual-machines-and-linux-subsystem.md), lines 311-320.
 
 ## Benchmarks
 

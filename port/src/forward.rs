@@ -36,7 +36,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use r9_rbac::ANON_UID;
+use crypto::identity::Uid;
 
 use crypto::lane::MeshLane;
 
@@ -122,11 +122,11 @@ impl CompletionTier {
 /// The authenticated identity of one forwarding principal/tenant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ForwardIdentity {
-    /// Authenticated principal UID (never `ANON_UID` for an active proxy).
-    pub principal_uid: u32,
+    /// Authenticated principal UID (`None` is anonymous, never an active proxy).
+    pub principal_uid: Option<Uid>,
     /// Authenticated peer node id.
     pub peer_node: [u8; 16],
-    /// Per-principal capability token (`EXT_CAP_TOKEN` / `CapGrant`).
+    /// Per-principal capability token (`EXT_CAP_TOKEN` from the canonical grant).
     pub cap_token: [u8; 32],
     /// Authenticated pooled-client id bound to lease fences.
     pub client_id: u32,
@@ -135,7 +135,7 @@ pub struct ForwardIdentity {
 impl ForwardIdentity {
     /// True only when every authenticated boundary field is populated.
     pub fn is_authenticated(&self) -> bool {
-        self.principal_uid != ANON_UID
+        self.principal_uid.is_some()
             && self.peer_node != [0u8; 16]
             && self.cap_token != [0u8; 32]
             && self.client_id != 0

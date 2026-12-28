@@ -107,8 +107,11 @@ fn private_chat_rooms_exclude_non_members() {
 
     let mut anon = P9Session::new(server.clone());
     let anon_root = anon.attach("", "/").expect("anonymous chat attach");
-    assert!(anon.walk(anon_root, &["pair_ab"]).is_err(), "ANON_UID cannot traverse a private room");
-    assert!(anon.walk(anon_root, &["lobby"]).is_err(), "ANON_UID is denied public chat too");
+    assert!(
+        anon.walk(anon_root, &["pair_ab"]).is_err(),
+        "anonymous cannot traverse a private room"
+    );
+    assert!(anon.walk(anon_root, &["lobby"]).is_err(), "anonymous is denied public chat too");
 }
 
 #[test]
@@ -146,11 +149,11 @@ fn public_room_visibility_and_live_demotion_on_an_open_post() {
     larry.write(ctl, 0, b"add 1002 both\n").expect("owner re-adds curly");
     curly.write(curly_post, 0, b"after promotion").expect("promotion applies without reconnect");
 
-    let rooms = server.summaries(chat_rs::Principal::native(LARRY_UID));
+    let rooms = server.summaries(chat_rs::Principal::native(uid(LARRY_UID)));
     assert!(rooms.iter().any(|room| room.name == "lobby" && room.mode == RoomMode::Public));
     let pair = server
-        .room_info(chat_rs::Principal::native(LARRY_UID), "pair_ab")
+        .room_info(chat_rs::Principal::native(uid(LARRY_UID)), "pair_ab")
         .expect("pair_ab metadata");
     assert_eq!(pair.mode, RoomMode::Private);
-    assert!(pair.members.contains(&CURLY_UID), "curly is a full pair_ab member again");
+    assert!(pair.members.contains(&uid(CURLY_UID)), "curly is a full pair_ab member again");
 }

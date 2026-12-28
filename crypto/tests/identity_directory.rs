@@ -1,8 +1,7 @@
-use crypto::cert::{DalekEd25519, Ed25519Signer};
 use crypto::identity::directory::{self, Error, MAX_BODY, MAX_LINE, MAX_ROWS, VerifiedDirectory};
 use crypto::identity::{AuthorityKey, Domain, Gid, IssuerId, KeyId, RootPin, Uid};
-use crypto::mac::blake3_hash;
-use crypto::userdir::SignedUsersHeader;
+use crypto::key::{DalekEd25519, Ed25519Signer};
+use crypto::mac::{blake3_hash, hash_auth_domain};
 
 const SEED: [u8; 32] = [0x73; 32];
 const SEQ: u64 = (1 << 53) + 7;
@@ -21,21 +20,56 @@ fn root() -> RootPin {
 
 // Independent layout, including the ability to sign malformed inputs for the reader.
 fn detached(body: &[u8], seq: u64) -> Vec<u8> {
-    let mut h = b"R9US\x02\x00\x67\x45".to_vec();
+    let mut h = b"R9US\x00\x00\x67\x45".to_vec();
     h.extend(seq.to_le_bytes());
     h.extend(root().domain.0);
     h.extend([0x46; 16]);
     h.extend(u32::try_from(body.len()).unwrap().to_le_bytes());
     h.extend([0; 12]);
     h.extend(blake3_hash(body));
-    h.extend(DalekEd25519.sign(&SEED, b"r9 mesh users sig v2\0", &h));
+    h.extend(DalekEd25519.sign(&SEED, b"r9 mesh users sig\0", &h));
     h
+}
+
+#[test]
+fn rejects_legacy_and_interim_directory_headers_and_labels() {
+    const OLD_INTERIM_LABEL: &[u8] = b"r9 mesh users sig v2\0";
+    const OLD_LEGACY_LABEL: &[u8] = b"r9 mesh users sig";
+    let header = |byte4: u8, byte5: u8, label: &[u8]| -> Vec<u8> {
+        let mut h = b"R9US".to_vec();
+        h.extend([byte4, byte5, 0x67, 0x45]);
+        h.extend(SEQ.to_le_bytes());
+        h.extend(root().domain.0);
+        h.extend([0x46; 16]);
+        h.extend(u32::try_from(BODY.len()).unwrap().to_le_bytes());
+        h.extend([0; 12]);
+        h.extend(blake3_hash(BODY));
+        h.extend(DalekEd25519.sign(&SEED, label, &h));
+        h
+    };
+    let verify = |sig: Vec<u8>| VerifiedDirectory::verify(&sig, BODY, &root(), SEQ).map(|_| ());
+    assert_eq!(verify(header(2, 0, OLD_INTERIM_LABEL)), Err(Error::Unsupported));
+    assert_eq!(verify(header(1, 0, OLD_LEGACY_LABEL)), Err(Error::Unsupported));
+    assert_eq!(verify(header(0, 1, b"r9 mesh users sig\0")), Err(Error::InvalidHeader));
+    assert_eq!(verify(header(0, 0, OLD_INTERIM_LABEL)), Err(Error::Signature));
+    assert_eq!(verify(header(0, 0, OLD_LEGACY_LABEL)), Err(Error::Signature));
+    // Legacy 144-byte `R9US` v1 header under the old unversioned label.
+    let mut legacy = b"R9US\x01\x00\x67\x45".to_vec();
+    legacy.extend(SEQ.to_le_bytes());
+    legacy.extend([0u8; 8]);
+    legacy.extend(hash_auth_domain("users.test"));
+    legacy.extend(u32::try_from(BODY.len()).unwrap().to_le_bytes());
+    legacy.extend([0u8; 4]);
+    legacy.extend(blake3_hash(BODY));
+    legacy.extend(DalekEd25519.sign(&SEED, b"r9 mesh users sig", &legacy));
+    assert_eq!(verify(legacy), Err(Error::Length));
 }
 
 #[test]
 fn exact_detached_layout_and_distinct_full_width_labels() {
     let signature = directory::sign(&root(), SEQ, BODY, &SEED).unwrap();
     assert_eq!(signature.as_slice(), detached(BODY, SEQ));
+    assert_eq!(&signature[..6], b"R9US\0\0");
     let users = VerifiedDirectory::verify(&signature, BODY, &root(), SEQ).unwrap();
     assert_eq!(users.sequence(), SEQ);
     assert_eq!(users.digest(), &blake3_hash(BODY));
@@ -77,9 +111,15 @@ fn refuse_wrong_pin_legacy_stale_and_substituted_bytes() {
     assert_eq!(verify(&sig, &changed, &root(), SEQ), Err(Error::BodyDigest));
     changed.push(b'\n');
     assert_eq!(verify(&sig, &changed, &root(), SEQ), Err(Error::Length));
-    let v1 =
-        SignedUsersHeader::sign(&DalekEd25519, &SEED, 0x4567, SEQ, "users.test", b"1:alice::\n");
-    assert!(verify(&v1.to_bytes(), b"1:alice::\n", &root(), SEQ).is_err());
+    let mut v1 = b"R9US\x01\x00\x67\x45".to_vec();
+    v1.extend(SEQ.to_le_bytes());
+    v1.extend([0u8; 8]);
+    v1.extend(hash_auth_domain("users.test"));
+    v1.extend(u32::try_from(b"1:alice::\n".len()).unwrap().to_le_bytes());
+    v1.extend([0u8; 4]);
+    v1.extend(blake3_hash(b"1:alice::\n"));
+    v1.extend(DalekEd25519.sign(&SEED, b"r9 mesh users sig", &v1));
+    assert!(verify(&v1, b"1:alice::\n", &root(), SEQ).is_err());
     for offset in [0, 4, 5, 8, 48, 52, 63, 64, 96, 159] {
         let mut altered = sig.clone();
         altered[offset] ^= 1;

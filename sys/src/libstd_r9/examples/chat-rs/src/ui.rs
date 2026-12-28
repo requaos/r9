@@ -288,7 +288,7 @@ impl ChatWorkspace {
     pub fn push_message(&mut self, message: Message) {
         let active = self.active_room_name() == Some(message.room.as_str());
         let room = message.room.clone();
-        let from_self = message.uid == self.local_user.uid;
+        let from_self = self.local_user.uid() == Some(message.uid);
         self.transcripts.entry(room.clone()).or_default().push(message);
         if !active {
             if let Some(view) = self.rooms.iter_mut().find(|view| view.info.name == room) {
@@ -714,7 +714,7 @@ impl ChatWorkspace {
         let messages = self.active_messages();
         for row in &layout.message_rows {
             let Some(message) = messages.get(row.index) else { continue };
-            let self_message = message.uid == self.local_user.uid;
+            let self_message = self.local_user.uid() == Some(message.uid);
             let card = if self_message { colors.card_self } else { colors.card_other };
             let border = if self_message { colors.accent } else { colors.border };
             let quad = Quad::new(row.rect, card)

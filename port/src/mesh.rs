@@ -1,52 +1,41 @@
-//! mesh — the `9P2000.aead` listener and dialer.
+//! mesh — the canonical `9P2000.aead` certified listener and dialer.
 //!
-//! `#m/ctl` accepts these shared-secret forms:
-//!
-//! ```text
-//! export <port> <secret-hex>          # a kernel kproc accepts on #I/tcp
-//! mount <ipv4> <port> <secret-hex> <at>   # dial, seal, attach, bind in the caller
-//! ```
-//!
-//! A listener kproc accepts `#I/tcp` connections and serves the boot root
-//! through `ExportSession`. The dialer runs in the caller's namespace,
-//! negotiates the sealed session, attaches the root and binds it at the target.
-//!
-//! Both endpoints support a 32-byte test secret or a `proto=noise_ik`
-//! exchange via factotum's RPC file. The dialer uses `finish_mount` for
-//! the shared-secret form and `finish_mount_noise` for factotum.
+//! `#m/ctl` accepts canonical certified `export` and `mount` verbs backed by
+//! unified RBAC/quota, fresh-CRL live revocation, canonical credentials and
+//! the factotum protected-profile RPC. There is no fixed shared-secret seam.
 
 #![forbid(unsafe_code)]
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crypto::cert::DalekEd25519;
+use crypto::key::DalekEd25519;
+use crypto::identity::directory::{self, VerifiedDirectory};
+use crypto::identity::{AuthorityKey, Domain, IssuerId, KeyId, RootPin, Uid};
 use crypto::key::Key;
-use crypto::noise_ik::CapGrant;
 use ds::gcra::CachedFeedbackCell;
 use ds::rate_ring::{RateAccumulatorRing, RateRingSnapshot};
 use ds::roaring::RoaringBitmap;
 use r9_rbac::{
-    ANON_UID, DecodedPolicy, DecodedPolicyV2, FEDERATED_UID_HIGH_BIT, PermMask, PolicyScopeIndex,
-    RBAC_HEADER_LEN, ResolvedPrincipalCtx, decode_and_verify_v2,
+    DecodedPolicy, PermMask, RBAC_HEADER_LEN, ResolvedPrincipalCtx, decode_and_verify,
 };
 
 use crate::chan::transport::Role;
 use crate::dat::{Chan, DEV_MESH, OMASK, OREAD, ORDWR, OWRITE, QTDIR, QTFILE, Qid};
 use crate::devmnt::{ChanIo, FactotumRpcChan, Mnt, MntAuthError, MntIo};
-use crate::exportfs::{ExportSession, ExportVfs, RbacPolicyHandle, ServerBootstrapDriver, SessionControl};
+use crate::exportfs::{ExportSession, RbacPolicyHandle, ServerBootstrapDriver};
 use crate::lease::LeaseBroker;
 use crate::mesh_route::RouteHealth;
 use crate::mesh_stats::{
     CoherentFeedbackRecord, ConnFlags, ConnStatWire, EdgeFlags, MeshEdgeStatWire, OwnerKind,
-    PaginationError, Q8_SEMANTIC_MIN, encode_r9cs, encode_r9ms,
+    OWNER_KIND_ANONYMOUS, OWNER_KIND_DOMAIN_MEMBER, OWNER_KIND_FEDERATED, PaginationError,
+    Q8_SEMANTIC_MIN, SYSTEM_OWNER_TIER, encode_r9cs, encode_r9ms,
     format_r9cs_text_with_drops, format_r9ms_line, page_record_range,
 };
 use crate::quota_enforcer::{PrincipalMeterTable, SYSTEM_AUTH_TIER, VerifiedIdentity};
@@ -57,10 +46,8 @@ use crate::namec::NamecMode;
 use crate::pgrp::Pgrp;
 use crate::Result;
 
-mod certified;
-
-/// Default shared secret for the fixed test exchange.
-const SEAM_SECRET: [u8; 32] = [0x5a; 32];
+pub mod certified;
+pub mod chan_vfs;
 
 /// The mesh TCP keepalive interval (the silent-drop liveness bound).
 const MESH_KEEPALIVE_MS: u64 = 5_000;
@@ -68,15 +55,11 @@ const MESH_KEEPALIVE_MS: u64 = 5_000;
 /// than parking it forever.
 const MESH_READ_TIMEOUT_MS: u64 = 30_000;
 
-/// How a mesh endpoint obtains its session secret: a fixed test secret
-/// or a live `proto=noise_ik` exchange through factotum's RPC file.
+/// A live canonical protected-profile exchange through factotum's RPC file.
 #[derive(Clone)]
-enum AuthMode {
-    /// The gate/test seam: the same 32 bytes on both ends.
-    Seam(Key),
-    /// A generated per-session secret: `start proto=noise_ik` over the
-    /// named RPC file, with the domain and (for a client) peer node.
-    Factotum { path: Vec<u8>, dom: Vec<u8>, node: Vec<u8> },
+struct AuthMode {
+    path: Vec<u8>,
+    profile: Vec<u8>,
 }
 
 const MESH_DIR: u64 = 0;
@@ -176,37 +159,21 @@ pub const MAX_STATS_PAGE_RECORDS: usize = 512;
 const STATS_AUDIT_PERM: PermMask = PermMask::DELEGATE;
 
 /// The authenticated caller context for the R9MS namespace.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MeshStatsCaller {
-    /// Verified identity, when the transport supplied one. Legacy UID-only
-    /// callers are accepted for v1 policies only.
+    /// Verified full-width identity supplied by the transport.
     pub identity: Option<VerifiedIdentity>,
-    pub uid: u32,
-    pub claims_mask: u64,
 }
 
 impl MeshStatsCaller {
     /// A verified provider/principal session identity.
     pub fn verified(identity: VerifiedIdentity) -> MeshStatsCaller {
-        MeshStatsCaller {
-            uid: identity.principal_uid,
-            claims_mask: identity.claims_mask,
-            identity: Some(identity),
-        }
+        MeshStatsCaller { identity: Some(identity) }
     }
 
     /// The real anonymous Tier-0 principal.
-    pub const fn anonymous() -> MeshStatsCaller {
-        MeshStatsCaller {
-            identity: Some(VerifiedIdentity::anonymous(0, 0)),
-            uid: ANON_UID,
-            claims_mask: 0,
-        }
-    }
-
-    /// A legacy UID/claims caller (used only by v1 policies).
-    pub const fn legacy(uid: u32, claims_mask: u64) -> MeshStatsCaller {
-        MeshStatsCaller { identity: None, uid, claims_mask }
+    pub fn anonymous() -> MeshStatsCaller {
+        MeshStatsCaller { identity: Some(VerifiedIdentity::anonymous(0, 0)) }
     }
 }
 
@@ -238,23 +205,57 @@ fn stats_policy_handle() -> Option<RbacPolicyHandle> {
 
 /// Maximum signed RBAC policy image accepted from a live `#m/ctl` load.
 pub const MAX_LIVE_POLICY_BYTES: usize = 1 << 20;
-const POLICY_DOMAIN_HASH_AT: usize = 32;
 
-/// Verify and decode a signed v1/v2 RBAC policy image against `trust_key`
-/// and the active monotonic sequence floor.
+fn pin_from_directory_signature(
+    signature: &[u8],
+    key: [u8; 32],
+) -> core::result::Result<RootPin, &'static str> {
+    if signature.len() != directory::HEADER_LEN
+        || &signature[..4] != b"R9US"
+        || signature[4] != 0
+        || signature[5] != 0
+    {
+        return Err("mesh: policy refused");
+    }
+    let kid = u16::from_le_bytes([signature[6], signature[7]]);
+    let kid = KeyId::new(kid).map_err(|_| "mesh: policy refused")?;
+    let domain =
+        Domain(signature[16..32].try_into().map_err(|_| "mesh: policy refused")?);
+    let issuer_bytes: [u8; 16] =
+        signature[32..48].try_into().map_err(|_| "mesh: policy refused")?;
+    let issuer_id = IssuerId::new(issuer_bytes).map_err(|_| "mesh: policy refused")?;
+    Ok(RootPin {
+        domain,
+        key: AuthorityKey { issuer_id, kid, ed25519_pub: key },
+    })
+}
+
+/// Verify and decode a signed canonical `R9RBAC\0\0` policy image against the
+/// trusted root key, signed serving directory, and active sequence floor.
 pub fn decode_live_policy(
     raw: &[u8],
     trust_key: [u8; 32],
+    directory_body: &[u8],
+    directory_signature: &[u8],
     min_seq: u64,
-) -> core::result::Result<DecodedPolicyV2, &'static str> {
+    current_epoch: u16,
+) -> core::result::Result<DecodedPolicy, &'static str> {
     if raw.len() < RBAC_HEADER_LEN || raw.len() > MAX_LIVE_POLICY_BYTES {
         return Err("mesh: policy image length out of range");
     }
-    let domain: [u8; 16] = raw[POLICY_DOMAIN_HASH_AT..POLICY_DOMAIN_HASH_AT + 16]
-        .try_into()
-        .map_err(|_| "mesh: policy missing domain hash")?;
-    decode_and_verify_v2(&DalekEd25519, raw, &domain, min_seq, |_| Some(trust_key))
-        .map_err(|_| "mesh: policy refused")
+    let pin = pin_from_directory_signature(directory_signature, trust_key)?;
+    let directory = VerifiedDirectory::verify(directory_signature, directory_body, &pin, 0)
+        .map_err(|_| "mesh: policy refused")?;
+    decode_and_verify(
+        &DalekEd25519,
+        raw,
+        &pin.domain.0,
+        min_seq,
+        current_epoch,
+        &pin,
+        &directory,
+    )
+    .map_err(|_| "mesh: policy refused")
 }
 
 fn stats_policy_floor() -> u64 {
@@ -263,18 +264,10 @@ fn stats_policy_floor() -> u64 {
     handle.lock(&node).header.policy_seq
 }
 
-fn install_live_policy(policy: DecodedPolicyV2) -> u64 {
+fn install_live_policy(policy: DecodedPolicy) -> u64 {
     let seq = policy.header.policy_seq;
     let handle = Arc::new(Lock::new("mesh-live-policy", policy));
     set_stats_policy(Some(Arc::clone(&handle)));
-    let peers: Vec<Arc<Lock<ExportSession>>> = {
-        let node = LockNode::new();
-        PEER_SESSIONS.lock(&node).values().cloned().collect()
-    };
-    for peer in peers {
-        let node = LockNode::new();
-        peer.lock(&node).set_rbac_policy(Arc::clone(&handle));
-    }
     note("policy", "rbac policy loaded");
     seq
 }
@@ -338,31 +331,53 @@ fn decode_hex_file(text: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn load_live_policy(path: &[u8], key_text: &str, encoded_hex: bool) -> Result<u64> {
-    let key = parse_live_key(key_text)?;
-    let raw = if encoded_hex {
-        let limit = MAX_LIVE_POLICY_BYTES.saturating_mul(2).saturating_add(4096);
-        decode_hex_file(&read_ns_file(path, limit)?)?
+fn sibling_file(path: &[u8], name: &[u8]) -> Vec<u8> {
+    if let Some(slash) = path.iter().rposition(|byte| *byte == b'/') {
+        let mut sibling = path[..=slash].to_vec();
+        sibling.extend_from_slice(name);
+        sibling
     } else {
-        read_ns_file(path, MAX_LIVE_POLICY_BYTES)?
-    };
-    let policy = decode_live_policy(&raw, key, stats_policy_floor())?;
-    Ok(install_live_policy(policy))
+        name.to_vec()
+    }
 }
 
-fn cap_grant_identity(grant: &CapGrant) -> Option<VerifiedIdentity> {
-    let uid = u32::from_le_bytes(grant.principal_uid_le);
-    let claims = u64::from_le_bytes(grant.groups_mask_le);
-    if uid == ANON_UID {
-        return Some(VerifiedIdentity::anonymous(0, 0));
+fn read_directory_file(path: &[u8], limit: usize, encoded_hex: bool) -> Result<Vec<u8>> {
+    if encoded_hex {
+        let hex_limit = limit.saturating_mul(2).saturating_add(4096);
+        let decoded = decode_hex_file(&read_ns_file(path, hex_limit)?)?;
+        if decoded.len() > limit {
+            return Err("mesh: policy input file too large");
+        }
+        Ok(decoded)
+    } else {
+        read_ns_file(path, limit)
     }
-    if uid == 0 {
-        return Some(VerifiedIdentity::system_pool(0));
-    }
-    if uid >= FEDERATED_UID_HIGH_BIT {
-        return Some(VerifiedIdentity::federated(0, uid, uid, 0).with_claims(claims));
-    }
-    Some(VerifiedIdentity::domain_member(0, uid, uid, 0).with_claims(claims))
+}
+
+fn load_live_policy(
+    path: &[u8],
+    key_text: &str,
+    encoded_hex: bool,
+    users_hex: Option<&[u8]>,
+    users_sig_hex: Option<&[u8]>,
+) -> Result<u64> {
+    let key = parse_live_key(key_text)?;
+    let raw = read_directory_file(path, MAX_LIVE_POLICY_BYTES, encoded_hex)?;
+    let default_users = sibling_file(path, b"users");
+    let default_signature = sibling_file(path, b"users.sig");
+    let users_path = users_hex.unwrap_or(&default_users);
+    let signature_path = users_sig_hex.unwrap_or(&default_signature);
+    let users = read_directory_file(users_path, directory::MAX_BODY, encoded_hex)?;
+    let signature = read_directory_file(signature_path, directory::HEADER_LEN, encoded_hex)?;
+    let policy = decode_live_policy(
+        &raw,
+        key,
+        &users,
+        &signature,
+        stats_policy_floor(),
+        u16::MAX,
+    )?;
+    Ok(install_live_policy(policy))
 }
 
 fn stats_device_context() -> Result<(RbacPolicyHandle, MeshStatsCaller)> {
@@ -390,7 +405,7 @@ fn stats_device_context_opt() -> Option<(RbacPolicyHandle, MeshStatsCaller)> {
 struct StatsOwner {
     kind: OwnerKind,
     provider_slot: u16,
-    principal_uid: u32,
+    principal_uid: Option<Uid>,
 }
 
 /// One live conversation registered for R9MS/feedback exposition.
@@ -399,7 +414,7 @@ pub struct MeshStatsRegistration {
     pub peer_node_id: [u8; 16],
     pub owner: OwnerKind,
     pub owner_provider_slot: u16,
-    pub owner_principal_uid: u32,
+    pub owner_principal_uid: Option<Uid>,
     pub ring: Option<Arc<RateAccumulatorRing>>,
     pub feedback: Option<Arc<CachedFeedbackCell>>,
     pub meter_table: Option<Arc<PrincipalMeterTable>>,
@@ -416,7 +431,7 @@ impl MeshStatsRegistration {
         peer_node_id: [u8; 16],
         owner: OwnerKind,
         owner_provider_slot: u16,
-        owner_principal_uid: u32,
+        owner_principal_uid: Option<Uid>,
     ) -> MeshStatsRegistration {
         MeshStatsRegistration {
             conv_id,
@@ -602,103 +617,71 @@ fn stats_row_exists(conv_id: u32) -> bool {
 }
 
 fn stats_caller_owner(caller: &MeshStatsCaller) -> Option<StatsOwner> {
-    if let Some(identity) = caller.identity {
-        if identity.validate().is_err() || identity.principal_uid != caller.uid {
-            return None;
-        }
-        let kind = match identity.auth_tier {
-            0 => OwnerKind::Anonymous,
-            1 => OwnerKind::Federated { uid: identity.principal_uid },
-            2 => OwnerKind::DomainMember { uid: identity.principal_uid },
-            SYSTEM_AUTH_TIER => OwnerKind::SystemPool,
-            _ => return None,
-        };
-        return Some(StatsOwner {
-            kind,
-            provider_slot: identity.provider_slot,
-            principal_uid: identity.principal_uid,
-        });
+    let identity = caller.identity.as_ref()?;
+    if identity.validate().is_err() {
+        return None;
     }
-    if caller.uid == ANON_UID {
-        Some(StatsOwner { kind: OwnerKind::Anonymous, provider_slot: 0, principal_uid: 0 })
-    } else if caller.uid >= FEDERATED_UID_HIGH_BIT {
-        Some(StatsOwner {
-            kind: OwnerKind::Federated { uid: caller.uid },
-            provider_slot: 0,
-            principal_uid: caller.uid,
-        })
-    } else {
-        Some(StatsOwner {
-            kind: OwnerKind::DomainMember { uid: caller.uid },
-            provider_slot: 0,
-            principal_uid: caller.uid,
-        })
-    }
+    let kind = match identity.auth_tier {
+        0 => OwnerKind::Anonymous,
+        1 => OwnerKind::FederatedUid {
+            uid: identity.principal_uid?,
+        },
+        2 => OwnerKind::DomainMemberUid {
+            uid: identity.principal_uid?,
+        },
+        SYSTEM_AUTH_TIER => OwnerKind::SystemPool,
+        _ => return None,
+    };
+    Some(StatsOwner {
+        kind,
+        provider_slot: identity.provider_slot,
+        principal_uid: identity.principal_uid,
+    })
 }
 
 fn stats_owner_matches(caller: Option<StatsOwner>, row: StatsOwner) -> bool {
     let Some(caller) = caller else { return false };
-    match (caller.kind, row.kind) {
-        (OwnerKind::Anonymous, OwnerKind::Anonymous) => true,
-        (OwnerKind::DomainMember { uid: a }, OwnerKind::DomainMember { uid: b }) => {
-            a == b && caller.provider_slot == row.provider_slot
+    let (caller_kind, _) = caller.kind.to_wire();
+    let (row_kind, _) = row.kind.to_wire();
+    match (caller_kind, row_kind) {
+        (OWNER_KIND_ANONYMOUS, OWNER_KIND_ANONYMOUS) => true,
+        (OWNER_KIND_DOMAIN_MEMBER, OWNER_KIND_DOMAIN_MEMBER)
+        | (OWNER_KIND_FEDERATED, OWNER_KIND_FEDERATED) => {
+            caller.principal_uid.is_some()
+                && caller.principal_uid == row.principal_uid
+                && caller.provider_slot == row.provider_slot
         }
-        (OwnerKind::Federated { uid: a }, OwnerKind::Federated { uid: b }) => {
-            a == b && caller.provider_slot == row.provider_slot
-        }
-        (OwnerKind::SystemPool, OwnerKind::SystemPool) => true,
+        (SYSTEM_OWNER_TIER, SYSTEM_OWNER_TIER) => true,
         _ => false,
     }
 }
 
 fn resolve_stats_ctx(policy: &DecodedPolicy, caller: &MeshStatsCaller) -> Option<ResolvedPrincipalCtx> {
-    if let Some(identity) = caller.identity {
-        if identity.principal_uid != caller.uid || identity.validate().is_err() {
-            return None;
-        }
-        if identity.is_anonymous() {
-            return Some(policy.resolve_anonymous());
-        }
-        let mut ctx = policy.resolve_principal(
-            identity.provider_slot,
-            identity.principal_uid,
-            identity.claims_mask,
-        )?;
-        ctx.validated_policy_seq = policy.header.policy_seq;
-        ctx.mapped_local_uid = identity.mapped_local_uid;
-        return Some(ctx);
+    let identity = caller.identity.as_ref()?;
+    if identity.validate().is_err() {
+        return None;
     }
-    if caller.uid == ANON_UID {
+    if identity.is_anonymous() || identity.auth_tier == SYSTEM_AUTH_TIER {
         return Some(policy.resolve_anonymous());
     }
-    if policy.header.version < 2 {
-        for principal in &policy.principals {
-            if principal.principal_uid == caller.uid || principal.mapped_local_uid == caller.uid {
-                return policy.resolve_principal(
-                    principal.provider_slot,
-                    principal.principal_uid,
-                    caller.claims_mask,
-                );
-            }
-        }
+    let uid = identity.principal_uid?;
+    let ctx = policy.resolve_principal(identity.provider_slot, uid, &identity.granted_groups)?;
+    if identity.mapped_uid.is_some_and(|mapped| ctx.mapped_uid != Some(mapped)) {
+        return None;
     }
-    None
+    Some(ctx)
 }
 
 fn eval_stats_perms(
-    policy: &DecodedPolicyV2,
+    policy: &DecodedPolicy,
     caller: &MeshStatsCaller,
     scope_id: u16,
 ) -> Option<PermMask> {
-    let ctx = resolve_stats_ctx(&policy.base, caller)?;
-    if policy.header.version < 2 {
-        let index = PolicyScopeIndex::new(&policy.base);
-        return Some(ctx.evaluate_scope(&index, scope_id));
-    }
+    let ctx = resolve_stats_ctx(policy, caller)?;
     policy.effective_permission(&ctx, scope_id).ok().map(|e| e.perm_mask)
 }
 
-fn stats_scope(policy: &DecodedPolicyV2, path: &str) -> u16 {
+fn stats_scope(policy: &DecodedPolicy, path: &str) -> u16 {
     policy.scope_by_path(path).map_or(0, |scope| scope.scope_id)
 }
 
@@ -761,7 +744,7 @@ fn stats_conn_dir_path(conv: u32) -> String {
 }
 
 fn stats_authorized_rows(
-    policy: &DecodedPolicyV2,
+    policy: &DecodedPolicy,
     caller: &MeshStatsCaller,
     kind: StatsFileKind,
 ) -> core::result::Result<Vec<u32>, &'static str> {
@@ -807,12 +790,12 @@ fn stats_authorized_rows(
     }
 }
 
-fn stats_can(policy: &DecodedPolicyV2, caller: &MeshStatsCaller, path: &str, required: PermMask) -> bool {
+fn stats_can(policy: &DecodedPolicy, caller: &MeshStatsCaller, path: &str, required: PermMask) -> bool {
     eval_stats_perms(policy, caller, stats_scope(policy, path))
         .is_some_and(|perms| perms.contains(required))
 }
 
-fn stats_conn_visible(policy: &DecodedPolicyV2, caller: &MeshStatsCaller, conv: u32) -> bool {
+fn stats_conn_visible(policy: &DecodedPolicy, caller: &MeshStatsCaller, conv: u32) -> bool {
     if !stats_can(policy, caller, &stats_conn_dir_path(conv), PermMask::WALK) {
         return false;
     }
@@ -860,8 +843,8 @@ fn sample_stats_row(
     let ring_for_refresh = Arc::clone(&row.ring);
     let scales = feedback_cell.load_or_refresh(now_ms, |tick| ring_for_refresh.snapshot(tick));
     let mut shaping_active = scales.shaping_active();
-    if let (Some(table), Some(identity)) = (&row.reg.meter_table, row.reg.identity) {
-        let identity = VerifiedIdentity { policy_seq, ..identity };
+    if let (Some(table), Some(identity)) = (&row.reg.meter_table, row.reg.identity.as_ref()) {
+        let identity = identity.clone().with_policy_seq(policy_seq);
         if identity.validate().is_ok() {
             if let Some(meter) = table.snapshot(&identity, &scales, now_ms) {
                 shaping_active |= meter.shaping_active;
@@ -1068,7 +1051,7 @@ fn stats_snapshot_lookup(
 }
 
 fn stats_authorized_snapshot(
-    policy: &DecodedPolicyV2,
+    policy: &DecodedPolicy,
     caller: &MeshStatsCaller,
     kind: StatsFileKind,
 ) -> core::result::Result<(u64, Vec<u32>), &'static str> {
@@ -1239,12 +1222,12 @@ fn stats_write_device_read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<
     let streaming = offset == u64::MAX;
     let off = if streaming { c.offset } else { offset };
     let (rows, token, refresh_token) = if off == 0 {
-        let token = stats_snapshot_store(kind, policy_seq, row_gen, caller, fresh_rows.clone());
+        let token = stats_snapshot_store(kind, policy_seq, row_gen, caller.clone(), fresh_rows.clone());
         c.qid.vers = token;
         (fresh_rows, token, true)
     } else {
         let token = c.qid.vers;
-        let rows = stats_snapshot_lookup(token, kind, policy_seq, row_gen, caller)?;
+        let rows = stats_snapshot_lookup(token, kind, policy_seq, row_gen, caller.clone())?;
         (rows, token, false)
     };
     let (bytes, _) = stats_render_page(
@@ -1640,50 +1623,7 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
     let mut words = text.split_whitespace();
     let verb = words.next().ok_or("mesh: empty ctl")?;
     match verb {
-        "export-v2" | "mount-v2" => certified::control(verb, words)?,
-        "export" => {
-            let port = parse_u16(words.next().ok_or("mesh: export needs a port")?)?;
-            let auth = match words.next() {
-                Some("factotum") => {
-                    let path = words.next().ok_or("mesh: factotum needs an RPC path")?.as_bytes().to_vec();
-                    let (dom, node) = parse_auth_attrs(&mut words)?;
-                    AuthMode::Factotum { path, dom, node }
-                }
-                Some(text) if is_secret(text) => AuthMode::Seam(parse_secret(text)?),
-                None => AuthMode::Seam(Key::from_bytes(SEAM_SECRET)),
-                Some(_) => return Err("mesh: bad export auth"),
-            };
-            export(port, auth)?;
-        }
-        "mount" => {
-            let ip = words.next().ok_or("mesh: mount needs an address")?.as_bytes().to_vec();
-            let port = parse_u16(words.next().ok_or("mesh: mount needs a port")?)?;
-            let first = words.next().ok_or("mesh: mount needs a target")?;
-            let (auth, target) = if is_secret(first) {
-                let secret = parse_secret(first)?;
-                let target = words.next().ok_or("mesh: mount needs a target")?;
-                (AuthMode::Seam(secret), target)
-            } else if first == "factotum" {
-                let path = words.next().ok_or("mesh: factotum needs an RPC path")?.as_bytes().to_vec();
-                let (dom, node) = parse_auth_attrs(&mut words)?;
-                (AuthMode::Factotum { path, dom, node }, words.next().ok_or("mesh: mount needs a target")?)
-            } else {
-                let mut auth = AuthMode::Seam(Key::from_bytes(SEAM_SECRET));
-                if let Some(word) = words.next() {
-                    if word == "factotum" {
-                        let path = words.next().ok_or("mesh: factotum needs an RPC path")?.as_bytes().to_vec();
-                        let (dom, node) = parse_auth_attrs(&mut words)?;
-                        auth = AuthMode::Factotum { path, dom, node };
-                    } else if is_secret(word) {
-                        auth = AuthMode::Seam(parse_secret(word)?);
-                    } else {
-                        return Err("mesh: bad mount auth");
-                    }
-                }
-                (auth, first)
-            };
-            mount(&ip, port, auth, target.as_bytes())?;
-        }
+        "export" | "mount" => certified::control(verb, words)?,
         "rebind" => {
             let id: u32 = words
                 .next()
@@ -1699,16 +1639,30 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
             } else {
                 let ip = target.as_bytes().to_vec();
                 let port = parse_u16(words.next().ok_or("mesh: rebind needs a port")?)?;
+                if words.next().is_some() {
+                    return Err("mesh: rebind ip form takes no extra fields");
+                }
                 rebind_connection(id, &ip, port)?;
             }
         }
         "rbac" | "rbac-hex" => {
             let path = words.next().ok_or("mesh: rbac needs a policy path")?;
             let key = words.next().ok_or("mesh: rbac needs a trust key")?;
-            if words.next().is_some() {
-                return Err("mesh: rbac takes only a path and trust key");
-            }
-            load_live_policy(path.as_bytes(), key, verb == "rbac-hex")?;
+            let rest: Vec<&str> = words.collect();
+            let (users, signature) = match (verb, rest.as_slice()) {
+                ("rbac", []) => (None, None),
+                ("rbac-hex", []) => (None, None),
+                ("rbac-hex", [users, signature]) => {
+                    (Some(users.as_bytes()), Some(signature.as_bytes()))
+                }
+                ("rbac", _) => return Err("mesh: rbac takes only a path and trust key"),
+                _ => {
+                    return Err(
+                        "mesh: rbac-hex takes a path, trust key, and optional hex users and users.sig paths",
+                    );
+                }
+            };
+            load_live_policy(path.as_bytes(), key, verb == "rbac-hex", users, signature)?;
         }
         "health" => {
             let replica: u32 = words
@@ -1761,31 +1715,8 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
     write_mesh_stat_record(sb, name, c.qid.path, typ, mode, 0)
 }
 
-fn is_secret(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn parse_auth_attrs<'a, I: Iterator<Item = &'a str>>(words: &mut I) -> Result<(Vec<u8>, Vec<u8>)> {
-    let dom = words.next().ok_or("mesh: factotum needs a domain")?;
-    let node = words.next().unwrap_or("");
-    Ok((dom.as_bytes().to_vec(), node.as_bytes().to_vec()))
-}
-
 fn parse_u16(text: &str) -> Result<u16> {
     text.parse::<u16>().map_err(|_| "mesh: bad port")
-}
-
-fn parse_secret(text: &str) -> Result<Key> {
-    if text.len() != 64 {
-        return Err("mesh: secret must be 64 hex characters");
-    }
-    let mut bytes = [0u8; 32];
-    for (i, slot) in bytes.iter_mut().enumerate() {
-        let hi = hex_nibble(text.as_bytes()[i * 2])?;
-        let lo = hex_nibble(text.as_bytes()[i * 2 + 1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(Key::from_bytes(bytes))
 }
 
 fn hex_nibble(b: u8) -> Result<u8> {
@@ -2086,49 +2017,6 @@ impl MntIo for ChanRead {
 // The server: a kernel listener over #I/tcp and the boot paqfs root
 // ---------------------------------------------------------------------------
 
-/// How an exporter authenticates a connection: the fixed seam, or one
-/// pre-opened factotum RPC chan cloned per worker (a kproc has no namespace
-/// of its own, so the ctl context opens it once).
-enum ServerAuth {
-    Seam(Key),
-    Factotum { chan: Chan, dom: Vec<u8>, node: Vec<u8> },
-}
-
-impl ServerAuth {
-    fn prepare(auth: AuthMode) -> Result<ServerAuth> {
-        match auth {
-            AuthMode::Seam(secret) => Ok(ServerAuth::Seam(secret)),
-            AuthMode::Factotum { path, dom, node } => {
-                let chan = open_ns(&path, ORDWR)?;
-                Ok(ServerAuth::Factotum { chan, dom, node })
-            }
-        }
-    }
-
-    fn clone(&self) -> ServerAuth {
-        match self {
-            ServerAuth::Seam(secret) => ServerAuth::Seam(secret.clone()),
-            ServerAuth::Factotum { chan, dom, node } => ServerAuth::Factotum {
-                chan: chan.dup(),
-                dom: dom.clone(),
-                node: node.clone(),
-            },
-        }
-    }
-}
-
-/// One accepted connection handed to a worker.
-struct ServerWork {
-    io_r: Box<dyn MntIo + Send>,
-    io_w: Box<dyn MntIo + Send>,
-    auth: ServerAuth,
-    client_id: u32,
-}
-
-/// Connections waiting for a worker.
-static WORK_QUEUE: Lock<VecDeque<ServerWork>> = Lock::new("mesh-work", VecDeque::new());
-/// Workers started for this boot.
-static WORKERS: AtomicUsize = AtomicUsize::new(0);
 /// The arch-supplied lease hub factory: the kernel builds the table over
 /// its own frame source, so `mesh.rs` never names a heap-backed store.
 #[derive(Clone, Copy)]
@@ -2156,12 +2044,6 @@ struct MountRecord {
 
 static MOUNTS: Lock<Vec<MountRecord>> = Lock::new("mesh-mounts", Vec::new());
 static NEXT_MOUNT_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
-
-/// The exporter session kept per authenticated peer node across Noise
-/// reconnects: a roaming client's `rebind` reclaims its fids on the same
-/// state instead of a fresh, fid-less session.
-static PEER_SESSIONS: Lock<BTreeMap<[u8; 16], Arc<Lock<ExportSession>>>> =
-    Lock::new("mesh-peers", BTreeMap::new());
 
 /// The file-backed ring each connection/mount exposes (`#m/<conn>/ring`).
 static CONN_RINGS: Lock<Vec<(u32, crate::attach::SharedId)>> =
@@ -2192,101 +2074,6 @@ fn lease_hub() -> Result<Arc<dyn LeaseBroker>> {
     };
     (hook.ok_or("mesh: lease hooks not registered")?.hub)()
 }
-/// The fixed worker pool size (bounded by `#I`'s 64 convs per proto).
-const MESH_WORKERS: usize = 8;
-
-/// Start the worker pool once; a boot without kproc hooks keeps the inline
-/// fallback (the host tests never call `export`).
-fn start_workers() {
-    if WORKERS.load(Ordering::Acquire) > 0 {
-        return;
-    }
-    for _ in 0..MESH_WORKERS {
-        if crate::kproc::kproc_create("mesh-serve", serve_worker).is_err() {
-            break;
-        }
-        WORKERS.fetch_add(1, Ordering::AcqRel);
-    }
-}
-
-fn serve_worker() -> ! {
-    loop {
-        let work = {
-            let node = LockNode::new();
-            WORK_QUEUE.lock(&node).pop_front()
-        };
-        match work {
-            Some(work) => {
-                if let Err(e) = serve_one(work.io_r, work.io_w, work.auth, work.client_id) {
-                    crate::println!("mesh: worker serve: {e}");
-                }
-            }
-            None => {
-                let _ = crate::kproc::sleep_ms(5);
-            }
-        }
-    }
-}
-
-fn dispatch(io_r: Box<dyn MntIo + Send>, io_w: Box<dyn MntIo + Send>, auth: ServerAuth) -> Result<()> {
-    let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::AcqRel);
-    if WORKERS.load(Ordering::Acquire) > 0 {
-        let node = LockNode::new();
-        WORK_QUEUE.lock(&node).push_back(ServerWork { io_r, io_w, auth, client_id });
-        Ok(())
-    } else {
-        serve_one(io_r, io_w, auth, client_id)
-    }
-}
-
-/// Serve `port` forever in the CALLING process's syscall context (the
-/// `export` ctl verb).  The announced conv stays open across accepts; each
-/// accepted connection goes to the worker pool so the port keeps listening.
-fn export(port: u16, auth: AuthMode) -> Result<()> {
-    note("exporting", "export started");
-    let auth = ServerAuth::prepare(auth)?;
-    start_workers();
-    loop {
-        // The wildcard announce rides the ether core only; a listener
-        // started before ipconfig's bind would land on loopback.
-        if !crate::devip::stack::ether_bound() {
-            let _ = crate::kproc::sleep_ms(100);
-            continue;
-        }
-        let listener = match MeshListener::announce(port) {
-            Ok(listener) => listener,
-            Err(e) => {
-                crate::println!("mesh: announce: {e}");
-                note("error", e);
-                let _ = crate::kproc::sleep_ms(250);
-                continue;
-            }
-        };
-        loop {
-            match listener.accept() {
-                Ok((io_r, io_w)) => {
-                    if let Err(e) = dispatch(io_r, io_w, auth.clone()) {
-                        crate::println!("mesh: dispatch: {e}");
-                        note("error", e);
-                    } else {
-                        let node = LockNode::new();
-                        STATUS.lock(&node).accepts += 1;
-                        note("accepted", "incoming call");
-                    }
-                }
-                Err(e) => {
-                    crate::println!("mesh: accept: {e}");
-                    note("error", e);
-                    // The announcer hung up (or the pool is gone): announce
-                    // a fresh listener after the medium settles.
-                    let _ = crate::kproc::sleep_ms(250);
-                    break;
-                }
-            }
-        }
-    }
-}
-
 /// One announced TCP conv, kept open across accepts.
 struct MeshListener {
     id: u64,
@@ -2335,67 +2122,25 @@ impl MeshListener {
     }
 }
 
-/// A live `proto=noise_ik` client over factotum's RPC file.
+/// A live canonical factotum RPC file transport for protected profiles.
 struct FactotumRpc {
     chan: Chan,
-    role: Role,
-    dom: Vec<u8>,
-    node: Vec<u8>,
-    secret: Option<Key>,
-    peer_node: Option<[u8; 16]>,
-    cap_token: Option<[u8; 32]>,
-    cap_grant: Option<CapGrant>,
 }
 
 impl FactotumRpc {
-    fn open(path: &[u8], dom: &[u8], node: &[u8]) -> Result<FactotumRpc> {
-        Ok(FactotumRpc {
-            chan: open_ns(path, ORDWR)?,
-            role: Role::Client,
-            dom: dom.to_vec(),
-            node: node.to_vec(),
-            secret: None,
-            peer_node: None,
-            cap_token: None,
-            cap_grant: None,
-        })
+    fn open(path: &[u8], _dom: &[u8], _node: &[u8]) -> Result<FactotumRpc> {
+        Ok(FactotumRpc { chan: open_ns(path, ORDWR)? })
     }
 
-    fn from_chan(chan: Chan, dom: Vec<u8>, node: Vec<u8>) -> Result<FactotumRpc> {
-        Ok(FactotumRpc {
-            chan,
-            role: Role::Client,
-            dom,
-            node,
-            secret: None,
-            peer_node: None,
-            cap_token: None,
-            cap_grant: None,
-        })
-    }
-
-    /// The `start` line; an empty `dom` is left out so factotum chooses its
-    /// one `mesh_id` domain (or refuses).
-    fn start_line(&self, role: Role) -> Vec<u8> {
-        let mut start = b"start proto=noise_ik role=".to_vec();
-        start.extend_from_slice(if role == Role::Client { b"client" } else { b"server" });
-        if !self.dom.is_empty() {
-            start.extend_from_slice(b" dom=");
-            start.extend_from_slice(&self.dom);
-        }
-        if role == Role::Client && !self.node.is_empty() {
-            start.extend_from_slice(b" node=");
-            start.extend_from_slice(&self.node);
-        }
-        start
+    fn from_chan(chan: Chan, _dom: Vec<u8>, _node: Vec<u8>) -> Result<FactotumRpc> {
+        Ok(FactotumRpc { chan })
     }
 
     fn req(&mut self, line: &[u8]) -> Result<Vec<u8>> {
         if crate::devmnt::write(&mut self.chan, line, 0)? != line.len() as u64 {
             return Err("mesh: short factotum request");
         }
-        // Heap, not stack: the factotum begin/exchange runs on the deep
-        // ctl-write and mount call chains, where 4 KiB more kstack overruns.
+        // Heap, not stack: segmented RPC runs on deep ctl/mount call chains.
         let mut buf = alloc::vec![0u8; 4096];
         let n = crate::namec::pread(&mut self.chan, &mut buf, u64::MAX)? as usize;
         Ok(buf[..n].to_vec())
@@ -2408,116 +2153,21 @@ impl Drop for FactotumRpc {
     }
 }
 
-fn strip_prefix<'a>(reply: &'a [u8], prefix: &[u8]) -> Result<&'a [u8]> {
-    reply.strip_prefix(prefix).ok_or("mesh: factotum reply shape")
-}
-
-struct DoneParts {
-    secret: Key,
-    cap: [u8; 32],
-    peer: [u8; 16],
-    grant: Option<CapGrant>,
-}
-
-/// The `done` tail: the session secret, the capability token, the
-/// authenticated peer node (`[secret 32][cap 32][node 16]`), and the
-/// optional extended verified identity tail written by factotum's
-/// `noise_ik` responder (`principal[4] serial[4] parent_serial[4]
-/// parent_uid[4] groups[8] epoch[2] flags[1]`).
-fn done_parts(reply: &[u8]) -> Result<DoneParts> {
-    let payload = strip_prefix(reply, b"ok done ")?;
-    if payload.len() < 80 || (payload.len() > 80 && payload.len() < 107) {
-        return Err("mesh: short factotum done");
-    }
-    let secret = Key::from_bytes(payload[..32].try_into().map_err(|_| "mesh: done secret")?);
-    let cap: [u8; 32] = payload[32..64].try_into().map_err(|_| "mesh: done cap")?;
-    let peer = payload[64..80].try_into().map_err(|_| "mesh: done peer")?;
-    let grant = if payload.len() >= 107 {
-        Some(CapGrant {
-            cap_token: cap,
-            principal_uid_le: payload[80..84].try_into().map_err(|_| "mesh: done uid")?,
-            cert_serial_le: payload[84..88].try_into().map_err(|_| "mesh: done serial")?,
-            groups_mask_le: payload[96..104].try_into().map_err(|_| "mesh: done groups")?,
-        })
-    } else {
-        None
-    };
-    Ok(DoneParts { secret, cap, peer, grant })
-}
-
 impl FactotumRpcChan for FactotumRpc {
-    fn rpc(&mut self, _request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+    fn rpc(&mut self, request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+        self.req(request).map_err(|_| MntAuthError::Protocol)
+    }
+
+    fn begin(&mut self, _role: Role) -> core::result::Result<Vec<u8>, MntAuthError> {
         Err(MntAuthError::Protocol)
     }
 
-    fn begin(&mut self, role: Role) -> core::result::Result<Vec<u8>, MntAuthError> {
-        self.role = role;
-        // A second `start` is a new exchange: the cached secret belongs to
-        // the previous one and must never be returned for the new transcript.
-        self.secret = None;
-        let start = self.start_line(role);
-        let reply = self.req(&start).map_err(|_| MntAuthError::Protocol)?;
-        if reply != b"ok" {
-            return Err(MntAuthError::Protocol);
-        }
-        if role == Role::Client {
-            let reply = self.req(b"read").map_err(|_| MntAuthError::Protocol)?;
-            Ok(strip_prefix(&reply, b"ok write ")
-                .map_err(|_| MntAuthError::Protocol)?
-                .to_vec())
-        } else {
-            Ok(Vec::new())
-        }
-    }
-
-    fn exchange(&mut self, inbound: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
-        let mut line = b"write ".to_vec();
-        line.extend_from_slice(inbound);
-        let reply = self.req(&line).map_err(|_| MntAuthError::Protocol)?;
-        if reply != b"ok" {
-            return Err(MntAuthError::Protocol);
-        }
-        let reply = self.req(b"read").map_err(|_| MntAuthError::Protocol)?;
-        if self.role == Role::Client {
-            let parts = done_parts(&reply).map_err(|_| MntAuthError::Protocol)?;
-            self.secret = Some(parts.secret);
-            self.cap_token = Some(parts.cap);
-            self.peer_node = Some(parts.peer);
-            self.cap_grant = parts.grant;
-            Ok(Vec::new())
-        } else {
-            Ok(strip_prefix(&reply, b"ok write ")
-                .map_err(|_| MntAuthError::Protocol)?
-                .to_vec())
-        }
+    fn exchange(&mut self, _inbound: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+        Err(MntAuthError::Protocol)
     }
 
     fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
-        if let Some(secret) = &self.secret {
-            return Ok(secret.clone());
-        }
-        if self.role == Role::Server {
-            let reply = self.req(b"read").map_err(|_| MntAuthError::Protocol)?;
-            let parts = done_parts(&reply).map_err(|_| MntAuthError::Protocol)?;
-            self.secret = Some(parts.secret.clone());
-            self.cap_token = Some(parts.cap);
-            self.peer_node = Some(parts.peer);
-            self.cap_grant = parts.grant;
-            return Ok(parts.secret);
-        }
         Err(MntAuthError::NoSecret)
-    }
-
-    fn peer_node(&mut self) -> Option<[u8; 16]> {
-        self.peer_node
-    }
-
-    fn cap_token(&mut self) -> Option<[u8; 32]> {
-        self.cap_token
-    }
-
-    fn cap_grant(&mut self) -> Option<CapGrant> {
-        self.cap_grant
     }
 }
 
@@ -2532,192 +2182,6 @@ fn open_ns(path: &[u8], mode: u32) -> Result<Chan> {
         return crate::namec::open_chan(&c, mode);
     }
     net_open(path, mode)
-}
-
-/// Fixed test exchange using the configured shared secret.
-struct SeamFactotum {
-    secret: Key,
-    exchange: Vec<u8>,
-}
-
-impl FactotumRpcChan for SeamFactotum {
-    fn rpc(&mut self, _request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
-        Ok(self.exchange.clone())
-    }
-
-    fn exchange(&mut self, _inbound: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
-        Ok(self.exchange.clone())
-    }
-
-    fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
-        Ok(self.secret.clone())
-    }
-}
-
-fn serve_one(
-    io_r: Box<dyn MntIo>,
-    io_w: Box<dyn MntIo + Send>,
-    auth: ServerAuth,
-    client_id: u32,
-) -> Result<()> {
-    match auth {
-        ServerAuth::Seam(secret) => {
-            let mut factotum =
-                SeamFactotum { secret, exchange: b"mesh server exchange".to_vec() };
-            factotum.begin(Role::Server).map_err(|_| "mesh: factotum begin refused")?;
-            serve_with(io_r, io_w, &mut factotum, client_id)
-        }
-        ServerAuth::Factotum { chan, dom, node } => {
-            let mut factotum = FactotumRpc::from_chan(chan, dom, node)?;
-            factotum.begin(Role::Server).map_err(|_| "mesh: factotum begin refused")?;
-            serve_with(io_r, io_w, &mut factotum, client_id)
-        }
-    }
-}
-
-/// Deregister a worker's Control sink on every exit path.
-struct LeaseReg {
-    hub: Arc<dyn LeaseBroker>,
-    client_id: u32,
-}
-
-impl Drop for LeaseReg {
-    fn drop(&mut self) {
-        self.hub.deregister(self.client_id);
-    }
-}
-
-fn serve_with(
-    mut io_r: Box<dyn MntIo>,
-    mut io_w: Box<dyn MntIo + Send>,
-    factotum: &mut dyn FactotumRpcChan,
-    client_id: u32,
-) -> Result<()> {
-    // A bootstrap refusal has no Rerror on the wire, so the data halves
-    // must be closed here: otherwise the client's plain read waits forever
-    // for a reply that will never come.
-    let result = (|| -> Result<()> {
-        // The driver embeds the BLAKE3 transcript (~2 KiB); keep it on the
-        // heap so the deep serve/read path does not exhaust the kstack.
-        let mut driver = alloc::boxed::Box::new(ServerBootstrapDriver::new(
-            0,
-            crate::chan::transport::TransportConfig::legacy(crate::devmnt::DEFAULT_MSIZE),
-        ));
-        let mut vfs = RootVfs::new()?;
-        let msize = crate::devmnt::DEFAULT_MSIZE;
-        loop {
-            let frame = read_frame(&mut *io_r, msize)?;
-            let (reply, session, _) = driver
-                .on_plain_frame(&frame, factotum)
-                .map_err(|_| "mesh: bootstrap refused")?;
-            crate::exportfs::stage(10);
-            write_frame(&mut *io_w, &reply)?;
-            crate::exportfs::stage(11);
-            let Some(session) = session else { continue };
-            let mut session = *session;
-            if let Some(grant) = factotum.cap_grant() {
-                session.set_cap_grant(&grant);
-                if let Some(identity) = cap_grant_identity(&grant) {
-                    let _ = session.set_verified_identity(identity);
-                }
-            }
-            let peer = factotum.peer_node().filter(|peer| *peer != [0u8; 16]);
-            let cap = factotum.cap_token();
-            session.set_peer(peer, cap);
-            let session = if let Some(peer) = peer {
-                let node = LockNode::new();
-                let mut peers = PEER_SESSIONS.lock(&node);
-                if let Some(existing) = peers.get(&peer).cloned() {
-                    let node = LockNode::new();
-                    existing.lock(&node).adopt_transport(session)?;
-                    existing
-                } else {
-                    let session = Arc::new(Lock::new("mesh-export", session));
-                    peers.insert(peer, Arc::clone(&session));
-                    session
-                }
-            } else {
-                Arc::new(Lock::new("mesh-export", session))
-            };
-            if let Some(policy) = stats_policy_handle() {
-                let node = LockNode::new();
-                let mut guard = session.lock(&node);
-                if !guard.rbac_policy_matches(&policy) {
-                    guard.set_rbac_policy(policy);
-                }
-            }
-            let io_w = Arc::new(Lock::new("mesh-io-w", io_w));
-            let hub = lease_hub()?;
-            let control = Arc::new(SessionControl::new(
-                Arc::clone(&session),
-                Arc::clone(&io_w),
-                crate::clock::now_ms,
-            ));
-            hub.register(client_id, control);
-            let _registration = LeaseReg { hub: Arc::clone(&hub), client_id };
-            let table = stats_quota_table();
-            let (stats_caller, stats_ring) = {
-                let node = LockNode::new();
-                let mut guard = session.lock(&node);
-                guard.set_quota_table(Arc::clone(&table));
-                let verified = guard.verified_identity();
-                let caller = MeshStatsCaller {
-                    identity: verified,
-                    uid: guard.principal_uid(),
-                    claims_mask: guard.claims_mask(),
-                };
-                let ring = guard.session_mut().telemetry_ring();
-                (caller, ring)
-            };
-            vfs.set_stats_caller(stats_caller);
-            let stats_peer = peer.unwrap_or([0u8; 16]);
-            stats_register_from_session(
-                client_id,
-                stats_peer,
-                stats_caller,
-                stats_ring,
-                table,
-            );
-            let _stats_row = StatsRowGuard { conv_id: client_id };
-            {
-                let node = LockNode::new();
-                session.lock(&node).set_lease(hub.clone(), client_id, crate::smp::ticks);
-            }
-            loop {
-                let mut packet = match read_frame(&mut *io_r, msize) {
-                    Ok(packet) => packet,
-                    Err(_) => {
-                        let node = LockNode::new();
-                        session.lock(&node).cancel_deferred(crate::clock::now_ms());
-                        return Ok(());
-                    }
-                };
-                crate::exportfs::stage(12);
-                let now = crate::clock::now_ms();
-                let replies = {
-                    let node = LockNode::new();
-                    let mut session = session.lock(&node);
-                    if let Some(policy) = stats_policy_handle()
-                        && !session.rbac_policy_matches(&policy)
-                    {
-                        session.set_rbac_policy(policy);
-                    }
-                    session
-                        .handle_packet(&mut packet, &mut vfs, now, factotum)
-                        .map_err(|_| "mesh: sealed handler failed")?
-                };
-                crate::exportfs::stage(13);
-                for reply in &replies {
-                    let node = LockNode::new();
-                    let mut writer = io_w.lock(&node);
-                    write_frame(&mut **writer, reply)?;
-                }
-                crate::exportfs::stage(14);
-            }
-        }
-    })();
-    io_r.close_chan();
-    result
 }
 
 fn read_frame(io: &mut dyn MntIo, msize: u32) -> Result<Vec<u8>> {
@@ -2753,547 +2217,9 @@ fn write_frame(io: &mut dyn MntIo, frame: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Cap single exported `RootVfs::read` allocations against untrusted `Tread`
-/// counts (`dispatch_base` forwards `Tread.count` unclamped).
-const MAX_ROOT_VFS_READ: usize = 64 * 1024;
-
-const VNET_NET: u64 = 1 << 63;
-const VNET_MESH: u64 = VNET_NET | 1;
-const VNET_STATS: u64 = VNET_NET | 2;
-const VNET_FEEDBACK: u64 = VNET_NET | 3;
-const VNET_CONN_MASK: u64 = 0xffff_ffff;
-const VNET_CONN_BASE: u64 = 1 << 62;
-const VNET_CONN_STATS_BASE: u64 = 1 << 61;
-const VNET_CONN_FEEDBACK_BASE: u64 = 1 << 60;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RootVfsKind {
-    Net,
-    Mesh,
-    Stats,
-    Feedback,
-    ConnDir(u32),
-    ConnStats(u32),
-    ConnFeedback(u32),
-}
-
-fn root_vfs_kind(path: u64) -> Option<RootVfsKind> {
-    match path {
-        VNET_NET => Some(RootVfsKind::Net),
-        VNET_MESH => Some(RootVfsKind::Mesh),
-        VNET_STATS => Some(RootVfsKind::Stats),
-        VNET_FEEDBACK => Some(RootVfsKind::Feedback),
-        p if p & !VNET_CONN_MASK == VNET_CONN_BASE => {
-            Some(RootVfsKind::ConnDir((p & VNET_CONN_MASK) as u32))
-        }
-        p if p & !VNET_CONN_MASK == VNET_CONN_STATS_BASE => {
-            Some(RootVfsKind::ConnStats((p & VNET_CONN_MASK) as u32))
-        }
-        p if p & !VNET_CONN_MASK == VNET_CONN_FEEDBACK_BASE => {
-            Some(RootVfsKind::ConnFeedback((p & VNET_CONN_MASK) as u32))
-        }
-        _ => None,
-    }
-}
-
-fn root_vfs_file_kind(kind: RootVfsKind) -> Option<StatsFileKind> {
-    match kind {
-        RootVfsKind::Stats => Some(StatsFileKind::AggregateStats),
-        RootVfsKind::Feedback => Some(StatsFileKind::AggregateFeedback),
-        RootVfsKind::ConnStats(conv) => Some(StatsFileKind::ConnStats(conv)),
-        RootVfsKind::ConnFeedback(conv) => Some(StatsFileKind::ConnFeedback(conv)),
-        _ => None,
-    }
-}
-
-fn root_vfs_walk_auth(
-    caller: MeshStatsCaller,
-    kind: RootVfsKind,
-) -> core::result::Result<(), &'static str> {
-    let (policy_handle, caller) = (
-        stats_policy_handle().ok_or("permission denied")?,
-        caller,
-    );
-    let node = LockNode::new();
-    let policy = policy_handle.lock(&node);
-    match kind {
-        RootVfsKind::Net => Ok(()),
-        RootVfsKind::Mesh => {
-            if stats_can(&policy, &caller, "/net/mesh", PermMask::WALK) {
-                Ok(())
-            } else {
-                Err("permission denied")
-            }
-        }
-        RootVfsKind::Stats | RootVfsKind::Feedback
-        | RootVfsKind::ConnStats(_) | RootVfsKind::ConnFeedback(_) => {
-            let file = root_vfs_file_kind(kind).ok_or("mesh: no such file")?;
-            if !stats_can(&policy, &caller, &file.path(), PermMask::WALK) {
-                return Err("permission denied");
-            }
-            if let Some(conv) = file.conv_id()
-                && !stats_conn_visible(&policy, &caller, conv)
-            {
-                return Err("mesh: no such file");
-            }
-            Ok(())
-        }
-        RootVfsKind::ConnDir(conv) => {
-            if !stats_row_exists(conv) || !stats_conn_visible(&policy, &caller, conv) {
-                return Err("mesh: no such file");
-            }
-            if !stats_can(&policy, &caller, &stats_conn_dir_path(conv), PermMask::WALK) {
-                return Err("permission denied");
-            }
-            Ok(())
-        }
-    }
-}
-
-fn root_vfs_dir_listing(
-    vfs: &RootVfs,
-    kind: RootVfsKind,
-) -> core::result::Result<Vec<u8>, &'static str> {
-    let caller = vfs.stats_caller.ok_or("permission denied")?;
-    let policy_handle = stats_policy_handle().ok_or("permission denied")?;
-    let node = LockNode::new();
-    let policy = policy_handle.lock(&node);
-    let mut listing = Vec::new();
-    match kind {
-        RootVfsKind::Net => {
-            emit_mesh_stat(&mut listing, b"mesh", VNET_MESH, QTDIR, 0o555)
-                .map_err(|_| "mesh: stat encoding failed")?;
-        }
-        RootVfsKind::Mesh => {
-            if !stats_can(&policy, &caller, "/net/mesh", PermMask::READ) {
-                return Err("permission denied");
-            }
-            if stats_can(&policy, &caller, "/net/mesh/stats", PermMask::WALK) {
-                emit_mesh_stat(&mut listing, b"stats", VNET_STATS, QTFILE, 0o444)
-                    .map_err(|_| "mesh: stat encoding failed")?;
-            }
-            if stats_can(&policy, &caller, "/net/mesh/feedback", PermMask::WALK) {
-                emit_mesh_stat(&mut listing, b"feedback", VNET_FEEDBACK, QTFILE, 0o444)
-                    .map_err(|_| "mesh: stat encoding failed")?;
-            }
-            let metadata = stats_row_metadata();
-            let mut convs: Vec<u32> = metadata.into_iter().map(|(conv, _, _)| conv).collect();
-            convs.sort_unstable();
-            for conv in convs {
-                if stats_conn_visible(&policy, &caller, conv) {
-                    let name = format!("{conv}");
-                    emit_mesh_stat(
-                        &mut listing,
-                        name.as_bytes(),
-                        VNET_CONN_BASE | u64::from(conv),
-                        QTDIR,
-                        0o555,
-                    )
-                    .map_err(|_| "mesh: stat encoding failed")?;
-                }
-            }
-        }
-        RootVfsKind::ConnDir(conv) => {
-            if !stats_row_exists(conv) || !stats_conn_visible(&policy, &caller, conv) {
-                return Err("mesh: no such file");
-            }
-            if !stats_can(&policy, &caller, &stats_conn_dir_path(conv), PermMask::READ) {
-                return Err("permission denied");
-            }
-            if stats_can(&policy, &caller, &stats_conn_file_path(conv), PermMask::WALK) {
-                emit_mesh_stat(
-                    &mut listing,
-                    b"stats",
-                    VNET_CONN_STATS_BASE | u64::from(conv),
-                    QTFILE,
-                    0o444,
-                )
-                .map_err(|_| "mesh: stat encoding failed")?;
-            }
-            if stats_can(
-                &policy,
-                &caller,
-                &format!("/net/mesh/{conv}/feedback"),
-                PermMask::WALK,
-            ) {
-                emit_mesh_stat(
-                    &mut listing,
-                    b"feedback",
-                    VNET_CONN_FEEDBACK_BASE | u64::from(conv),
-                    QTFILE,
-                    0o444,
-                )
-                .map_err(|_| "mesh: stat encoding failed")?;
-            }
-        }
-        _ => return Err("mesh: not a directory"),
-    }
-    Ok(listing)
-}
-
-fn root_vfs_open_stats(
-    vfs: &mut RootVfs,
-    qid: &Qid,
-    format: OpenFormat,
-) -> core::result::Result<(), &'static str> {
-    let kind = root_vfs_kind(qid.path)
-        .and_then(root_vfs_file_kind)
-        .ok_or("mesh: no such file")?;
-    if kind.is_feedback() && !format.is_binary() {
-        return Err("mesh: feedback requires binary open");
-    }
-    let caller = vfs.stats_caller.ok_or("permission denied")?;
-    let policy_handle = stats_policy_handle().ok_or("permission denied")?;
-    let node = LockNode::new();
-    let policy = policy_handle.lock(&node);
-    let file_perms = eval_stats_perms(&policy, &caller, stats_scope(&policy, &kind.path()))
-        .ok_or("permission denied")?;
-    if !file_perms.contains(PermMask::READ) {
-        return Err("permission denied");
-    }
-    let (policy_seq, rows) = stats_authorized_snapshot(&policy, &caller, kind)?;
-    drop(policy);
-    let row_gen = STATS_ROW_GEN.load(Ordering::Acquire);
-    let token = stats_snapshot_store(kind, policy_seq, row_gen, caller, rows);
-    vfs.stats_snapshots.insert(qid.path, token);
-    Ok(())
-}
-
-fn root_vfs_read_stats(
-    vfs: &mut RootVfs,
-    qid: &Qid,
-    offset: u64,
-    count: u32,
-    format: OpenFormat,
-) -> core::result::Result<Vec<u8>, &'static str> {
-    let kind = root_vfs_kind(qid.path)
-        .and_then(root_vfs_file_kind)
-        .ok_or("mesh: no such file")?;
-    if kind.is_feedback() && !format.is_binary() {
-        return Err("mesh: feedback requires binary open");
-    }
-    let caller = vfs.stats_caller.ok_or("permission denied")?;
-    let policy_handle = stats_policy_handle().ok_or("permission denied")?;
-    let node = LockNode::new();
-    let policy = policy_handle.lock(&node);
-    let file_perms = eval_stats_perms(&policy, &caller, stats_scope(&policy, &kind.path()))
-        .ok_or("permission denied")?;
-    if !file_perms.contains(PermMask::READ) {
-        return Err("permission denied");
-    }
-    let policy_seq = policy.header.policy_seq;
-    let (rows, token, refresh_token, row_gen) = if offset == 0 {
-        let rows = stats_authorized_rows(&policy, &caller, kind)?;
-        let row_gen = STATS_ROW_GEN.load(Ordering::Acquire);
-        drop(policy);
-        let token = stats_snapshot_store(kind, policy_seq, row_gen, caller, rows.clone());
-        vfs.stats_snapshots.insert(qid.path, token);
-        (rows, token, true, row_gen)
-    } else {
-        let row_gen = STATS_ROW_GEN.load(Ordering::Acquire);
-        drop(policy);
-        let token = *vfs.stats_snapshots.get(&qid.path).ok_or("mesh: stale snapshot")?;
-        let rows = stats_snapshot_lookup(token, kind, policy_seq, row_gen, caller)?;
-        (rows, token, false, row_gen)
-    };
-    let (bytes, _) = stats_render_page(
-        kind,
-        caller,
-        policy_seq,
-        row_gen,
-        token,
-        refresh_token,
-        &rows,
-        offset,
-        count,
-        format,
-    )?;
-    Ok(bytes)
-}
-
-/// The exported tree: the boot paqfs root, with refcounted chans per walked qid
-/// plus the synthetic `/net/mesh` R9MS namespace.
-struct RootVfs {
-    root: Chan,
-    chans: BTreeMap<u64, (Chan, usize)>,
-    stats_caller: Option<MeshStatsCaller>,
-    stats_snapshots: BTreeMap<u64, u32>,
-}
-
-impl RootVfs {
-    fn new() -> Result<RootVfs> {
-        let root = crate::devroot::root()
-            .ok_or("mesh: devroot not mounted")?
-            .attach_root()?;
-        Ok(RootVfs {
-            root,
-            chans: BTreeMap::new(),
-            stats_caller: None,
-            stats_snapshots: BTreeMap::new(),
-        })
-    }
-
-    fn set_stats_caller(&mut self, caller: MeshStatsCaller) {
-        self.stats_caller = Some(caller);
-    }
-
-    fn opened(&mut self, qid: &Qid, mode: u32) -> core::result::Result<&mut Chan, &'static str> {
-        let (c, _) = self.chans.get_mut(&qid.path).ok_or("mesh: no such qid")?;
-        if !c.copen {
-            let opened = crate::namec::open_chan(c, mode).map_err(|_| "mesh: open failed")?;
-            *c = opened;
-        }
-        Ok(c)
-    }
-}
-
-impl Drop for RootVfs {
-    fn drop(&mut self) {
-        for (_, (c, _)) in core::mem::take(&mut self.chans) {
-            crate::namec::close_chan(&c);
-        }
-        crate::namec::close_chan(&self.root);
-    }
-}
-
-impl ExportVfs for RootVfs {
-    fn root_qid(&self) -> Qid {
-        self.root.qid
-    }
-
-    fn walk(&mut self, from: &Qid, name: &[u8]) -> core::result::Result<Qid, &'static str> {
-        let from_real_net = self.chans.get(&from.path).is_some_and(|(c, _)| {
-            c.qid.typ == QTDIR && (c.path == b"/net" || c.path.ends_with(b"/net"))
-        });
-        if name == b"mesh" && (from.path == VNET_NET || from_real_net) {
-            let caller = self.stats_caller.ok_or("permission denied")?;
-            root_vfs_walk_auth(caller, RootVfsKind::Mesh)?;
-            return Ok(Qid { path: VNET_MESH, vers: 0, typ: QTDIR });
-        }
-        if let Some(kind) = root_vfs_kind(from.path) {
-            let qid = match kind {
-                RootVfsKind::Net => {
-                    if name == b"mesh" {
-                        let caller = self.stats_caller.ok_or("permission denied")?;
-                        root_vfs_walk_auth(caller, RootVfsKind::Mesh)?;
-                        Qid { path: VNET_MESH, vers: 0, typ: QTDIR }
-                    } else {
-                        return Err("mesh: no such file");
-                    }
-                }
-                RootVfsKind::Mesh => {
-                    let caller = self.stats_caller.ok_or("permission denied")?;
-                    match name {
-                        b"stats" => {
-                            root_vfs_walk_auth(caller, RootVfsKind::Stats)?;
-                            Qid { path: VNET_STATS, vers: 0, typ: QTFILE }
-                        }
-                        b"feedback" => {
-                            root_vfs_walk_auth(caller, RootVfsKind::Feedback)?;
-                            Qid { path: VNET_FEEDBACK, vers: 0, typ: QTFILE }
-                        }
-                        _ => match core::str::from_utf8(name).ok().and_then(|n| n.parse::<u32>().ok()) {
-                            Some(conv) => {
-                                root_vfs_walk_auth(caller, RootVfsKind::ConnDir(conv))?;
-                                Qid {
-                                    path: VNET_CONN_BASE | u64::from(conv),
-                                    vers: 0,
-                                    typ: QTDIR,
-                                }
-                            }
-                            None => return Err("mesh: no such file"),
-                        },
-                    }
-                }
-                RootVfsKind::ConnDir(conv) => {
-                    let caller = self.stats_caller.ok_or("permission denied")?;
-                    match name {
-                        b"stats" => {
-                            root_vfs_walk_auth(caller, RootVfsKind::ConnStats(conv))?;
-                            Qid {
-                                path: VNET_CONN_STATS_BASE | u64::from(conv),
-                                vers: 0,
-                                typ: QTFILE,
-                            }
-                        }
-                        b"feedback" => {
-                            root_vfs_walk_auth(caller, RootVfsKind::ConnFeedback(conv))?;
-                            Qid {
-                                path: VNET_CONN_FEEDBACK_BASE | u64::from(conv),
-                                vers: 0,
-                                typ: QTFILE,
-                            }
-                        }
-                        _ => return Err("mesh: no such file"),
-                    }
-                }
-                _ => return Err("mesh: not a directory"),
-            };
-            return Ok(qid);
-        }
-        // A missing real /net in the boot image is served by the synthetic
-        // namespace; a real /net (if ever baked) keeps its existing entries.
-        if from.path == self.root.qid.path && name == b"net" {
-            match crate::namec::walk_one(&self.root, name) {
-                Ok(nc) => {
-                    let qid = nc.qid;
-                    if let Some((_, refs)) = self.chans.get_mut(&qid.path) {
-                        *refs = refs.saturating_add(1);
-                        crate::namec::close_chan(&nc);
-                    } else {
-                        self.chans.insert(qid.path, (nc, 1));
-                    }
-                    return Ok(qid);
-                }
-                Err(_) => {
-                    let caller = self.stats_caller.ok_or("permission denied")?;
-                    root_vfs_walk_auth(caller, RootVfsKind::Net)?;
-                    return Ok(Qid { path: VNET_NET, vers: 0, typ: QTDIR });
-                }
-            }
-        }
-        let nc = if let Some((base, _)) = self.chans.get(&from.path) {
-            crate::namec::walk_one(base, name).map_err(|_| "mesh: no such file")?
-        } else if from.path == self.root.qid.path {
-            crate::namec::walk_one(&self.root, name).map_err(|_| "mesh: no such file")?
-        } else {
-            return Err("mesh: no such qid");
-        };
-        let qid = nc.qid;
-        if let Some((_, refs)) = self.chans.get_mut(&qid.path) {
-            *refs = refs.saturating_add(1);
-            crate::namec::close_chan(&nc);
-        } else {
-            self.chans.insert(qid.path, (nc, 1));
-        }
-        Ok(qid)
-    }
-
-    fn open(
-        &mut self,
-        qid: &Qid,
-        mode: u8,
-        format: OpenFormat,
-    ) -> core::result::Result<(), &'static str> {
-        if let Some(kind) = root_vfs_kind(qid.path) {
-            if mode & (OMASK as u8) != OREAD as u8 {
-                return Err("mesh: file is read-only");
-            }
-            if root_vfs_file_kind(kind).is_some() {
-                return root_vfs_open_stats(self, qid, format);
-            }
-            if format.is_binary() {
-                return Err("mesh: binary format applies to files only");
-            }
-            return Ok(());
-        }
-        Ok(())
-    }
-
-    fn read(
-        &mut self,
-        qid: &Qid,
-        offset: u64,
-        count: u32,
-    ) -> core::result::Result<Vec<u8>, &'static str> {
-        self.read_with_format(qid, offset, count, OpenFormat::Ascii)
-    }
-
-    fn read_with_format(
-        &mut self,
-        qid: &Qid,
-        offset: u64,
-        count: u32,
-        format: OpenFormat,
-    ) -> core::result::Result<Vec<u8>, &'static str> {
-        if let Some(kind) = root_vfs_kind(qid.path) {
-            if root_vfs_file_kind(kind).is_some() {
-                return root_vfs_read_stats(self, qid, offset, count, format);
-            }
-            let listing = root_vfs_dir_listing(self, kind)?;
-            let start = usize::try_from(offset).map_err(|_| "mesh: invalid offset")?.min(listing.len());
-            let end = start.saturating_add(count as usize).min(listing.len());
-            return Ok(listing[start..end].to_vec());
-        }
-        let is_real_net = self.chans.get(&qid.path).is_some_and(|(c, _)| {
-            c.qid.typ == QTDIR && (c.path == b"/net" || c.path.ends_with(b"/net"))
-        });
-        let c = self.opened(qid, OREAD)?;
-        let cap = (count as usize).min(MAX_ROOT_VFS_READ);
-        let mut buf = vec![0u8; cap];
-        let n = crate::namec::pread(c, &mut buf, offset).map_err(|_| "mesh: read failed")? as usize;
-        buf.truncate(n.min(cap));
-        let can_see_mesh = self.stats_caller.is_some_and(|caller| {
-            stats_policy_handle().is_some_and(|policy_handle| {
-                let node = LockNode::new();
-                let policy = policy_handle.lock(&node);
-                stats_can(&policy, &caller, "/net/mesh", PermMask::WALK)
-            })
-        });
-        if is_real_net && offset == 0 && can_see_mesh && !buf.is_empty() {
-            let mut merged = buf;
-            let _ = emit_mesh_stat(&mut merged, b"mesh", VNET_MESH, QTDIR, 0o555);
-            return Ok(merged);
-        }
-        Ok(buf)
-    }
-
-    fn write(
-        &mut self,
-        _qid: &Qid,
-        _offset: u64,
-        _data: &[u8],
-    ) -> core::result::Result<u32, &'static str> {
-        Err("mesh: the boot tree is read-only")
-    }
-
-    fn volatility(&self, qid: &Qid) -> crate::fid::VolatilityClass {
-        if root_vfs_kind(qid.path).and_then(root_vfs_file_kind).is_some() {
-            crate::fid::VolatilityClass::Volatile
-        } else {
-            crate::fid::VolatilityClass::Immutable
-        }
-    }
-
-    fn clunk(&mut self, qid: &Qid) {
-        if let Some(kind) = root_vfs_kind(qid.path) {
-            if root_vfs_file_kind(kind).is_some() {
-                self.stats_snapshots.remove(&qid.path);
-            }
-            return;
-        }
-        let drop_chan = match self.chans.get_mut(&qid.path) {
-            Some((_, refs)) if *refs > 1 => {
-                *refs -= 1;
-                None
-            }
-            Some(_) => self.chans.remove(&qid.path).map(|(c, _)| c),
-            None => None,
-        };
-        if let Some(c) = drop_chan {
-            crate::namec::close_chan(&c);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The client: dial, seal, attach, bind into the caller's namespace
 // ---------------------------------------------------------------------------
-
-/// Dial `ip!port`, authenticate, seal, attach and bind at `at` in the
-/// calling process's name space (the `mount` ctl verb).
-fn mount(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
-    for _ in 0..3 {
-        match mount_once(ip, port, auth.clone(), at) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                crate::println!("mesh: mount retry: {e}");
-                let _ = crate::kproc::sleep_ms(250);
-            }
-        }
-    }
-    Err("mesh: mount did not complete")
-}
 
 /// Dial `ip!port` and return the two data halves of the conversation.
 fn dial(ip: &str, port: u16) -> Result<(Box<dyn MntIo>, Box<dyn MntIo>)> {
@@ -3318,37 +2244,59 @@ fn dial(ip: &str, port: u16) -> Result<(Box<dyn MntIo>, Box<dyn MntIo>)> {
     Ok((io_r, io_w))
 }
 
-/// Replace a live mount's transport after a peer restart or address change:
-/// dial the new endpoint, finish a fresh Noise session, replay every active
-/// handle's `Treclaim`, and resume each open `Tstream` from its committed
-/// page.  The user's mount and fids never leave the name space.
-fn rebind_transport(id: u32, auth: AuthMode, io_r: Box<dyn MntIo>, io_w: Box<dyn MntIo>) -> Result<()> {
-    let mnt = {
+/// Validate mapped-user ownership of a mount record before any rebind I/O.
+fn authorize_rebind(id: u32) -> Result<(Arc<Mnt>, AuthMode, Vec<u8>)> {
+    let (mnt, auth) = {
         let node = LockNode::new();
         let mounts = MOUNTS.lock(&node);
         let record = mounts.iter().find(|record| record.id == id).ok_or("mesh: unknown mount id")?;
-        record.mnt.upgrade().ok_or("mesh: mount is gone")?
+        (
+            record.mnt.upgrade().ok_or("mesh: mount is gone")?,
+            record.auth.clone(),
+        )
     };
-    match auth {
-        AuthMode::Seam(secret) => crate::aead_loop::rebind_mount(&mnt, io_r, io_w, 0, secret)?,
-        AuthMode::Factotum { path, dom, node } => {
-            let factotum = FactotumRpc::open(&path, &dom, &node)?;
-            crate::aead_loop::rebind_mount_noise(&mnt, io_r, io_w, 0, Box::new(factotum))?;
-        }
+    let owner = mnt.session_user().ok_or("mesh: mount has no mapped user")?;
+    let current = crate::devcons::current_user()?;
+    if current != owner {
+        return Err("mesh: rebind not permitted for mapped user");
     }
+    if mnt.resume_selector().is_none() {
+        return Err("mesh: no resume selector for rebind");
+    }
+    mnt.ensure_rebind_idle()?;
+    Ok((mnt, auth, owner))
+}
+
+/// Replace a live mount's transport after a peer restart or address change:
+/// dial the new endpoint, finish a fresh certified session, replay every active
+/// handle's `Treclaim`, and resume each open `Tstream` from its committed
+/// page.  The user's mount and fids never leave the name space.
+fn rebind_transport(id: u32, io_r: Box<dyn MntIo>, io_w: Box<dyn MntIo>) -> Result<()> {
+    let (mnt, auth, owner) = authorize_rebind(id)?;
+    let profile = core::str::from_utf8(&auth.profile).map_err(|_| "mesh: bad profile")?;
+    if profile.is_empty() {
+        return Err("mesh: canonical profile required");
+    }
+    let params = alloc::format!("profile={profile}");
+    let factotum = FactotumRpc::open(&auth.path, b"", b"")?;
+    crate::aead_loop::rebind_mount_protected(
+        &mnt,
+        io_r,
+        io_w,
+        0,
+        Box::new(factotum),
+        &params,
+        &owner,
+    )?;
     note("rebound", "transport swapped");
     Ok(())
 }
 
 fn rebind_connection(id: u32, ip: &[u8], port: u16) -> Result<()> {
-    let auth = {
-        let node = LockNode::new();
-        let mounts = MOUNTS.lock(&node);
-        mounts.iter().find(|record| record.id == id).ok_or("mesh: unknown mount id")?.auth.clone()
-    };
+    let _ = authorize_rebind(id)?;
     let ip = core::str::from_utf8(ip).map_err(|_| "mesh: bad address")?;
     let (io_r, io_w) = dial(ip, port)?;
-    rebind_transport(id, auth, io_r, io_w)?;
+    rebind_transport(id, io_r, io_w)?;
     let node = LockNode::new();
     let mut mounts = MOUNTS.lock(&node);
     if let Some(record) = mounts.iter_mut().find(|record| record.id == id) {
@@ -3359,7 +2307,7 @@ fn rebind_connection(id: u32, ip: &[u8], port: u16) -> Result<()> {
 }
 
 /// The fd form: the caller has already dialed the new TCP conversation and
-/// passes its open data fd.  The kernel negotiates/finishes Noise over that
+/// passes its open data fd.  The kernel negotiates/finishes certified Noise over that
 /// fd (read/write halves share the one open conv via value dups).
 fn rebind_connection_fd(id: u32, fd: u32) -> Result<()> {
     let chan = resolve_fd(fd)?;
@@ -3369,14 +2317,10 @@ fn rebind_connection_fd(id: u32, fd: u32) -> Result<()> {
     if chan.mode & OMASK != ORDWR {
         return Err("mesh: rebind fd must be open ORDWR");
     }
-    let auth = {
-        let node = LockNode::new();
-        let mounts = MOUNTS.lock(&node);
-        mounts.iter().find(|record| record.id == id).ok_or("mesh: unknown mount id")?.auth.clone()
-    };
+    let _ = authorize_rebind(id)?;
     let io_r: Box<dyn MntIo> = Box::new(ChanIo { chan: chan.dup() });
     let io_w: Box<dyn MntIo> = Box::new(ChanIo { chan });
-    rebind_transport(id, auth, io_r, io_w)
+    rebind_transport(id, io_r, io_w)
 }
 
 /// Start the ring consumer pool once.
@@ -3472,13 +2416,15 @@ impl RingIo for MountRingIo {
 /// The factotum RPC file an `MAEAD` mount speaks to, in the caller's name space.
 pub const FACTOTUM_RPC: &[u8] = b"/mnt/factotum/rpc";
 
-/// An `MAEAD` mount's spec: `[dom=<d>] [node=<n>] [aname=<a>]`.  An empty
-/// `dom` leaves the choice to factotum (its one `mesh_id` domain, or refusal).
+/// An `MAEAD` mount's spec: `profile=<name> [dom=<d>] [node=<n>] [aname=<a>]`.
+/// The canonical protected profile is mandatory for the handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AeadSpec {
-    /// The mesh domain factotum selects the `mesh_id` key by.
+    /// The canonical protected profile name selected at factotum.
+    pub profile: Vec<u8>,
+    /// Legacy domain selector accepted only for a validated canonical profile.
     pub dom: Vec<u8>,
-    /// The responder's node id, selecting its `mesh_peer` key.
+    /// Legacy peer selector accepted only for a validated canonical profile.
     pub node: Vec<u8>,
     /// The Tattach aname sent once the session is sealed.
     pub aname: Vec<u8>,
@@ -3488,15 +2434,17 @@ fn attr_value_ok(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-/// Parse an `MAEAD` spec; only `dom`, `node` and `aname` are accepted.
+/// Parse an `MAEAD` spec; canonical `profile` plus optional selector/aname attrs.
 pub fn parse_aead_spec(spec: &[u8]) -> Result<AeadSpec> {
     let text = core::str::from_utf8(spec).map_err(|_| "mount: aead spec is not utf-8")?;
+    let mut profile = None;
     let mut dom = None;
     let mut node = None;
     let mut aname = None;
     for word in text.split_whitespace() {
         let (key, value) = word.split_once('=').ok_or("mount: aead spec wants attr=value")?;
         let slot = match key {
+            "profile" => &mut profile,
             "dom" => &mut dom,
             "node" => &mut node,
             "aname" => &mut aname,
@@ -3511,6 +2459,7 @@ pub fn parse_aead_spec(spec: &[u8]) -> Result<AeadSpec> {
         *slot = Some(value.as_bytes().to_vec());
     }
     Ok(AeadSpec {
+        profile: profile.unwrap_or_default(),
         dom: dom.unwrap_or_default(),
         node: node.unwrap_or_default(),
         aname: aname.unwrap_or_default(),
@@ -3524,8 +2473,9 @@ pub fn open_factotum_rpc(slash: &Chan, dot: &Chan, pg: &Arc<Lock<Pgrp>>) -> Resu
     crate::namec::open_chan(&c, ORDWR)
 }
 
-/// The raw halves and factotum conversation a fresh `MAEAD` bootstrap runs on.
-pub(crate) type AeadConnect = (Box<dyn MntIo>, Box<dyn MntIo>, Box<dyn FactotumRpcChan>);
+/// The raw halves, factotum conversation and protected profile a fresh `MAEAD` bootstrap runs on.
+pub(crate) type AeadConnect =
+    (Box<dyn MntIo>, Box<dyn MntIo>, Box<dyn FactotumRpcChan>, Vec<u8>);
 
 /// `mount(2)`'s `MAEAD` leg: the sealed session for `chan` (reused when the
 /// fd already carries one, refused when it carries a plain one, otherwise
@@ -3551,7 +2501,12 @@ where
         let rpc = FactotumRpc::from_chan(open_rpc()?, spec.dom.clone(), spec.node.clone())?;
         let io_r: Box<dyn MntIo> = Box::new(ChanIo { chan: chan.dup() });
         let io_w: Box<dyn MntIo> = Box::new(ChanIo { chan: chan.dup() });
-        Ok((io_r, io_w, Box::new(rpc) as Box<dyn FactotumRpcChan>))
+        Ok((
+            io_r,
+            io_w,
+            Box::new(rpc) as Box<dyn FactotumRpcChan>,
+            spec.profile.clone(),
+        ))
     })?;
     if chan.mnt.is_none() {
         if let Some(pipe) = &chan.pipe {
@@ -3574,8 +2529,19 @@ where
         }
         return Ok(mnt);
     }
-    let (io_r, io_w, factotum) = connect()?;
-    let mnt = crate::aead_loop::finish_mount_noise(io_r, io_w, 0, factotum)?;
+    let (io_r, io_w, factotum, profile) = connect()?;
+    let profile = core::str::from_utf8(&profile).map_err(|_| "mesh: bad profile")?;
+    if profile.is_empty() {
+        return Err("mesh: canonical profile required");
+    }
+    let params = alloc::format!("profile={profile}");
+    let mnt = crate::aead_loop::finish_mount_protected(
+        io_r,
+        io_w,
+        factotum,
+        &params,
+        &[],
+    )?;
     if is_ip {
         mnt.set_read_timeout(MESH_READ_TIMEOUT_MS);
     }
@@ -3585,7 +2551,8 @@ where
 /// The sealed Tattach of [`aead_mount`]; the session joins `MOUNTS` once,
 /// weakly held, so `#m/status` counts it and `rebind <id> <fd>` can move it.
 pub(crate) fn aead_attach(mnt: &Arc<Mnt>, spec: &AeadSpec) -> Result<Chan> {
-    let root = crate::devmnt::attach(mnt, &spec.aname)?;
+    let user = crate::devmnt::attach_user(mnt)?;
+    let root = crate::devmnt::attach_as(mnt, &user, &spec.aname)?;
     let root_fid = root.mnt_fid_value().unwrap_or(0);
     let node = LockNode::new();
     let mut mounts = MOUNTS.lock(&node);
@@ -3598,10 +2565,9 @@ pub(crate) fn aead_attach(mnt: &Arc<Mnt>, spec: &AeadSpec) -> Result<Chan> {
         mnt: Arc::downgrade(mnt),
         _held: None,
         root_fid,
-        auth: AuthMode::Factotum {
+        auth: AuthMode {
             path: FACTOTUM_RPC.to_vec(),
-            dom: spec.dom.clone(),
-            node: spec.node.clone(),
+            profile: spec.profile.clone(),
         },
         ip: Vec::new(),
         port: 0,
@@ -3616,26 +2582,6 @@ pub(crate) fn aead_attach(mnt: &Arc<Mnt>, spec: &AeadSpec) -> Result<Chan> {
 pub(crate) fn registered_count(mnt: &Arc<Mnt>) -> usize {
     let node = LockNode::new();
     MOUNTS.lock(&node).iter().filter(|record| core::ptr::eq(record.mnt.as_ptr(), Arc::as_ptr(mnt))).count()
-}
-
-fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
-    let ip = core::str::from_utf8(ip).map_err(|_| "mesh: bad address")?;
-    let (io_r, io_w) = dial(ip, port)?;
-    let mnt = match auth.clone() {
-        AuthMode::Seam(secret) => crate::aead_loop::finish_mount(io_r, io_w, 0, secret)?,
-        AuthMode::Factotum { path, dom, node } => {
-            let factotum = FactotumRpc::open(&path, &dom, &node)?;
-            crate::aead_loop::finish_mount_noise(io_r, io_w, 0, alloc::boxed::Box::new(factotum))?
-        }
-    };
-    mnt.set_read_timeout(MESH_READ_TIMEOUT_MS);
-    let root = crate::devmnt::attach(&mnt, b"")?;
-    let root_fid = root.mnt_fid.as_ref().map(|fid| **fid).unwrap_or(0);
-    // The ring target: the mount root, opened once for the consumer.
-    let _ = mnt.open(root_fid, crate::dat::ORDWR as u8);
-    bind_root(root, at)?;
-    record_mount(mnt, root_fid, auth, ip, port);
-    Ok(())
 }
 
 fn bind_root(mut root: Chan, at: &[u8]) -> Result<()> {
@@ -3671,57 +2617,64 @@ fn bind_root(mut root: Chan, at: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn record_mount(mnt: Arc<Mnt>, root_fid: u32, auth: AuthMode, ip: &str, port: u16) {
-    let id = NEXT_MOUNT_ID.fetch_add(1, Ordering::AcqRel);
-    {
-        let node = LockNode::new();
-        MOUNTS.lock(&node).push(MountRecord {
-            id,
-            mnt: Arc::downgrade(&mnt),
-            _held: Some(mnt),
-            root_fid,
-            auth,
-            ip: ip.as_bytes().to_vec(),
-            port,
-        });
-    }
-    note("mounted", "sealed mount bound");
-}
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dat::{DEV_MNT, Qid};
-    use crypto::cert::{Ed25519Signer, hash_auth_domain};
+    use ds::idset64::IdSet64;
+    use crypto::key::Ed25519Signer;
+    use crypto::identity::{AuthorityKey, Domain, IssuerId, KeyId, RootPin, Uid};
+    use crypto::identity::directory::{self, VerifiedDirectory};
     use r9_rbac::{
-        ANON_ROLE_ID, PolicyTables, PrincipalRecord, ProviderRecord, ScopeMode, ScopeRecord,
-        ScopeRuleEntry, SigningParams, encode_signed_policy_v2,
+        PolicyTables, PrincipalRecord, ProviderRecord, QuotaPolicy, ScopeMode, ScopeRecord,
+        ScopeRuleEntry, SigningParams, encode_signed_policy,
     };
 
-    fn signed_live_policy(seq: u64, seed: [u8; 32]) -> (Vec<u8>, [u8; 32]) {
-        let domain_hash = hash_auth_domain("mesh");
+    const LIVE_USERS: &[u8] = b"1001:wide::\n";
+    const LIVE_DIRECTORY_SEQ: u64 = 11;
+
+    fn live_pin(seed: &[u8; 32]) -> RootPin {
+        RootPin {
+            domain: Domain::from_name("mesh"),
+            key: AuthorityKey {
+                issuer_id: IssuerId::new([0x11; 16]).unwrap(),
+                kid: KeyId::new(1).unwrap(),
+                ed25519_pub: DalekEd25519.pubkey_from_seed(seed),
+            },
+        }
+    }
+
+    fn live_directory_signature(seed: &[u8; 32]) -> [u8; directory::HEADER_LEN] {
+        directory::sign(&live_pin(seed), LIVE_DIRECTORY_SEQ, LIVE_USERS, seed).unwrap()
+    }
+
+    fn live_tables(seed: &[u8; 32]) -> PolicyTables {
+        let domain_hash = live_pin(seed).domain.0;
         let allow = PermMask::WALK.union(PermMask::READ).union(PermMask::STAT);
-        let tables = PolicyTables {
+        PolicyTables {
             domain_hash,
             anon_perm_ceiling: allow,
+            anon_role: Some(4),
             providers: vec![ProviderRecord {
                 provider_slot: 0,
                 enabled: true,
                 crl_fail_closed: true,
                 provider_domain_hash: domain_hash,
-                allowed_groups64_ceiling: u64::MAX,
+                group_ceiling: IdSet64::new(),
                 allowed_perm_ceiling: PermMask::ALL_V1,
                 default_roles: Vec::new(),
                 max_crl_staleness_sec: 0,
             }],
-            claim_maps: Vec::new(),
+            claims: Vec::new(),
             scopes: vec![
                 ScopeRecord {
                     scope_id: 0,
                     parent_scope_id: 0,
                     canon_path: "/".to_string(),
-                    path_hash64: 1,
-                    scope_mode: ScopeMode::LegacyGroups64,
+                    path_hash64: r9_rbac::wire::scope_path_hash64(&domain_hash, "/"),
+                    scope_mode: ScopeMode::PosixGroupSet,
                     stateless_epoch: 1,
                     flags: 0,
                 },
@@ -3729,7 +2682,7 @@ mod tests {
                     scope_id: 1,
                     parent_scope_id: 0,
                     canon_path: "/net/mesh".to_string(),
-                    path_hash64: 2,
+                    path_hash64: r9_rbac::wire::scope_path_hash64(&domain_hash, "/net/mesh"),
                     scope_mode: ScopeMode::ExplicitAcl,
                     stateless_epoch: 1,
                     flags: 0,
@@ -3738,32 +2691,45 @@ mod tests {
             scope_role_rules: vec![
                 ScopeRuleEntry {
                     scope_id: 0,
-                    role_id: ANON_ROLE_ID,
+                    role_id: 4,
                     allow,
                     guard_deny: PermMask::EMPTY,
                 },
                 ScopeRuleEntry {
                     scope_id: 1,
-                    role_id: ANON_ROLE_ID,
+                    role_id: 4,
                     allow,
                     guard_deny: PermMask::EMPTY,
                 },
             ],
             principals: vec![PrincipalRecord {
                 provider_slot: 0,
-                flags: 1,
-                principal_uid: 1001,
-                mapped_local_uid: 1001,
-                projected_groups64: 0,
+                flags: 0,
+                uid: Uid::new(1001).unwrap(),
+                mapped_uid: Uid::new(1001).unwrap(),
+                projected_groups: IdSet64::new(),
                 active_roles: Vec::new(),
                 overrides: Vec::new(),
             }],
-        };
-        let bytes = encode_signed_policy_v2(
+            projections: Vec::new(),
+            quota: QuotaPolicy::default(),
+        }
+    }
+
+    fn signed_live_policy(
+        seq: u64,
+        seed: [u8; 32],
+    ) -> (Vec<u8>, [u8; 32], [u8; directory::HEADER_LEN]) {
+        let signature = live_directory_signature(&seed);
+        let pin = live_pin(&seed);
+        let directory =
+            VerifiedDirectory::verify(&signature, LIVE_USERS, &pin, LIVE_DIRECTORY_SEQ).unwrap();
+        let tables = live_tables(&seed);
+        let bytes = encode_signed_policy(
             &DalekEd25519,
             &seed,
             &tables,
-            &r9_rbac::QuotaPolicy::default_v1(),
+            &directory,
             &SigningParams {
                 issuer_kid: 1,
                 flags: 0,
@@ -3773,129 +2739,119 @@ mod tests {
             },
         )
         .expect("signed live policy");
-        (bytes, DalekEd25519.pubkey_from_seed(&seed))
+        (bytes, DalekEd25519.pubkey_from_seed(&seed), signature)
     }
 
     #[test]
     fn live_policy_decode_is_signed_and_monotonic() {
         let seed = [0x42u8; 32];
-        let (bytes, key) = signed_live_policy(7, seed);
-        let policy = decode_live_policy(&bytes, key, 7).expect("verified policy");
+        let (bytes, key, sig) = signed_live_policy(7, seed);
+        let policy =
+            decode_live_policy(&bytes, key, LIVE_USERS, &sig, 7, 1).expect("verified policy");
         assert_eq!(policy.header.policy_seq, 7);
-        assert_eq!(policy.header.version, 2);
         assert_eq!(
-            decode_live_policy(&bytes, [0x11u8; 32], 0).err(),
+            decode_live_policy(&bytes, [0x11u8; 32], LIVE_USERS, &sig, 0, 1).err(),
             Some("mesh: policy refused")
         );
         let mut tampered = bytes.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
         assert_eq!(
-            decode_live_policy(&tampered, key, 0).err(),
+            decode_live_policy(&tampered, key, LIVE_USERS, &sig, 0, 1).err(),
             Some("mesh: policy refused")
         );
         assert_eq!(
-            decode_live_policy(&bytes, key, 8).err(),
+            decode_live_policy(&bytes, key, LIVE_USERS, &sig, 8, 1).err(),
             Some("mesh: policy refused")
         );
         assert_eq!(
-            decode_live_policy(&bytes[..RBAC_HEADER_LEN - 1], key, 0).err(),
+            decode_live_policy(&bytes[..RBAC_HEADER_LEN - 1], key, LIVE_USERS, &sig, 0, 1)
+                .err(),
             Some("mesh: policy image length out of range")
         );
-        let (next, _) = signed_live_policy(8, seed);
-        assert_eq!(decode_live_policy(&next, key, 8).unwrap().header.policy_seq, 8);
+        let (next, _, next_sig) = signed_live_policy(8, seed);
+        assert_eq!(
+            decode_live_policy(&next, key, LIVE_USERS, &next_sig, 8, 1)
+                .unwrap()
+                .header
+                .policy_seq,
+            8
+        );
+
+        let mut old_magic = bytes.clone();
+        old_magic[..8].copy_from_slice(b"R9RBAC01");
+        assert!(decode_live_policy(&old_magic, key, LIVE_USERS, &sig, 0, 1).is_err());
+        for version in [1u16, 2u16] {
+            let mut versioned = bytes.clone();
+            versioned[8..10].copy_from_slice(&version.to_le_bytes());
+            assert!(decode_live_policy(&versioned, key, LIVE_USERS, &sig, 0, 1).is_err());
+        }
+        let resign = |image: &mut [u8], label: &[u8]| {
+            let digest = r9_rbac::body_digest(&image[RBAC_HEADER_LEN..]);
+            image[112..144].copy_from_slice(&digest);
+            let signature = DalekEd25519.sign(&seed, label, &image[..144]);
+            image[144..208].copy_from_slice(&signature);
+        };
+        let arena = bytes
+            .windows(8)
+            .position(|window| window == b"R9GROUP\0")
+            .expect("canonical directory block");
+        let mut old_directory = bytes.clone();
+        old_directory[arena..arena + 8].copy_from_slice(b"R9GROUP1");
+        resign(&mut old_directory, r9_rbac::RBAC_SIG_DOMAIN);
+        assert!(decode_live_policy(&old_directory, key, LIVE_USERS, &sig, 0, 1).is_err());
+        let mut old_label = bytes.clone();
+        let canonical_body = r9_rbac::body_digest(&old_label[RBAC_HEADER_LEN..]);
+        old_label[112..144].copy_from_slice(&canonical_body);
+        let old_sig = DalekEd25519.sign(&seed, b"r9 rbac hdr sig", &old_label[..144]);
+        old_label[144..208].copy_from_slice(&old_sig);
+        assert!(decode_live_policy(&old_label, key, LIVE_USERS, &sig, 0, 1).is_err());
     }
 
     #[test]
     fn live_policy_install_updates_the_stats_seam_without_rollback() {
         let seed = [0x43u8; 32];
-        let (bytes, key) = signed_live_policy(11, seed);
-        let policy = decode_live_policy(&bytes, key, 0).expect("verified");
+        let (bytes, key, sig) = signed_live_policy(11, seed);
+        let policy =
+            decode_live_policy(&bytes, key, LIVE_USERS, &sig, 0, 1).expect("verified");
         assert_eq!(install_live_policy(policy), 11);
         assert_eq!(stats_policy_floor(), 11);
-        let (older, _) = signed_live_policy(10, seed);
-        let err = decode_live_policy(&older, key, stats_policy_floor()).err();
+        let (older, _, older_sig) = signed_live_policy(10, seed);
+        let err = decode_live_policy(&older, key, LIVE_USERS, &older_sig, stats_policy_floor(), 1)
+            .err();
         assert_eq!(err, Some("mesh: policy refused"));
         set_stats_policy(None);
         assert_eq!(stats_policy_floor(), 0);
     }
 
     #[test]
-    fn live_cap_grant_identity_maps_verified_realms() {
-        let make = |uid: u32, groups: u64| CapGrant {
-            cap_token: [0x55; 32],
-            principal_uid_le: uid.to_le_bytes(),
-            cert_serial_le: 9u32.to_le_bytes(),
-            groups_mask_le: groups.to_le_bytes(),
-        };
-        let member = cap_grant_identity(&make(1001, 0x4)).expect("member");
-        assert_eq!(member.principal_uid, 1001);
-        assert_eq!(member.mapped_local_uid, 1001);
-        assert_eq!(member.auth_tier, 2);
-        assert_eq!(member.claims_mask, 0x4);
-        let fed = cap_grant_identity(&make(FEDERATED_UID_HIGH_BIT | 7, 0)).expect("federated");
-        assert_eq!(fed.auth_tier, 1);
-        let system = cap_grant_identity(&make(0, 0)).expect("system");
-        assert_eq!(system.auth_tier, SYSTEM_AUTH_TIER);
-        let anon = cap_grant_identity(&make(ANON_UID, 0)).expect("anon");
-        assert!(anon.is_anonymous());
-    }
-
-    #[test]
-    fn factotum_done_parses_extended_verified_identity_tail() {
-        let mut payload = vec![0u8; 32];
-        payload.extend_from_slice(&[0x22u8; 32]);
-        payload.extend_from_slice(&[0x33u8; 16]);
-        payload.extend_from_slice(&1001u32.to_le_bytes());
-        payload.extend_from_slice(&42u32.to_le_bytes());
-        payload.extend_from_slice(&7u32.to_le_bytes());
-        payload.extend_from_slice(&8u32.to_le_bytes());
-        payload.extend_from_slice(&0x10u64.to_le_bytes());
-        payload.extend_from_slice(&1u16.to_le_bytes());
-        payload.push(3);
-        let mut reply = b"ok done ".to_vec();
-        reply.extend_from_slice(&payload);
-        let parts = done_parts(&reply).expect("extended done");
-        assert_eq!(parts.cap, [0x22; 32]);
-        assert_eq!(parts.peer, [0x33; 16]);
-        let grant = parts.grant.expect("grant tail");
-        assert_eq!(u32::from_le_bytes(grant.principal_uid_le), 1001);
-        assert_eq!(u32::from_le_bytes(grant.cert_serial_le), 42);
-        assert_eq!(u64::from_le_bytes(grant.groups_mask_le), 0x10);
-        assert_eq!(grant.cap_token, [0x22; 32]);
-
-        let mut legacy = b"ok done ".to_vec();
-        legacy.extend_from_slice(&payload[..80]);
-        assert!(done_parts(&legacy).expect("legacy done").grant.is_none());
-        let mut truncated = b"ok done ".to_vec();
-        truncated.extend_from_slice(&payload[..90]);
-        assert_eq!(done_parts(&truncated).err(), Some("mesh: short factotum done"));
-    }
-
-    struct NullMeshIo;
-
-    impl MntIo for NullMeshIo {
-        fn write_msg(&mut self, _buf: &[u8]) -> Result<u64> {
-            Ok(0)
-        }
-        fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
-            Ok(0)
-        }
-    }
-
-    #[test]
-    fn exporter_queue_holds_concurrent_connections() {
-        WORKERS.store(1, Ordering::Release);
-        let auth = ServerAuth::Seam(Key::from_bytes([1u8; 32]));
-        for _ in 0..2 {
-            dispatch(Box::new(NullMeshIo), Box::new(NullMeshIo), auth.clone())
-                .expect("the connection queues");
-        }
-        let node = LockNode::new();
-        let mut queue = WORK_QUEUE.lock(&node);
-        assert!(queue.pop_front().is_some(), "the first client is queued");
-        assert!(queue.pop_front().is_some(), "the second client is queued while the first waits");
-        WORKERS.store(0, Ordering::Release);
+    fn ctl_rebind_requires_exact_arity_for_both_forms() {
+        let qid = Qid { path: MESH_CTL, vers: 0, typ: QTFILE };
+        let mut ctl = Chan::new(crate::dat::DEV_MESH, qid, OWRITE);
+        assert_eq!(
+            write(&mut ctl, b"rebind").err().as_deref(),
+            Some("mesh: rebind needs a mount id")
+        );
+        assert_eq!(
+            write(&mut ctl, b"rebind 1").err().as_deref(),
+            Some("mesh: rebind needs an address or fd")
+        );
+        assert_eq!(
+            write(&mut ctl, b"rebind 1 1.2.3.4").err().as_deref(),
+            Some("mesh: rebind needs a port")
+        );
+        assert_eq!(
+            write(&mut ctl, b"rebind 1 1.2.3.4 564 extra").err().as_deref(),
+            Some("mesh: rebind ip form takes no extra fields")
+        );
+        assert_eq!(
+            write(&mut ctl, b"rebind 1 3 extra").err().as_deref(),
+            Some("mesh: rebind fd form takes no extra fields")
+        );
+        assert_eq!(
+            write(&mut ctl, b"rebind x 3").err().as_deref(),
+            Some("mesh: bad mount id")
+        );
     }
 
     #[test]
@@ -3919,26 +2875,41 @@ mod tests {
     }
 
     #[test]
-    fn aead_spec_takes_dom_node_and_aname_only() {
-        let spec = parse_aead_spec(b"dom=mesh node=0a1b aname=/usr/glenda").expect("parses");
+    fn aead_spec_requires_canonical_profile_attr() {
+        let spec = parse_aead_spec(b"profile=import dom=mesh node=0a1b aname=/usr/glenda")
+            .expect("parses");
+        assert_eq!(spec.profile, b"import");
         assert_eq!(spec.dom, b"mesh");
         assert_eq!(spec.node, b"0a1b");
         assert_eq!(spec.aname, b"/usr/glenda");
-        let spec = parse_aead_spec(b"  dom=r9.example  ").expect("dom alone");
-        assert!(spec.node.is_empty() && spec.aname.is_empty());
-        let spec = parse_aead_spec(b"node=0a").expect("no dom: factotum chooses");
-        assert!(spec.dom.is_empty());
-        assert_eq!(parse_aead_spec(b"").expect("empty spec").dom, b"");
+        let spec = parse_aead_spec(b"profile=cpu").expect("profile alone");
+        assert_eq!(spec.profile, b"cpu");
+        assert!(spec.dom.is_empty() && spec.node.is_empty() && spec.aname.is_empty());
+        assert!(parse_aead_spec(b"").expect("empty spec").profile.is_empty());
         for (bad, why) in [
             (&b"dom=mesh role=server"[..], "mount: unknown aead spec attribute"),
-            (b"dom=mesh !priv=00", "mount: unknown aead spec attribute"),
-            (b"dom=mesh dom=other", "mount: repeated aead spec attribute"),
-            (b"dom=me'sh", "mount: bad aead spec value"),
-            (b"dom=", "mount: bad aead spec value"),
+            (b"profile=import !priv=00", "mount: unknown aead spec attribute"),
+            (b"profile=import profile=other", "mount: repeated aead spec attribute"),
+            (b"profile=im'port", "mount: bad aead spec value"),
+            (b"profile=", "mount: bad aead spec value"),
             (b"mesh", "mount: aead spec wants attr=value"),
         ] {
             assert_eq!(parse_aead_spec(bad).err(), Some(why), "{:?}", core::str::from_utf8(bad));
         }
+    }
+
+    #[test]
+    fn ctl_rejects_removed_v2_verbs_and_fixed_seam_forms() {
+        let qid = Qid { path: MESH_CTL, vers: 0, typ: QTFILE };
+        let mut ctl = Chan::new(crate::dat::DEV_MESH, qid, OWRITE);
+        let old_export = ["export", "-v2 1 p /rpc u 1 1 /d /r /w"].concat();
+        let old_mount = ["mount", "-v2 1 p /rpc u 1.2.3.4 /m"].concat();
+        assert_eq!(write(&mut ctl, old_export.as_bytes()).err().as_deref(), Some("mesh: unknown ctl verb"));
+        assert_eq!(write(&mut ctl, old_mount.as_bytes()).err().as_deref(), Some("mesh: unknown ctl verb"));
+        assert!(write(&mut ctl, b"export").is_err());
+        assert!(write(&mut ctl, b"export 564 0000000000000000000000000000000000000000000000000000000000000000").is_err());
+        assert!(write(&mut ctl, b"mount 10.0.0.1 564 0000000000000000000000000000000000000000000000000000000000000000 /m").is_err());
+        assert!(write(&mut ctl, b"mount 10.0.0.1 564 /m").is_err());
     }
 
     #[test]
@@ -3972,21 +2943,6 @@ mod tests {
     }
 
     #[test]
-    fn factotum_start_omits_an_empty_domain_for_factotum_to_choose() {
-        let qid = Qid { path: 1, vers: 0, typ: 0 };
-        let rpc = |dom: &[u8], node: &[u8]| {
-            FactotumRpc::from_chan(Chan::new(DEV_MNT, qid, ORDWR), dom.to_vec(), node.to_vec())
-                .expect("rpc")
-        };
-        assert_eq!(rpc(b"", b"").start_line(Role::Client), b"start proto=noise_ik role=client");
-        assert_eq!(
-            rpc(b"mesh", b"0a").start_line(Role::Client),
-            b"start proto=noise_ik role=client dom=mesh node=0a"
-        );
-        assert_eq!(rpc(b"mesh", b"0a").start_line(Role::Server), b"start proto=noise_ik role=server dom=mesh");
-    }
-
-    #[test]
     fn chan_guard_closes_on_drop_and_disarms_without_closing() {
         let qid = Qid { path: 1, vers: 0, typ: 0 };
         let guard = ChanGuard::new(Chan::new(DEV_MNT, qid, 0));
@@ -3996,52 +2952,48 @@ mod tests {
     }
 
     #[test]
-    fn root_vfs_refcounts_multi_fid_walks_rejects_bogus_from_qid_and_caps_huge_reads() {
-        let root = attach(b"").expect("#m root");
-        let mut vfs = RootVfs {
-            root,
-            chans: BTreeMap::new(),
-            stats_caller: None,
-            stats_snapshots: BTreeMap::new(),
-        };
-        let root_qid = vfs.root_qid();
+    fn chan_vfs_tracks_fids_rejects_bogus_from_qid_and_caps_huge_reads() {
+        use crate::mesh::chan_vfs::{ChanVfs, test_export_device};
+        let _seam = crate::devcons::tests::seam_guard();
+        let root = test_export_device::attach(b"").expect("test backend root");
+        let mut vfs = ChanVfs::standalone(root, false).expect("standalone test vfs");
+        let root_qid = vfs.attach_fid(1, b"").expect("attach root fid");
 
-        // Unknown `from` qid must fail instead of silently walking from `self.root`!
         let bogus = Qid { path: 0xDEAD_BEEF, vers: 0, typ: QTDIR };
         assert!(
-            vfs.walk(&bogus, b"status").is_err(),
-            "walk from unknown qid must not silently fall back to root"
+            vfs.walk_fid(1, &bogus, 2, b"keep").is_err(),
+            "walk from a mismatched qid must fail instead of falling back to root"
         );
 
-        // Two distinct client fids walk the same `status` file -> same qid.path.
-        let q1 = vfs.walk(&root_qid, b"status").expect("first walk status");
-        let q2 = vfs.walk(&root_qid, b"status").expect("second walk status");
+        let q1 = vfs.walk_fid(1, &root_qid, 2, b"keep").expect("first walk keep");
+        let q2 = vfs.walk_fid(1, &root_qid, 3, b"keep").expect("second walk keep");
         assert_eq!(q1.path, q2.path);
 
-        // First fid reads and clunks; second fid must STILL be able to read!
-        let d1 = vfs.read(&q1, 0, 64).expect("read via first fid");
+        vfs.open_fid(2, &q1, OREAD as u8, OpenFormat::Ascii).expect("open first");
+        vfs.open_fid(3, &q2, OREAD as u8, OpenFormat::Ascii).expect("open second");
+        let d1 = vfs.read_fid(2, &q1, 0, 64, OpenFormat::Ascii).expect("read via first fid");
         assert!(!d1.is_empty());
-        vfs.clunk(&q1);
+        vfs.clunk_fid(2, &q1);
 
-        // Huge untrusted `count` (u32::MAX -> 4 GiB) must be capped safely,
-        // and `q2` must still be alive after `q1` clunked.
         let d2 = vfs
-            .read(&q2, 0, u32::MAX)
-            .expect("second fid on same qid must survive first fid's clunk and cap u32::MAX");
+            .read_fid(3, &q2, 0, u32::MAX, OpenFormat::Ascii)
+            .expect("second fid survives first fid's clunk and caps u32::MAX");
         assert_eq!(d2, d1);
-        vfs.clunk(&q2);
-        assert!(vfs.read(&q2, 0, 64).is_err(), "final clunk drops the qid chan");
+        vfs.clunk_fid(3, &q2);
+        assert!(vfs.read_fid(3, &q2, 0, 64, OpenFormat::Ascii).is_err());
     }
+
     #[test]
-    fn root_vfs_serves_volatile_unpadded_r9ms_namespace() {
-        use crate::exportfs::rbac_v1_policy;
+    fn mesh_namespace_vfs_serves_volatile_unpadded_r9ms_namespace() {
         use crate::fid::VolatilityClass;
+        use crate::mesh::chan_vfs::{ChanVfs, MeshNamespaceVfs};
         use r9_rbac::{
-            DecodedPolicy, DecodedRbacHeader, PermMask, PrincipalRecord, ProviderRecord, ScopeMode,
-            ScopeRecord, ScopeRuleEntry,
+            DecodedPolicy, DecodedRbacHeader, DirectoryLabels, PermMask, PrincipalRecord,
+            ProviderRecord, QuotaPolicy, ScopeMode, ScopeRecord, ScopeRuleEntry,
         };
 
         let allow = PermMask::WALK.union(PermMask::READ).union(PermMask::STAT);
+        let domain_hash = [0u8; 16];
         let rules = vec![ScopeRuleEntry {
             scope_id: 2,
             role_id: 1,
@@ -4053,8 +3005,8 @@ mod tests {
                 scope_id: 0,
                 parent_scope_id: 0,
                 canon_path: "/".to_string(),
-                path_hash64: 1,
-                scope_mode: ScopeMode::LegacyGroups64,
+                path_hash64: r9_rbac::wire::scope_path_hash64(&domain_hash, "/"),
+                scope_mode: ScopeMode::PosixGroupSet,
                 stateless_epoch: 1,
                 flags: 0,
             },
@@ -4062,28 +3014,34 @@ mod tests {
                 scope_id: 2,
                 parent_scope_id: 0,
                 canon_path: "/net/mesh".to_string(),
-                path_hash64: 2,
+                path_hash64: r9_rbac::wire::scope_path_hash64(&domain_hash, "/net/mesh"),
                 scope_mode: ScopeMode::ExplicitAcl,
                 stateless_epoch: 1,
                 flags: 0,
             },
         ];
+        let quota = QuotaPolicy::default();
         let base = DecodedPolicy {
             header: DecodedRbacHeader {
-                version: 1,
                 issuer_kid: 1,
                 flags: 0,
                 policy_seq: 9,
                 issued_epoch: 1,
                 min_valid_epoch: 0,
                 anon_perm_ceiling: allow,
-                domain_hash: [0u8; 16],
+                anon_flags: 0,
+                anon_role_id: None,
+                domain_hash,
                 provider_count: 1,
                 claim_count: 0,
-                scope_count: scopes.len() as u16,
+                scope_count: scopes.len() as u32,
                 rule_count: rules.len() as u32,
                 principal_count: 1,
+                projection_count: 0,
+                quota_profile_count: quota.profiles.len() as u32,
+                quota_binding_count: quota.bindings.len() as u32,
                 arena_byte_len: 0,
+                issuer_id: IssuerId::new([1; 16]).unwrap(),
                 body_blake3: [0u8; 32],
                 ed25519_sig: [0u8; 64],
             },
@@ -4091,27 +3049,35 @@ mod tests {
                 provider_slot: 0,
                 enabled: true,
                 crl_fail_closed: true,
-                provider_domain_hash: [0u8; 16],
-                allowed_groups64_ceiling: u64::MAX,
+                provider_domain_hash: domain_hash,
+                group_ceiling: IdSet64::new(),
                 allowed_perm_ceiling: PermMask::ALL_V1,
                 default_roles: Vec::new(),
                 max_crl_staleness_sec: 0,
             }],
-            claim_maps: Vec::new(),
+            claims: Vec::new(),
             scopes,
             scope_role_rules: rules,
             principals: vec![PrincipalRecord {
                 provider_slot: 0,
                 flags: 1,
-                principal_uid: 1001,
-                mapped_local_uid: 1001,
-                projected_groups64: 0,
+                uid: Uid::new(1001).unwrap(),
+                mapped_uid: Uid::new(1001).unwrap(),
+                projected_groups: IdSet64::new(),
                 active_roles: vec![1],
                 overrides: Vec::new(),
             }],
+            projections: Vec::new(),
+            quota,
+            directory: DirectoryLabels {
+                sequence: 1,
+                digest: [0u8; 32],
+                user_labels: Vec::new(),
+                group_labels: Vec::new(),
+                block_len: 56,
+            },
         };
-        let policy = Arc::new(Lock::new("mesh-test-policy", rbac_v1_policy(base)));
-        set_stats_policy(Some(Arc::clone(&policy)));
+        let policy = Arc::new(Lock::new("mesh-test-policy", base));
 
         let ring = Arc::new(RateAccumulatorRing::new());
         ring.record_rx(0, 300);
@@ -4119,68 +3085,84 @@ mod tests {
         let mut reg = MeshStatsRegistration::new(
             21,
             [0x21; 16],
-            OwnerKind::DomainMember { uid: 1001 },
+            OwnerKind::DomainMemberUid { uid: Uid::new(1001).unwrap() },
             0,
-            1001,
+            Some(Uid::new(1001).unwrap()),
         );
         reg.ring = Some(ring);
         reg.active_lanes = 0x07;
         register_stats_connection(reg).expect("row registers");
 
+        let value = Uid::new(1001).unwrap();
         let caller =
-            MeshStatsCaller::verified(VerifiedIdentity::domain_member(0, 1001, 1001, 9));
-        let root = attach(b"").expect("#m root");
-        let mut vfs = RootVfs {
-            root,
-            chans: BTreeMap::new(),
-            stats_caller: Some(caller),
-            stats_snapshots: BTreeMap::new(),
-        };
-        let root_qid = vfs.root_qid();
-        let net = vfs.walk(&root_qid, b"net").expect("synthetic net walks");
-        assert_eq!(net.path, VNET_NET);
-        let mesh_dir = vfs.walk(&net, b"mesh").expect("synthetic mesh walks");
-        assert_eq!(mesh_dir.path, VNET_MESH);
-        assert_eq!(vfs.volatility(&mesh_dir), VolatilityClass::Immutable);
-        let stats = vfs.walk(&mesh_dir, b"stats").expect("stats walks");
-        assert_eq!(stats.path, VNET_STATS);
-        assert_eq!(vfs.volatility(&stats), VolatilityClass::Volatile);
-        vfs.open(&stats, OREAD as u8, OpenFormat::BINARY_V1).expect("stats opens OBIN");
+            MeshStatsCaller::verified(VerifiedIdentity::domain_member(0, value, value, 9));
+        let empty_root = Chan::new(
+            crate::dat::DEV_ROOT,
+            Qid { path: 1, vers: 0, typ: QTDIR },
+            0,
+        );
+        let inner = ChanVfs::standalone(empty_root, false).expect("inner");
+        let mut vfs = MeshNamespaceVfs::new(inner, caller, Some(Arc::clone(&policy)));
+
+        let root = vfs.attach_fid(1, b"").expect("root attaches");
+        let net = vfs.walk_fid(1, &root, 2, b"net").expect("synthetic net walks");
+        assert!(vfs.is_synthetic_fid(2));
+        let mesh_dir = vfs.walk_fid(2, &net, 3, b"mesh").expect("synthetic mesh walks");
+        assert!(vfs.is_synthetic_fid(3));
+        assert_eq!(vfs.volatility_fid(3, &mesh_dir), VolatilityClass::Volatile);
+        let stats = vfs.walk_fid(3, &mesh_dir, 4, b"stats").expect("stats walks");
+        assert_eq!(vfs.volatility_fid(4, &stats), VolatilityClass::Volatile);
+        vfs.open_fid(4, &stats, OREAD as u8, OpenFormat::BINARY_V1)
+            .expect("stats opens OBIN");
         let bytes = vfs
-            .read_with_format(&stats, 0, 100, OpenFormat::BINARY_V1)
+            .read_fid(4, &stats, 0, crate::mesh_stats::R9MS_LEN as u32, OpenFormat::BINARY_V1)
             .expect("stats binary read");
         assert_eq!(bytes.len(), crate::mesh_stats::R9MS_LEN, "unpadded exact record");
         let row = crate::mesh_stats::decode_r9ms(&bytes).expect("R9MS decodes");
         assert_eq!(row.conv_id, 21);
         assert_eq!(row.policy_seq, 9);
-        // Text parity from the same snapshot generation.
+        // Separate FID on the same QID uses an independent ASCII format latch.
+        let stats_text = vfs.walk_fid(3, &mesh_dir, 5, b"stats").expect("second stats fid");
+        vfs.open_fid(5, &stats_text, OREAD as u8, OpenFormat::Ascii)
+            .expect("stats opens ASCII");
         let text = vfs
-            .read_with_format(&stats, 0, 512, OpenFormat::Ascii)
+            .read_fid(5, &stats_text, 0, 512, OpenFormat::Ascii)
             .expect("stats text read");
         let line = core::str::from_utf8(&text).expect("utf-8").trim_end_matches('\n');
         assert_eq!(line, crate::mesh_stats::format_r9ms_line(&row));
 
-        let fb = vfs.walk(&mesh_dir, b"feedback").expect("feedback walks");
+        let fb = vfs.walk_fid(3, &mesh_dir, 6, b"feedback").expect("feedback walks");
         assert_eq!(
-            vfs.open(&fb, OREAD as u8, OpenFormat::Ascii).err(),
+            vfs.open_fid(6, &fb, OREAD as u8, OpenFormat::Ascii).err(),
             Some("mesh: feedback requires binary open")
         );
-        vfs.open(&fb, OREAD as u8, OpenFormat::BINARY_V1).expect("feedback OBIN opens");
+        vfs.open_fid(6, &fb, OREAD as u8, OpenFormat::BINARY_V1)
+            .expect("feedback OBIN opens");
         let fb_bytes = vfs
-            .read_with_format(&fb, 0, crate::mesh_stats::R9CF_LEN as u32, OpenFormat::BINARY_V1)
+            .read_fid(6, &fb, 0, crate::mesh_stats::R9CF_LEN as u32, OpenFormat::BINARY_V1)
             .expect("feedback read");
         assert_eq!(fb_bytes.len(), crate::mesh_stats::R9CF_LEN);
         let record = crate::mesh_stats::CoherentFeedbackRecord::decode(&fb_bytes)
             .expect("R9CF decodes");
         assert_eq!(record.conv_id, 21);
 
-        let listing = vfs.read(&mesh_dir, 0, 4096).expect("mesh dir listing");
+        vfs.open_fid(3, &mesh_dir, OREAD as u8, OpenFormat::Ascii)
+            .expect("mesh dir opens");
+        let listing = vfs.read_fid(3, &mesh_dir, 0, 4096, OpenFormat::Ascii)
+            .expect("mesh dir listing");
         assert!(listing.windows(5).any(|w| w == b"stats"));
         assert!(listing.windows(2).any(|w| w == b"21"));
-        vfs.clunk(&stats);
-        vfs.clunk(&fb);
-        let _ = unregister_stats_connection(21);
-        set_stats_policy(None);
-    }
+        assert!(vfs.write_fid(4, &stats, 0, b"x").is_err());
+        assert!(vfs.wstat_fid(4, &stats, &[0u8; 41]).is_err());
+        assert!(vfs.sync_fid(4, &stats).is_err());
+        assert!(vfs.create_fid(3, &mesh_dir, b"x", 0o644, 0, OpenFormat::Ascii).is_err());
 
+        vfs.clunk_fid(4, &stats);
+        vfs.clunk_fid(5, &stats_text);
+        vfs.clunk_fid(6, &fb);
+        vfs.clunk_fid(3, &mesh_dir);
+        vfs.clunk_fid(2, &net);
+        vfs.clunk_fid(1, &root);
+        let _ = unregister_stats_connection(21);
+    }
 }

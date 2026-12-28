@@ -42,17 +42,17 @@ impl Registry {
         let mut entry = Entry { session, hangup };
         self.refresh(view, Some(&mut entry.session))?;
         if entry.session.state != State::Active || self.entries.len() >= self.capacity {
-            return Err("v2 registration refused".into());
+            return Err("registration refused".into());
         }
         let id = NEXT
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| "v2 local login IDs exhausted")?;
+            .map_err(|_| "local login IDs exhausted")?;
         self.entries.insert(Login(id), entry);
         Ok(Login(id))
     }
 
     pub fn detach(&mut self, login: Login) -> Result<(), String> {
-        self.entries.get_mut(&login).ok_or("unknown v2 login")?.session.detach();
+        self.entries.get_mut(&login).ok_or("unknown login")?.session.detach();
         Ok(())
     }
 
@@ -80,7 +80,7 @@ impl Registry {
                 None => true,
                 Some((previous, now)) => {
                     if view.now_unix < now {
-                        return Err("v2 clock rollback".into());
+                        return Err("clock rollback".into());
                     }
                     view.witnessed.check_successor(previous).map_err(|_| "publication rollback")?;
                     view.witnessed != previous
@@ -124,7 +124,7 @@ impl Registry {
         effect: impl FnOnce(&Identity) -> Result<T, String>,
     ) -> Result<T, String> {
         self.recheck(view)?;
-        let session = &self.entries.get(&login).ok_or("unknown v2 login")?.session;
+        let session = &self.entries.get(&login).ok_or("unknown login")?.session;
         effect(session.require_active(service, user)?)
     }
 }

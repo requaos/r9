@@ -1796,6 +1796,16 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-cpu-session-x64";
           };
+          # Canonical export/rexec two-guest fixture gate (x86_64 QEMU
+          # stream venue); fresh fixture material is staged per run and no
+          # legacy CPU-session script is reused.
+          boot-r9-canonical-export-rexec-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-canonical-export-rexec-x64" ./nix/gates/canonical-export-rexec-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-canonical-export-rexec-x64";
+          };
         }
         # 01-23 (D-07/D-09/HARN-08): the moved x86_64 composed gate apps
         # — smoke (the chain leg + the cpu-chain leg), tier-1, churn and

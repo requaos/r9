@@ -2,8 +2,9 @@
 //!
 //! Every fixture is in-process.  The authorities use the same `domctl` and
 //! `roadssrv` code the daemons use, policies are compiled and signed as real
-//! `R9RBAC01` images, files are served by `fossilsrv`, and 9P requests are
-//! encoded to bytes and decoded again before they reach the handler.
+//! canonical `R9RBAC\0\0` images bound to a verified `R9US` directory, files
+//! are served by `fossilsrv`, and 9P requests are encoded to bytes and decoded
+//! again before they reach the handler.
 
 #![forbid(unsafe_code)]
 
@@ -11,12 +12,16 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crypto::cert::{
-    CertFlags, DalekEd25519, Ed25519Signer, MeshCert, RoaringSet, hash_auth_domain,
+use crypto::key::{DalekEd25519, Ed25519Signer};
+use crypto::identity::directory::{self, VerifiedDirectory};
+use crypto::identity::{
+    AuthorityKey, BundledCertificate, CertificateFields, CertificateRef, CrlFields, Domain,
+    IssuerId, KeyId, ParsedCredential, Revocations, RootPin, Serial, Subject, Uid,
 };
-use crypto::mac::Blake3;
-use domctl::rbac_compile::compile_nix_to_ir;
-use domctl::rbac_wire::{SigningParams, decode_and_verify_rbac_policy, encode_signed_rbac_policy};
+use crypto::key::{Dh25519, X25519};
+use crypto::mac::{Blake3, hash_auth_domain};
+use domctl::rbac_compile::compile_nix_to_ir_with_directory;
+use ds::idset64::IdSet64;
 use ds::tpht::store::BoxedStore;
 use fossil::fs::{Fs, FsOptions};
 use fossil::rbac::{CompiledPolicy, RbacCaller};
@@ -27,7 +32,7 @@ use port::lease::{
     LeaseCache, LeaseControl, LeaseError, LeaseHub, LeaseState, LeaseTable, LeaseWait,
 };
 use r9_9p::{Handler, Msg, Server, Stat};
-use r9_rbac::{ANON_UID, DecodedPolicy, PermMask, derive_federated_local_uid};
+use r9_rbac::{DecodedPolicy, PermMask, SigningParams, decode_and_verify, encode_signed_policy};
 use r9_roads::{
     CrlMirror, FederatedIdentity, FederationError, ProviderRegistry, Tier, TrustedProvider,
     classify, verify_crl_mirror, verify_federated_cert,
@@ -46,19 +51,51 @@ pub const LAB_DOMAIN: &str = "lab.r9";
 /// The second domain in the federation suite.
 pub const PARTNER_DOMAIN: &str = "partner.r9";
 
-/// Native persona UIDs for the mesh permission tests.
-pub const GLENDA_UID: u32 = 1000;
-pub const LARRY_UID: u32 = 1001;
-pub const CURLY_UID: u32 = 1002;
-pub const MOE_UID: u32 = 1003;
-pub const BOB_UID: u32 = 1004;
-pub const EVE_UID: u32 = 1005;
-pub const DAN_UID: u32 = 1006;
-/// Alice's UID inside `partner.r9`.
-pub const ALICE_PARTNER_UID: u32 = 2001;
-/// The synthetic local UID a policy may use for an unregistered federated
-/// guest.  It is deliberately inside the native range and is not `ANON_UID`.
-pub const UNREGISTERED_LOCAL_UID: u32 = 9999;
+/// Native persona UIDs for the mesh permission tests (full-width `Uid`s).
+pub const GLENDA_UID: u64 = 1000;
+pub const LARRY_UID: u64 = 1001;
+pub const CURLY_UID: u64 = 1002;
+pub const MOE_UID: u64 = 1003;
+pub const BOB_UID: u64 = 1004;
+pub const EVE_UID: u64 = 1005;
+pub const DAN_UID: u64 = 1006;
+/// Alice's full-width UID inside `partner.r9`.
+pub const ALICE_PARTNER_UID: u64 = 2001;
+/// Alice's explicit serving-domain UID in the signed policy row.
+pub const ALICE_MAPPED_UID: u64 = 4_294_967_301;
+/// Alice's full-width origin group, projected into the serving domain.
+pub const ALICE_ORIGIN_GID: u64 = 9_007_199_254_740_993;
+/// An explicitly configured local guest UID; never derived or anonymous.
+pub const UNREGISTERED_LOCAL_UID: u64 = 9999;
+/// The fixed evaluation/publication time for partner CRL tests.
+pub const PARTNER_NOW_SEC: u64 = 100;
+
+/// Serving-domain directory GIDs (including full-width values).
+pub const DEV_GID: u64 = 64;
+pub const STOOGES_GID: u64 = 65;
+pub const PAIR_AB_GID: u64 = 66;
+pub const AUDIT_GID: u64 = 67;
+pub const ARCHIVE_GID: u64 = 4_294_967_297;
+pub const FEDERATED_GID: u64 = 4_294_967_298;
+
+/// The canonical signed serving directory for `lab.r9`.  The policy binds
+/// its exact sequence and digest and copies only the mapped user/group labels.
+const LAB_DIRECTORY_BODY: &[u8] = b"\
+1000:glenda::\n\
+1001:larry::\n\
+1002:curly::\n\
+1003:moe::\n\
+1004:bob::\n\
+1005:eve::\n\
+1006:dan::\n\
+9999:guest::\n\
+4294967301:alice::\n\
+g64:dev::\n\
+g65:stooges::\n\
+g66:pair_ab::\n\
+g67:audit::\n\
+g4294967297:archive::\n\
+g4294967298:federated::\n";
 
 /// The stand-alone host filesystem budget and cache.
 pub const FS_OPTIONS: FsOptions = FsOptions::new(64 * 1024 * 1024, 4 * 1024 * 1024);
@@ -73,8 +110,18 @@ pub const COMPACT_FS_OPTIONS: FsOptions = FsOptions::new(64 * 1024 * 1024, 256 *
 /// A message a 9P client can send.
 pub type WireResult<T> = Result<T, String>;
 
+/// Construct a nonzero full-width UID.
+pub fn uid(value: u64) -> Uid {
+    Uid::new(value).expect("fixture uid is nonzero")
+}
+
+/// Construct a canonical sorted group set.
+pub fn set(ids: &[u64]) -> IdSet64 {
+    IdSet64::from_sorted_unique(ids).expect("sorted unique fixture gids")
+}
+
 /// Derive a deterministic 32-byte seed for a fixture persona.
-pub fn derive_seed(tag: &[u8], label: &str, uid: u32) -> [u8; 32] {
+pub fn derive_seed(tag: &[u8], label: &str, uid: u64) -> [u8; 32] {
     let mut hasher = Blake3::new();
     hasher.update(b"r9 perm-suites seed v1");
     hasher.update(tag);
@@ -84,12 +131,12 @@ pub fn derive_seed(tag: &[u8], label: &str, uid: u32) -> [u8; 32] {
 }
 
 /// Map a 9P `uname` to a native persona UID.  Anonymous names return `None`.
-pub fn persona_uid(uname: &[u8]) -> Option<u32> {
+pub fn persona_uid(uname: &[u8]) -> Option<Uid> {
     let text = std::str::from_utf8(uname).ok()?.trim();
     if text.is_empty() || matches!(text, "anon" | "none" | "anonymous") {
         return None;
     }
-    let uid = match text {
+    let raw = match text {
         "glenda" => GLENDA_UID,
         "larry" => LARRY_UID,
         "curly" => CURLY_UID,
@@ -102,30 +149,56 @@ pub fn persona_uid(uname: &[u8]) -> Option<u32> {
                 .strip_prefix("native:")
                 .or_else(|| other.strip_prefix("uid:"))
                 .unwrap_or(other);
-            rest.parse::<u32>().ok()?
+            rest.parse::<u64>().ok()?
         }
     };
-    (uid != ANON_UID).then_some(uid)
+    Uid::new(raw).ok()
 }
 
-/// A domctl-issued domain authority and its native leaf identities.
+/// A canonical domain authority, signed `R9US` directory, and native leaf
+/// credentials (`R9MC` inside `R9CRED\0\0`).
 pub struct DomainAuthority {
     pub domain: &'static str,
     pub kid: u16,
     pub seed: [u8; 32],
     pub public: [u8; 32],
+    pub issuer_id: IssuerId,
     pub initial_crl: Vec<u8>,
-    identities: BTreeMap<&'static str, MeshCert>,
+    directory_body: &'static [u8],
+    directory_signature: [u8; directory::HEADER_LEN],
+    directory_sequence: u64,
+    identities: BTreeMap<&'static str, ParsedCredential>,
 }
 
 impl DomainAuthority {
     pub fn new(domain: &'static str, kid: u16, seed: [u8; 32]) -> Self {
+        let domain_hash = hash_auth_domain(domain);
+        let issuer_id = IssuerId::new(domain_hash).expect("domain hash is nonzero");
+        let public = DalekEd25519.pubkey_from_seed(&seed);
+        let pin = RootPin {
+            domain: Domain(domain_hash),
+            key: AuthorityKey {
+                issuer_id,
+                kid: KeyId::new(kid).expect("nonzero fixture kid"),
+                ed25519_pub: public,
+            },
+        };
+        let sequence = 1;
+        let directory_signature = directory::sign(&pin, sequence, LAB_DIRECTORY_BODY, &seed)
+            .expect("sign R9US directory");
+        let initial_crl = CrlFields { seq: 1, min_valid_epoch: 1, current_epoch: 1 }
+            .sign(&pin, &IdSet64::new(), &[], &seed)
+            .expect("sign canonical initial CRL");
         Self {
             domain,
             kid,
-            public: DalekEd25519.pubkey_from_seed(&seed),
-            initial_crl: domctl::empty_crl(&seed, domain, kid, 1, 1),
             seed,
+            public,
+            issuer_id,
+            initial_crl,
+            directory_body: LAB_DIRECTORY_BODY,
+            directory_signature,
+            directory_sequence: sequence,
             identities: BTreeMap::new(),
         }
     }
@@ -133,60 +206,98 @@ impl DomainAuthority {
     /// The `lab.r9` authority and its native personas.
     pub fn lab() -> Self {
         let mut authority = Self::new(LAB_DOMAIN, 1, derive_seed(b"domain ca", LAB_DOMAIN, 0));
-        authority.issue("larry", LARRY_UID, 0x05, 101, CertFlags::NODE | CertFlags::USER);
-        authority.issue("curly", CURLY_UID, 0x05, 102, CertFlags::NODE | CertFlags::USER);
-        authority.issue("moe", MOE_UID, 0x03, 103, CertFlags::NODE | CertFlags::USER);
-        authority.issue("bob", BOB_UID, 0x08, 104, CertFlags::NODE | CertFlags::USER);
-        authority.issue("eve", EVE_UID, 0x00, 105, CertFlags::NODE | CertFlags::USER);
+        authority.issue("larry", uid(LARRY_UID), &set(&[DEV_GID, PAIR_AB_GID]), 101);
+        authority.issue("curly", uid(CURLY_UID), &set(&[DEV_GID, PAIR_AB_GID]), 102);
+        authority.issue("moe", uid(MOE_UID), &set(&[DEV_GID, STOOGES_GID]), 103);
+        authority.issue("bob", uid(BOB_UID), &set(&[AUDIT_GID]), 104);
+        authority.issue("eve", uid(EVE_UID), &set(&[]), 105);
         authority.issue(
             "dan",
-            DAN_UID,
-            0x2F,
+            uid(DAN_UID),
+            &set(&[DEV_GID, STOOGES_GID, PAIR_AB_GID, AUDIT_GID]),
             106,
-            CertFlags::NODE | CertFlags::USER | CertFlags::AUTHORITY,
         );
         authority
     }
 
-    /// Issue one `MeshCert` through `domctl::issue_cert`.
+    pub fn root_pin(&self) -> RootPin {
+        RootPin {
+            domain: Domain::from_name(self.domain),
+            key: AuthorityKey {
+                issuer_id: self.issuer_id,
+                kid: KeyId::new(self.kid).expect("nonzero fixture kid"),
+                ed25519_pub: self.public,
+            },
+        }
+    }
+
+    /// The verified serving directory bound into policy images.
+    pub fn verified_directory(&self) -> VerifiedDirectory<'_> {
+        VerifiedDirectory::verify(
+            &self.directory_signature,
+            self.directory_body,
+            &self.root_pin(),
+            self.directory_sequence,
+        )
+        .expect("fixture R9US directory verifies")
+    }
+
+    pub fn directory_body(&self) -> &[u8] {
+        self.directory_body
+    }
+
+    pub fn directory_signature(&self) -> &[u8; directory::HEADER_LEN] {
+        &self.directory_signature
+    }
+
+    pub fn directory_sequence(&self) -> u64 {
+        self.directory_sequence
+    }
+
+    /// Issue one canonical `R9MC` certificate and `R9CRED\0\0` credential.
     pub fn issue(
         &mut self,
         name: &'static str,
-        uid: u32,
-        groups: u64,
-        serial: u32,
-        flags: u8,
-    ) -> MeshCert {
-        let node_seed = derive_seed(b"domain node", name, uid);
-        let (public, _node_id) = domctl::gen_node(&node_seed);
-        let cert = domctl::issue_cert(
-            &self.seed,
-            self.domain,
-            self.kid,
-            &public,
-            serial,
-            uid,
-            groups,
-            1,
-            100,
-            flags,
-        );
-        self.identities.insert(name, cert);
-        cert
+        uid: Uid,
+        groups: &IdSet64,
+        serial: u64,
+    ) -> &ParsedCredential {
+        let node_seed = derive_seed(b"domain node", name, uid.get());
+        let beacon_seed = derive_seed(b"domain beacon", name, uid.get());
+        let fields = CertificateFields {
+            reference: CertificateRef {
+                domain: Domain::from_name(self.domain),
+                issuer_id: self.issuer_id,
+                serial: Serial::new(serial).expect("nonzero fixture serial"),
+            },
+            issuer_kid: KeyId::new(self.kid).expect("nonzero fixture kid"),
+            valid_from: 1,
+            expires: 100,
+            static_x25519_pub: X25519.pubkey_from_secret(&node_seed),
+            beacon_signing_pub: DalekEd25519.pubkey_from_seed(&beacon_seed),
+            subject: Subject::User(uid),
+        };
+        let leaf =
+            BundledCertificate::sign(fields, groups, &self.seed).expect("sign canonical R9MC");
+        let credential = ParsedCredential::new(leaf, None).expect("wrap canonical R9CRED");
+        self.identities.insert(name, credential);
+        self.identities.get(name).expect("fixture identity")
     }
 
-    pub fn cert(&self, name: &str) -> &MeshCert {
+    pub fn credential(&self, name: &str) -> &ParsedCredential {
         self.identities.get(name).expect("fixture identity")
     }
 }
 
 fn sign_policy(authority: &DomainAuthority, source: &str, seq: u64) -> Vec<u8> {
-    let ir = compile_nix_to_ir(authority.domain, source, None)
+    let directory = authority.verified_directory();
+    let ir = compile_nix_to_ir_with_directory(authority.domain, source, None, Some(&directory))
         .unwrap_or_else(|error| panic!("compile {} policy: {error}", authority.domain));
-    encode_signed_rbac_policy(
+    encode_signed_policy(
         &DalekEd25519,
         &authority.seed,
-        &ir,
+        &ir.policy_tables(),
+        &directory,
         &SigningParams {
             issuer_kid: authority.kid,
             flags: 0,
@@ -195,16 +306,14 @@ fn sign_policy(authority: &DomainAuthority, source: &str, seq: u64) -> Vec<u8> {
             min_valid_epoch: 1,
         },
     )
-    .expect("serialize signed policy")
+    .expect("serialize signed canonical policy")
 }
 
 fn verify_policy(authority: &DomainAuthority, bytes: &[u8], seq: u64) -> CompiledPolicy {
-    let domain_hash = hash_auth_domain(authority.domain);
-    decode_and_verify_rbac_policy(&DalekEd25519, bytes, &domain_hash, seq, |kid| {
-        (kid == authority.kid).then_some(authority.public)
-    })
-    .expect("verify signed policy")
-    .to_decoded_policy()
+    let directory = authority.verified_directory();
+    let pin = authority.root_pin();
+    decode_and_verify(&DalekEd25519, bytes, &pin.domain.0, seq, 1, &pin, &directory)
+        .expect("verify signed canonical policy")
 }
 
 fn sign_and_verify(authority: &DomainAuthority, source: &str, seq: u64) -> CompiledPolicy {
@@ -213,7 +322,6 @@ fn sign_and_verify(authority: &DomainAuthority, source: &str, seq: u64) -> Compi
 
 const LAB_POLICY: &str = r#"
 { mesh.rbac = {
-    groups64 = { dev = 0; stooges = 1; pair_ab = 2; audit = 3; };
     roles = {
       owner_larry = {
         acls = {
@@ -315,7 +423,6 @@ pub fn lab_policy_bytes(authority: &DomainAuthority, seq: u64, larry_in_stooges:
 
 const FEDERATED_POLICY: &str = r#"
 { mesh.rbac = {
-    groups64 = { archive = 4; federated = 5; };
     roles = {
       owner_larry = {
         acls = {
@@ -365,10 +472,12 @@ const FEDERATED_POLICY: &str = r#"
     roadsProviders."partner.r9" = {
       slot = 1;
       enabled = true;
-      allowedGroups64Ceiling = [ "archive" "federated" ];
+      groupCeiling = [ "archive" "federated" ];
       allowedPermCeiling = [ "walk" "read" "write" "append" "create" "stat" "lease_read" "lease_write" ];
       defaultRoles = [ "federated_guest" ];
-      claimRoleMap = { "16" = [ "federated_member" ]; };
+      groupClaims = { "archive" = { role = "federated_member"; required = []; }; };
+      projections = { "9007199254740993" = "archive"; };
+      mappings = { "2001" = "4294967301"; };
       maxCrlStalenessSec = 300;
     };
     memberships = {
@@ -454,7 +563,8 @@ pub fn mail_policy_bytes(
 }
 
 /// The in-process `partner.r9` threshold authority.  Its group key signs
-/// leaf certificates and CRLs with a real 2-of-3 FROST ceremony.
+/// canonical `R9MC` credentials and `R9CRL\0\0\0` lists with a real 2-of-3
+/// FROST ceremony.
 pub struct PartnerAuthority {
     pub domain: &'static str,
     pub kid: u16,
@@ -471,7 +581,7 @@ impl PartnerAuthority {
     pub fn new(domain: &'static str, kid: u16, seed: [u8; 32]) -> Self {
         let (mut key_packages, public) = generate_with_dealer(2, 3, &seed).expect("FROST dealer");
         key_packages.sort_by_key(|package| package.identifier);
-        let operators: Vec<(u32, OperatorBinding)> = key_packages
+        let operators: Vec<(Uid, OperatorBinding)> = key_packages
             .iter()
             .map(|package| {
                 (operator_uid(package.identifier), OperatorBinding::new(package.identifier, domain))
@@ -496,9 +606,20 @@ impl PartnerAuthority {
         self.public.ca_pub()
     }
 
+    pub fn root_pin(&self) -> RootPin {
+        self.signer.root_pin()
+    }
+
     pub fn trusted_provider(&self) -> TrustedProvider {
-        TrustedProvider::new(1, self.domain, self.kid, self.ca_pub(), u64::MAX, PermMask::ALL_V1)
-            .expect("trusted provider")
+        TrustedProvider::new(
+            1,
+            self.domain,
+            self.kid,
+            self.ca_pub(),
+            set(&[ALICE_ORIGIN_GID]),
+            PermMask::ALL_V1,
+        )
+        .expect("trusted provider")
     }
 
     pub fn registry(&self) -> ProviderRegistry {
@@ -507,26 +628,44 @@ impl PartnerAuthority {
         registry
     }
 
-    /// Issue a flat `R9-ROADS-01` leaf with a 2-of-3 FROST signature.
-    pub fn issue_user_cert(&mut self, serial: u32, roads_uid: u32, claims: u64) -> MeshCert {
-        let node_seed = derive_seed(b"partner node", self.domain, roads_uid);
-        let (static_x25519_pub, _node_id) = domctl::gen_node(&node_seed);
+    fn node_seed(&self, roads_uid: Uid) -> [u8; 32] {
+        derive_seed(b"partner node", self.domain, roads_uid.get())
+    }
+
+    /// The deterministic X25519 peer key an authenticated channel presents.
+    pub fn peer_pub(&self, roads_uid: Uid) -> [u8; 32] {
+        X25519.pubkey_from_secret(&self.node_seed(roads_uid))
+    }
+
+    /// Issue a flat canonical user credential with a 2-of-3 FROST signature.
+    pub fn issue_user_cert(
+        &mut self,
+        serial: u64,
+        roads_uid: Uid,
+        groups: IdSet64,
+    ) -> ParsedCredential {
+        let static_x25519_pub = X25519.pubkey_from_secret(&self.node_seed(roads_uid));
+        let beacon_signing_pub = DalekEd25519.pubkey_from_seed(&derive_seed(
+            b"partner beacon",
+            self.domain,
+            roads_uid.get(),
+        ));
         let unsigned = UnsignedRoadsCert::new_user(
             self.kid,
             1,
             100,
             serial,
             roads_uid,
-            false,
-            claims,
+            groups,
             self.roads_hash,
             static_x25519_pub,
+            beacon_signing_pub,
         )
-        .expect("unsigned roads cert");
+        .expect("unsigned canonical roads credential");
         self.sign_mesh_cert(unsigned)
     }
 
-    fn sign_mesh_cert(&mut self, unsigned: UnsignedRoadsCert) -> MeshCert {
+    fn sign_mesh_cert(&mut self, unsigned: UnsignedRoadsCert) -> ParsedCredential {
         let request = self.next_request();
         self.signer.begin_mesh_cert(request, unsigned).expect("begin FROST certificate");
         let nonces = self.commit_round1(request);
@@ -541,14 +680,15 @@ impl PartnerAuthority {
                 .expect("key package")
                 .clone();
             let share = frost::sign(&package, &nonce, &key_package).expect("FROST share");
-            self.signer
+            let _ = self
+                .signer
                 .submit_frost_round2(operator_uid(identifier), request, &share.to_bytes())
                 .expect("submit FROST share");
         }
-        self.signer.finish_mesh_cert(request).expect("finish FROST certificate")
+        self.signer.finish_mesh_cert(request).expect("finish FROST credential")
     }
 
-    /// Publish the next CRL with a 2-of-3 FROST signature.
+    /// Publish the next canonical CRL with a 2-of-3 FROST signature.
     pub fn publish_crl(&mut self, publisher: &mut CrlPublisher) -> PublishedCrl {
         let request = self.next_request();
         self.signer.begin_crl(request, publisher).expect("begin FROST CRL");
@@ -564,7 +704,8 @@ impl PartnerAuthority {
                 .expect("key package")
                 .clone();
             let share = frost::sign(&package, &nonce, &key_package).expect("FROST share");
-            self.signer
+            let _ = self
+                .signer
                 .submit_frost_round2(operator_uid(identifier), request, &share.to_bytes())
                 .expect("submit FROST share");
         }
@@ -622,47 +763,37 @@ impl PartnerAuthority {
     }
 }
 
-fn operator_uid(identifier: u16) -> u32 {
-    3000 + u32::from(identifier)
+fn operator_uid(identifier: u16) -> Uid {
+    Uid::new(3000 + u64::from(identifier)).expect("nonzero operator uid")
 }
 
-/// Verify a `partner.r9` leaf and report the tier it is cryptographically
+/// Verify a `partner.r9` credential and report the tier it is cryptographically
 /// entitled to.
-pub fn classify_partner(registry: &ProviderRegistry, cert: &MeshCert) -> Tier {
-    classify(Some(cert), &hash_auth_domain(LAB_DOMAIN), registry)
+pub fn classify_partner(registry: &ProviderRegistry, cert: &ParsedCredential) -> Tier {
+    classify(Some(cert.leaf()), &hash_auth_domain(LAB_DOMAIN), registry)
 }
 
-/// The local principal a verified federated identity enters as.
+/// The explicit local caller a verified federated identity enters as.
 ///
-/// A registered provider user keeps the high-partition UID `r9-rbac`
-/// derived.  An unregistered remote user is attenuated to the policy's
-/// synthetic guest UID (`9999`); it never enters the native or federated UID
-/// partitions and cannot be mistaken for an accountable principal.
-pub fn ingress_caller(policy: &DecodedPolicy, identity: &FederatedIdentity) -> RbacCaller {
-    match policy.principal(identity.provider_slot, identity.roads_uid) {
-        // The server indexes federated callers by the UID in the signed
-        // policy row; `r9-roads` also derives a high-partition UID, but from
-        // the provider hash rather than the local domain hash.
-        Some(principal) => RbacCaller::federated(principal.mapped_local_uid, identity.claims_mask),
-        None => RbacCaller::native(UNREGISTERED_LOCAL_UID),
-    }
+/// The signed policy's `PrincipalTable` row must exist for the exact
+/// `(provider_slot, origin uid)` tuple; the caller carries that slot, the
+/// full-width origin UID, and the full-width granted origin groups.  An absent
+/// row is denied outright (no derived UID and no anonymous downgrade).
+pub fn ingress_caller(policy: &DecodedPolicy, identity: &FederatedIdentity) -> Option<RbacCaller> {
+    policy.principal(identity.provider_slot, identity.roads_uid).map(|_| {
+        RbacCaller::federated(
+            identity.provider_slot,
+            identity.roads_uid,
+            identity.granted_groups.clone(),
+        )
+    })
 }
 
-/// The mapped UID carried by the signed policy's principal row.
-pub fn policy_mapped_uid(policy: &DecodedPolicy, identity: &FederatedIdentity) -> Option<u32> {
+/// The explicit mapped UID carried by the signed policy's principal row.
+pub fn policy_mapped_uid(policy: &DecodedPolicy, identity: &FederatedIdentity) -> Option<Uid> {
     policy
         .principal(identity.provider_slot, identity.roads_uid)
-        .map(|principal| principal.mapped_local_uid)
-}
-
-/// The 9P attach name for a verified federated identity.
-pub fn ingress_uname(policy: &DecodedPolicy, identity: &FederatedIdentity) -> String {
-    let caller = ingress_caller(policy, identity);
-    if caller.uid == UNREGISTERED_LOCAL_UID {
-        format!("native:{UNREGISTERED_LOCAL_UID}")
-    } else {
-        format!("federated:{}:{}", caller.uid, identity.claims_mask)
-    }
+        .map(|principal| principal.mapped_uid)
 }
 
 /// Whether the identity has an explicit policy row.
@@ -670,27 +801,58 @@ pub fn is_registered(policy: &DecodedPolicy, identity: &FederatedIdentity) -> bo
     policy.principal(identity.provider_slot, identity.roads_uid).is_some()
 }
 
-/// The local UID `r9-roads` derives for a partner principal.
-pub fn expected_mapped_uid(partner: &PartnerAuthority, roads_uid: u32) -> u32 {
-    derive_federated_local_uid(&partner.roads_hash, 1, roads_uid)
+struct PartnerEmptyRevocations {
+    domain: Domain,
 }
 
-/// Verify a partner CRL image and return its mirror.
+impl Revocations for PartnerEmptyRevocations {
+    fn domain(&self) -> Domain {
+        self.domain
+    }
+
+    fn min_valid_epoch(&self) -> u16 {
+        1
+    }
+
+    fn is_certificate_revoked(&self, _: CertificateRef) -> bool {
+        false
+    }
+
+    fn is_user_revoked(&self, _: Domain, _: Uid) -> bool {
+        false
+    }
+}
+
+/// Verify a partner canonical CRL image and return its mirror.
 pub fn verify_partner_crl(
     partner: &PartnerAuthority,
     bytes: &[u8],
     min_seq: u64,
 ) -> Result<CrlMirror, FederationError> {
-    verify_crl_mirror(&DalekEd25519, &partner.trusted_provider(), bytes, min_seq, 0, 0)
+    verify_crl_mirror(&partner.trusted_provider(), bytes, min_seq, PARTNER_NOW_SEC, PARTNER_NOW_SEC)
 }
 
-/// Verify a partner leaf through `r9-roads`.
+/// Verify a partner leaf credential through `r9-roads`.
 pub fn verify_partner_leaf(
     partner: &PartnerAuthority,
-    cert: &MeshCert,
-    crl: Option<&RoaringSet>,
+    cert: &ParsedCredential,
+    crl: Option<&CrlMirror>,
 ) -> Result<FederatedIdentity, FederationError> {
-    verify_federated_cert(&DalekEd25519, cert, &partner.registry(), 10, crl, None)
+    let Subject::User(roads_uid) = cert.leaf().fields.subject else {
+        return Err(FederationError::MissingUserRole);
+    };
+    let peer_pub = partner.peer_pub(roads_uid);
+    let registry = partner.registry();
+    match crl {
+        Some(mirror) => {
+            let fresh = mirror.fresh(PARTNER_NOW_SEC)?;
+            verify_federated_cert(cert, &registry, &peer_pub, 10, &fresh)
+        }
+        None => {
+            let empty = PartnerEmptyRevocations { domain: Domain(partner.roads_hash) };
+            verify_federated_cert(cert, &registry, &peer_pub, 10, &empty)
+        }
+    }
 }
 
 /// The in-memory Fossil filesystem served by `fossilsrv`.
@@ -739,15 +901,22 @@ impl FossilImage {
         self.open_with_trust(policy, None)
     }
 
+    /// Open the raw filesystem over a copy of the image, with `policy`
+    /// attached, for callers that present an explicit verified `RbacCaller`.
+    pub fn open_fs(&self, policy: &CompiledPolicy) -> MemFs {
+        let device = MemDevice::from_bytes(&self.bytes);
+        let mut fs = MemFs::open(device, FS_OPTIONS).expect("open fossil image");
+        fs.attach_rbac(policy.clone());
+        fs
+    }
+
     /// Open a session whose `/adm/ctl` `rbac-reload` trusts `trust_key`.
     pub fn open_with_trust(
         &self,
         policy: &CompiledPolicy,
         trust_key: Option<[u8; 32]>,
     ) -> P9Session<LabHandler> {
-        let device = MemDevice::from_bytes(&self.bytes);
-        let mut fs = MemFs::open(device, FS_OPTIONS).expect("open fossil image");
-        fs.attach_rbac(policy.clone());
+        let fs = self.open_fs(policy);
         let handler = LabHandler::new(fs, FS_OPTIONS, DEFAULT_CTL.to_vec(), trust_key);
         P9Session::new(handler)
     }

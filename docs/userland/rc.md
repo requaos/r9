@@ -1,7 +1,7 @@
 # `rc` language and shell
 
 > **Status:** Current implementation; verification boundaries noted below.
-> **Verified against:** `5e2d25a57f0a45b2946e61298e87039cd68fdf5c`.
+> **Verified against:** 2026-12-28 source review; the host verification runs below are dated records and were not rerun for this documentation edit.
 > **Scope:** The complete r9 `rc` language, process model, builtins, startup, environment, traps, and descriptor idioms. Interactive line editing, highlighting, completion, history, and Starship integration are extensions in [§17](#17-interactive-and-prompt-extensions), not additions to the base grammar. The full Starship TOML schema is outside this page.
 
 `rc` is r9's Plan 9 shell. It is a list-oriented, byte-string language, not a POSIX shell with different punctuation. Its important distinctions are:
@@ -29,7 +29,7 @@ The normative implementation is the Rust crate under [`sys/src/libstd_r9/example
 | Staged startup script | [`xtask/fixtures/root/rc/lib/rcmain`](../../xtask/fixtures/root/rc/lib/rcmain) |
 | Host oracle tables | [`lex.tsv`](../../sys/src/libstd_r9/examples/rc/tests/oracle/lex.tsv), [`parse.tsv`](../../sys/src/libstd_r9/examples/rc/tests/oracle/parse.tsv), [`expand.tsv`](../../sys/src/libstd_r9/examples/rc/tests/oracle/expand.tsv), [`exec.tsv`](../../sys/src/libstd_r9/examples/rc/tests/oracle/exec.tsv) |
 
-The original porting analysis is in [Phase 11 research](../../.planning/phases/11-stage-p2-track-p-base-cli/11-RESEARCH.md). Current source takes precedence where the implementation has since changed.
+The original porting analysis is preserved in the [base CLI research record](../../.planning/phases/11-stage-p2-track-p-base-cli/11-RESEARCH.md). Current source takes precedence where the implementation has since changed.
 
 ## 1. Evidence and example conventions
 

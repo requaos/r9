@@ -16,6 +16,8 @@ r9-cmdlib = { path = "../cmdlib", features = ["live"] }
 # The mesh session (noise_ik handshake, group gate, sealed stream) for
 # rexexec and rx.
 meshsession = { path = "../meshsession" }
+# Canonical protected-profile byte-session/admission handoff for rexec.
+cpusrv = { path = "../cpusrv" }
 crypto = { path = "../../../../../crypto" }
 # newns for listen's becomenone: the namespace file and its live calls.
 init = { path = "../init" }
@@ -55,6 +57,11 @@ ssh-cipher = { version = "=0.4.0", default-features = false, features = ["chacha
 [dev-dependencies]
 # The real factotum core drives rx and rexexec end to end in the tests.
 factotum = { path = "../factotum" }
+# Canonical directory, unified RBAC, and identity-set fixtures for the real
+# profile tests.
+ds = { path = "../../../../../ds" }
+r9-identity-store = { path = "../../../lib/r9-identity-store" }
+r9-rbac = { path = "../../../lib/r9-rbac" }
 
 [profile.dev]
 panic = "abort"

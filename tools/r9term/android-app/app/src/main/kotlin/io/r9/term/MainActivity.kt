@@ -99,6 +99,7 @@ private fun R9TermApp(
     val certified = managed?.keySet()?.any { it.startsWith("r9_") } == true
     val scope = rememberCoroutineScope()
     var sessionId by remember { mutableIntStateOf(0) }
+    var pendingOfflineUri by remember { mutableStateOf<String?>(null) }
     var status by remember { mutableStateOf(when {
         !nativeReady -> "JNI library missing"
         certified -> "managed profile"
@@ -106,7 +107,7 @@ private fun R9TermApp(
     }) }
     var scanner by remember { mutableStateOf(false) }
     var enrollmentState by remember { mutableStateOf(enrollment.load()) }
-    var userName by remember { mutableStateOf(enrollmentState?.uname ?: "glenn") }
+    var userName by remember { mutableStateOf(enrollmentState?.user ?: "glenn") }
     var surfaceView by remember { mutableStateOf<RioSurfaceView?>(null) }
 
     val safPicker = rememberLauncherForActivityResult(
@@ -120,6 +121,32 @@ private fun R9TermApp(
     val notificationPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { }
+    val offlinePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val scanUri = pendingOfflineUri
+        pendingOfflineUri = null
+        if (uri == null || scanUri == null) {
+            status = "offline enrollment cancelled"
+            return@rememberLauncherForActivityResult
+        }
+        status = "verifying offline enrollment file..."
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw java.io.IOException("could not read enrollment file")
+                    enrollment.enroll(scanUri, userName, offlineBundle = bytes)
+                }
+            }
+            result.onSuccess {
+                enrollmentState = it
+                status = "enrolled ${it.domain} (SAS checked)"
+            }.onFailure {
+                status = "enrollment refused: ${it.message}"
+            }
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize().background(RioCream)) {
         Row(
@@ -170,7 +197,7 @@ private fun R9TermApp(
                                         requireNotNull(config.getString("r9_endpoint")),
                                         requireNotNull(config.getString("r9_domain")),
                                         userName,
-                                        requireNotNull(config.getString("r9_profile_v2")),
+                                        requireNotNull(config.getString("r9_profile")),
                                         requireNotNull(config.getString("r9_factotum_rpc")),
                                     )
                                 }
@@ -178,16 +205,22 @@ private fun R9TermApp(
                                 val key = enrollment.privateKey(record)
                                     ?: error("no sealed domain key")
                                 try {
+                                    val userCred = enrollment.credentialBytes(record.userCredDigestHex)
+                                        ?: error("missing user credential companion")
+                                    val gatewayCred = enrollment.credentialBytes(record.gatewayCredDigestHex)
+                                        ?: error("missing gateway credential companion")
+                                    val rootPin = hexToBytes(record.rootIssuerHex) +
+                                        hexToBytes(record.rootEd25519PubHex)
                                     NativeBridge.nativeConnect(
                                         record.endpoint,
                                         record.domain,
                                         userName,
                                         key,
-                                        hexToBytes(record.userCertHex),
-                                        hexToBytes(record.edgeCertHex),
-                                        record.caKid,
-                                        hexToBytes(record.caPubHex),
-                                        record.epoch,
+                                        userCred,
+                                        gatewayCred,
+                                        record.rootKid,
+                                        rootPin,
+                                        record.observedEpoch,
                                         null,
                                     )
                                 } finally {
@@ -311,16 +344,24 @@ private fun R9TermApp(
         QrEnrollmentScreen(
             onDecoded = { uri ->
                 scanner = false
-                status = "verifying ${uri.take(24)}..."
+                status = "verifying invitation..."
                 scope.launch {
-                    val result = withContext(Dispatchers.IO) {
-                        runCatching { enrollment.enroll(uri, userName) }
+                    val kind = withContext(Dispatchers.IO) {
+                        runCatching { enrollment.preview(uri)?.optString("kind") }.getOrNull()
                     }
-                    result.onSuccess {
-                        enrollmentState = it
-                        status = "enrolled ${it.domain} (SAS checked)"
-                    }.onFailure {
-                        status = "enrollment refused: ${it.message}"
+                    if (kind == "offline-file") {
+                        pendingOfflineUri = uri
+                        offlinePicker.launch(arrayOf("*/*"))
+                    } else {
+                        val result = withContext(Dispatchers.IO) {
+                            runCatching { enrollment.enroll(uri, userName) }
+                        }
+                        result.onSuccess {
+                            enrollmentState = it
+                            status = "enrolled ${it.domain} (SAS checked)"
+                        }.onFailure {
+                            status = "enrollment refused: ${it.message}"
+                        }
                     }
                 }
             },

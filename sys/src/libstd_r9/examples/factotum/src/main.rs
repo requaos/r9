@@ -16,6 +16,41 @@
 
 #![allow(unexpected_cfgs)]
 
+#[allow(dead_code)]
+fn validate_cli(rest: &[String]) -> Result<(), String> {
+    if matches!(rest.first().map(String::as_str), Some("receive-v3" | "restore-v3" | "login-v3")) {
+        return Err("versioned subcommands are removed; use receive, restore, or login".into());
+    }
+    if rest.iter().any(|a| a == "-2" || a.starts_with("-2") && a.len() > 2) {
+        return Err("factotum -2 is removed; use -P <profile> or --profile <profile>".into());
+    }
+    if rest.iter().any(|a| a == "--profile-v2" || a.starts_with("--profile-v2=")) {
+        return Err("profile-v2 is removed; use -P or --profile".into());
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn normalize_cli_args(rest: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(rest.len());
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = &rest[i];
+        if let Some(value) = arg.strip_prefix("--profile=") {
+            out.push("-P".to_string());
+            out.push(value.to_string());
+        } else if arg == "--profile" && i + 1 < rest.len() {
+            out.push("-P".to_string());
+            out.push(rest[i + 1].clone());
+            i += 1;
+        } else {
+            out.push(arg.clone());
+        }
+        i += 1;
+    }
+    out
+}
+
 #[cfg(target_os = "r9")]
 mod r9_shell {
     use std::fs::{File, OpenOptions};
@@ -36,7 +71,7 @@ mod r9_shell {
         FileFactotum, LOGIN_KEYS, STALE_CRL_WARNING, console_login, load_public_keys, session_env,
     };
     use factotum::ndb;
-    use factotum::proto::noise_ik_v2::{Provider, Resident};
+    use factotum::proto::noise_ik::{Provider, Resident};
     use factotum::rpc::SegmentRole;
     use factotum::wire::{AERRLEN, AUTH_ERR, AUTH_OK, NVRSAFE_LEN, Nvrsafe, TICKETLEN, TICKREQLEN};
     use r9_cmdlib::{ArgParser, quote};
@@ -533,7 +568,7 @@ mod r9_shell {
             let (cap, hash) = factotum::cap::mkcap_with_random(&read_user(), &to, &once);
             post("#¤/caphash", &[hash.as_slice(), b"principal", &snapshot].concat())?;
             let mut job = Job(Command::new("/bin/factotum")
-                .arg("restore-v3")
+                .arg("restore")
                 .stdin(std::process::Stdio::piped())
                 .spawn()
                 .map_err(|e| e.to_string())?);
@@ -572,7 +607,7 @@ mod r9_shell {
         use crypto::identity::login::{ParsedLogin, SessionId};
         use r9_cmdlib::auth::{Identity, live::LiveIdentity};
         let [config, cmd, argv @ ..] = args else {
-            return Err("usage: factotum login-v3 /profile /command [args...]".into());
+            return Err("usage: factotum login /profile /command [args...]".into());
         };
         if !Path::new(config).is_absolute() || !Path::new(cmd).is_absolute() {
             return Err("absolute paths required".into());
@@ -699,7 +734,7 @@ mod r9_shell {
 
     fn usage(argv0: &str) -> ExitCode {
         eprintln!(
-            "usage: {argv0} [-DLSdknpu] [-a authaddr] [-m mtpt] [-s service] [-v vault] [-2 config]"
+            "usage: {argv0} [-DLSdknpu] [-a authaddr] [-m mtpt] [-s service] [-v vault] [-P profile]"
         );
         eprintln!("or    {argv0} -g 'params'");
         ExitCode::FAILURE
@@ -709,15 +744,19 @@ mod r9_shell {
         let mut raw_args = std::env::args();
         let argv0 = raw_args.next().unwrap_or_else(|| "factotum".to_string());
         let rest: Vec<String> = raw_args.collect();
-        if rest.first().is_some_and(|s| s == "receive-v3") {
+        if let Err(e) = crate::validate_cli(&rest) {
+            eprintln!("{argv0}: {e}");
+            return ExitCode::FAILURE;
+        }
+        if rest.first().is_some_and(|s| s == "receive") {
             return receive_job(&rest[1..]).unwrap_or_else(|e| {
-                eprintln!("receive-v3: {e}");
+                eprintln!("receive: {e}");
                 ExitCode::FAILURE
             });
         }
-        if rest.as_slice() == ["restore-v3"] {
+        if rest.as_slice() == ["restore"] {
             return restore_job().unwrap_or_else(|e| {
-                eprintln!("restore-v3: {e}");
+                eprintln!("restore: {e}");
                 ExitCode::FAILURE
             });
         }
@@ -727,9 +766,9 @@ mod r9_shell {
                 ExitCode::FAILURE
             });
         }
-        if rest.first().map(String::as_str) == Some("login-v3") {
+        if rest.first().map(String::as_str) == Some("login") {
             return certified_login(&rest[1..]).unwrap_or_else(|e| {
-                eprintln!("login-v3: {e}");
+                eprintln!("login: {e}");
                 ExitCode::FAILURE
             });
         }
@@ -750,11 +789,12 @@ mod r9_shell {
         let mut vault: Option<String> = None;
         let mut profile = None;
 
-        let mut parser = ArgParser::new(&rest);
+        let normalized = crate::normalize_cli_args(&rest);
+        let mut parser = ArgParser::new(&normalized);
         while let Some(opt) = parser.next_flag() {
             match opt {
                 'D' => {}
-                '2' if profile.is_none() => match parser.earg() {
+                'P' if profile.is_none() => match parser.earg() {
                     Ok(v) if Path::new(v).is_absolute() => profile = Some(v.to_string()),
                     _ => return usage(&argv0),
                 },
@@ -910,7 +950,7 @@ mod r9_shell {
                         std::process::exit(1);
                     };
                     child_fs.env_mut().profile = Some(Arc::new(Mutex::new(resident)));
-                    child_fs = child_fs.with_noise_v2();
+                    child_fs = child_fs.with_noise();
                 }
                 let child_posting = posting_opt.take();
                 let code = match r9_9p::serve(&mut child_conn, &mut child_fs) {
@@ -956,4 +996,45 @@ fn main() -> std::process::ExitCode {
 fn main() -> std::process::ExitCode {
     eprintln!("factotum shell is r9-only; run host unit tests with `cargo test --lib`");
     std::process::ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn rejects_legacy_dash_two_and_v3_subcommands() {
+        for bad in [
+            vec!["-2", "/profile"],
+            vec!["-2/profile"],
+            vec!["receive-v3", "ip:1", "/profile"],
+            vec!["restore-v3"],
+            vec!["login-v3", "/profile", "/bin/cat"],
+            vec!["--profile-v2", "/profile"],
+        ] {
+            assert!(validate_cli(&args(&bad)).is_err(), "{bad:?}");
+        }
+        for good in [
+            vec!["-P", "/profile"],
+            vec!["--profile", "/profile"],
+            vec!["--profile=/profile"],
+            vec!["receive", "ip:1", "/profile"],
+            vec!["restore"],
+            vec!["login", "/profile", "/bin/cat"],
+        ] {
+            assert!(validate_cli(&args(&good)).is_ok(), "{good:?}");
+        }
+        assert_eq!(
+            normalize_cli_args(&args(&["--profile=/p", "-s", "x"])),
+            args(&["-P", "/p", "-s", "x"])
+        );
+        assert_eq!(
+            normalize_cli_args(&args(&["--profile", "/p"])),
+            args(&["-P", "/p"])
+        );
+    }
 }

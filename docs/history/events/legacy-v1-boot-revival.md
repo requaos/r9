@@ -7,7 +7,7 @@
 
 ## Driving plan and event boundary
 
-The first milestone revived a dormant Harvey build while creating a Rust kernel that could run a small, donor-built Plan 9 userland. The work joined five executed feature tracks: reproducible 9k amd64 builds, a pinned 9front aarch64 toolchain and libc, QEMU `virt` platform bring-up, measured userspace exec/ABI, and one-command shell integration. Phase identifiers are retained only as record locators; this event is ordered by its landing and verification dates.
+The first milestone revived a dormant Harvey build while creating a Rust kernel that could run a small, donor-built Plan 9 userland. The work joined five executed workstreams: reproducible 9k amd64 builds, a pinned 9front aarch64 toolchain and libc, QEMU `virt` platform bring-up, measured userspace exec/ABI, and one-command shell integration. Original record identifiers are locators only; this event is ordered by its landing and verification dates.
 
 The milestone archive records 38 plans and 91 tasks. Its closeout was an **override closeout**: some earlier verification files were stale after shared files changed, but the final shell and hosted-CI integration evidence was green. That is different from claiming every earlier report remained current at milestone close.
 
@@ -38,7 +38,7 @@ The retrospective also records real defects caught by the gates: trap-return reg
 ## Deferrals and superseding decisions
 
 - The flake pin deliberately remained behind r9 HEAD; advancing it required fresh hosted evidence. The v3.0 harness later reversed ownership so **r9**, not Harvey, owned the composed gates.
-- The initial system depended on Harvey C userland and a small measured syscall set. Later `libstd_r9`, native ELF64, Track P, and Harvey retirement replaced that integration model.
+- The initial system depended on Harvey C userland and a small measured syscall set. Later `libstd_r9`, native ELF64, and the native-userland Harvey retirement replaced that integration model.
 - The milestone did not provide SMP, a general Rust standard library, distributed mesh identity, persistent storage, or native self-hosting.
 
 ## Current documentation

@@ -19,8 +19,9 @@ Status: frozen M0 contract.
 
 ## 2. Decoder and collector contracts
 
-- Strict decoder: hard caps `MAX_RECORD_BYTES = 144`, `MAX_RECORDS_PER_READ =
-  512`, `MAX_RESPONSE_BYTES = 73_728` (512 * 144, framing excluded); rejects
+- Strict decoder: hard caps `MAX_RECORD_BYTES = 152` (`R9CF0001`),
+  `R9MS_RECORD_BYTES = 104`, `MAX_RECORDS_PER_READ = 512`, and
+  `MAX_RESPONSE_BYTES = 77_824` (512 * 152, framing excluded); rejects
   wrong magic/version/reserved bytes/unaligned offsets/short buffers/trailing
   bytes; malformed response is an error sample, never an empty table.
 - Pagination: aligned whole-record reads until a consistent snapshot completes;
@@ -118,8 +119,8 @@ Graph/state rules:
   a freshly constructed force solver with different retained velocities.
 - Inspector shows regime, four base values (Critical/Member/Roads/Anon),
   elastic ceilings where applicable, Member `0.65x bulk / 1.00x meta` in
-  heavy regime, Anon bulk gating, full policy sequence/checked v1 narrow
-  sequence, Q8 anchor, and reconstruction provenance.
+  heavy regime, Anon bulk gating, full `u64` policy sequence and checked
+  R9MS narrow sequence, Q8 anchor, and reconstruction provenance.
 
 ## 5. Authenticated principal-capability bridge and inference controls
 
@@ -142,9 +143,10 @@ Graph/state rules:
   presentation. Tests use synthetic fixtures only; no model weights are
   downloaded.
 - An executable fixture in `fixtures/inference-bridge-v1.json` pins:
-  valid anonymous denial, valid member ownership, federated provider identity,
-  system pool no-implicit-permission, policy generation across `u32::MAX` /
-  `2^32`, missing bridge fail-closed, and uname-spoof rejection.
+  explicit full-width principal/mapped UID capability claims, anonymous denial,
+  valid member ownership, federated provider identity, system pool
+  no-implicit-permission, policy generation across `u32::MAX` / `2^32`,
+  missing bridge fail-closed, and uname-spoof rejection.
 
 ## 6. Fixture vertical slice
 

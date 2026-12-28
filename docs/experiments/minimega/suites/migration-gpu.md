@@ -1,10 +1,10 @@
 # `migration.gpu` suite
 
-> **Status:** Planning only; both flows are proposed and unexecuted.
-> **Verified against:** the planning package dated 2026-12-27.
+> **Status:** Planning only; both flows are proposed and unexecuted on minimega.
+> **Reference baseline:** canonical identity-bearing migration, Venus/GPU, and host migration fixtures as of 2026-12-28.
 > **Scope:** Mid-token inference-stage migration and graphical rio round-trip migration.
 
-The proposed subset requires Venus/GPU capability on the terminal and compute guests. `venti01` supplies model weights but must not receive a weight copy during C5; the display/input path remains attached to the application across C6.
+The proposed subset requires Venus/GPU capability on the terminal and compute guests. `venti01` supplies model weights but must not receive a weight copy during inference-stage migration; the display/input path remains attached to the application across the rio round-trip. Process state in these flows uses canonical `R9PSNAP\0` with the mandatory `R9LOGIN\0` identity block; anonymous or missing-identity transfer is rejected. Current `tools/mig-verify` host fixtures cover Venus freeze, state replay, and Venti weight skipping; the live graphical round-trip and all minimega runs remain unexecuted.
 
 ```mermaid
 flowchart LR
@@ -22,7 +22,7 @@ flowchart LR
 
 ## `mig.c5-infer-stage`
 
-**Functional oracle:** Migrate inference stage 1 mid-token while stage 2 remains remote; skip Venti weight copying, replay Venus pipelines, preserve monotonic fences, and match reference tokens bit-for-bit. ADR Gate 4b is an alias of this ID.
+**Functional oracle:** Migrate inference stage 1 mid-token while stage 2 remains remote; skip Venti weight copying, replay Venus pipelines, preserve monotonic fences, and match reference tokens bit-for-bit.
 
 This **proposed flow** pauses during token generation, not between requests, and verifies that stage 2's identity/session and Venti weight-open counts remain unchanged.
 
@@ -41,21 +41,21 @@ sequenceDiagram
   Note over R,G: Proposed stimulus and messages
   S->>I2: Stream mid-token activations over established channel
   R->>S: Freeze stage 1 during token and checkpoint KV and pipeline state
-  S->>T: Migrate stage 1 state without copying Venti weights
+  S->>T: Migrate stage 1 state with canonical R9PSNAP and R9LOGIN identity without copying Venti weights
   T->>G: Replay Venus pipelines and continue monotonic fence sequence
   T->>I2: Resume activation stream to same remote stage 2
   I2-->>T: Continue token generation from migrated state
   R->>V: Verify no weight copy occurred
   Note over R,G: Proposed assertions
   R->>R: Verify mid-token migration and stage 2 remained remote
-  R->>R: Verify zero Venti weight copying pipeline replay and monotonic fences
+  R->>R: Verify canonical identity snapshot zero Venti weight copying pipeline replay and monotonic fences
   R->>R: Compare every generated token bit-for-bit with reference
   Note over R,G: Proposed teardown
   R->>G: Preserve token streams fence traces weight counters and pipeline logs
   R->>R: Stop pipeline and clean isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#52-migrationgpu); [M8 verification plan](../../../r9-m8-cluster-verification-plan.md), line 793.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#52-migrationgpu); [cluster migration verification plan](../../../r9-m8-cluster-verification-plan.md), line 793; [host GPU migration fixture](../../../../tools/mig-verify/README.md).
 
 ## `mig.c6-rio-roundtrip`
 
@@ -91,7 +91,7 @@ sequenceDiagram
   R->>R: Stop app and clean isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#52-migrationgpu); [M8 verification plan](../../../r9-m8-cluster-verification-plan.md), line 794; [real C6 driver requirement](../../../minimega-experiments/VERIFICATION.md#5-mandatory-negative-and-adversarial-checks).
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#52-migrationgpu); [cluster migration verification plan](../../../r9-m8-cluster-verification-plan.md), line 794; [mandatory real-driver checks](../../../minimega-experiments/VERIFICATION.md#5-mandatory-negative-and-adversarial-checks).
 
 ## Benchmarks
 

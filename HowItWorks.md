@@ -64,7 +64,7 @@ blobs and source trees into the root image.
 `cargo xtask ureg-check` compares the two register layouts with the pinned
 `sys/bootstrap/{arm64,amd64}/include/ureg.h` headers (35 and 26 fields).
 
-### The launch base (LB-1 … LB-4)
+### The launch base
 
 A gate on the common base is an r9 Nix configuration under `gates/nix/` (a
 node module and a venue). `nix/launch/plan.nix` composes the boot string, root
@@ -81,15 +81,14 @@ supervisor at `/srv/r9-sup.ctl`. It binds the generation's `sw/<objtype>/bin`
 before `/bin`, runs the three hook phases (`boot.preActivationCommands`,
 `system.activationScripts.<name>` in name order, `boot.postBootCommands`), and
 keeps units alive. A root with no `/cfg/r9` gets no bootstrap, so paqfs gates
-stay unchanged. LB-1 landed the activation, hooks and supervisor; the wave-2
-work (boot unsealing, key genesis, fleet agent) is in `r9-rebuild`'s
-`nvram.rs`, `bootstrap.rs` and `agent.rs`; LB-3 landed `r9Image`, the venue,
-`r9-vm` and the prelude. LB-4 moved the family: at the close the flake has 61
-`boot-r9-*` attrs, 38 on the `r9-vm` base (including the desktop aliases and
-`boot-r9-x64`'s release app) and 23 still on legacy scripts with the
-blockers/paqfs exceptions recorded in `docs/r9-x64-gate-venues.md`; S-C
-retired the legacy paqfs desktop path. The wave records are in
-`docs/launch-base/` and `docs/r9-x64-gate-venues.md`.
+stay unchanged. The activation, hooks and supervisor landed first; boot
+unsealing, key genesis and the fleet agent are in `r9-rebuild`'s `nvram.rs`,
+`bootstrap.rs` and `agent.rs`, followed by `r9Image`, the venue, `r9-vm` and
+the prelude. At this baseline the flake has 61 `boot-r9-*` attrs, 38 on the
+`r9-vm` base (including the desktop aliases and `boot-r9-x64`'s release app)
+and 23 still on older scripts with the blockers/paqfs exceptions recorded in
+`docs/r9-x64-gate-venues.md`; the older paqfs desktop path is retired. The
+landing records are in `docs/launch-base/` and `docs/r9-x64-gate-venues.md`.
 
 ## aarch64
 
@@ -192,7 +191,7 @@ instruction-cache invalidation. `vm.rs` and `aead_fault.rs` use separate
 `CTR_EL0` strides: `4 << DminLine` for `DC CVAU`, `4 << IminLine` for
 `IC IVAU`, with `DSB ISH` between passes and `DSB ISH; ISB` at the end.
 
-### The virtio-blk disks (Phase 13, plan 13-01)
+### The virtio-blk disks
 
 `platform/virt/pci.rs`'s DTB walk goes on past the NIC: each virtio-blk disk it
 meets (`1af4:1001` or `1af4:1042`) is printed, its INTA route decoded, and
@@ -210,14 +209,13 @@ gate on this architecture is `boot-r9-sd`.
 ## userland — a program with std
 
 A Rust program using ordinary `std` runs on r9 as a static ELF64
-(Phase 9, plan 09-01; the format itself since plan 09-18 — before it a
-Plan 9 `a.out` that a converter made).  It is upstream `std` plus an
-overlay:
+(the native executable format; the loader still accepts Plan 9 `a.out`
+binaries).  It is upstream `std` plus an overlay:
 
 - **The targets** (`sys/src/libstd_r9/targets/{x86_64,aarch64}-unknown-r9.json`):
   `"os": "r9"` — a name rustc accepts and does not know — static, rust-lld,
   panic abort, no native thread-local storage, SSE on x86_64 and NEON on
-  aarch64 (`09-01` x86_64, `09-14` aarch64).
+  aarch64.
 - **The overlay** (`sys/src/libstd_r9/overlay/files/std/src/{os,sys}/…`): the r9
   files are placed path-for-path over a copy of the pinned `library/`.
   `xtask/src/std_overlay.rs` patches backend selection, dependencies and
@@ -227,13 +225,13 @@ overlay:
   arguments at SP+8, `SYSCALL`, result in AX; on aarch64 number in X0,
   arguments at SP+8, `SVC #0`, result in X0): dlmalloc over `brk` for
   the heap — and, for a layout of two mebibytes or more, whole pages of
-  one shared segment (the allocator bullet below, plan 09-17) — `errstr`
+  one shared segment (the allocator bullet below) — `errstr`
   interned for `io::Error`, `#c/urandom` for random
   bytes, key-based thread-locals with a table per thread, descriptors 0–2
   for the standard streams, the `[argc][argv…]` block for the arguments,
   and a socket as a conversation of the kernel's ip device (the network
-  bullet below, plan 09-12).
-- **The files** (`sys/fs/r9.rs`, plan 09-07): a `File` is a descriptor
+  bullet below).
+- **The files** (`sys/fs/r9.rs`): a `File` is a descriptor
   read and written by `pread` and `pwrite` at offset −1 (the stream) and
   moved by `seek`; `OpenOptions` keeps std's meanings against the
   kernel's open-or-create (`.create(true)` opens and creates only on
@@ -253,8 +251,8 @@ overlay:
   rustc and passes its result to `os::exit`, which encodes the exit status
   as a Plan 9 message. The linker scripts start the image at `0x10000`
   on aarch64 and `0x200000` on x86_64.
-- **Threads** (`pal/r9/rt.rs`, `thread/r9.rs`, plan 09-08; `RFSTACK`,
-  plan 09-16; the join and the exit, `pal/r9/family.rs`, plan 09-13): a
+- **Threads** (`pal/r9/rt.rs`, `thread/r9.rs`; `RFSTACK`; the join and the
+  exit, `pal/r9/family.rs`): a
   thread is a process the std forks with
   `rfork(RFPROC|RFMEM|RFNOWAIT|RFSTACK)` — the heap and the statics shared
   by physical page (the kernel moves every member's break together when
@@ -269,10 +267,10 @@ overlay:
   is that packet on the
   shared heap: the thread's last step says it is done, freeing the packet
   if nobody waits, and a join that finds the word takes no syscall.  Any
-  other join asks the kernel (plan 09-13): `waitstop` on the thread's
+  other join asks the kernel: `waitstop` on the thread's
   `#p/<pid>/ctl` returns when the thread's process has exited, however it
-  went, and the join is `Err` if the last step never came — until the
-  plan the join was a rendezvous on the packet, which a thread dying
+  went, and the join is `Err` if the last step never came — previously
+  the join was a rendezvous on the packet, which a thread dying
   without its last step never woke.  Thread-locals: a
   256-slot table per thread, found through the pointer in the top eight
   bytes of the thread's own Tos page (the kernel writes nothing there; two
@@ -287,10 +285,10 @@ overlay:
   `/bin/thrtest` (twenty-five checks, four of them a scoped thread
   writing and reading its spawner's frame); its twentieth is a
   detached thread descending past its guard: the kernel names its death by
-  the pid the program printed, and the family goes on; the last five are
-  plan 09-13's — a join answered for a panicked, a faulted and a killed
+  the pid the program printed, and the family goes on; the last five check
+  a join answered for a panicked, a faulted and a killed
   thread, and a child's exit and its abort each ending a sleeping thread.
-- **Sync** (`pal/r9/futex.rs`, `pal/r9/waiters.rs`, plan 09-09): `std`'s
+- **Sync** (`pal/r9/futex.rs`, `pal/r9/waiters.rs`): `std`'s
   mutexes, condition variables, `Once`, the channels and the thread parker
   are upstream's futex-shaped locks, compiled as they are over a futex of
   r9's own.  The kernel's `rendezvous(2)` is symmetric — of two callers
@@ -315,7 +313,7 @@ overlay:
   the kernel with no node to wake them.  The gate's leg is
   `/bin/synctest` (twelve checks; the twelfth is a channel's timed
   receive, the three answers).
-- **Time** (`sys/time/r9.rs`, plan 09-10): `std::time` stands on the
+- **Time** (`sys/time/r9.rs`): `std::time` stands on the
   kernel's two clocks. `Instant::now` uses the processor counter (`RDTSC`
   on x86_64, `CNTVCT_EL0` on aarch64, both via `pal/r9/raw.rs`), scaled by the rate the kernel
   publishes in the Tos (`tos->cyclefreq`, read once into a `OnceLock`):
@@ -329,12 +327,12 @@ overlay:
   where it is used: the gate's leg is `/bin/timetest` (eleven checks) —
   the shortest of five 100 ms sleeps as each clock read it, monotonicity, the
   arithmetic, and a channel's `recv_timeout` and `park_timeout` — and,
-  for the kernel's half of the plan, `#c/bintime`'s three writes and
+  for the kernel's half of this work, `#c/bintime`'s three writes and
   what they refuse (eleven checks).  What
   a sleep is worth is the kernel's tick's, not the clocks': see **The
-  wall clock** below for the two findings this plan left the kernel.
+  wall clock** below for the two findings this work left the kernel.
 - **Processes, the environment and pipes** (`process/r9.rs`,
-  `env/r9.rs`, `pipe/r9.rs`, plan 09-11): a child is a fork and an exec.
+  `env/r9.rs`, `pipe/r9.rs`): a child is a fork and an exec.
   `spawn` builds everything in the parent — the program's name and argv,
   the directory, the environment to write, the streams' descriptors — and
   a waiter thread forks the child (`rfork(RFPROC|RFFDG|RFNAMEG|RFENVG|RFNOTEG|RFREND)`
@@ -349,7 +347,7 @@ overlay:
   every thread is a process, so the waiter thread is the one that awaits
   the child, and it puts the status in a slot the `Child` reads from any
   thread — exact for `try_wait`, and no record left for nobody.  A status
-  is the exit message (D-06): empty is the code 0, a decimal the code,
+  is the exit message: empty is the code 0, a decimal the code,
   anything else a message, read back by `process/r9/waitmsg.rs` (compiled
   on the host too, `xtask/tests/process_waitmsg.rs`).  `Child::kill` writes
   the note `kill` to `/proc/<pid>/note`, and the child ends with that text
@@ -358,19 +356,17 @@ overlay:
   `io::pipe()` is `pipe(2)`: two 4 KiB queues.  A thread's stack is attached
   with `SG_CEXEC`, so an exec'ing child releases every thread's stack.
   The gate's leg is `/bin/proctest` (sixteen checks), run after the exit
-  sweep.  A kill posted at once after the spawn is the child's end since
-  the plan's kernel half, landed at the owner's word: the exec resets its
-  note machinery before its close-on-exec sweep (it stood after it, and
-  dropped 23 of 40 such kills with the old image's notes), and one check
-  posts twenty.  Two more answer what the owner asked of a child keeping
+  sweep.  A kill posted at once after the spawn is the child's end since the kernel
+  fix: the exec resets its note machinery before its close-on-exec sweep
+  (it stood after it, and dropped 23 of 40 such kills with the old image's
+  notes), and one check posts twenty.  Two more answer what the owner asked of a child keeping
   descriptors 0, 1 and 2 alone: such a child spawns and awaits a child of
   its own, and a status's message reaches a file — each stream sent to
   one by the spawner, and the program run from rc with `> file`.  A
   kernel line per exec (`exec: releasing N attached segment(s)`) and
-  what a spawn costs are the plan's findings for the kernel
-  (`09-11-SUMMARY.md`).
-- **The network** (`net/connection/r9.rs` and `net/hostname/r9.rs`,
-  plan 09-12): `std::net` works over the kernel's conversations (ip(3)),
+  what a spawn costs are the kernel findings of the process-spawn work.
+- **The network** (`net/connection/r9.rs` and `net/hostname/r9.rs`):
+  `std::net` works over the kernel's conversations (ip(3)),
   and a socket is one — `TcpStream`, `TcpListener` and `UdpSocket` each
   hold the descriptors of a conversation of the kernel's ip device,
   reached through the floors and nothing else.  `/net/<protocol>/clone`
@@ -402,15 +398,14 @@ overlay:
   and answers `r9` for a blank or unreadable name. The file starts empty.
   The gate's leg is
   `/bin/nettest` (fifteen checks), after the process leg, on a loopback
-  venue the gate sets through `#I0` first.  The plan found two defects in
-  the kernel, each observed in a held guest before it was touched
-  (`09-12-SUMMARY.md`): devip's blocking loops registered smoltcp's
+  venue the gate sets through `#I0` first.  This work found two defects in
+  the kernel, each observed in a held guest before it was touched:
+  devip's blocking loops registered smoltcp's
   one-shot waker after their last look, so a delivery on another CPU in
   between woke nobody (a TCP read slept on a FIN it had); and x86_64's
   net sweep was handed the tick count against a deadline in
-  milliseconds, so it came ten times late.  Both are the plan's kernel
-  half, landed at the owner's word.
-- **The allocator** (`alloc/r9.rs`, plan 09-17): a layout of two
+  milliseconds, so it came ten times late.  Both were fixed in the kernel.
+- **The allocator** (`alloc/r9.rs`): a layout of two
   mebibytes or more is whole pages of one segment of the `shared` class,
   `segattach(2)`'d with `SG_CEXEC` at a process's first allocation —
   before it has a thread, since the kernel shows an attached segment to
@@ -439,7 +434,7 @@ overlay:
   of the kernel's frames are `#c/swap`'s `user` line, which counts every
   frame not free, a page-table page with its page.
 - **Descriptors, the name space, the fork and `r9-9p`** (`os/fd`, `os/r9`,
-  `examples/r9-9p`, plan 09-19): `std::os::fd` provides upstream's
+  `examples/r9-9p`): `std::os::fd` provides upstream's
   `OwnedFd`, `BorrowedFd` and conversion traits over the kernel's
   descriptor numbers (a `dup` shares the open file's one offset, as
   Plan 9's does); `std::os::r9` exposes `bind`, `unmount`, `mount`
@@ -449,14 +444,14 @@ overlay:
   `fork`/`wait`/`WaitMsg` — `fork` takes a closure `FnOnce() -> !`, and
   the child detaches its parent's shared allocator arena via
   `alloc::left_the_parent()` before any child code runs.  `os/fd` and
-  `os/r9` are the overlay lint's two signature directories (D-22: `unsafe
+  `os/r9` are the overlay lint's two signature directories (`unsafe
   fn` declarations under `#![deny(unsafe_op_in_unsafe_fn)]`, no unsafe
   operations, no new floor module).  `examples/r9-9p` is a
   `#![forbid(unsafe_code)]` library beside `cmdlib` implementing the
   9P2000 message codecs, stat records, framing and a synchronous `serve`
   loop over `Handler`. `/bin/srvtest` mounts a Rust 9P server
   on `/mnt` and reading and writing 64 KiB each way through `std::fs`.
-- **A port's shape** (2026-12-06, the backport plan's Initiative 3): a
+- **A port's shape** (2026-12-06): a
   userland tool is a pure core and a thin shell.  The core is
   `src/lib.rs` — ordinary `std` over the readers and writers it is
   handed, nothing of the process's own read there: no argument vector,
@@ -490,7 +485,9 @@ overlay:
   SHA-1/HMAC-SHA1, Plan 9 `enc64`, `mkcap`, the `libauthsrv` wire structs,
   `Nvrsafe`, `/net/cs` + `/lib/ndb/local` auth-server lookup, attribute lists,
   the keyring, `pass`, `p9sk1` (client/server/`speakfor`/`mkserverticket` fallback),
-  `p9any` (v1 server + v1/v2 client), the `rpc`/`ctl` state machine, and
+  `p9any` (v1 server + v1/v2 client), the `rpc`/`ctl` state machine, the
+  canonical mesh identity vault/profile (`R9VAULT\0`, `key proto=mesh_id`),
+  canonical segmented Noise and beacon signing/verification RPCs, and
   `FactotumFs<E: Env>` over `r9_9p::Handler`. The r9 shell (`src/main.rs`) holds the crate's single
   `unsafe` block (calling `std::os::r9::fork` while single-threaded): it opens
   `#¤/caphash`, creates a pipe and optionally posts `/srv/<svc>`. The
@@ -508,7 +505,7 @@ overlay:
   rebuilds, so the build runs the xtask binary as `RUSTC_WRAPPER` and
   takes the cap off the `std` crate's command alone: the overlay's
   `#![forbid(unsafe_code)]` and std's own crate attributes are enforced
-  (until plan 09-07's repair they were declarations).  The SAFETY-comment
+  (previously they were only declarations).  The SAFETY-comment
   rule — clippy's lint, which cannot reach there — is a `cargo xtask
   test` check over the overlay (`xtask/src/overlay_lints.rs`).
 - **The image**: `source = "rust"` entries name guest artifacts. The
@@ -523,7 +520,7 @@ The std backends depend on process-slot reuse, clock and segment syscalls,
 the pager and the file-based network interface. The std and suite gates
 exercise these through guest programs.
 
-- **The exit sweep** (09-02 x86_64, 09-03 aarch64).  A process table
+- **The exit sweep**.  A process table
   slot is used again.  Exit's last step — the root table and the kernel
   stack given back, the slot cleared — does not run on the stack being
   given back: it is deferred to the scheduler stack of the CPU that ran
@@ -546,7 +543,7 @@ exercise these through guest programs.
   the process is built, unmapped at the reap). Both ports reserve **48 KiB
   per kernel stack slot**, including a 4 KiB guard at the bottom (eleven
   mapped pages). The ordinary process limit is 512; `dev_churn` uses 2,048.
-- **The wall clock** (09-04).  x86_64 reads the mc146818 RTC once, at
+- **The wall clock**.  x86_64 reads the mc146818 RTC once, at
   boot, right after the timer (`x86_64/src/platform/q35/rtc.rs`: ports
   0x70/0x71, the update-in-progress waited out, the fields decoded as
   status register B declares them, the century register where it holds
@@ -555,9 +552,9 @@ exercise these through guest programs.
   timer publishes the TSC rate it measured, and exec writes it into
   `tos->cyclefreq` (Tos offset 40).  `#c/bintime` (`port/src/devcons.rs`)
   is 24 bytes — nanoseconds, ticks, the tick rate — in the processor's
-  native byte order (the owner's D-11; the donor's manual page alone
-  says big-endian), whole numbers only, a read leaving the offset alone;
-  the three writes of cons(3) are served since plan 09-10 (D-12, D-15):
+  native byte order (the donor's manual page alone says big-endian),
+  whole numbers only, a read leaving the offset alone;
+  the three writes of cons(3) are served:
   a set, a trim over a period, the clock's rate — the hostowner's, asked
   at the write-open and again at the write.  Behind both architectures'
   clocks is `port/src/tod.rs`: an anchor, the
@@ -574,7 +571,7 @@ exercise these through guest programs.
   proves at boot that the file answers and advances.  aarch64's clock
   was already there (the PL031 RTC and the generic timer).  What the
   clocks are worth, measured against the host's clock when
-  `std::time` was built on them (plan 09-10): the nanosecond clock
+  `std::time` was built on them: the nanosecond clock
   (`nsec()`, and so `Instant` and `SystemTime`) runs at the host's
   rate to within the measurement's half per cent, but stands a whole
   second behind it — the anchor takes the RTC's second without the
@@ -585,10 +582,10 @@ exercise these through guest programs.
   under KVM the TSC-deadline tick is re-armed from the handler's entry
   rather than from the last deadline, so each tick is longer by its
   own interrupt latency (ten ticks 101.1–101.5 ms; fifty took 504–507
-  ms of the host's clock). These are historical measurements
-  (`09-10-SUMMARY.md`), not timing guarantees.
-- **Attached segments** (09-05): `segattach`(30), `segdetach`(31) and
-  `segfree`(32) on both architectures, by the owner's D-04.  The
+  ms of the host's clock). These are historical measurements, not timing
+  guarantees.
+- **Attached segments**: `segattach`(30), `segdetach`(31) and
+  `segfree`(32) on both architectures.  The
   syscall takes five arguments — `(attr, class, va, len, fd)` — with
   `len` the whole 64-bit slot. Individual classes can impose smaller
   limits: `devgpu::MAX_BLOB_BYTES` is 256 MiB. Anonymous classes take
@@ -597,7 +594,7 @@ exercise these through guest programs.
   arithmetic — the classes `memory` and `shared`, `SG_RONLY` and
   `SG_CEXEC`, `va` rounded down and `va + len` rounded up, the overlap
   test, the hole search for `va` 0 from the stack segment's base
-  downward, exec's division of the list — is `port/src/attach.rs` (lifted by D-14).  `Segments.attached` holds at most sixteen segments.
+  downward, exec's division of the list — is `port/src/attach.rs`.  `Segments.attached` holds at most sixteen segments.
   A record in the mapping log names its own leaf (`Attached` or
   `AttachedReadOnly`), so the first touch, fork's copy arm and exec's
   re-map all map a read-only segment's page read-only without the list;
@@ -609,15 +606,15 @@ exercise these through guest programs.
   guarded stack is two adjacent segments, a one-page read-only one at
   the foot.  Fork shares a shared-class segment's resident records by
   frame and copies every other attached record.  **A shared-class
-  segment is one object with one page map** (09-05b, `sharedseg.rs` on
+  segment is one object with one page map** (`sharedseg.rs` on
   each architecture; the donor's `Segment`): the attached list's entry
   carries a handle (`SharedId`: a slot and its generation), the slot
   holds a `ProcLog` from a page's offset to its frame, and a page appears
   at its first touch by whichever holder touches it — the fork costs the
-  pages resident in the parent, never the segment's size (until 09-05b
+  pages resident in the parent, never the segment's size (previously
   the fork materialised the whole segment, and on a 1 GiB guest a 2 GiB
   segment could not be forked).  The frame is counted in `SHARED_PAGES`
-  (an ordered map since D-17): the segment one reference, each mapping
+  (an ordered map): the segment one reference, each mapping
   one, every count taken or given under the `rfmem` lock with a look at
   the map; `segfree` frees its span for every holder (each leaf cleared
   under `PROC_TABLE`, one shootdown, then the references); a holder's
@@ -630,7 +627,7 @@ exercise these through guest programs.
   releases a segment with its pages; `segfree` releases the frames of a
   span and the range fills with zeros at its next touch; `brk` refuses
   to grow into a segment. The length in `segfree` also uses the full slot.
-- **The page cache's clock** (17-01): a victim is chosen by a clock over
+- **The page cache's clock**: a victim is chosen by a clock over
   the table's home blocks, not by the FIFO queue the evictor walked until
   2026-12-01.  The Flattened TPHT's header carries sixteen 4-bit counters
   in its reserved word (`ds/src/tpht/flattened.rs`): an entry enters at 7,
@@ -653,15 +650,15 @@ exercise these through guest programs.
   it.  The arch evictors call `reclaim(.., target)` once per reclaim batch
   — taking up to `target` victims, each flushed and freed in turn — and
   `evict_one` is its one-victim form.
-- **Swap at 4 KiB** (17-02, `MEM-20`..`MEM-23`): anonymous memory (private
+- **Swap at 4 KiB**: anonymous memory (private
   `Data`/`Bss`/`Stack`/`Tos`, RFMEM-shared `Data`/`Bss`, and `SharedSegment`
   pages) pages out to a compressed LZ4+CRC32C pool in RAM and comes back byte
   for byte on both x86_64 and aarch64. The portable pieces are:
-  - `port/src/kproc.rs` (`MEM-20`, D-05/D-16): the general kernel-process
+  - `port/src/kproc.rs`: the general kernel-process
     primitive (`kproc_create` lifted out of `dev_churn` on both arches,
     printing `kproc: pager pid=2` at boot) and one block/wake/timed-sleep hook
     registry shared with `devpipe`.
-  - `port/src/smp.rs` (`MEM-23`, D-08): zero-IPI generational TLB epochs
+  - `port/src/smp.rs`: zero-IPI generational TLB epochs
     (`request_epoch` bumps `SHOOTDOWN_SEQ` + `FULL_FLUSH_SEQ`, flushes locally,
     and returns without IPI; remote CPUs ack on CR3/`TTBR0_EL1` reload or on
     their timer tick/lock poll).  Explicit unmaps retain eager
@@ -669,8 +666,8 @@ exercise these through guest programs.
     its own ack).  Mapped clean page-cache frames reclaimed by the pager wait
     in a 512-slot pre-allocated `Quarantine` ring until `epoch_passed(seq)`
     and are drained by the pager and CPU 0's tick.
-  - `port/src/swapindex.rs` + `port/src/swap.rs` + `ds/src/lz4.rs` (D-02/D-07/
-    D-11/D-12/D-19/D-20): D-19 lock ranks `SwapStore = 55`, `SwapIndex = 56`,
+  - `port/src/swapindex.rs` + `port/src/swap.rs` + `ds/src/lz4.rs`: the lock
+    ranks are `SwapStore = 55`, `SwapIndex = 56`,
     `PageOut = 57` (strictly between `ProcTable = 50` and `RunQueue = 60`).
     `SwapIndex` holds `SwapHandle` / RFMEM `Resident(pa)`
     entries in a `GrowingTpht` backed by non-evicting frames (`ArchFramesNoEvict`)
@@ -686,9 +683,9 @@ exercise these through guest programs.
     block tier with a per-boot key; `devsd::open_swap_device` supplies the disk
     implementation. The raw `BlockSwapDevice` hooks are a separate path.
   - `port/src/pageout.rs` + `{x86_64,aarch64}/src/swap_arch.rs` + `#c/swap` in
-    `port/src/devcons.rs` (`MEM-21`, `MEM-22`): the background `pager` kproc
+    `port/src/devcons.rs`: the background `pager` kproc
     runs Pass A (second-chance clock via hardware `PTE_A` on x86_64 and
-    software Access Flag `AF` faults on aarch64, D-10 heavy-tier first, marks
+    software Access Flag `AF` faults on aarch64, heavy-tier first, marks
     `evicting` in a 35-bit banded `VpnSet`, clears leaves while keeping
     `mapping_log` intact) → `request_epoch()` → after the epoch passes,
     Pass B (compress, index,
@@ -696,7 +693,7 @@ exercise these through guest programs.
     hitting an evicting page cancel Pass A and restore the leaf).  Faults under
     pressure self-reclaim up to 32 count-1 own private pages (local
     `invlpg`/`tlbi vae1is`, zero IPI/epoch) before waiting briefly for the
-    pager and dying with the exact D-13 death string (`out of memory: zram full`
+    pager and dying with the exact death string (`out of memory: zram full`
     or `out of memory: nothing to page`).  Non-RFMEM forks alias swapped
     handles in `SwapAliases`; exit, `exec`, segment release, and `segfree`
     drain their spans to zero stored pages and zero arenas.  On aarch64,
@@ -710,7 +707,7 @@ exercise these through guest programs.
     write resetting the counts). Writing `start` kicks the pager. The
     hostowner may write a decimal fd to attach a swap device through the
     architecture hooks, or `detach` to remove the block tier.
-- **The take** (17-03, after its records: `d36ad34`, `6fd3f24`, `aa46221`,
+- **The take** (after the fixes in `d36ad34`, `6fd3f24`, `aa46221` and
   `39adde4`): the kernel's own accesses to user memory pin frames, and the
   pager's take had a look-then-use gap against them.  A taker now *marks,
   looks, clears*: it sets a software bit in every leaf that maps the frame
@@ -740,7 +737,7 @@ exercise these through guest programs.
   commit's free can land inside, and the frame is nobody's.  Until then a
   fork under a pager busy at its commit lost frames — on aarch64, hundreds
   in a gate, silently.
-- **The 2 MiB block class** (17-03, `MEM-24`, D-06/D-14): a dense shared
+- **The 2 MiB block class**: a dense shared
   segment runs on 2 MiB pages, built as allocation and not as a collapse —
   nothing waits for 512 four-KiB pages to happen to be contiguous.
   - `port/src/palloc.rs` + `port/src/superpage.rs`: one `SuperpageResidency`
@@ -774,7 +771,7 @@ exercise these through guest programs.
     of `size` 2 MiB in each holder's log; `lookup_mapping` asks the
     window's base when the page's own record misses.  A new holder's fault
     anywhere in the window finds the block and installs the one leaf.
-  - Adaptive promotion (D-14): `PROMOTE_THRESHOLDS = [64, 128, 256, 384,
+  - Adaptive promotion: `PROMOTE_THRESHOLDS = [64, 128, 256, 384,
     448]` faults a window.  At a threshold the faulting process marks the
     window `promoting` (a first touch answers `Again`; a resident page's
     fault blocks until the promotion is done and is woken by it), holds a
@@ -788,14 +785,14 @@ exercise these through guest programs.
     had mappings in the window, and quarantines the old frames and the
     replaced table pages.  A sparse window — fewer than 64 faults — never
     pays.
-  - Whole-block swap (D-06): Pass A marks the block record `evicting` under
+  - Whole-block swap: Pass A marks the block record `evicting` under
     the window's base vpn and clears every holder's block leaf; Pass B
     compresses the 512 units into one pinned 4 KiB *handle-table frame* of
     512 handles, puts one `SwapEntry::HandleTable` in the index for the
     window, takes the record and frees the block once.  Page-in takes a
     fresh block — none free: the fault pages out another block, its own
-    segments' first (`page_out_one_block_for_self`, D-10), and with none
-    anywhere dies `out of memory: no 2 MiB block` (D-13) — decompresses the
+    segments' first (`page_out_one_block_for_self`), and with none
+    anywhere dies `out of memory: no 2 MiB block` — decompresses the
     512 units with each checksum checked, restores the record and frees the
     handle table.  A block is wholly in RAM or wholly out — save one case:
     with no block device, a block whose units do not fit the pool is
@@ -816,8 +813,8 @@ exercise these through guest programs.
     still stands and nothing promotes or evicts it, and otherwise undo
     their own leaf and record there; the pager's commits clear each
     holder's leaf as they take its record.  Without this a leaf could
-    outlive its frame (plan 17-03's summary, the crash).
-  - The attached list and the emptied table (after 17-03's records): a
+    outlive its frame (the recorded crash).
+  - The attached list and the emptied table: a
     process's attached-segment list changes only under `PROC_TABLE`
     (`sharedseg::push_attached` builds the new list before the lock and
     swaps it in whole; `remove_attached` shifts in place under it),
@@ -855,11 +852,11 @@ exercise these through guest programs.
     exec (`RootPageTable::free_user_tables`: the root's entries first,
     each flushed, then the tables), as x86_64's `mapping_tables` long
     did.
-- **TCP and UDP over IPv6** (09-06): every socket is built in both
+- **TCP and UDP over IPv6**: every socket is built in both
   families from the conv's 16-byte addresses — tcp's connect and its
   listen pop, udp's bind, write, receive and headers-mode prefix — so a
   v6 remote connects, a v6 call is accepted, and a v6 datagram goes and
-  comes (until this plan only the icmpv6 leg spoke v6).  findlocalip
+  comes (previously only the icmpv6 leg spoke v6).  findlocalip
   gives a loopback-class remote a local of its own family.  The dial
   text is the kernel's unbracketed form (`tcp!::1!7`); the bracketed
   `[::1]!7` parses too and the kernel prints one line for it.  A
@@ -879,7 +876,7 @@ exercise these through guest programs.
   child's write, the three refusals, detach.
 
 - **The std's test suite** (`sys/src/libstd_r9/tests`, the package
-  `stdsuite`, plan 09-13): one libtest target, a member of the chain image
+  `stdsuite`): one libtest target, a member of the chain image
   as `/amd64/bin/stdsuite`, run with `--test-threads 2` — each test a
   process of its own (`-Zpanic-abort-tests`; a child that exits `50` has
   passed), a module per backend, and a fixture an `#[ignore]`d test that
@@ -901,10 +898,9 @@ exercise these through guest programs.
   kernel's on the one descriptor table a family's threads share, each
   fixed with its red kept: `pipe(2)`'s pair under one lock, `fstat`,
   `fwstat` and `seek` riding a reference, the last sharer's claim in one
-  step (`Arc::into_inner`), and `await(2)` taking a note
-  (`09-13-SUMMARY.md`).
+  step (`Arc::into_inner`), and `await(2)` taking a note.
 
-### The image table and native ELF64 (Phase 9, plan 09-18)
+### The image table and native ELF64
 
 Rust userland runs as static ELF64. The loader retains Plan 9 `a.out`
 compatibility; both formats feed the same image table.
@@ -977,7 +973,7 @@ compatibility; both formats feed the same image table.
 - **What the bytes depend on.**  Two checkouts of one commit do not
   build the same program: cargo hands the crate another `-C metadata`
   under `-Zbuild-std` in another directory, so every symbol's crate
-  disambiguator differs, and the file with it (`09-18-SUMMARY.md`,
+  disambiguator differs, and the file with it (the recorded ELF loader
   finding 11).  `symbolize` reads each file's own table.
 
 ## x86_64
@@ -1004,7 +1000,7 @@ the Tos area, so the argument strings and pointer array can span pages.
 The kernel stacks are separate: `kstack.rs` uses a boot-reserved arena;
 `directmap::arm_guards` splits the mapping to leave each guard unmapped.
 
-### The virtio-blk disks (Phase 13, plan 13-01)
+### The virtio-blk disks
 
 `platform/q35/pci.rs`'s PCI walk takes both virtio-blk ids — the transitional
 `1af4:1001` and the modern `1af4:1042` — into four discovery slots, and the
@@ -1012,7 +1008,7 @@ bind is a disk at a time: the BAR the firmware assigned, kept, sized and read
 back, or moved by the `blkbar=<address>` boot token with the memory decode off
 across the move's two writes (a BAR written low half first answers between the
 two writes at its old high half over its new low one — on one gate's machine
-that address was the NIC's, and QEMU left; `13-01-SUMMARY.md`); the
+that address was the NIC's, and QEMU left); the
 capabilities' extents held to the BAR; the features negotiated and printed;
 the cache decided; five pages for the queue; the notify's reach; the driver
 ops published to `port`'s `devsd` (below); and one IDT vector (`0x22`) for
@@ -1096,7 +1092,7 @@ before reading its body and checks the expected reply type or `Rerror`.
 
 ### console
 
-`console.rs` is the kernel's two print paths and the lock each takes: `print!`/`println!` for THREAD context and `iprint!`/`iprintln!` for INTERRUPT, exception-dump and PANIC context — Plan 9's `iprint`, in the shape the donor `r9os/r9` keeps it (backported 2026-12-06 from the owner's backport plan, Initiative 1, as the tree had it).  One lock, `PRINTLOCK`, is held across a WHOLE formatted call: the default `fmt::Write` calls `write_str` once a piece (each literal and each formatted argument), and with the lock taken a piece two CPUs' lines interleave mid-line — first seen when the x86_64 `-smp 2` boot began running processes on both CPUs, and every gate marker is a line.  The other, `IPRINTLOCK`, belongs to `iprint!` and is only ever TRIED — once without a clock, for at most `IPRINT_WAIT_US` (100 ms) with one — then the report prints anyway; `iprint!` masks interrupts for its whole length, never takes `PRINTLOCK`, and allocates nothing.  So a CPU wedged inside a `print!` (it holds `PRINTLOCK` for good) cannot silence another CPU's panic, and a CPU that panics INSIDE a `print!` still reports — through one lock its own report waited on that holder for good (seen in a guest on both architectures: with the panic handler through `println!`, the wire ends at the half line; through `iprint!`, `panicked at …` and the message follow it).  The lock order: both are leaves (a uart's `putb` takes no lock above its own register access) and the uart cell's lock is held for the copy of a reference alone — no path holds one print lock while taking the other.
+`console.rs` is the kernel's two print paths and the lock each takes: `print!`/`println!` for THREAD context and `iprint!`/`iprintln!` for INTERRUPT, exception-dump and PANIC context — Plan 9's `iprint`, in the shape the donor `r9os/r9` keeps it (backported 2026-12-06).  One lock, `PRINTLOCK`, is held across a WHOLE formatted call: the default `fmt::Write` calls `write_str` once a piece (each literal and each formatted argument), and with the lock taken a piece two CPUs' lines interleave mid-line — first seen when the x86_64 `-smp 2` boot began running processes on both CPUs, and every gate marker is a line.  The other, `IPRINTLOCK`, belongs to `iprint!` and is only ever TRIED — once without a clock, for at most `IPRINT_WAIT_US` (100 ms) with one — then the report prints anyway; `iprint!` masks interrupts for its whole length, never takes `PRINTLOCK`, and allocates nothing.  So a CPU wedged inside a `print!` (it holds `PRINTLOCK` for good) cannot silence another CPU's panic, and a CPU that panics INSIDE a `print!` still reports — through one lock its own report waited on that holder for good (seen in a guest on both architectures: with the panic handler through `println!`, the wire ends at the half line; through `iprint!`, `panicked at …` and the message follow it).  The lock order: both are leaves (a uart's `putb` takes no lock above its own register access) and the uart cell's lock is held for the copy of a reference alone — no path holds one print lock while taking the other.
 
 Three rules.  **No `Display` or `Debug` implementation prints**: `print!` does not re-enter (a `print!` made while formatting inside a `print!` waits on `PRINTLOCK` for its own holder; the panic handler prints through `iprint!`, so a formatting panic is still reported).  **`print!` in an interrupt handler is a panic**: each architecture marks its handler — `port::console::enter_interrupt` at `dispatch_irq`'s start and `leave_interrupt` after the EOI, before `preempt()`, which may switch away — and from the mark to the EOI the path is `iprint!`: the stray-interrupt line, the tick's line, virtio-net's four, the panic handler, the exception dump.  The mark is a depth (an aarch64 entry from EL1 leaves the interrupt mask as it found it, so one handler can be taken inside another): one relaxed add and one relaxed subtract an interrupt, on a slot only its own CPU touches.  The scheduler's continuation (`sched: switch`, the wedge dumps) runs past `leave_interrupt`, on the scheduler stack with interrupts masked and locks taken — thread context to the tripwire, and it keeps `print!`.  **An `iprint!` in a live interrupt handler stays short** — under 80 bytes (a byte is 87 µs at 115200 baud), since interrupts are masked for its whole length; multi-line dumps belong to fatal traps and panics, where nothing is left to delay.
 
@@ -1187,7 +1183,7 @@ Both depend on the transport keeping initialized memory stable and exclusive
 until detach. Range checks and a mutable borrow of the wrapper alone cannot
 establish that another mapping does not alias it.
 
-#### VirtIO-GPU, Venus and the desktop (Phase 14)
+#### VirtIO-GPU, Venus and the desktop
 
 `port/src/virtio.rs` carries the modern virtio-gpu transport and synchronous
 controlq; both architectures bind `1af4:1050`, negotiate
@@ -1200,8 +1196,8 @@ host-mappable staging blobs and the boot-time `devgpu: blob map selftest` and
 adds virtio-input (keyboard runes to `/dev/cons`, tablet to `/dev/draw/mousex`),
 host-mode scanout and live resize; both desktop kernels bind the same B8G8R8A8
 scanout format. `#G` and `#I` enforce Plan 9 owner/permission checks and, for
-a bound principal session, `mesh.authority.groups` capabilities (`gpu` for
-`#G` clone: `port/src/devperm.rs`).
+a bound principal session, the capability GID in its effective group set
+(`gpu` is GID 3 for `#G` clone: `port/src/devperm.rs`, `port/src/principal.rs`).
 
 `sys/src/lib/r9-venus` speaks the Venus command stream directly
 (`protocol`, `ringless`); `sys/src/libstd_r9/examples/gfx05` creates a
@@ -1214,10 +1210,10 @@ as the scanout; `#G`'s ctl `blit` remains the root draw. The Venus oracle
 with virglrenderer's own `vkr_cs` in `r9-venus`'s and `gfx05`'s tests. The
 desktop configuration is shared (`gates/nix/desktop.nix`; per-arch nodes differ
 in `system.arch` and `boot.kernelProfile`), booted by `desktop-a64.nix` and
-`desktop-x64.nix` through the `boot-r9-desktop` alias (the paqfs desktop was
-retired at S-C); `gfx05-a64` runs on the release `virtdesktop` kernel. The
-shared evidence rules and their results are Contract 6 in
-`docs/r9-desktop-convergence-plan.md` §9.2–§9.5.
+`desktop-x64.nix` through the `boot-r9-desktop` alias (the paqfs desktop path
+is retired); `gfx05-a64` runs on the release `virtdesktop` kernel. The shared
+evidence rules and their results are in `docs/r9-desktop-convergence-plan.md`
+§9.2–§9.5.
 
 ### devsd
 
@@ -1235,7 +1231,7 @@ to register waiters. `TABLE` holds the tree and driver operations outside IRQ
 context. `XFER` uses `BlkIrq` (91); keep allocation and driver calls outside
 the critical section. `DevsdSwapDev` exposes the disk to the block swap tier.
 
-**What it costs** (recorded, not optimized — `13-01-SUMMARY.md`): a read request 37–65 µs under KVM and 0.48–0.66 ms under TCG on x86_64; a write is one host flush.  One transfer at a time a unit and 4 KiB of bounce a request.
+**What it costs** (recorded, not optimized): a read request 37–65 µs under KVM and 0.48–0.66 ms under TCG on x86_64; a write is one host flush.  One transfer at a time a unit and 4 KiB of bounce a request.
 
 ### Storage and reachability
 
@@ -1253,23 +1249,22 @@ block does not by itself establish that a directory was traversed or that
 another pointer path is within the depth bound. `MarkIncomplete` stops the
 sweep before consolidation, tag removal or TRIM.
 
-### Discovery and migration
-
-`examples/discover` validates peer announcements and tracks peers and
-anti-replay state. `crypto/src/cert.rs` encodes the CRL's serial and UID
-sets in the no-run Roaring wire format. For each high-16-bit key, up to
-4,096 low values use a sorted array; larger sets use an 8,192-byte bitmap.
-This is distinct from the in-memory container choices in `ds`.
+### Migration target tree
 
 `examples/migd/src/vfs.rs` exports `/mnt/mig`. Opening `sessions/new`
 allocates a frozen target session and returns the session **ctl qid**. The
 open fid uses the ctl handlers, initially answering `sid <n>`, but `stat`
 still reports **new** and its qid. Under `sessions/<sid>`, `mem` stages
-4 KiB pages at `vpage_idx << 12`, and `snap` accepts an `R9PSNAP1` snapshot
-at offset zero. The daemon's `pager_stage` adapter scrubs a superseded
-frame without decrypting it, drains retiring generations before key
-destruction and scrubs staged frames on rollback. This is separate from
-the kernel's mounted-image path below.
+4 KiB pages at `vpage_idx << 12`, and `snap` accepts a canonical
+identity-bearing `R9PSNAP\0` snapshot at offset zero: a fixed 64-byte header
+with reserved-zero version bytes, the process state, and a mandatory trailing
+`R9LOGIN\0` principal block. The total snapshot is at most 1,048,552 bytes and
+the identity block at most 197,264 bytes. The daemon's `pager_stage` adapter
+scrubs a superseded frame without decrypting it, drains retiring generations
+before key destruction and scrubs staged frames on rollback. This is separate
+from the kernel's mounted-image path below. The full identity-bearing
+migration path is described under
+[Mesh identity, discovery, transport, and authorization](#mesh-identity-discovery-transport-and-authorization).
 
 ### pager_bridge and the sealed-frame demand pager
 
@@ -1295,17 +1290,17 @@ with wire ciphertext, separate from anonymous memory and block swap.
 `pager_bridge::selftest` exercises a fault and a retirement drain at boot;
 `port/tests/aead_pager_test.rs` covers contention and rekeying on the host.
 
-## 9P2000.aead resilience P0 foundations (2026-12-23)
+## 9P2000.aead protocol foundations (2026-12-23)
 
-P0 (Phase 21) establishes protocol foundations without enabling any new feature.
-`port/src/features.rs` carries the feature-mask type, the bits 0..5 registry with
-dependency closure and intersection, the mount/server policy API and
-`IMPLEMENTED_FEATURES = 0`. `Tversion`/`Rversion` parsing accepts the locked
+The foundation layer establishes the protocol machinery without enabling any new
+feature. `port/src/features.rs` carries the feature-mask type, the bits 0..5
+registry with dependency closure and intersection, the mount/server policy API
+and `IMPLEMENTED_FEATURES = 0`. `Tversion`/`Rversion` parsing accepts the locked
 optional tails after `version[string]` (trailing lengths 0 or 4 for `Tversion`;
-0, 2 or 6 for `Rversion`; a missing mask means zero), with one legacy retry when
-an old server rejects the tail and full-version-frame absorption into the
-handshake transcript. Every negotiated mask stays zero, so legacy peers and the
-q35 boot-to-rio path are unchanged.
+0, 2 or 6 for `Rversion`; a missing mask means zero), with one compatibility
+retry when a server rejects the tail and full-version-frame absorption into the
+handshake transcript. Every negotiated mask stays zero, so peers that do not
+negotiate extensions and the q35 boot-to-rio path are unchanged.
 
 Ingress rejection is structured: `port/src/chan/ingress.rs` reports the stage,
 generation, lane, optional sequence, duplicate status and `payload_mac_failed`
@@ -1315,27 +1310,28 @@ authenticated extensions (`WireExtensions` and the `MntIo::take_extensions`
 read-half hook) instead of flattening them away.
 
 Callback correlation uses per-session tags with `CallbackKind` (`LeaseRevoke`
-now; `RasEvent` reserved for P3) in `port/src/callback.rs`; acknowledgements
-match tag and kind, and lease acknowledgements validate QID and generation. The
-ordered Control seal/write queue and asynchronous idle callback pump form the
-P0 callback foundations. `port/src/clock.rs` provides monotonic millisecond
+now; `RasEvent` reserved for RAS callbacks) in `port/src/callback.rs`;
+acknowledgements match tag and kind, and lease acknowledgements validate QID
+and generation. The ordered Control seal/write queue and asynchronous idle
+callback pump form the callback foundations. `port/src/clock.rs` provides monotonic millisecond
 timers over `smp::ticks()` for ACK delay, RTO, revoke and rekey deadlines, and
 datagram mode is an explicit configuration choice rather than a constructor
 default. `r9term-proto` skips unknown advisory TLV records cleanly like `r9-9p`,
 and its tests no longer use bit 9.
 
-P0 enables no feature bit, new opcode, NACK, pager manifest, RAS event, burst
-journal, checkpoint sharding, or forwarding behavior; each lands only in its
-later program phase.
+This foundation layer enables no feature bit, new opcode, NACK, pager manifest,
+RAS event, burst journal, checkpoint sharding, or forwarding behavior; each
+lands only in its own later layer.
 
-## 9P2000.aead resilience Wave 1 — P1 reliable BulkPage (2026-12-23)
+## Reliable BulkPage (2026-12-23)
 
-P1 (Phase 22) lands on `aead/integration` behind the negotiated
-`FEAT_SACK_NACK` feature bit. `IMPLEMENTED_FEATURES` remains zero and the
-default mount/server policies remain zero, so legacy sessions are unchanged and
+Reliability sits behind the negotiated `FEAT_SACK_NACK` feature bit.
+`IMPLEMENTED_FEATURES` remains zero and the default mount/server policies
+remain zero, so sessions that do not negotiate it are unchanged and
 reliability is enabled only by explicit policy; `FeaturePolicy::validate`
-accepts the known P1 bits (`FEAT_SACK_NACK` requires `FEAT_DATAGRAM_WINDOW`),
-while datagram transport semantics remain explicit `TransportConfig` choice.
+accepts the known reliability bits (`FEAT_SACK_NACK` requires
+`FEAT_DATAGRAM_WINDOW`), while datagram transport semantics remain an explicit
+`TransportConfig` choice.
 
 `port/src/chan/reliability.rs` holds the generation-scoped receive ACK tracker
 and bounded send-side retained store keyed by
@@ -1379,17 +1375,16 @@ and waits up to 5 s for retained generation-`g` frames to retire. `REKEY_CANCEL
 zero confirm before any cutover, preserving retained generation-`g` data and
 resuming `g`; MARKER/CANCEL crossing, post-cutover cancellation, bad candidate
 state, or inability to stay below the hard sequence ceiling fails closed and
-zeroizes the session. P1 host gates (eleven pins in
-`port/tests/aead_p1_reliability.rs`) are green on `aead/integration` with the
-default and scalar crypto backends; owner `port/src` diff approval/main landing
-is pending and q35 boot-to-rio venue evidence remains outstanding.
+zeroizes the session. Host gates (eleven pins in
+`port/tests/aead_p1_reliability.rs`) cover the default and scalar crypto
+backends; q35/boot-to-rio venue evidence remains outstanding.
 
-## 9P2000.aead resilience Wave 1 — P3 RAS callbacks and binary producers (2026-12-23)
+## RAS callbacks and binary producers (2026-12-23)
 
-P3 (Phase 24) lands on `aead/integration` behind the negotiated
-`FEAT_RAS_CALLBACKS` feature bit. `IMPLEMENTED_FEATURES` and default policies
-remain zero, so legacy sessions exchange no RAS opcodes or TLVs; an explicit
-mount/server policy selects the session-wide all-kind subscription. The
+RAS callbacks sit behind the negotiated `FEAT_RAS_CALLBACKS` feature bit.
+`IMPLEMENTED_FEATURES` and default policies remain zero, so sessions that do
+not negotiate it exchange no RAS opcodes or TLVs; an explicit mount/server
+policy selects the session-wide all-kind subscription. The
 structured header check enforces the server callback tag range
 `0x8000..=0xFFFE` and an all-zero `FidHandle`; emission and dispatch are gated
 on the negotiated feature.
@@ -1424,23 +1419,22 @@ short reads. `port/src/devproc.rs` adds the versioned fixed 256-byte
 `R9PSTAT1` v1 binary `/proc/<pid>/status` record with bounds-checked field
 lengths, 256-byte-aligned whole-record reads, and an unchanged ASCII default.
 `r9-9p` carries the matching opcode/RAS codecs, per-open format state, and
-versioned binary status codec. The P3 producer layer wires
+versioned binary status codec. The producer layer wires
 `publish_local_event` hooks for mesh link-degradation transitions, union layer
 degradation, GPU fault-counter thresholds, task-migration lifecycle hooks
 (callable hooks tested directly; no live migration-engine call site yet), and
 the RK3588 thermal alarm monitor fed by `PwmFan::update`, using deterministic
 placeholder node ids where no authenticated local identity is bound. These are
 host-tested hooks rather than a claim of live hardware validation; kind-5
-writeback-error production remains later work. P3 host gates (six pins in
+writeback-error production remains later work. Host gates (six pins in
 `port/tests/aead_ras.rs`, plus source pins in `port/tests/aead_ras_sources.rs`)
-are green on `aead/integration` with the default and scalar backends; owner
-`port/src` diff approval/main landing is pending and q35 venue evidence remains
+cover the default and scalar backends; q35/booted venue evidence remains
 outstanding.
 
-## 9P2000.aead resilience Wave 1 — P4B NUMA-local allocation (2026-12-23)
+## NUMA-local allocation (2026-12-23)
 
-P4B (Phase 26) lands on `aead/integration` as a local allocation optimization
-with no wire feature bit, so feature masks and legacy transports are unchanged.
+NUMA-local allocation is a local optimization with no wire feature bit, so
+feature masks and transports that do not negotiate it are unchanged.
 `port/src/numa.rs` carries the safe `NumaTopology`, PFN-range/domain-span, SLIT
 and `DomainHint` representation with domain 0 fallback. x86_64 discovers ACPI
 SRAT memory/processor affinity entries and optional SLIT distance matrices
@@ -1470,21 +1464,19 @@ through `alloc_phys_page_for_fault_in_domain` on x86_64 and aarch64 and through
 materialization carries the fault-local guarantee; in-place materialization
 retains its staging cipher-frame placement and passes `DomainHint::NONE`, so
 in-place pages are explicitly excluded. NIC-DMA/device-aware placement was not
-added and remains future work. P4B host gates (six pins in
+added and remains future work. Host gates (six pins in
 `port/tests/numa_test.rs`, including simulated two-domain allocation, free,
 high-water/zeroing/eviction, superpage boundary, fault placement, and
-single-domain fallback) are green on `aead/integration` with the default and
-scalar backends; owner `port/src` diff approval/main landing is pending and
-q35 boot-to-rio venue evidence remains outstanding.
+single-domain fallback) cover the default and scalar backends; q35/boot-to-rio
+venue evidence remains outstanding.
 
-## 9P2000.aead resilience Wave 2 — P2 BulkPage multipath (2026-12-23)
+## BulkPage multipath (2026-12-23)
 
-P2 (Phase 23) lands on `aead/integration` behind the negotiated
-`FEAT_MULTIPATH` feature bit (requiring `FEAT_DATAGRAM_WINDOW` and
-`FEAT_SACK_NACK`). `IMPLEMENTED_FEATURES` remains zero and default mount/server
-policies remain zero, so legacy sessions and default boot behavior are
-unchanged; an explicit policy selects multipath, and only the BulkPage lane
-changes. Metadata and Control frames keep their primary-route behavior, and
+Multipath sits behind the negotiated `FEAT_MULTIPATH` feature bit (requiring
+`FEAT_DATAGRAM_WINDOW` and `FEAT_SACK_NACK`). `IMPLEMENTED_FEATURES` remains
+zero and default mount/server policies remain zero, so sessions and default
+boot behavior that do not negotiate it are unchanged; an explicit policy
+selects multipath, and only the BulkPage lane changes. Metadata and Control frames keep their primary-route behavior, and
 direct TCP/loopback paths without a route table are unaffected.
 
 `port/src/mesh_route.rs` replaces the single peer endpoint with a fixed
@@ -1509,27 +1501,25 @@ stream are never round-robined. `StreamOutstanding` (in
 per stream/RPC, including failover, refusing a second frame with `StreamBusy`
 before sequence assignment or sealing. Timeout/NACK retransmissions replay the
 exact retained sealed inner packet on a healthy alternate route with a fresh
-outer shim, while the global P1 sequence-distance, retained-byte, and replay
-windows still govern every route. Per-route health (`Healthy`/`Degraded`/
+outer shim, while the global reliability sequence-distance, retained-byte, and
+replay windows still govern every route. Per-route health (`Healthy`/`Degraded`/
 `Failed`, one failure degrades and three fail), bounded RTT/base-RTO estimates
 (60 s sample cap), send/receive/retransmit/failure counters, and health
 transitions integrate with union soft-mount bypass and mesh replica health
 without triggering session renegotiation or reclaim. There is deliberately no
 metadata multipath, no reliable-ordered TCP multipath, no multiple outstanding
 frames per stream, no same-stream reorder buffer, and no latency-weighted
-scheduling. P2 host gates (five pins plus supporting integration/unit pins in
-`port/tests/aead_p2_multipath.rs` and `mesh_route.rs`) are green on
-`aead/integration` with the default and scalar backends; owner `port/src` diff
-approval/main landing is pending and q35 boot-to-rio venue evidence remains
-outstanding.
+scheduling. Host gates (five pins plus supporting integration/unit pins in
+`port/tests/aead_p2_multipath.rs` and `mesh_route.rs`) cover the default and
+scalar backends; q35/boot-to-rio venue evidence remains outstanding.
 
-## 9P2000.aead resilience Wave 2 — P4A pager integrity manifests and recovery (2026-12-23)
+## Pager integrity manifests and recovery (2026-12-23)
 
-P4A (Phase 25) lands on `aead/integration` behind the negotiated
-`FEAT_PAGE_MANIFEST` feature bit. `IMPLEMENTED_FEATURES` remains zero and
-default mount/server policies remain zero, so legacy sessions negotiate no
-manifest and behave unchanged; an explicit policy and an authority that
-implements `PageManifestCapability` are both required. The manifest is the
+Pager integrity manifests sit behind the negotiated `FEAT_PAGE_MANIFEST`
+feature bit. `IMPLEMENTED_FEATURES` remains zero and default mount/server
+policies remain zero, so sessions that do not negotiate it see no manifest and
+behave unchanged; an explicit policy and an authority that implements
+`PageManifestCapability` are both required. The manifest is the
 typed advisory `EXT_PAGE_MANIFEST` bit 9: a 32-byte header (`version = 1`,
 `flags = 0`, authority id, QID path/version, first page index, entry count
 `1..=8`, reserved `0`, `header_len = 32`) followed by 36-byte entries
@@ -1586,19 +1576,18 @@ is policy integration rather than installed automatically (host tests install
 a provider), architecture recovery fails closed with
 `MemoryIntegrityMismatch` when no provider is installed, and direct-frame
 manifest integration is via the `aead_loop`/`pager_bridge` APIs. Migration,
-sparse-zero, and LZ4 paths are explicitly unchanged and outside P4A scope. P4A
-host gates (seven pins plus the scope pin in
-`port/tests/aead_p4a_pager.rs`) are green on `aead/integration` with the
-default and scalar backends; owner `port/src` diff approval/main landing is
-pending and q35 boot-to-rio venue evidence remains outstanding.
+sparse-zero, and LZ4 paths are explicitly unchanged and outside this scope.
+Host gates (seven pins plus the scope pin in `port/tests/aead_p4a_pager.rs`)
+cover the default and scalar backends; q35/boot-to-rio venue evidence remains
+outstanding.
 
-## 9P2000.aead resilience Wave 2 — P5A lease correctness and durable sync (2026-12-23)
+## Lease correctness and durable sync (2026-12-23)
 
-P5A (Phase 27) lands on `aead/integration` behind the negotiated
+Lease correctness and durable sync sit behind the negotiated
 `FEAT_BURST_FENCED_WRITES` feature bit. `IMPLEMENTED_FEATURES` remains zero and
-default mount/server policies remain zero, so legacy sessions negotiate no
-fenced writes, fence TLV, or sync opcode and synchronous writes stay on the
-legacy path; an explicit policy selects the feature. The new wire surface is
+default mount/server policies remain zero, so sessions that do not negotiate it
+exchange no fenced writes, fence TLV, or sync opcode and synchronous writes
+stay on the existing path; an explicit policy selects the feature. The new wire surface is
 the mandatory `EXT_LEASE_FENCE` bit 7 (12-byte value `client_id_le[4]` +
 `lease_generation_le[8]`, 16-byte padded record with msize accounting) and
 `Tsync`/`Rsync` (144/145) on Metadata with ordinary client tags, an 8-byte
@@ -1649,27 +1638,25 @@ stale generation. Success clears drained dirty ranges and emits status 0 only
 after `Rsync`. The loop server's `LoopVfs::sync` is wired through the same
 hook contract.
 
-P5A does not implement the P5B NVMe burst journal, `MNT_BURST_BUFFER`
+This layer does not implement the NVMe burst journal, `MNT_BURST_BUFFER`
 journal-committed synthetic `Rwrite`, asynchronous local completion/drain
-worker, or persistent crash recovery/quarantine interface; those remain
-Phase 28. Synchronous writes remain the legacy synchronous `Twrite`/`Tstream`
+worker, or persistent crash recovery/quarantine interface; those are the next
+layer below. Synchronous writes remain the synchronous `Twrite`/`Tstream`
 path with fence validation, and the failed-close retention is of local
-in-memory handle/dirty state, not a persistent journal. P5A host gates (five
-pins in `port/tests/aead_p5a_lease.rs`) are green on `aead/integration` with
-the default and scalar backends; owner `port/src` diff approval/main landing
-is pending and q35 boot-to-rio venue evidence remains outstanding.
+in-memory handle/dirty state, not a persistent journal. Host gates (five
+pins in `port/tests/aead_p5a_lease.rs`) cover the default and scalar
+backends; q35/boot-to-rio venue evidence remains outstanding.
 
-## 9P2000.aead resilience Wave 3 — P5B NVMe burst journal and asynchronous drain (2026-12-23)
+## NVMe burst journal and asynchronous drain (2026-12-23)
 
-P5B (Phase 28) lands on `aead/integration` behind the negotiated
-`FEAT_BURST_FENCED_WRITES` feature bit plus an explicit programmatic mount
-policy: `MNT_BURST_BUFFER` (`0x0080`, set with `Mnt::set_mount_flags`) and an
-attached `BurstBuffer` via `Mnt::attach_burst_buffer` /
-`enable_burst_buffer`. `IMPLEMENTED_FEATURES` and default policies stay zero;
-without the feature, flag, attached journal, and a valid Leased ExclusiveWrite
-lease (correct bound `client_id`, nonzero generation), writes stay on the
-legacy/synchronous path. The bit is not yet parsed from `namec` `mount(2)`
-flags.
+The burst journal sits behind the negotiated `FEAT_BURST_FENCED_WRITES`
+feature bit plus an explicit programmatic mount policy: `MNT_BURST_BUFFER`
+(`0x0080`, set with `Mnt::set_mount_flags`) and an attached `BurstBuffer` via
+`Mnt::attach_burst_buffer` / `enable_burst_buffer`. `IMPLEMENTED_FEATURES` and
+default policies stay zero; without the feature, flag, attached journal, and a
+valid Leased ExclusiveWrite lease (correct bound `client_id`, nonzero
+generation), writes stay on the synchronous path. The bit is not yet parsed
+from `namec` `mount(2)` flags.
 
 `port/src/burst.rs` (new, `#![forbid(unsafe_code)]`) implements the versioned
 persistent block journal over a safe `BurstBlockDev`. Blocks 0 and 1 hold
@@ -1737,29 +1724,26 @@ Otherwise replay is refused with `Permission`, `InvalidProof`, or
 privileged API, not a `#` device.
 
 Honest limits: no real hardware `#S`/NVMe power-cut venue run has been done
-(GATE-VENUE outstanding; host gates in `port/tests/aead_p5b_burst.rs` use
+(venue evidence outstanding; host gates in `port/tests/aead_p5b_burst.rs` use
 fault-injecting block-device models); `MNT_BURST_BUFFER` is programmatic via
 `Mnt::set_mount_flags`/`attach_burst_buffer` and not yet wired through `namec`
 `mount(2)` flags; recovery is API-only; the drain worker is spawned through
-`kproc::spawn_burst_drain_worker`; `Tstream` writes remain synchronous; P6A
-checkpoint sharding and P6C I/O forwarding were not part of P5B (they land in
-Wave 4 below). P5B host gates
-(eight pins plus the vertical tracer) are green on `aead/integration` with the
-default and scalar backends (see dashboard/logs); owner `port/src` diff
-approval/main landing is pending and q35 boot-to-rio venue evidence remains
-outstanding.
+`kproc::spawn_burst_drain_worker`; `Tstream` writes remain synchronous;
+checkpoint sharding and I/O forwarding below are separate. Host gates
+(eight pins plus the vertical tracer) cover the default and scalar backends;
+q35/boot-to-rio venue evidence remains outstanding.
 
-## 9P2000.aead resilience Wave 4 — P6A rank-private checkpoint sharding (2026-12-23)
+## Rank-private checkpoint sharding (2026-12-23)
 
-P6A (Phase 29) lands on `aead/integration` as an explicit mount-policy mode
-with no wire feature bit, opcode, or TLV. `IMPLEMENTED_FEATURES` and default
-policies remain zero; mounts without checkpoint options keep the legacy union
-behavior (create on the first eligible `MCREATE` member, no segment renaming).
+Checkpoint sharding is an explicit mount-policy mode with no wire feature bit,
+opcode, or TLV. `IMPLEMENTED_FEATURES` and default policies remain zero; mounts
+without checkpoint options keep the default union behavior (create on the
+first eligible `MCREATE` member, no segment renaming).
 
 `port/src/union.rs` adds `CheckpointMountConfig { run_id: u64, rank: u32,
 layer_count: u32 }`, validation (`0 < layer_count <= MAX_CHECKPOINT_LAYERS
 (256)`, `rank < layer_count`), and an option parser: empty or whitespace-only
-options mean legacy (`None`); checkpoint options accept an optional leading
+options mean the default (`None`); checkpoint options accept an optional leading
 `checkpoint` word followed by exactly one `run`/`run_id`, `rank`, and
 `layers`/`layer_count` (decimal). Missing, duplicate, unknown, malformed, or
 out-of-range words are refused cleanly. Options attach through
@@ -1784,8 +1768,8 @@ walk uses that member (with the bounded soft-layer probe deadline when
 `MCREATE` member. Directory listings keep existing union listing behavior and
 may merge existing union members; ordinary file I/O stays on the selected
 layer, and same-name file contents are never merged, concatenated, or
-reconstructed. There is no P6B shared-file reconstruction or byte-range
-manifest in this landing.
+reconstructed. There is no shared-file reconstruction or byte-range
+manifest here.
 
 Creation uses one `Tcompound(Walk -> Create)` (walk/clone followed by a single
 `Tcreate` mutator) and returns the created open fid plus, on extended/sealed
@@ -1803,21 +1787,20 @@ A selected active layer already marked degraded returns a clean error
 soft-mount deadline on the selected layer marks it degraded and also fails
 closed. The rank's active output is never silently relocated to another
 member, even when other layers are healthy. Host gates
-(`port/tests/aead_p6a_sharding.rs`, four pins) are green on `aead/integration`
-with the default and scalar backends. Honest limits: the mount options are
-not yet wired through architecture `mount(2)` syscall flags; host tests use
-an in-process multi-target harness; a real multi-QEMU venue run (GATE-VENUE)
-is outstanding; owner `port/src` diff approval and `main` landing are pending.
-P6B shared-file reconstruction remains future work.
+(`port/tests/aead_p6a_sharding.rs`, four pins) cover the default and scalar
+backends. Honest limits: the mount options are not yet wired through
+architecture `mount(2)` syscall flags; host tests use an in-process
+multi-target harness; a real multi-QEMU venue run is outstanding. Shared-file
+reconstruction remains future work.
 
-## 9P2000.aead resilience Wave 4 — P6C I/O forwarding aggregation (2026-12-23)
+## I/O forwarding aggregation (2026-12-23)
 
-P6C (Phase 30) lands on `aead/integration` as a new `port/src/forward.rs`
-(`#[forbid(unsafe_code)]`) plus additive default hooks on `ExportVfs`
-(`on_lease_fence`, `sync_fenced`). It adds no wire opcode, TLV, or feature
-bit; it reuses negotiated `FEAT_BURST_FENCED_WRITES` (with `IMPLEMENTED_FEATURES`
-and default policies still zero) and requires explicit proxy construction over
-an authenticated upstream session. `exportfs` invokes `on_lease_fence` after a
+I/O forwarding lives in `port/src/forward.rs` (`#[forbid(unsafe_code)]`) with
+additive default hooks on `ExportVfs` (`on_lease_fence`, `sync_fenced`). It
+adds no wire opcode, TLV, or feature bit; it reuses negotiated
+`FEAT_BURST_FENCED_WRITES` (with `IMPLEMENTED_FEATURES` and default policies
+still zero) and requires explicit proxy construction over an authenticated
+upstream session. `exportfs` invokes `on_lease_fence` after a
 validated fenced `Twrite` or non-empty `Tstream` data and calls `sync_fenced`
 for `Tsync`; existing VFS implementations fall through to `sync`.
 
@@ -1881,17 +1864,16 @@ records keep their original lease fence and never bypass revocation.
 
 Host gates (`port/tests/aead_p6c_forward.rs`, five pins plus supporting
 vertical tracer, revoke-barrier, and restart/reconnect pins) drive the real
-sealed `Session` and `ExportSession` boundaries in-process and are green on
-`aead/integration` with the default and scalar backends. Honest limits: there
-is no real two-node forwarding venue, no on-wire proxy-process crash/restart
-test (the restart/reconnect pins are in-process), and GATE-VENUE is
-outstanding; P6C adds no P6B shared-file reconstruction, no metadata multipath,
-no asynchronous pager prefetch, and no fake asynchronous success. Owner
-`port/src` diff approval and `main` landing are pending.
+sealed `Session` and `ExportSession` boundaries in-process and cover the
+default and scalar backends. Honest limits: there is no real two-node
+forwarding venue, no on-wire proxy-process crash/restart test (the
+restart/reconnect pins are in-process), and venue evidence is outstanding; I/O
+forwarding adds no shared-file reconstruction, no metadata multipath, no
+asynchronous pager prefetch, and no fake asynchronous success.
 
-## Orange Pi 5 Pro accelerator scaffolding (P0, 2026-12-23)
+## Orange Pi 5 Pro accelerator scaffolding (2026-12-23)
 
-P0 adds scaffolding, firmware packaging, and read-only discovery only; it does
+This scaffolding adds firmware packaging and read-only discovery only; it does
 not initialize Mali, VOP2, HDMI, DP, LT8711UXD, or the NPU, and claims no
 hardware success. The six accelerator drivers/features (`drv-mali`,
 `drv-vop2`, `drv-rockchip-hdmi`, `drv-rockchip-dp`, `drv-lt8711uxd`,
@@ -1908,14 +1890,14 @@ capabilities cover compute/DMA/model/tensor/fence only.
 Firmware packaging provides `arm/mali/arch10.8/mali_csffw.bin` with a pinned
 SHA-256 and the Arm EULA (`LICENCE.mali_csffw`). No `libmali` or `librknnrt`
 is packaged without a separate owner/license decision. The firmware is not
-loaded or validated by P0.
+loaded or validated by this scaffolding.
 
 FDT inventory parses the Mali, VOP2, HDMI QP, DP, LT8711UXD (when described),
 and three RKNN core nodes and resolves clocks, resets, power domains, IOMMUs,
 and IRQs from phandles without MMIO access or hardware enablement. Its Orange
-Pi boot logging is compiled under the accelerator features only; P0 does not
-map accelerator MMIO, enable clocks/resets/power/IOMMUs, install IRQ handlers,
-or publish a native `#G` device.
+Pi boot logging is compiled under the accelerator features only; the
+scaffolding does not map accelerator MMIO, enable clocks/resets/power/IOMMUs,
+install IRQ handlers, or publish a native `#G` device.
 
 The `#G` namespace now carries `mali` and `npu` scaffolding with owner-checked
 per-context state seams (integrated after owner approval of the `port/src`
@@ -1931,37 +1913,37 @@ evidence remains pending and is tracked in
 [`docs/orangepi5pro-gpu-npu/VERIFICATION.md`](docs/orangepi5pro-gpu-npu/VERIFICATION.md);
 host mocks do not establish hardware completion.
 
-## Orange Pi 5 Pro accelerator driver cores and composition (P1–P5 host-side, 2026-12-23)
+## Orange Pi 5 Pro accelerator driver cores and composition (host-side, 2026-12-23)
 
-The P1–P5 work adds portable driver cores, host tests, and fail-closed platform
+This work adds portable driver cores, host tests, and fail-closed platform
 glue; all accelerator features remain default-off and SimpleFB remains the
 fallback. No physical Orange Pi 5 Pro validation has been recorded.
 
-- **P1:** EDID/CTA-861 parsing selects 1080p60 with 1440p/4K TMDS entries;
+- **Display timing and scanout:** EDID/CTA-861 parsing selects 1080p60 with 1440p/4K TMDS entries;
   VOP2 VP0 linear XRGB8888 timing/double-buffered atomic flips/vblank/software
   cursor; Rockchip HDMI QP DDC/HPD debounce/HDPTX TMDS PHY; RK3588 display
   CRU/PMU/reset helper and multi-page below-DMA-limit scanout buffers with
   cache sync. The Orange Pi probe is fail-closed and swaps the `#i` hook only
   after a complete successful bring-up.
-- **P2:** Mali CSF firmware validation (pinned size/SHA-256 and header), GPU
+- **Mali and presenter:** Mali CSF firmware validation (pinned size/SHA-256 and header), GPU
   MMU/BO lifetime, CSF queues/ring/doorbell/timeline/fault-reset-recreation,
   Valhall descriptor/CSF stream encoding, and an `r9-gpui` `MaliPresenter` with
   namespace transport. Orange Pi GPU PD/clock/reset helpers and platform glue
   publish a `MaliBackend` only after firmware validation; no boot firmware
   source is provisioned yet, so `init` fails closed preserving SimpleFB.
-- **P3:** dma-buf-style ownership (`drivers::display::dmabuf`) with linear
+- **Composition and dma-buf ownership:** dma-buf-style ownership (`drivers::display::dmabuf`) with linear
   XRGB8888 only, per-device opaque mappings, out/release fences and cache sync;
   present queue (`display::present`) with double/triple buffering, GPU-fence
   gated flips, damage coalescing, software cursor and CPU recovery; rio layered
   composition (occlusion, sweep, resize, damage coalescing, cursor) and Mali
   multi-target/recovery path.
-- **P4:** RK3588 two-lane DP TX core (AUX/I2C-over-AUX DDC, DPCD, link
+- **Display outputs and bridge:** RK3588 two-lane DP TX core (AUX/I2C-over-AUX DDC, DPCD, link
   training with fallback, scrambling, video timing, HPD re-probe, DPMS,
   safe-mode recovery, dual-output coordination) and autonomous LT8711UXD
   bridge core (power hold, HPD/EDID/re-probe, no FRL/8K). Orange Pi boot holds
   the bridge power rail high on GPIO3_PC2 when `drv-lt8711uxd` is enabled.
   Platform DP0/USBDP/VP1 wiring remains hardware-pending.
-- **P5:** Compute-only Rocket RK3588 NPU core (three rknn-core nodes + vendor
+- **NPU core:** Compute-only Rocket RK3588 NPU core (three rknn-core nodes + vendor
   fallback, bounded model/tensor/IOMMU ownership, submission/completion IRQ,
   timeout/reset/drain, `NpuBackend`) wired behind `drv-rknn`, plus `RknnBackend`
   in `r9-infer` with persistent tensor/model residency, stage-level submission
@@ -1972,9 +1954,9 @@ Physical evidence requirements and the remaining hardware-pending items are
 tracked in [`docs/orangepi5pro-gpu-npu/VERIFICATION.md`](docs/orangepi5pro-gpu-npu/VERIFICATION.md);
 host mocks do not establish hardware completion.
 
-## Orange Pi 5 Pro native SmolLM3/Rocket N0 contracts (2026-12-24)
+## Orange Pi 5 Pro native SmolLM3/Rocket contracts (2026-12-24)
 
-N0 makes the NPU model/tensor contract honest without claiming physical NPU
+The NPU model/tensor contract is explicit without claiming physical NPU
 evidence. The `#G/npu` namespace now tracks cumulative model load progress and
 refuses submissions containing unmapped tensors; `R9NPUOP1` remains the
 high-level operation descriptor and is rejected as a Rocket register image.
@@ -2111,13 +2093,433 @@ pixel-for-pixel.
   path). No new unsafe code sites were added.
 
 
-## Mesh telemetry, RBAC quotas, R9MS codecs, meshviz, and scoped inference (2026-12-26)
+## Mesh identity, discovery, transport, and authorization
 
-The mesh-telemetry program landed its frozen M0 contracts and host-tested
-foundations in an isolated integration worktree while leaving live transport
-and physical acceptance pending. Decisions are frozen under
-`docs/mesh-telemetry/decisions/` and golden vectors under
-`docs/mesh-telemetry/fixtures/`.
+The canonical pre-beta mesh has one production implementation. The discovery
+beacon, identity certificate/credential/CRL, authorization policy, membership
+views, CPU clone reply, Roads activation, migration identity, and telemetry are
+independent protocol namespaces, not versions of one general mesh protocol.
+Retired and interim encodings, selectors, and masks are rejected without a dual
+decoder, fallback, or conversion; deployed pre-beta state must be
+re-provisioned from empty state.
+
+Exact bytes, operator workflows, and venue boundaries live in the topic pages:
+[identity and credential formats](docs/mesh/identity-and-credential-formats.md),
+[discovery and enrollment](docs/mesh/discovery-and-enrollment.md),
+[domains and domctl](docs/mesh/domains-and-domctl.md),
+[RBAC and quotas](docs/mesh/rbac-and-quotas.md),
+[CPU service](docs/mesh/cpu-service.md),
+[Roads](docs/mesh/roads.md),
+[9P2000.aead](docs/protocols/9p2000-aead.md),
+[live process migration](docs/architecture/live-process-migration.md), and
+[security architecture](docs/architecture/security.md).
+
+### Identity and credentials
+
+Identity values are full width: nonzero 64-bit `Uid` and `Serial`, 64-bit `Gid`
+including zero and values above `u32::MAX`, nonzero 16-bit `KeyId`, 16-byte
+`IssuerId`, 16-byte `Domain` (`BLAKE3_128("r9 mesh authdom" || domain_name)`),
+16-byte `NodeId` (`BLAKE3_128("r9 mesh node id" || static_x25519_pub)`;
+authority dual-key binding `BLAKE3_128("r9 mesh auth key" || x25519_pub ||
+ed25519_pub)`), and 40-byte `CertificateRef = (domain, issuer_id, serial)`.
+`IdSet64` sets use the canonical bounded `R9IDSET\0` frame (32-byte header,
+8-byte bucket and container headers, canonical array/run/bitmap container
+chosen by encoded size); a membership or credential set is limited to 65,536
+bytes, 2,048 buckets, 4,096 containers, 1,048,576 members and 704 KiB charge.
+Decoders require exact canonical frames and charged budgets; there is no
+portable-Roaring or mask substitution.
+
+The fixed 256-byte `R9MC` certificate signs bytes `0..192` with strict Ed25519
+under `r9 mesh cert\0` (192-byte TBS, 64-byte signature). Byte 4 is reserved
+zero; role flags are `NODE=1`, `NODE|USER=3`, `AUTHORITY=4`; fields include
+issuer/subject KID, validity epochs, zero reserved bytes, 16-byte domain and
+issuer ID, full-width serial, subject UID, node ID, static X25519 key, group
+commitment `BLAKE3("r9 mesh groups\0" || domain || exact R9IDSET\0 frame)`, and
+at bytes `144..176` the issuer-signed Ed25519 beacon signing key for leaf roles
+(authority certificates instead place delegated issuer ID and subject Ed25519
+key at `144..192` and are chain parents only). A `R9CRED\0\0` credential has a
+16-byte header (magic, total, count 1 or 2, reserved zero) followed by `count`
+pairs of `R9MC[256] || R9IDSET\0 frame`: direct `304..65,808` bytes, delegated
+`592..131,600`. Verification uses an independently pinned root, leaf and
+optional parent signatures/full references, validity epoch/floor, group
+ceiling, named UID revocation and X25519/peer binding; the bundled set is the
+granted set, and local policy, projection or foreign serving may narrow it to
+an effective set committed under the policy domain.
+
+The signed `R9US` user directory is Plan 9 `users` text with a detached
+160-byte header (two reserved version bytes zero, root KID, sequence, domain,
+issuer ID, body length, body digest, and 64-byte signature under
+`r9 mesh users sig\0`). Body limits are 1 MiB, 65,536 rows and 4,096 bytes per
+line; names are labels, not authorization. `R9CRL\0\0\0` is a 176-byte header
+with a 112-byte signed prefix under `r9 mesh crl\0`, total max `16,842,928`
+bytes, one canonical UID set and issuer-sorted nonempty serial sets (at most
+4,096 issuers). One epoch is 86,400 seconds; a list is fresh through its signed
+epoch plus two epochs (48 hours) and rejects missing, stale, rolled-back or
+future-dated state. Revocation is namespace-qualified for
+`(domain, issuer_id, serial)` leaves and optional parents and `(domain, uid)`
+named users; equal serials under different issuers are independent. Freshness,
+sequence floors and publication-time checks are centralized in `crypto::crl`.
+
+Factotum generates independent X25519 (`!priv`) and Ed25519 (`!sign`) seeds from
+its CSPRNG for `key proto=mesh_id`; public attributes are `pub=` and `sign=`, and
+control listings show only masked private attributes. The only persistent copy
+is a protected `R9VAULT\0` vault (53-byte header, KDF id 1 Argon2id, labels
+`r9 vault\0`, `r9 vault encryption\0`, `r9 vault authentication\0`, ChaCha20
+ciphertext at most 65,536 bytes and a 32-byte keyed-BLAKE3 tag; sealed size
+85..65,621 bytes) holding one `key proto=mesh_id` line with `cred=<digest>`,
+`!priv=` and `!sign=`. The companion file is named by the lowercase hex BLAKE3
+digest of the exact canonical `R9CRED\0\0` credential; unlock verifies the
+digest, chain, pinned root, fresh CRL, epoch, principal and leaf reference
+before replacing an existing identity, and provisioning writes the companion
+before the atomic vault rename. Seeds never enter Nix, argv, logs, public
+companions, enrollment files or RPC replies, and transient copies are zeroized.
+`R9LOGIN\0` is the 128-byte-header login block (credential, leaf/user fields,
+SID, effective-set commitment, policy domain; 464..197,264 bytes).
+
+### Enrollment and issuance
+
+Enrollment is either offline (one exact file plus a separate verification QR)
+or online (a one-time ticket/claim service); private keys always stay local.
+`R9ENROL\0` has a 96-byte header holding flags, root KID/epoch, PoP TTL, user and
+gateway credential lengths, domain, root issuer and root Ed25519 key, followed
+by the user credential, node-only gateway credential and optional 32-byte
+wrapped PSK (never a plaintext PSK); its range is 704..263,328 bytes. `R9QR\0`
+is a bounded QR payload (five-byte magic plus kind `1` online / `2` offline,
+root pin, `s8` domain/gateway/endpoint fields, and short online or offline
+body) of at most 491 raw bytes, rendered as the exact `r9enroll://` prefix plus
+unpadded base64url up to 666 bytes; the six-digit SAS is a keyed-BLAKE3 check
+over the exact QR bytes compared out of band. Offline kind 2 commits to the file
+length and `BLAKE3("r9 enrollment file\0" || exact_file)`. Online claims use the
+fixed 80-byte request `ticket_id[16] || static_x25519_pub[32] || claim_mac[32]`
+to `/mnt/enroll/claim`, then the 100-byte `R9POP\0\0\0` confirmation to `/pop`
+(`r9 pop confirm\0`); beacon signing keys use a separate 148-byte proof under
+`r9 mesh beacon key pop\0`. Issuance approvals sign under
+`r9 host issuance approval\0`; the durable issuer ledger is `R9ISSU\0\0`
+(52-byte header, 34-byte KID/key entries, 32-byte digest; max 2,228,274 bytes).
+Publication streams use `R9PAIR\0\0`, `R9LIST\0\0`, `R9WIT\0\0\0` and the fixed
+407-byte `R9ACK\0\0\0` witness receipt under an independent witness key
+(`r9 publication witness\0`, pin-history digest `r9 publication pins\0`);
+durable claims use `R9CLAIM\0`, expiry routes/batches `R9EXPR\0\0`
+(140..98,420 bytes), and `R9US` directory proofs bind the policy's directory
+block. Production commands are `meshsetup create|show|invite|verify|activate|join`,
+`domctl invite offline|ticket`, `enrollsrv serve`, `auth/enroll`,
+`auth/crlsync`, `r9term-desktop enroll --name <profile>` and
+`connect --name <profile>`. Guided setup keeps the authority key on the Pi, a
+joined node has no local `ca.key`, and reactivation never rotates keys. Desktop
+profiles store `client.key` (`0600`), an `enrollment` text file with canonical
+fields and digest-named `R9CRED\0\0` companions in `0700` directories; Android
+keeps canonical SharedPreferences keys, `r9_profile` restriction keys and
+Keystore-wrapped private keys. Ledger, publication, vault and claim state fail
+closed on corruption or rollback and are never silently reset.
+
+### Service discovery
+
+`MeshBeacon` is the only beacon type and `R9BEACON` its only frame encoding. It
+is a bounded variable-length signed frame: a fixed 136-byte header (epoch,
+strictly increasing per-`(domain,node_id)` nonce, node ID, domain, printable
+class/instance, issuer ID, full-width serial, signed hop limit, address family
+`4`/`6`/`9`, port, 16-byte address, total `frame_bytes`, six zero reserved
+bytes), exactly one present canonical `R9IDSET\0` `req_groups` frame, and a
+64-byte Ed25519 signature over bytes `0..frame_bytes-64` under
+`r9 mesh beacon sig\0`. Frames are 232..1,184 bytes; `req_groups` is 32..984
+bytes under limits `(bytes 984, buckets 52, containers 94, members 1,048,576,
+charge 16,384)`, with minimum TBS 168 and maximum TBS 1,120 bytes. The beacon
+carries only the complete leaf certificate reference and node ID, never a
+public key: the signing key is the issuer-signed Ed25519 key in verified
+`R9MC` bytes `144..176`, so there is no unbound key or X25519-to-Ed25519
+derivation.
+
+Factotum's `proto=mesh_beacon_sign dom=<domain>` validates one canonical TBS,
+requires exactly one enabled certified `mesh_id` matching its leaf
+reference/node ID and stored `!sign`, re-verifies local chain/root/fresh
+CRL/epoch, and returns a signature; `proto=mesh_beacon_verify dom=<domain>`
+requires the independently configured domain, exact stored canonical
+credential, pinned root/history, fresh CRL, both full references and named UID,
+and answers `ok`, `revoked` or `bad`. Fresh CRL admission rechecks every cached
+peer and prunes/closes failed ones; key rotation reserves a new serial with a
+beacon-key PoP, and a credential/reference change requires a fresh Noise
+ceremony (endpoint roaming may rebind only the mount). `req_groups` is signed
+service metadata and the empty 32-byte frame means no requirement; discovery's
+pre-filter passes when `req_groups` is empty or a full-width subset of the
+caller's granted/effective groups, never a mask, and passing is not service
+authorization. `beacon` derives identity from the verified credential
+(repeatable decimal `-g` or canonical `--req-groups` hex, default
+`gpu:compute` port 564, hop limit 4, domain `mesh`) and sends to IPv6
+link-local `[ff02::9:9]!9999`, IPv4 `239.9.9.9!9999`, site-local
+`[ff05::9:9]!9999` and writable `/net/mesh/*/data`; `discover` derives its
+node, domain and granted set from the verified local credential (no CLI group
+mask) and takes `-d domain -m mount_id -p port -f factotum_rpc --profile
+profile` plus health overrides. At `meshscale=1`, emission is every 5 s,
+unhealthy silence 30 s and dead 330 s; a newer signed beacon at a changed
+address triggers `rebind <mount_id> <fd>` (a transport rebind for the same
+credential); dead or revoked peers prune `/srv` and `/n/dom` entries and
+zeroize grants. UDP receive buffers are 1,237 bytes (`52 + 1,184 + 1`) and
+overlay receive buffers 1,224 (`40 + 1,184`); relays deduplicate
+`(domain,node_id,nonce)` in a 60 s/meshscale cache of at most 16,384 keys and
+re-emit the exact signed frame bytes; the 40-byte outer `MeshRouteHeader`
+decrements only its own hop count. Service projection is
+`/srv/<node>_<class>_<instance>` and
+`/n/dom/<dom>/services/<class>/<instance>/<node>` plus `.status`; metadata
+fields are `node=`, `domain=`, `issuer=`, `serial=`, optional
+`parent_issuer=`/`parent_serial=`, `cred=`, `req_groups=`, `endpoint=` and
+`status=`. `migctl` descriptors use the same full-width fields and subset
+predicate.
+
+### Noise, grants, and transport
+
+One canonical Noise profile is `Noise_IKpsk2_25519_ChaChaBLAKE3_BLAKE3` with
+prologue `9P2000.aead/factotum`; `psk2` is Noise notation, not a mesh version.
+Msg1 is `144 + credential` bytes (448..131,744), carrying an ephemeral key,
+encrypted initiator static key and 16-byte sealed metadata plus the exact
+`R9CRED\0\0` bytes; Msg2 is `64 + grant` (240..65,744); ClientDone and the
+shared Factotum result are exactly 80 bytes (`session_secret ||
+capability_token || peer_node_id`); ServerDone is `80 + grant + credential`
+(560..197,360) and returns the full grant and exact peer credential so live
+revocation keeps parent identity. `R9GRANT\0` is a 144-byte prefix followed by
+one canonical effective `R9IDSET\0` frame (176..65,680 bytes) binding origin
+domain, leaf reference, UID, policy domain, server epoch, effective commitment
+and a nonzero capability token derived with keyed BLAKE3 over
+`r9 mesh grant\0` and the transcript/credential context; the shared token must
+equal the grant token. Factotum uses
+`start proto=noise_ik role=client|server profile=<name>` with segmented
+`part `/`ok part ` RPCs (4,096-byte boundary, 4,000-byte payload, exact
+progressing offsets; maximum Msg1/Msg2/ClientDone/ServerDone need 33/17/1/50
+fragments). Raw terminal transport uses magic `r9mesh\0\0` with `u16`-length
+names and `u32` lengths (max request 132,272, reply 65,749, refusal 259); the
+9P authentication stream carries contiguous `u32 total || message` offsets, all
+framing bytes enter the transcript, and incomplete state is discarded on
+clunk/abort/timeout. `profile`/`--profile` selects one protected local profile;
+there is no fixed-size handshake fallback or retired selector. Above
+authentication, `9P2000.aead` uses 28-byte headers, 16-byte header MACs and
+32-byte payload MACs with two-stage authentication, lane-separated keys, and
+explicit negotiated feature bits whose default policy is zero
+(`IMPLEMENTED_FEATURES = 0`); see [the 9P2000.aead reference](docs/protocols/9p2000-aead.md).
+
+### RBAC and quotas
+
+`R9RBAC\0\0` is the single policy image: 208-byte header, signed prefix
+`0..144` under `r9 rbac hdr sig\0`, body digest
+`BLAKE3("r9 rbac body\0" || raw[208..])` at `112..144`, and the 64-byte Ed25519
+signature at `144..208`. It carries a full-width `u64` `policy_seq`, explicit
+anonymous ceiling/role, domain and issuer, counts and arena length; limits are
+image `1,048,576` bytes, arena `786,432`, cumulative referenced bytes
+`2,097,152`, and cumulative `SetRef` decode budgets `16 × GROUP_LIMITS`
+(`1,048,576` bytes, `32,768` buckets, `65,536` containers, `16,777,216`
+members, `11,534,336` charge). Body sections in order are 48-byte providers,
+24-byte claims, 24-byte scopes, 8-byte rules, 40-byte principals, 24-byte quota
+profiles, 24-byte quota bindings, 18-byte projections and the IndexArena;
+`SetRef` is an 8-byte `(offset:u32, length:u32)` pointing to exactly one
+canonical `R9IDSET\0` frame. The arena begins with the `R9GROUP\0` directory
+block binding verified `R9US` sequence/digest and signed user/group labels.
+`PermMask` has 13 defined bits (`WALK`, `READ`, `WRITE`, `APPEND`, `CREATE`,
+`REMOVE`, `STAT`, `WSTAT`, `EXEC`, `LEASE_READ`, `LEASE_WRITE`, `STREAM`,
+`DELEGATE`); scope modes are `PosixGroupSet`, `ExplicitAcl` and
+`IntersectPosix9P`. Roles form a DAG closed at compile time (grant union,
+narrow, guardrail deny, direct allow/deny, final provider ceiling); principals
+are explicit `User(origin_domain, uid)` rows with provider slot, mapped UID,
+projected group set, explicit roles/overrides, and claims keyed by serving GID
+and required set; projections map origin to serving GIDs only for foreign
+providers, with no numeric coincidence or numeric anonymous/federated
+sentinels. Quota profile and binding records are 24 bytes each; profiles `0`
+unlimited and `1` default anonymous are mandatory, and evaluation
+joins/scopes/overrides/meets in the fixed lattice order so an override cannot
+escape guardrails, ceilings or the anonymous floor. Debt is keyed by the
+verified full-width owner `(kind, provider_slot, uid)` and survives
+quota/path/binding/policy changes; rate changes rebase debt, reservations
+commit or cancel exactly once, deferred work is capped at 64 per session, and
+anonymous fairness keeps at most 32 children under one parent. Policy changes
+advance the full-width sequence and live-demote open handles, leases, stateless
+epochs and deferred operations without reconnecting the transport; `domctl
+rbac compile`/`apply` and its mutation commands edit the Nix source losslessly,
+verify the directory, sign and self-check the next sequence, and publish
+atomically; live servers load through
+`#m/ctl rbac <policy-path> <64-hex-trust-public-key>` or
+`rbac-hex <hex-policy-path> <trust-public-key>`. Nix/CLI/JSON boundaries carry
+full-width IDs and `policySeq` as canonical decimal strings. CRL updates and
+RBAC policy updates have separate authorities, sequences and artifacts; routine
+role/quota changes never mint certificates or add CRL entries.
+
+### Certified mount, export, CPU, and rexec sessions
+
+`cpusrv serve` is the canonical certified CPU/import listener: it takes only
+`name=value` fields (`addr`, `dom`, `service=cpu|import`, `user`, full-width
+`uid`, `profile`, absolute `rpc`, `publication`, `receipt`, `witness`,
+`node_digest`, `epoch_floor`, optional `root` only for import), runs under a
+dedicated non-hostowner account, preflights the protected profile
+(`start proto=noise_ik role=server profile=<profile>`), verifies the witnessed
+`R9ACK\0\0\0` receipt and the `R9US`/`R9RBAC\0\0`/`R9CRL\0\0\0`/`R9CRED\0\0`
+publication, requires `cpu_access` for CPU or `import` for imports, and
+rechecks admission/receipt/CRL before effects and on each idle watch;
+revocation hangs up. `cpusrv session` runs the same path on file descriptors
+0/1. After canonical Noise, the sealed clone compound returns
+`OK R9CPU1 sid=<sid> epoch=<epoch> nonce=<nonce>` (`R9CPU1` is an independent
+clone-reply namespace); generation 1 reverses 9P roles so the CPU server drives
+the client `/mnt/term` server over fresh lane keys, with `RFNOLEGACY` applied.
+`cpu` and `import` are the r9 clients; `-k` requires exactly one
+`profile=<name>` (or `--profile`), retired keys/flags are refused, and import
+attach names must match the configured exact root under `/mnt/export` (no
+arbitrary tree). `exportfs` remains the local 9P server over a pipe or an
+already sealed channel. Kernel `#m/ctl` accepts canonical
+`export <port> <profile> <rpc-path> <user> <uid> <epoch-floor> <publication-dir> <receipt> <witness-pubkey-file> root=<absolute-path> [mode=ro|rw] [telemetry=none|mesh]`,
+`mount <port> <profile> <rpc-path> <user> <ip> <target>`, and
+`rebind <id> <ip> <port>`/`rebind <id> <fd>`. `root=` is mandatory and must be
+absolute, NUL-free, and split into components with no empty, `.` or `..`
+element; `root=/` is the explicit whole-root case. `mode` defaults to `ro`, so
+mutation requires `mode=rw`; `telemetry` defaults to `none`. Missing, duplicate,
+misplaced, unknown, or extra operands are rejected before announce with no
+listener or filesystem side effect. An export instance captures an immutable
+`NamespaceBlueprint` of the caller-visible mount topology and per-mount
+reattachment provenance (never a copied backend `Mnt` or FID); the mapped-user
+worker enters mapped-user custody before reconstructing `slash`, `dot`, and a
+fresh `Pgrp` from that blueprint, resolves and opens the configured root as a
+directory in the reconstructed namespace, and retains the live underlying
+filesystems without letting later live binds/unmounts expand the export.
+`ChanVfs` is the FID-aware kernel VFS: per-export-FID open, mode, format,
+offset, ORCLOSE and lease state; backend object identity `(dev, devno,
+qid.path)` (excluding `qid.vers`); mount/union-aware one-component walks and
+creates with MCREATE rules; checked `pwrite`; file and directory create;
+remove; parsed `wstat`/rename/truncate/owner/mtime updates; stat; sync and
+fenced sync; streams; and real volatility classes. `MeshNamespaceVfs` adds the
+optional `telemetry=mesh` read-only, policy-gated `/net/mesh` projection;
+`telemetry=none` inserts nothing and never shadows a real `/net/mesh`, and no
+synthetic `#m/ctl` is exported. Every operation keeps sealed-frame/credential
+validation, unified RBAC over export-relative paths, quota precharge, and
+lease admission ahead of backend effects, all under mapped-user authority
+(`iseve` configures the export, never bypasses filesystem permissions).
+`NamespaceIndex` metadata and a `RenameGate` coordinate cross-client renames
+so every affected FID path, scope, object and lease update installs atomically
+before ordinary operations resume.
+
+A single export invocation runs a persistent bounded accept loop with at most
+32 active connections and backpressure before accepting more. Each connection
+owns its Factotum RPC and Agent exchange, credential binding, `ExportSession`,
+FIDs, VFS, sealed transport, telemetry row and guards; listener-wide state
+shares only verified publication/policy state, one quota registry table per
+serving `(domain, issuer_id)` with full origin identity in owner keys, one
+retained `LeaseHub` per lease domain using `LeaseObjectId { dev, devno, qid_path }`,
+and the bounded namespace metadata above. One rejected caller does not stop the
+listener; fatal root loss, clock rollback, or trust/publication failure closes
+every session. A successor publication is staged and verified before a
+`Reloading` gate: admitted operations drain to the revocation linearization
+point, surviving FIDs are re-evaluated under the staged policy, a write-to-read
+lease downgrade is acknowledged within the bounded 5 s window or the silent
+writer is fenced, CRL/quota-only successors preserve lease generations,
+credential/origin/membership/effective-set changes close affected sessions, and
+rollback/stale/missing/invalid successors close everything. Detached sessions
+use the opaque 32-byte `EXT_RESUME_SELECTOR` (9P extension bit 10) delivered
+only in authenticated `Rattach` and presented only in a fresh authenticated
+rebind `Tattach`; it is distinct from the capability token, rotates on every
+adoption, and requires full export/origin/mapped/leaf/parent/peer matching.
+Up to 32 detached sessions are retained for 300,000 ms; adoption preserves the
+same session, VFS, writable FIDs, streams, leases and debt while fencing the
+old writer before any new effect. `TRECLAIM(LIVE_SWAP)` remains rejected, and
+`#M` remains a separate loopback test seam.
+
+`rx` and `rexexec` are canonical protected-profile commands: `rx [-l user]
+[-k profile=<name> [user=<name>]] [--] net!host command...` dials TCP 17009 by
+default, and `rexexec` runs per call on fds 0/1 under the existing
+`listen`/`listen1` mechanism. Admission uses raw service/aname `rexec`,
+`Service::Rexec`, and required label `cpu_access` (import-only never authorizes
+shell execution). `meshsession` provides the generic protected-profile raw
+stream handoff (`r9mesh\0\0`, canonical Noise, maximum 33/17/1/50 fragments)
+and `cpusrv` supplies the authenticated byte-session plus per-packet/idle
+witnessed-publication guards. Identity is the fixed mapped service account:
+witnessed `R9US`/unified policy resolves full-width `User(dom, uid)`, and the
+directory user, current process account, configured account, service and
+profile must agree. `rx -l` is a claim assertion only; `capuse` and Factotum
+remounting are never called. Listener supervision caps active children at 32,
+reaps and backpressures before accepting, and enforces a per-call handshake
+watchdog; before diagnostics or authentication, server fd 2 goes to a
+restricted append-only log or sink, so cleartext never enters the sealed stream
+and child stderr travels only in `STDERR` records. The sealed application
+records are unchanged: `CMD 1`, `STDIN 2`, `STDIN_EOF 3`, `STDOUT 4`,
+`STDERR 5`, and `EXIT 6` encoded as `kind:u8 || len:u32-le || body` with a
+65,536-byte individual body limit and an `EXIT` body of exactly four-byte
+signed little-endian `i32`. One command runs per authenticated connection
+through `newns(mapped_user)`, `RFNOLEGACY`, `/bin/rc -lc`, and `service=rx`,
+with per-session child/process-group ownership, joined half-close forwarding,
+exact exit propagation, no automatic reconnect or replay, and no
+post-revocation output or fabricated `EXIT`. Server per-packet and idle
+publication/CRL/policy guards are mandatory; the profile-only client claims no
+independent CRL guard and relies on the server closing the sealed channel, or
+on a guard only if its handoff supplies trusted freshness inputs. Legacy
+selectors (`crl=`, `required_groups=`, `factotum_rpc=`, `$dom`, `node=`, static
+keys/masks, `-e/-T/-r`, and anonymous access) are rejected before any namespace
+or spawn effect, as is `capuse`. `listen` is not enabled on 17009 by default;
+canonical gate fixtures are generated fresh into private run directories and
+never place secrets in Nix, argv, logs, or documentation. `mount(2)`'s AEAD
+mode takes `profile=<name> [dom=<domain>] [node=<node>] [aname=<path>]`, with
+`profile` mandatory. `r9term-desktop` uses `--profile <name>` with
+`--factotum-rpc` or `--enrolled-profile <name>`/`connect --name <profile>`;
+static pinned and empty-certificate modes are removed. Roads activation
+(`R9-ROADS-01`) and its service records (`R9RSVC\0\0`) are another independent
+namespace; Roads federation/defederation uses canonical credentials/CRLs and
+full-width explicit RBAC projections, with no canonical `roadssrv` QEMU,
+minimega or physical federation run recorded. [CPU service](docs/mesh/cpu-service.md)
+and [Roads](docs/mesh/roads.md) give the full command and parity boundaries.
+
+### Identity-bearing migration
+
+Every canonical process snapshot is `R9PSNAP\0`: a fixed 64-byte header
+(magic, reserved-zero version and reserved bytes, arch, proc flags, pid,
+thread count, Ureg/ns/fd/mount/identity lengths), process state and a mandatory
+trailing `R9LOGIN\0` identity block, maximum `1,048,552` bytes with at most
+`197,264` identity bytes. `/proc/<pid>/snap` capture fails closed with
+`EANONYMOUS` when the process has no verified principal; restore rejects
+missing, zero, old-format, anonymous, closed-SID, revoked or mismatched
+identity blocks, and `principal::bind_migrated` requires an open SID, rejoins a
+matching active session and never transfers a display reservation.
+`RFNOLEGACY` is latched before namespace/descriptor replay. General
+`migd --serve`/`--migrate` uses classic `9P2000` over TCP and plaintext `mem`
+page writes with a session-local reclaim gate; it is a separate path from the
+sealed ARM64 register-only certified `migd --send`/`--receive` `migsum` handoff,
+which uses dedicated migration profiles, current policy, and a one-use
+destination grant burned on attempt. The authoritative `Treclaim(LIVE_SWAP)`
+server algorithm exists and is host-tested but is not wired into the
+general-purpose `migd` live path. General migration captures and restores
+identity-bearing snapshots only; anonymous or unbound migration is rejected.
+See [live process migration](docs/architecture/live-process-migration.md).
+
+### Evidence boundaries
+
+Host suites recorded for the canonical cutover cover the identity codecs and
+vectors, beacon/discovery logic, Noise/grant/transport framing, unified RBAC
+codec/membership/quota evaluation, issuance, offline enrollment and guided
+provisioning, `domctl`, Factotum vault/profile, desktop and Android FFI host
+paths, migration wire/snapshot/reclaim, and Nix/r9-nixcfg parity, including
+old-format rejection tests. The full-parity host pass additionally recorded
+writable arbitrary-root export, multi-client RBAC/quota/lease/successor/rebind,
+meshsession raw stream handoff, cpusrv rexec admission, nettools
+`listen`/`exec`/`rexec_parity`, and nixcfg/provisioning/installer checks; exact
+commands and counts are recorded on [Testing and CI](docs/development/testing-and-ci.md).
+The canonical export/rexec host loopback gate also passed on 2026-12-28,
+including fresh canonical fixtures, every selected suite, and the final
+`ALL STAGES PASS` marker.
+Those are host results; they do not demonstrate a booted guest, minimega, or
+physical venue. The new canonical export/rexec two-guest gate
+`nix run .#boot-r9-canonical-export-rexec-x64` is created but its QEMU venue is
+unrun. Composed full image and acceptance flows, canonical two-guest QEMU
+discovery/telemetry/export-rexec gates, x86_64 QEMU, native minimega suites,
+Android Kotlin compilation and device runs, and physical Raspberry Pi/desktop
+hardware runs remain pending; earlier pre-cutover QEMU runs used retired or
+narrower formats and are historical, not evidence for the canonical artifacts.
+Production custody/HSM and online enrollment client profile selection also
+remain open or provisional where the topic pages note them; the
+identity-format page notes that the `r9term-proto` enrollment test target did
+not compile during the final documentation check, so enrollment claims there
+rest on source/vector inspection, and Android Kotlin is not host-compiled in
+the cutover record. Supporting frozen bytes and commands are recorded in the
+[canonical mesh/RBAC contract](.planning/CANONICAL-MESH-RBAC-CONTRACT.md), the
+[full-parity plan](.planning/CANONICAL-EXPORT-REXEC-FULL-PARITY-PLAN.md), and
+the [cutover execution record](.planning/CANONICAL-MESH-RBAC-EXECUTION.md).
+
+## Mesh telemetry, meshviz, and scoped inference (2026-12-26)
+
+The telemetry layer is host-tested against the canonical full-width RBAC and
+owner model. Decisions are recorded under `docs/mesh-telemetry/decisions/` and
+golden vectors under `docs/mesh-telemetry/fixtures/`; the
+[telemetry and meshviz page](docs/mesh/telemetry-and-meshviz.md) has the exact
+record layouts and venue ledgers.
 
 - **Telemetry ring and feedback (`ds/src/rate_ring.rs`, `ds/src/gcra.rs`):**
   16 cache-line-aligned 64 ms buckets use a CAS writer claim that validates the
@@ -2132,26 +2534,32 @@ and physical acceptance pending. Decisions are frozen under
   fallback. `GcraMeter` uses wide checked arithmetic, explicit oversize/zero/
   unlimited handling, reservation commit/cancel, debt rebasing, and idle reset.
 - **RBAC and configuration (`sys/src/lib/r9-rbac/`, `r9-nixcfg`, Nix):**
-  `R9RBAC01` remains decodable. `R9RBAC02` adds the `R9QE0001` extension
-  header, 24-byte profiles in Section 6 and 16-byte bindings in Section 7
-  before the occupied Section 5 IndexArena, five-tier lattice evaluation,
-  canonical `mesh.rbac` schema/extraction/emission, and the shared
-  overflow-checked quantity parser. `HandlePermit.validated_policy_seq` is full
-  `u64` with boundary tests across `u32::MAX` and `2^32`; the eight-byte wire
+  One unified `R9RBAC\0\0` image carries membership, role/scope rules,
+  explicit principals/projections and quotas in fixed sections: 208-byte
+  header, signed prefix `0..144` under `r9 rbac hdr sig\0`, body digest
+  `BLAKE3("r9 rbac body\0" || raw[208..])` at `112..144`, signature at
+  `144..208`, image max 1 MiB, arena 768 KiB, referenced bytes 2 MiB and the
+  `R9GROUP\0` directory block. Quota profiles and bindings are fixed 24-byte
+  records; there is no quota extension header. `HandlePermit.validated_policy_seq`
+  and `policy_seq` are full `u64` with boundary tests across `u32::MAX` and
+  `2^32`; Nix/CLI/JSON carry canonical decimal strings and the eight-byte wire
   `StatefulHandle` is unchanged. A registered positive quota fixture is
   bit-exact between Rust and real `nix eval`.
 - **Strict wire and quota meter (`port/src/mesh_stats.rs`,
   `port/src/quota_enforcer.rs`, `port/src/exportfs.rs`):** Explicit LE codecs
-  for 64-byte `R9CS0001`, 96-byte `R9MS` (owner sentinels, typed flags, checked
-  `u32` policy sequence), and 144-byte `R9CF0001`; record-aligned strict
-  pagination. The pure quota core uses fixed-capacity cache-line slots with
-  safe idle reclaim, verified principal identity, one aggregate anonymous
-  parent with 32 fairness buckets, stable debt across profile changes,
-  byte/IOPS/FID rollback, short-read refunds, and throttle-window snapshots.
-  `Tcompound` inner opens inherit outer `EXT_OBINARY`, and `Rcompound` carries
-  volatile `EXT_QID_VOLATILITY` across a trailing `Tclunk`; `r9-9p` server
-  compound opens receive the same outer format marker. Live R9MS namespace
-  service and deferred export enforcement remain pending.
+  for 64-byte `R9CS0001`, 104-byte `R9MS` (explicit full-width owner kind and
+  UID, typed flags, and a checked `u32` narrowing of the authoritative `u64`
+  policy sequence that errors on overflow), and 152-byte `R9CF0001` carrying
+  the full `u64` policy generation; record-aligned strict pagination. The pure
+  quota core uses fixed-capacity cache-line slots with safe idle reclaim,
+  verified full-width owner identity, one aggregate anonymous parent with 32
+  fairness buckets, stable debt across profile changes, byte/IOPS/FID rollback,
+  short-read refunds, and throttle-window snapshots; export admission paces
+  bounded deferred requests before dispatch. `Tcompound` inner opens inherit
+  outer `EXT_OBINARY`, and `Rcompound` carries volatile `EXT_QID_VOLATILITY`
+  across a trailing `Tclunk`; `r9-9p` server compound opens receive the same
+  outer format marker. The `/net/mesh` namespace and export admission are
+  wired; canonical guest and venue evidence remains pending.
 - **Meshviz and collector (`sys/src/libstd_r9/examples/meshviz/`,
   `r9-gpui`):** Fixture-driven deterministic layout, bounded quadratic
   flattening and monochrome capsule coverage atlas (1 MiB budget, 256 tiles,
@@ -2160,75 +2568,79 @@ and physical acceptance pending. Decisions are frozen under
   idle skip/single presentation, strict R9MS/R9CF decoders, and a bounded
   single-flight budgeted collector with generation checks and active
   cancellation accounting. `R9Window::shared_atlas` gives one narrow
-  accessor to the active presenter's atlas. Production interactive window
-  presentation and live sealed transport remain pending.
+  accessor to the active presenter's atlas. Interactive presentation and
+  canonical desktop-QEMU window evidence remain pending.
 - **Scoped inference (`r9-infer/src/guardrail.rs`):** Authenticated
   MAC-verified principal capabilities from a sealed transport bridge enforce
   full-u64 policy generations, principal-owned sessions, bounded total/
   per-principal sessions, prompt/output/token limits, model-control
   `DELEGATE` permission (anonymous/system pool get no implicit permission),
   and `RemoteLlm`/`ExportedGpu` scope admission without touching GPUI or
-  display state. Live vfs/bridge wiring remains pending.
+  display state. Host tests cover the capability bridge and guardrails; no
+  hardware inference claim is made.
 - **Evidence and safety:** Host tests cover the modules above and are recorded
   in `docs/mesh-telemetry/VERIFICATION.md` §9. No new unsafe blocks, syscalls,
   9P envelope changes, model downloads, or physical claims were introduced.
   Mali stays fail-closed, RK3588S has no V3D path, Raspberry Pi/V3D remains
-  scope-pending, and no physical/QEMU completion is claimed.
+  scope-pending, and no physical or canonical QEMU completion is claimed.
 
+## Live sealed mesh path (2026-12-27)
 
-## Mesh telemetry/RBAC M6 update (2026-12-27)
-
-The mesh-telemetry program now runs the live sealed mesh path end to end on
-aarch64 QEMU. `port/src/mesh.rs` parses the extended factotum `done` tail into
-verified capability identities, installs signed R9RBAC02 policies through
-`#m/ctl rbac`/`rbac-hex` with a monotonic sequence floor, and keeps a
-heap-backed `PrincipalMeterTable` shared per exporter process. `ExportSession`
+`port/src/mesh.rs` parses the extended Factotum `done` tail into verified
+capability identities, installs signed canonical `R9RBAC\0\0` policies through
+`#m/ctl rbac`/`rbac-hex` with a monotonic full-`u64` sequence floor, and keeps
+a heap-backed `PrincipalMeterTable` shared per exporter process. `ExportSession`
 keeps its transport on the heap so the 44 KiB kernel stack survives the live
 mesh path; volatile stats replies report class `0x80` with zero lease mode and
 no page/bulk conversion. `port/src/forward.rs` deducts residence time from a
 forwarded relative `EXT_DEADLINE` and drops expired requests before upstream
 exchange. `r9-rbac` keeps canonical quota profiles across role joins.
 
-The aarch64 two-guest gate (`nix/gates/mesh-telemetry-a64.sh`,
-`R9_GATE_OUT` captures under `target/gates/`) boots two HVF guests on a QEMU
-stream link: A loads signed RBAC policy seq 1 and exports, B proves owner and
-auditor `meshviz --probe-once` R9MS reads, denies the guardrail persona, then
-holds one sealed session open while A loads signed policy seq 2 with a quota
-revision and probes again on the same connection (`policy_seq=2`). The same
-flake app shape is registered for x86_64-linux; that venue and the remaining
-QEMU shaping/security-flood/quiescence/desktop-display gates are still pending.
-See `docs/mesh-telemetry/VERIFICATION.md` §10 for exact commits, commands,
-captures, host stress p50/p95/p99 measurements, and limits. The desktop
-`meshviz` `--summary`/`--window-once` checks are wired into the desktop a64
-gate (`A2-MESHVIZ`/`A2-MESHVIZ-WINDOW`). No new unsafe sites were added;
-physical/fleet claims remain separate and pending.
+Earlier pre-cutover aarch64 HVF two-guest telemetry runs
+(`nix/gates/mesh-telemetry-a64.sh`, captures under `target/gates/`) booted two
+guests on a QEMU stream link with the then-current narrower RBAC/owner
+encodings: guest A loaded signed policy seq 1 and exported, guest B proved
+owner and auditor `meshviz --probe-once` R9MS reads, denied the guardrail
+persona, then held one sealed session open while A loaded policy seq 2 with a
+quota revision and probed again (`policy_seq=2`); a recorded 1000-probe
+`meshviz --probe-soak` after reload completed 1000/1000 OK with
+`465 bytes/probe`, `945/919 probes/s`, and zero close bytes, and host stress
+measured per-probe network overhead
+(`bytes_p50/p95/p99=1384`, worst reservation `7988`). Those runs and numbers
+are historical and do not establish the canonical `R9RBAC\0\0`/full-width
+layout; canonical QEMU gates have not been rerun. The x86_64-linux venue,
+canonical QEMU shaping, security-flood, quiescence and desktop-display gates,
+optional fleet/minimega runs, and physical evidence remain pending. No new
+unsafe sites were added; see `docs/mesh-telemetry/VERIFICATION.md` §10 for the
+historical captures and limits.
 
+## Route rebind, forwarding, and sustained-load follow-up (2026-12-27)
 
-## Mesh telemetry/RBAC M4.3/M5/M6.2 follow-up (2026-12-27)
+`ExportSession::adopt_transport` binds the fresh Noise `done` capability token,
+so `port/src/aead_loop.rs` captures `factotum.cap_token()` during the rebind
+exchange, refreshes every live fid's reclaim token through
+`Mnt::refresh_reclaim_tokens`/`SealedHandles::refresh_tokens`, and only then
+replays `Treclaim`; stale or foreign tokens fail closed. `discover` writes the
+mount control exactly once per action (it no longer replays a failed one-shot
+`rebind` on the alternate alias). An earlier pre-cutover aarch64 HVF two-guest
+discovery gate (`nix/gates/mesh-discovery-a64.sh`) passed twice end to end:
+an authenticated endpoint change drove `Action::Rebind`, the guest preserved
+`/n/remote` and `/srv`, revoked the old serial, and reached `ALL-OK`. That run
+used retired wire formats and is historical; the canonical discovery gate has
+not been rerun.
 
-The follow-up closes the live route-rebind path and adds downstream and
-sustained-load evidence. `ExportSession::adopt_transport` binds the fresh
-Noise `done` capability token, so `port/src/aead_loop.rs` now captures
-`factotum.cap_token()` during the rebind exchange, refreshes every live fid's
-reclaim token through `Mnt::refresh_reclaim_tokens`/`SealedHandles::refresh_tokens`,
-and only then replays `Treclaim`; stale or foreign tokens still fail closed.
-`discover` now writes the mount control exactly once per action (it no longer
-replays a failed one-shot `rebind` on the alternate alias). The aarch64 HVF
-two-guest discovery gate (`nix/gates/mesh-discovery-a64.sh`) passes twice end
-to end: authenticated endpoint change drives `Action::Rebind`, the guest
-preserves `/n/remote` and `/srv`, revokes the old serial, and reaches
-`ALL-OK`. `port/tests/aead_p6c_forward.rs` proves two-hop relay chains deduct
-200+300 ms of residence (1000 ms budget → 500 ms at origin) and drop an
-expired 800 ms budget at the second hop before the origin VFS.
-`r9-infer --serve --demo` production CLI tests attach a real RemoteLlm
-capability, create a session over 9P, reject ExportedGpu scope, and fail
-closed on missing, tampered, or wrong-key capabilities. The telemetry QEMU
-gate now runs a 1000-probe `meshviz --probe-soak` after live policy reload and
-records latency/wire percentiles; host stress tests assert and report
-per-probe network overhead (`bytes_p50/p95/p99=1384`, worst reservation
-`7988`). All changed Rust remains safe under existing `#![forbid(unsafe_code)]`
+`port/tests/aead_p6c_forward.rs` proves two-hop relay chains deduct 200+300 ms
+of residence (a 1000 ms budget becomes 500 ms at origin) and drop an expired
+800 ms budget at the second hop before the origin VFS. `r9-infer --serve --demo`
+production CLI tests attach a real RemoteLlm capability, create a session over
+9P, reject ExportedGpu scope, and fail closed on missing, tampered, or
+wrong-key capabilities. The desktop `meshviz` `--summary`/`--window-once`
+checks are wired into the desktop a64 gate; `boot-r9-mesh-telemetry-x64` is
+registered for an x86_64-linux venue and has not been run from the recorded
+host. All changed Rust remains safe under existing `#![forbid(unsafe_code)]`
 boundaries. x86_64 QEMU, optional fleet/minimega, throttled
-shaping/security-flood/quiescence, desktop A2 execution, and M7 physical/scope
-evidence remain separate pending gates; Mali stays fail-closed and Raspberry
-Pi/V3D remains scope-pending. Exact commits, commands, captures, measurements,
-and limits are recorded in `docs/mesh-telemetry/VERIFICATION.md` §11.
+shaping/security-flood/quiescence, desktop meshviz window execution, and
+physical/scope evidence remain separate pending gates; Mali stays fail-closed
+and Raspberry Pi/V3D remains scope-pending. Exact historical commits, commands,
+captures, measurements, and limits are recorded in the
+[telemetry verification ledger](docs/mesh-telemetry/VERIFICATION.md) §11.

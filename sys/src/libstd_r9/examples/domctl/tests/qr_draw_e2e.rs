@@ -1,19 +1,20 @@
-//! End-to-end: mint a real `R9QR1` invite, encode it, and paint it through
-//! `render_draw` into a recording `DrawTransport`.
+//! End-to-end: build a canonical `r9enroll://` invite, encode it, and paint it
+//! through `render_draw` into a recording `DrawTransport`.
 
 use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::rc::Rc;
 
-use crypto::cert::{CertFlags, DalekEd25519, MESH_CERT_VERSION, MeshCert, hash_auth_domain};
-use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
-use domctl::invite::{TicketParams, build_online_ticket_invite};
+use crypto::identity::{AuthorityKey, Domain, IssuerId, KeyId, RootPin};
+use crypto::key::{DalekEd25519, Dh25519, Ed25519Signer, X25519};
+use domctl::invite::InviteSummary;
 use domctl::qr_iso18004::QrMatrix;
 use domctl::render_draw::{QUIET_MODULES, paint_qr_draw};
 use r9_draw::color::{Color, RGBA32};
 use r9_draw::display::{Display, DrawTransport};
 use r9_draw::geom::Rectangle;
+use r9term_proto::enrollment::EnrollmentQr;
 
 #[derive(Clone, Default)]
 struct Recording {
@@ -73,22 +74,33 @@ fn u32_from(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes.try_into().unwrap())
 }
 
-fn cert(seed: u8, flags: u8, serial: u32, uid: u32, groups: u64) -> MeshCert {
-    let public = X25519.pubkey_from_secret(&[seed; 32]);
-    let mut cert = MeshCert::empty();
-    cert.version = MESH_CERT_VERSION;
-    cert.cert_flags = flags;
-    cert.valid_from_epoch_le = 1u16.to_le_bytes();
-    cert.expires_epoch_le = 100u16.to_le_bytes();
-    cert.issuer_key_id_le = 1u16.to_le_bytes();
-    cert.serial_id_le = serial.to_le_bytes();
-    cert.principal_uid_le = uid.to_le_bytes();
-    cert.groups_mask_le = groups.to_le_bytes();
-    cert.domain_hash = hash_auth_domain("lab.r9");
-    cert.node_id = node_id_from_pubkey(&public);
-    cert.static_x25519_pub = public;
-    cert.sign_in_place(&DalekEd25519, &[0x11; 32]);
-    cert
+fn canonical_summary() -> InviteSummary {
+    let root = RootPin {
+        domain: Domain::from_name("lab.r9"),
+        key: AuthorityKey {
+            issuer_id: IssuerId::new([0x11; 16]).unwrap(),
+            kid: KeyId::new(1).unwrap(),
+            ed25519_pub: DalekEd25519.pubkey_from_seed(&[0x11; 32]),
+        },
+    };
+    let gateway_pub = X25519.pubkey_from_secret(&[0x31; 32]);
+    let invite = EnrollmentQr::online(
+        root,
+        "lab.r9",
+        "tcp!10.0.0.1!564",
+        gateway_pub,
+        [0xA5; 32],
+        "tcp!10.0.0.2!5640",
+    )
+    .expect("invite");
+    InviteSummary {
+        qr_uri: invite.to_uri().to_string(),
+        domain: "lab.r9".into(),
+        label_user: "larry-phone".into(),
+        sas_digits: invite.sas_digits(),
+        ttl_secs: Some(300),
+        ticket_path: None,
+    }
 }
 
 fn scratch(name: &str) -> std::path::PathBuf {
@@ -99,25 +111,11 @@ fn scratch(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn qr_draw_paints_a_real_r9qr1_invite_with_b_y_d_v() {
+fn qr_draw_paints_a_real_canonical_invite_with_b_y_d_v() {
     let dir = scratch("e2e");
-    let params = TicketParams {
-        domain: "lab.r9",
-        user: "larry-phone",
-        principal_uid: 1001,
-        role: "user",
-        groups_mask: 0x05,
-        issuer_allowed_groups: 0x2F,
-        ttl_secs: 300,
-        now_unix: 1_000,
-        ca_kid: 1,
-        ca_ed25519_pub: [0x11; 32],
-        edge_cert: cert(0x31, CertFlags::NODE, 7, 0, 0),
-        edge_dial: "tcp!10.0.0.1!564",
-        enroll_endpoint: "https://enroll.lab.r9/v1/claim",
-        invites_dir: dir.to_str().unwrap(),
-    };
-    let summary = build_online_ticket_invite(&params, &[0xA5; 32]).expect("invite");
+    let summary = canonical_summary();
+    assert!(summary.qr_uri.starts_with("r9enroll://"));
+    assert!(!summary.qr_uri.starts_with("r9enroll://v"));
     let qr = QrMatrix::encode_bytes_ecc_m(summary.qr_uri.as_bytes()).expect("qr");
 
     let recording = Recording::default();

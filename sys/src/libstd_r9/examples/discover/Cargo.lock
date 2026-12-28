@@ -213,6 +213,7 @@ version = "0.1.0"
 dependencies = [
  "beacon",
  "crypto",
+ "meshsession",
  "r9-9p",
 ]
 
@@ -307,6 +308,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "meshsession"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+ "r9-9p",
+ "r9-identity-transport",
+ "r9term-proto",
+ "zeroize",
+]
+
+[[package]]
 name = "platforms"
 version = "3.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -333,6 +346,20 @@ dependencies = [
 [[package]]
 name = "r9-9p"
 version = "0.1.0"
+
+[[package]]
+name = "r9-identity-transport"
+version = "0.1.0"
+
+[[package]]
+name = "r9term-proto"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+ "r9-9p",
+ "zeroize",
+]
 
 [[package]]
 name = "rand_core"

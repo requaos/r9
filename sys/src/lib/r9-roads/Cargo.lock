@@ -327,6 +327,7 @@ name = "r9-roads"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "ds",
  "r9-rbac",
 ]
 

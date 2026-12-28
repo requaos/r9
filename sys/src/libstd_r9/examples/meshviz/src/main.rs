@@ -85,6 +85,7 @@ enum AppEvent {
 #[derive(Clone, Debug, Default)]
 struct LiveOptions {
     domain: Option<String>,
+    profile: String,
     endpoint: Option<String>,
     node: Option<String>,
     mount: String,
@@ -101,6 +102,7 @@ impl LiveOptions {
     fn defaults() -> Self {
         Self {
             domain: None,
+            profile: String::from("meshviz"),
             endpoint: None,
             node: None,
             mount: String::from("/net/mesh/stats"),
@@ -256,6 +258,7 @@ impl ProbeCloser for NetTcpCloser {
 
 struct LiveFactory {
     domain: String,
+    profile: String,
     node: Option<String>,
     rpc: String,
     uname: String,
@@ -305,18 +308,10 @@ impl ProbeConnectionFactory for LiveFactory {
             open_net_tcp(dial).map_err(ProbeError::Io)?;
         let closer: Arc<dyn ProbeCloser> =
             Arc::new(NetTcpCloser { ctl: Mutex::new(Some(ctl)) });
+        let _ = (&self.node, &self.domain);
         let rpc = meshsession::FileRpc::open(&self.rpc).map_err(ProbeError::Sealed)?;
-        let keyspec = self
-            .node
-            .as_ref()
-            .map(|node| format!("node={node}"))
-            .unwrap_or_default();
-        let mut params = meshsession::Params::new(&self.domain, &self.aname);
-        params.uname = &self.uname;
-        params.keyspec = &keyspec;
-        params.framing = meshsession::Framing::Ninep;
-        params.max_msize = meshviz::probe::PROBE_MSIZE;
-        let client = connect_sealed(data, rpc, &params)?;
+        let profile = if self.profile.is_empty() { "meshviz" } else { &self.profile };
+        let client = connect_sealed(data, rpc, profile, &self.aname, &self.uname)?;
         let mut connection = SealedProbeConnection::from_client(client, closer);
         connection.set_attach_names(&self.uname, &self.aname);
         Ok(Box::new(connection))
@@ -459,6 +454,7 @@ fn run_probe_once(live: &LiveOptions) -> Result<(), String> {
     let domain = live.domain.clone().ok_or("--probe-once requires --domain")?;
     let mut factory = LiveFactory {
         domain,
+        profile: live.profile.clone(),
         node: live.node.clone(),
         rpc: live.rpc.clone(),
         uname: live.uname.clone(),
@@ -548,6 +544,7 @@ fn run_probe_soak(live: &LiveOptions) -> Result<(), String> {
     let domain = live.domain.clone().ok_or("--probe-soak requires --domain")?;
     let mut factory = LiveFactory {
         domain,
+        profile: live.profile.clone(),
         node: live.node.clone(),
         rpc: live.rpc.clone(),
         uname: live.uname.clone(),
@@ -658,6 +655,7 @@ fn run_gui(live: LiveOptions) -> Result<(), String> {
         state.set_viewport(viewport);
         let factory = LiveFactory {
             domain,
+            profile: live.profile.clone(),
             node: live.node.clone(),
             rpc: live.rpc.clone(),
             uname: live.uname.clone(),

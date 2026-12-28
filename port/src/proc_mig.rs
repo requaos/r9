@@ -11,9 +11,10 @@
 //! * `/proc/<pid>/dirty` — [`DirtyMapHeader`] (`R9DIRTY1`),
 //!   [`DirtySegmentDesc`]`[segment_count]`, then 8-byte-padded
 //!   [`RoaringContainerHdr`] records over `vpage = vaddr >> 12`;
-//! * `/proc/<pid>/snap` — [`ProcSnapHeader`] (`R9PSNAP1`),
+//! * `/proc/<pid>/snap` — [`ProcSnapHeader`] (`R9PSNAP\0`),
 //!   [`ProcSnapThread`] records, [`SnapFdRecord`]`[fd_count]`, then
-//!   [`NsMountEntry`] records.
+//!   [`NsMountEntry`] records and one mandatory trailing canonical `R9LOGIN\0`
+//!   identity block.
 //!
 //! Either `PROC_SEC_PRIVATE` or `PROC_SEC_NOSWAP` rejects both streams
 //! before encoding. A snapshot also requires a frozen process and unique
@@ -37,11 +38,11 @@ use crate::mcslock::{Lock, LockNode};
 use crate::principal::Principal;
 use crate::ras::{RasEvent, RasEventKind, RasSeverity};
 use crate::migration_wire::{
-    PSNAP_WIRE_V3,
     DIRTY_FLAG_CLEARED_ON_READ, DIRTY_FLAG_FROZEN_FINAL, DIRTY_FLAG_HAS_SHARED_SEG, DirtyDomain,
     DirtyMapHeader, DirtySegmentDesc, MAX_DIRTY_SEGMENTS, MAX_ROARING_STREAM_BYTES, MAX_SNAP_BYTES,
-    MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS, MAX_SNAP_THREADS, MigArch, MigWireError, PROC_SEC_NOSWAP,
-    PROC_SEC_PRIVATE, ProcSnapHeader, RoaringContainerHdr, RoaringContainerKind, SEG_FLAG_SHARED,
+    MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS, MAX_SNAP_THREADS, MigArch, MigWireError,
+    PSNAP_MAX_IDENTITY_BYTES, PSNAP_MIN_IDENTITY_BYTES, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE,
+    ProcSnapHeader, RoaringContainerHdr, RoaringContainerKind, SEG_FLAG_SHARED,
     SEG_FLAG_VENTI_BACKED, SnapFdRecord, validate_dirty_segment_set,
 };
 
@@ -1009,8 +1010,8 @@ pub trait ProcMigHooks: Sync {
         &self,
         _pid: u64,
         _snap: &ProcSnapData,
-        _principal: Option<Principal>,
-        _login_bytes: Option<&[u8]>,
+        _principal: Principal,
+        _login_bytes: &[u8],
     ) -> Result<()> {
         Err(MIG_NOT_SUPPORTED)
     }
@@ -1327,31 +1328,25 @@ fn encode_container(out: &mut Vec<u8>, high_key: u32, lows: &[u16]) -> Result<()
 // `/proc/<pid>/snap`
 // ---------------------------------------------------------------------------
 
-/// Build the `EXT_OBINARY` `/proc/<pid>/snap` stream.
+fn decode_identity_block(block: &[u8]) -> Result<Principal> {
+    if !(PSNAP_MIN_IDENTITY_BYTES as usize..=PSNAP_MAX_IDENTITY_BYTES as usize)
+        .contains(&block.len())
+    {
+        return Err("proc_mig: invalid login block length");
+    }
+    let parsed = crypto::identity::login::ParsedLogin::decode(block)
+        .map_err(|_| "proc_mig: invalid login block")?;
+    parsed.login.validate().map_err(|_| "proc_mig: invalid login block")?;
+    crate::principal::ensure_sid_usable(&parsed.login)?;
+    Ok(parsed.login)
+}
+
+/// Build the canonical identity-bearing `R9PSNAP\0` `/proc/<pid>/snap` stream.
 ///
 /// Fails closed before any record is built for a private/non-swappable
-/// process (`factotum`) and for a process that is not frozen.
-pub fn encode_proc_snap(data: &ProcSnapData) -> Result<Vec<u8>> {
-    encode_proc_snap_as(data, crate::migration_wire::PSNAP_WIRE_VERSION)
-}
-
-/// [`encode_proc_snap`] as header `version`; a v1 stream (for an older
-/// peer) refuses counts and mount slots past u16.
-pub fn encode_proc_snap_as(data: &ProcSnapData, version: u16) -> Result<Vec<u8>> {
-    encode_identified(data, version, None)
-}
-
-pub fn encode_identified(data: &ProcSnapData, version: u16, principal: Option<Principal>) -> Result<Vec<u8>> {
-    if principal.is_some() != (version == PSNAP_WIRE_V3) {
-        return Err("proc_mig: snapshot v3 requires a session; older formats forbid it");
-    }
-    let identity = principal.map(crate::principal::snapshot_block).transpose()?;
-    if version == crate::migration_wire::PSNAP_WIRE_V1
-        && (data.ns_mounts.iter().any(|m| m.mount_slot > u16::MAX as u32)
-            || data.fds.iter().any(|f| f.mount_slot > u16::MAX as u32))
-    {
-        return Err("proc_mig: a mount slot past u16 needs snapshot wire v2");
-    }
+/// process (`factotum`), a process that is not frozen, or a missing/invalid
+/// `R9LOGIN\0` identity block.
+pub fn encode_proc_snap(data: &ProcSnapData, login_block: &[u8]) -> Result<Vec<u8>> {
     if (data.sec_flags & (PROC_SEC_PRIVATE | PROC_SEC_NOSWAP)) != 0 {
         return Err(NON_MIGRATABLE);
     }
@@ -1370,6 +1365,10 @@ pub fn encode_identified(data: &ProcSnapData, version: u16, principal: Option<Pr
     if data.ns_mounts.len() > MAX_SNAP_NS_MOUNTS as usize {
         return Err("proc_mig: invalid snapshot mount count");
     }
+    if data.ext.as_ref().is_some_and(|ext| ext.user.is_empty() || ext.user == b"none") {
+        return Err("principal: unrepresentable snapshot identity");
+    }
+    decode_identity_block(login_block)?;
 
     let mut thread_slots = BTreeSet::new();
     let mut ureg_blob = Vec::new();
@@ -1403,6 +1402,8 @@ pub fn encode_identified(data: &ProcSnapData, version: u16, principal: Option<Pr
         fd.encode(&mut fd_records[start..]).map_err(|_| "proc_mig: invalid snapshot fd record")?;
     }
 
+    let identity_bytes =
+        u32::try_from(login_block.len()).map_err(|_| "proc_mig: login block too big")?;
     let hdr = ProcSnapHeader {
         arch: data.arch,
         proc_sec_flags: data.sec_flags,
@@ -1416,79 +1417,94 @@ pub fn encode_identified(data: &ProcSnapData, version: u16, principal: Option<Pr
             .map_err(|_| "proc_mig: namespace blob too big")?,
     };
 
+    let total = hdr.total_len(identity_bytes);
+    if total > u64::from(MAX_SNAP_BYTES) {
+        return Err(ESNAPTOOBIG);
+    }
     let mut out = vec![0u8; ProcSnapHeader::LEN];
-    let size = identity.as_ref().map_or(0, |block| block.len());
-    if hdr.stream_len() + size as u64 > u64::from(MAX_SNAP_BYTES) { return Err(ESNAPTOOBIG); }
-    hdr.encode_envelope(&mut out[..ProcSnapHeader::LEN], version, size as u32)
+    hdr.encode_identity(&mut out[..ProcSnapHeader::LEN], identity_bytes)
         .map_err(|_| "proc_mig: invalid snapshot header")?;
     out.extend_from_slice(&ureg_blob);
     out.extend_from_slice(&fd_records);
     out.extend_from_slice(&ns_blob);
-    if let Some(block) = identity {
-        out.extend_from_slice(&block);
-    }
+    out.extend_from_slice(login_block);
     if out.len() > MAX_SNAP_BYTES as usize {
         return Err(ESNAPTOOBIG);
     }
     Ok(out)
 }
 
-/// Check envelope framing, not thread/fd/namespace semantics or provenance.
-pub fn snapshot_principal(stream: &[u8]) -> Result<Option<Principal>> {
-    snapshot_login(stream)?.map(|bytes| crypto::identity::login::ParsedLogin::decode(bytes)
-        .map(|decoded| decoded.login).map_err(|_| "proc_mig: invalid login block")).transpose()
+/// Build a canonical snapshot for `principal`, whose canonical identity block
+/// must be bound in the active principal table.
+pub fn encode_identified(
+    data: &ProcSnapData,
+    principal: impl Into<Option<Principal>>,
+) -> Result<Vec<u8>> {
+    let principal = principal.into().ok_or("proc_mig: snapshot requires a principal")?;
+    let block = crate::principal::snapshot_block(principal)?;
+    if decode_identity_block(&block)? != principal {
+        return Err("proc_mig: snapshot login mismatch");
+    }
+    encode_proc_snap(data, &block)
 }
 
-pub fn snapshot_login(stream: &[u8]) -> Result<Option<&[u8]>> {
-    let (header, _, len) = ProcSnapHeader::decode_envelope(stream)
-        .map_err(|_| "proc_mig: invalid snapshot header")?;
-    let total = header.stream_len() + u64::from(len);
-    if total > u64::from(MAX_SNAP_BYTES) {
-        return Err(ESNAPTOOBIG);
-    }
-    if total != stream.len() as u64 || header.pid == 0 {
-        return Err("proc_mig: invalid snapshot envelope");
-    }
-    if len == 0 {
-        return Ok(None);
-    }
-    Ok(Some(&stream[header.stream_len() as usize..]))
-}
-
-/// Decode a whole `R9PSNAP1` snapshot, preserving its exact thread, fd,
-/// mount and optional extended records and its v3 principal identity.
-pub fn decode_proc_snap(buf: &[u8]) -> Result<(ProcSnapData, Option<Principal>)> {
-    if buf.len() > MAX_SNAP_BYTES as usize {
-        return Err(ESNAPTOOBIG);
-    }
-    let (hdr, version, login_len) = ProcSnapHeader::decode_envelope(buf).map_err(|e| match e {
+/// The mandatory trailing canonical `R9LOGIN\0` identity block of a snapshot.
+pub fn snapshot_login(stream: &[u8]) -> Result<&[u8]> {
+    let (header, identity_len) = ProcSnapHeader::decode_with_identity(stream).map_err(|e| match e {
         MigWireError::NonMigratablePrivateProcess => NON_MIGRATABLE,
         _ => "proc_mig: invalid snapshot header",
     })?;
-    let total = hdr.stream_len().checked_add(u64::from(login_len)).ok_or(ESNAPTOOBIG)?;
+    let total = header.total_len(identity_len);
     if total > u64::from(MAX_SNAP_BYTES) {
         return Err(ESNAPTOOBIG);
     }
-    if total != buf.len() as u64 || hdr.pid == 0 {
+    if total != stream.len() as u64 {
         return Err("proc_mig: invalid snapshot envelope");
     }
-    let principal = if version == PSNAP_WIRE_V3 {
-        if login_len == 0 {
-            return Err("proc_mig: snapshot v3 requires a session");
-        }
-        let principal = snapshot_principal(buf)?;
-        Some(principal.ok_or("proc_mig: snapshot v3 requires a session")?)
-    } else {
-        if login_len != 0 {
-            return Err("proc_mig: invalid snapshot envelope");
-        }
-        None
-    };
+    let data_len = usize::try_from(header.data_len()).map_err(|_| "proc_mig: invalid snapshot envelope")?;
+    let block = stream.get(data_len..).ok_or("proc_mig: invalid snapshot envelope")?;
+    if block.len() != identity_len as usize {
+        return Err("proc_mig: invalid snapshot envelope");
+    }
+    decode_identity_block(block)?;
+    Ok(block)
+}
+
+/// Check envelope framing and the mandatory identity block, not thread/fd/
+/// namespace semantics or provenance.
+pub fn snapshot_principal(stream: &[u8]) -> Result<Principal> {
+    decode_identity_block(snapshot_login(stream)?)
+}
+
+/// Decode a whole `R9PSNAP\0` snapshot, preserving its exact thread, fd,
+/// mount and optional extended records and its mandatory principal identity.
+pub fn decode_proc_snap(buf: &[u8]) -> Result<(ProcSnapData, Principal)> {
+    if buf.len() > MAX_SNAP_BYTES as usize {
+        return Err(ESNAPTOOBIG);
+    }
+    let (hdr, identity_len) = ProcSnapHeader::decode_with_identity(buf).map_err(|e| match e {
+        MigWireError::NonMigratablePrivateProcess => NON_MIGRATABLE,
+        _ => "proc_mig: invalid snapshot header",
+    })?;
+    let total = hdr.total_len(identity_len);
+    if total > u64::from(MAX_SNAP_BYTES) {
+        return Err(ESNAPTOOBIG);
+    }
+    if total != buf.len() as u64 {
+        return Err("proc_mig: invalid snapshot envelope");
+    }
+    let data_end =
+        usize::try_from(hdr.data_len()).map_err(|_| "proc_mig: invalid snapshot envelope")?;
+    let block = buf.get(data_end..).ok_or("proc_mig: invalid snapshot envelope")?;
+    if block.len() != identity_len as usize {
+        return Err("proc_mig: invalid snapshot envelope");
+    }
+    let principal = decode_identity_block(block)?;
 
     let mut pos = ProcSnapHeader::LEN;
     let ureg_end =
         pos.checked_add(hdr.ureg_blob_bytes as usize).ok_or("proc_mig: malformed snapshot")?;
-    if ureg_end > buf.len() {
+    if ureg_end > data_end {
         return Err("proc_mig: truncated snapshot");
     }
     let mut threads = Vec::with_capacity(hdr.thread_count as usize);
@@ -1513,7 +1529,7 @@ pub fn decode_proc_snap(buf: &[u8]) -> Result<(ProcSnapData, Option<Principal>)>
         .checked_mul(SnapFdRecord::LEN)
         .ok_or("proc_mig: malformed snapshot")?;
     let fd_end = pos.checked_add(fd_bytes).ok_or("proc_mig: malformed snapshot")?;
-    if fd_end > buf.len() {
+    if fd_end > data_end {
         return Err("proc_mig: truncated snapshot");
     }
     let mut fds = Vec::with_capacity(hdr.fd_count as usize);
@@ -1533,7 +1549,7 @@ pub fn decode_proc_snap(buf: &[u8]) -> Result<(ProcSnapData, Option<Principal>)>
 
     let ns_end =
         pos.checked_add(hdr.ns_blob_bytes as usize).ok_or("proc_mig: malformed snapshot")?;
-    if ns_end > buf.len() {
+    if ns_end > data_end {
         return Err("proc_mig: truncated snapshot");
     }
     let ns_bytes = &buf[pos..ns_end];
@@ -1560,9 +1576,10 @@ pub fn decode_proc_snap(buf: &[u8]) -> Result<(ProcSnapData, Option<Principal>)>
     } else {
         None
     };
-    pos = ns_end;
-    if pos != hdr.stream_len() as usize || pos.checked_add(login_len as usize) != Some(buf.len())
-    {
+    if ext.as_ref().is_some_and(|ext| ext.user.is_empty() || ext.user == b"none") {
+        return Err("principal: unrepresentable snapshot identity");
+    }
+    if ns_end != data_end {
         return Err("proc_mig: invalid snapshot envelope");
     }
 

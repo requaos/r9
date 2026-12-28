@@ -2,22 +2,24 @@ use r9_issuer::{Binding, Checkpoint, Error, Issuer, IssuerId};
 use std::fs;
 use std::path::PathBuf;
 use std::process::{self, Command};
-use std::sync::Barrier;
+use std::sync::{Barrier, Mutex, MutexGuard};
 use std::thread;
 
 const ID: IssuerId = IssuerId { domain: [1; 16], issuer_id: [2; 16] };
 const A: Binding = Binding { kid: u16::MAX, public_key: [3; 32] };
 const B: Binding = Binding { kid: 7, public_key: [4; 32] };
 const INITIAL: Checkpoint = Checkpoint { issuer: ID, active: A, last_reserved: 0, retired: false };
+static SERIAL: Mutex<()> = Mutex::new(());
 
-struct Root(PathBuf);
+struct Root(PathBuf, MutexGuard<'static, ()>);
 
 impl Root {
     fn new(name: &str) -> Self {
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("issuer-{}-{name}", process::id()));
         fs::create_dir(&root).unwrap();
-        Self(root)
+        Self(root, serial)
     }
 
     fn dir(&self) -> PathBuf {
@@ -31,6 +33,7 @@ impl Root {
 
 impl Drop for Root {
     fn drop(&mut self) {
+        let _held = &self.1;
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
@@ -237,6 +240,39 @@ fn rollback_is_checked_against_memory_local_floor_and_external_checkpoint() {
     assert!(matches!(Issuer::open(&root.0, INITIAL), Err(Error::Stale)));
     fs::write(root.dir().join("floor"), old).unwrap();
     assert!(matches!(Issuer::open(&root.0, latest), Err(Error::Stale)));
+}
+
+#[test]
+fn old_magic_and_nonzero_reserved_are_rejected() {
+    use crypto::mac::blake3_hash;
+
+    fn reseal(bytes: &mut Vec<u8>) {
+        let end = bytes.len() - 32;
+        let digest = blake3_hash(&bytes[..end]);
+        bytes[end..].copy_from_slice(&digest);
+    }
+
+    let root = Root::new("reject");
+    drop(root.register());
+    let ledger = root.dir().join("ledger");
+    let floor = root.dir().join("floor");
+    let original = fs::read(&ledger).unwrap();
+    assert_eq!(&original[..8], b"R9ISSU\0\0");
+
+    let mut old_magic = original.clone();
+    old_magic[..8].copy_from_slice(b"R9ISSU01");
+    reseal(&mut old_magic);
+    fs::write(&ledger, &old_magic).unwrap();
+    assert!(matches!(Issuer::open(&root.0, INITIAL), Err(Error::Corrupt)));
+    fs::write(&ledger, &original).unwrap();
+
+    let mut reserved = original.clone();
+    reserved[51] = 1;
+    reseal(&mut reserved);
+    fs::write(&floor, &reserved).unwrap();
+    assert!(matches!(Issuer::inspect(&root.0, ID), Err(Error::Corrupt)));
+    fs::write(&floor, &original).unwrap();
+    assert_eq!(Issuer::open(&root.0, INITIAL).unwrap().checkpoint().unwrap(), INITIAL);
 }
 
 #[test]

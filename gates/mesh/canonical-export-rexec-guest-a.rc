@@ -1,0 +1,137 @@
+#!/amd64/bin/rc
+# Canonical export/rexec two-guest fixture: server half (guest A).
+# Inputs come from /is4 (staged into the runtime image from a fresh host
+# fixture run); no secret is ever printed or passed on argv.
+
+path=(/amd64/bin /bin)
+. /is4/meta.rc
+tag=ce-a
+
+fn fail {
+	echo $tag: FAIL $1
+	echo $tag: FAIL $1 >[1=2]
+	exit $1
+}
+
+fn waitpath {
+	n=()
+	while(! test -e $1 && test $#n -lt $2){
+		n=($n x)
+		sleep 1
+	}
+	test -e $1 || fail missing-$1
+}
+
+fn waitport {
+	found=''
+	n=()
+	while(~ $found '' && test $#n -lt $2){
+		for(d in /net/tcp/[0-9]*){
+			loc=`{cat $d/local >[2]/dev/null}
+			if(~ $loc *!^$1)
+				found=$d
+		}
+		if(~ $found ''){
+			n=($n x)
+			sleep 1
+		}
+	}
+	~ $found '' && fail port-$1
+}
+
+fn copy_pub {
+	src=$1
+	dst=$2
+	mkdir -p $dst || fail mkdir-$dst
+	for(f in users users.sig policy current.crl node.cred){
+		cp $src/$f $dst/$f || fail cp-$f
+	}
+	if(test -e $src/user.cred)
+		cp $src/user.cred $dst/user.cred || fail cp-usercred
+}
+
+fn publish {
+	name=$1
+	for(f in users users.sig policy current.crl node.cred){
+		cp /is4/publication/$name/base/$f /tmp/pub-server/$f.new || fail pub-$f
+		mv /tmp/pub-server/$f.new /tmp/pub-server/$f || fail pubmv-$f
+	}
+	cp /is4/receipts/$name.ack /tmp/current.new || fail pub-ack
+	mv /tmp/current.new /tmp/current || fail pubmv-ack
+}
+
+if(~ $1 setup){
+	echo -n ada > /dev/hostowner || fail hostowner
+	uname=`{cat /dev/user}
+	~ $uname $user || fail user-$uname
+
+	mkdir -p /tmp/export-root/sub/union /tmp/export-root/sub/mem /tmp/export-root/union-a /tmp/export-root/union-b /tmp/export-root/union-late || fail mkdir-export
+	echo -n base-file > /tmp/export-root/base.txt || fail write-base
+	echo -n nested-file > /tmp/export-root/sub/inner.txt || fail write-inner
+	echo -n union-a > /tmp/export-root/union-a/from-a || fail write-union-a
+	echo -n union-b > /tmp/export-root/union-b/from-b || fail write-union-b
+	echo -n late > /tmp/export-root/union-late/from-late || fail write-union-late
+	bind /tmp/export-root/union-a /tmp/export-root/sub/union || fail bind-union-a
+	bind -a /tmp/export-root/union-b /tmp/export-root/sub/union || fail bind-union-b
+	ramfs -m /tmp/export-root/sub/mem || fail ramfs-nested
+	echo -n nested-mem > /tmp/export-root/sub/mem/mem.txt || fail write-mem
+
+	copy_pub /is4/publication/initial/base /tmp/pub-server
+	copy_pub /is4/publication/initial/ada /tmp/pub-ada
+	copy_pub /is4/publication/initial/ada_import /tmp/pub-ada-import
+	copy_pub /is4/publication/initial/parent /tmp/pub-parent
+	copy_pub /is4/publication/initial/imp /tmp/pub-imp
+	cp /is4/receipts/initial.ack /tmp/current || fail copy-ack
+
+	/amd64/bin/factotum -P /is4/profiles/server.conf -m /mnt < /is4/keys/server.keyblob || fail factotum
+	waitpath /mnt/factotum/rpc 30
+	if(! grep -s proto=mesh_id /mnt/factotum/ctl)
+		fail factotum-profile
+
+	bind -a '#l' /net || fail bind-loopback
+	bind -a '#I' /net || fail bind-ip
+	/amd64/bin/ip/ipconfig ether /net/ether0 add 169.254.9.1 255.255.0.0 || fail ipconfig
+
+	echo export 17011 cpu /mnt/factotum/rpc $user $uid 1 /tmp/pub-server /tmp/current /is4/witness.pub root=/tmp/export-root mode=rw >'#m/ctl' &
+	sleep 1
+	waitport 17011 60
+
+	/amd64/bin/listen1 -t tcp!*!17009 /amd64/bin/rexexec dom=$domain service=rexec user=$user uid=$uid profile=cpu rpc=/mnt/factotum/rpc publication=/tmp/pub-server receipt=/tmp/current witness=$witness node_digest=$nodedigest epoch_floor=1 >/tmp/rexec-listen.log >[2=1] &
+	waitport 17009 60
+	echo $tag: SETUP-OK
+	exit 0
+}
+
+if(~ $1 phase){
+	name=$2
+	if(~ $name mutate){
+		bind -b /tmp/export-root/union-late /tmp/export-root/sub/union || fail bind-late
+		echo $tag: PHASE-$name-OK
+		exit 0
+	}
+	if(~ $name publish){
+		publish $3 || fail publish-$3
+		echo $tag: PHASE-$name-OK
+		exit 0
+	}
+	if(~ $name check-absent){
+		if(test -e $3)
+			fail spawned-$3
+		echo $tag: PHASE-$name-OK
+		exit 0
+	}
+	if(~ $name check-kill){
+		waitpath $3 20
+		cat $3 > /tmp/kill-snap1 || fail kill-snap1
+		sleep 2
+		cat $3 > /tmp/kill-snap2 || fail kill-snap2
+		cmp /tmp/kill-snap1 /tmp/kill-snap2 || fail still-running
+		if(test -e $3.done)
+			fail exited-before-revoke
+		echo $tag: PHASE-$name-OK
+		exit 0
+	}
+	fail unknown-phase-$name
+}
+
+fail usage

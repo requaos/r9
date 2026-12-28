@@ -8,6 +8,7 @@ on:
       - 'docs/**'
       - 'tools/publish-wiki.py'
       - 'tools/check-docs-links.py'
+      - 'tools/check-docs-terminology.py'
       - 'tools/check-mermaid.py'
       - 'tools/mermaid-puppeteer-config.json'
       - '.github/workflows/publish-wiki.yml'
@@ -31,6 +32,7 @@ jobs:
       - name: Validate documentation
         run: |
           python3 tools/check-docs-links.py
+          python3 tools/check-docs-terminology.py
           npm install -g @mermaid-js/mermaid-cli@12.2.0
           python3 tools/check-mermaid.py
 

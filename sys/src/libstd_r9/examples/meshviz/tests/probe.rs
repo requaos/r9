@@ -10,8 +10,9 @@ use meshviz::collector::{
     CancelReason, Collector, CollectorOutcome, PeerTarget, ProbeRequest, ProbeSubmitError,
     ProbeTransport, TelemetryBudget, TransportOutcome, WireBytes,
 };
+use crypto::identity::Uid;
 use meshviz::probe::{
-    BridgeError, CallbackCloser, CompoundProbeResult, FnProbeFactory, InferenceScope,
+    AuthTier, BridgeError, CallbackCloser, CompoundProbeResult, FnProbeFactory, InferenceScope,
     LiveProbeTransport, MAX_LIVE_OPS, ProbeCloser, ProbeConnection, ProbeConnectionFactory,
     ProbeError, ProbeJob, ProbeWireCounters, SealedPrincipalClaims, SealedProbeClient,
     SealedProbeConnection, SealedSessionIdentity, SealedTransportBridge, relative_deadline_ns,
@@ -21,7 +22,7 @@ use meshviz::wire::{
 };
 use r9_9p::tlv::{Exts, QidVolatility};
 use r9_9p::{FID_CURRENT, Msg, Qid, VolatilityClass};
-use r9_rbac::{ANON_UID, FEDERATED_UID_HIGH_BIT, PermMask};
+use r9_rbac::PermMask;
 use r9term_proto::mux::{FrameFlags, SealedAeadMux};
 
 const SECRET: [u8; 32] = [0x44; 32];
@@ -264,7 +265,7 @@ fn sealed_compound_probe_carries_soft_deadline_obin_volatile_and_exact_wire_byte
     let (mut client, server) = sealed_pair("ok");
     let deadline_ns = relative_deadline_ns_for_test(1500);
     let result = client
-        .probe_read("/net/mesh/stats", 96, 960, deadline_ns)
+        .probe_read("/net/mesh/stats", 104, 960, deadline_ns)
         .expect("sealed probe succeeds");
     assert_eq!(result.completed, 4);
     assert_eq!(result.status, 0);
@@ -285,7 +286,7 @@ fn sealed_compound_probe_carries_soft_deadline_obin_volatile_and_exact_wire_byte
         capture.path,
         vec![b"net".to_vec(), b"mesh".to_vec(), b"stats".to_vec()]
     );
-    assert_eq!(capture.offset, 96);
+    assert_eq!(capture.offset, 104);
     assert_eq!(capture.count, 960);
     assert!(capture.client_seen_fid_current);
     assert_eq!(result.request_wire_bytes as usize, capture.request_packet_len);
@@ -312,7 +313,7 @@ fn sealed_ascii_control_and_denied_or_short_compound_fail_closed() {
 
     let (mut denied, server) = sealed_pair("deny");
     assert_eq!(
-        denied.probe_read("/net/mesh/stats", 0, 96, 1_000_000).err(),
+        denied.probe_read("/net/mesh/stats", 0, 104, 1_000_000).err(),
         Some(ProbeError::PermissionDenied)
     );
     drop(denied);
@@ -323,7 +324,7 @@ fn sealed_ascii_control_and_denied_or_short_compound_fail_closed() {
 
     let (mut short, server) = sealed_pair("short");
     assert!(matches!(
-        short.probe_read("/net/mesh/stats", 0, 96, 1_000_000),
+        short.probe_read("/net/mesh/stats", 0, 104, 1_000_000),
         Err(ProbeError::Refused(_))
     ));
     drop(short);
@@ -334,7 +335,7 @@ fn sealed_ascii_control_and_denied_or_short_compound_fail_closed() {
     let (mut denied_compound, server) = sealed_pair("rbac-deny");
     assert_eq!(
         denied_compound
-            .probe_read("/net/mesh/stats", 0, 96, 1_000_000)
+            .probe_read("/net/mesh/stats", 0, 104, 1_000_000)
             .err(),
         Some(ProbeError::PermissionDenied)
     );
@@ -351,7 +352,7 @@ fn row(conv: u32) -> Vec<u8> {
     let row = MeshEdgeStatWire {
         conv_id: conv,
         peer_node_id: [0x22; 16],
-        owner: OwnerKind::DomainMember { uid: 1000 },
+        owner: OwnerKind::DomainMemberUid { uid: Uid::new(1000).unwrap() },
         active_lanes: 0x07,
         state_flags: EdgeFlags::RBAC_SHAPING,
         window_ms: 960,
@@ -591,7 +592,7 @@ fn live_transport_poll_and_submit_fail_closed_on_bad_deadline() {
         target,
         generation: 1,
         offset: 0,
-        count: 96,
+        count: 104,
         format: RecordFormat::R9ms,
         deadline_ms: 0,
     };
@@ -784,7 +785,7 @@ fn live_transport_bounds_active_ops() {
             target: target.clone(),
             generation: 1,
             offset: 0,
-            count: 144,
+            count: 152,
             format: RecordFormat::R9ms,
             deadline_ms: 10_000,
         };
@@ -794,7 +795,7 @@ fn live_transport_bounds_active_ops() {
         target,
         generation: 1,
         offset: 0,
-        count: 144,
+        count: 152,
         format: RecordFormat::R9ms,
         deadline_ms: 10_000,
     };
@@ -825,10 +826,8 @@ fn inference_bridge_fixture_and_full_u64_identity_conformance() {
     assert!(fixture.contains("system_pool_no_implicit_permission"));
     assert!(fixture.contains("missing_bridge_fails_closed"));
     assert!(fixture.contains("uname_spoof_rejected"));
-    assert!(fixture.contains("\"policy_seq\": 4294967297"));
-    assert!(fixture.contains("\"policy_seq\": 4294967296"));
-    assert!(fixture.contains("\"owner_uid\": 2147549184"));
 
+    let uid = |value: u64| Uid::new(value).unwrap();
     let bridge = SealedTransportBridge::new([0x77; 32]);
     let perms = PermMask::READ.union(PermMask::STREAM);
     let anon = bridge
@@ -841,13 +840,13 @@ fn inference_bridge_fixture_and_full_u64_identity_conformance() {
         )
         .expect("anonymous capability");
     assert!(anon.is_anonymous());
-    assert_eq!(anon.principal_uid(), ANON_UID);
+    assert_eq!(anon.principal_uid(), None);
     assert_eq!(anon.auth_tier(), 0);
     assert!(!(anon.perm_mask().contains(PermMask::DELEGATE) && !anon.is_anonymous()));
 
     let member = bridge
         .issue_from_sealed_session(
-            Some(&SealedSessionIdentity::domain_member(1000, 1000, [2; 16], [9; 32])),
+            Some(&SealedSessionIdentity::domain_member(uid(1000), uid(1000), [2; 16], [9; 32])),
             4_294_967_297,
             InferenceScope::RemoteLlm,
             7,
@@ -855,8 +854,8 @@ fn inference_bridge_fixture_and_full_u64_identity_conformance() {
         )
         .expect("member capability");
     assert_eq!(member.provider_slot(), 0);
-    assert_eq!(member.principal_uid(), 1000);
-    assert_eq!(member.mapped_local_uid(), 1000);
+    assert_eq!(member.principal_uid(), Some(uid(1000)));
+    assert_eq!(member.mapped_uid(), Some(uid(1000)));
     assert_eq!(member.auth_tier(), 2);
     assert_eq!(member.policy_seq(), 4_294_967_297);
     assert!(!(member.perm_mask().contains(PermMask::DELEGATE) && !member.is_anonymous()));
@@ -865,14 +864,19 @@ fn inference_bridge_fixture_and_full_u64_identity_conformance() {
     let decoded = bridge.decode(&bytes).expect("wire capability decodes");
     assert_eq!(decoded, member);
     let mut tampered = bytes;
-    tampered[39] ^= 1;
+    tampered[47] ^= 1;
     assert_eq!(bridge.decode(&tampered), Err(BridgeError::InvalidCapability));
 
-    let federated_uid = FEDERATED_UID_HIGH_BIT | 0x10000;
-    assert_eq!(federated_uid, 2_147_549_184, "inference-bridge fixture owner_uid");
+    let federated_uid = uid(2_147_549_184);
     let federated = bridge
         .issue_from_sealed_session(
-            Some(&SealedSessionIdentity::federated(3, federated_uid, federated_uid, [3; 16], [7; 32])),
+            Some(&SealedSessionIdentity::federated(
+                3,
+                federated_uid,
+                federated_uid,
+                [3; 16],
+                [7; 32],
+            )),
             4_294_967_296,
             InferenceScope::ExportedGpu,
             4,
@@ -880,7 +884,7 @@ fn inference_bridge_fixture_and_full_u64_identity_conformance() {
         )
         .expect("federated capability");
     assert_eq!(federated.provider_slot(), 3);
-    assert_eq!(federated.principal_uid(), federated_uid);
+    assert_eq!(federated.principal_uid(), Some(federated_uid));
     assert_eq!(federated.auth_tier(), 1);
     assert_eq!(federated.policy_seq(), 4_294_967_296);
 
@@ -895,7 +899,7 @@ fn inference_bridge_fixture_and_full_u64_identity_conformance() {
         .expect("system works only with explicit permissions");
     assert_eq!(system.auth_tier(), 0xFF);
     assert_eq!(system.provider_slot(), 0);
-    assert_eq!(system.principal_uid(), 0);
+    assert_eq!(system.principal_uid(), None);
     assert!(!(system.perm_mask().contains(PermMask::DELEGATE) && !system.is_anonymous()));
     assert_eq!(
         bridge.issue_from_sealed_session(
@@ -917,29 +921,40 @@ fn inference_bridge_fixture_and_full_u64_identity_conformance() {
     );
     let spoof = SealedPrincipalClaims {
         provider_slot: 0,
-        principal_uid: ANON_UID,
-        mapped_local_uid: 1000,
-        auth_tier: 2,
+        auth_tier: AuthTier::DomainMember,
+        principal_uid: Some(uid(1000)),
+        mapped_uid: Some(uid(1000)),
         policy_seq: 1,
         scope_id: 1,
         perm_mask: perms.0,
         scope: InferenceScope::RemoteLlm,
     };
-    assert_eq!(bridge.issue(spoof), Err(BridgeError::InvalidIdentity));
+    assert_eq!(bridge.issue(spoof).is_ok(), true);
+    let invalid = SealedPrincipalClaims {
+        provider_slot: 0,
+        auth_tier: AuthTier::Anonymous,
+        principal_uid: Some(uid(1000)),
+        mapped_uid: None,
+        policy_seq: 1,
+        scope_id: 1,
+        perm_mask: perms.0,
+        scope: InferenceScope::RemoteLlm,
+    };
+    assert_eq!(bridge.issue(invalid), Err(BridgeError::InvalidIdentity));
 
     // Independent keyed-BLAKE3 check pins the domain and canonical claims layout.
     let claims = member.claims();
-    let mut canonical = [0u8; 24];
+    let mut canonical = [0u8; 32];
     canonical[0..2].copy_from_slice(&claims.provider_slot.to_le_bytes());
-    canonical[2..6].copy_from_slice(&claims.principal_uid.to_le_bytes());
-    canonical[6..10].copy_from_slice(&claims.mapped_local_uid.to_le_bytes());
-    canonical[10] = claims.auth_tier;
-    canonical[11] = claims.scope as u8;
-    canonical[12..14].copy_from_slice(&claims.scope_id.to_le_bytes());
-    canonical[14..16].copy_from_slice(&claims.perm_mask.to_le_bytes());
-    canonical[16..24].copy_from_slice(&claims.policy_seq.to_le_bytes());
+    canonical[2] = claims.auth_tier.as_u8();
+    canonical[3] = claims.scope as u8;
+    canonical[4..12].copy_from_slice(&claims.principal_uid.unwrap().get().to_le_bytes());
+    canonical[12..20].copy_from_slice(&claims.mapped_uid.unwrap().get().to_le_bytes());
+    canonical[20..22].copy_from_slice(&claims.scope_id.to_le_bytes());
+    canonical[22..24].copy_from_slice(&claims.perm_mask.to_le_bytes());
+    canonical[24..32].copy_from_slice(&claims.policy_seq.to_le_bytes());
     let mut hasher = crypto::mac::Blake3::new_keyed(&[0x77; 32]);
-    hasher.update(b"r9 infer principal capability bridge v1");
+    hasher.update(b"r9 infer principal capability bridge\0");
     hasher.update(&canonical);
     let digest = hasher.finalize();
     assert_eq!(member.mac(), digest[..16]);

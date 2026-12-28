@@ -1,9 +1,11 @@
-//! BLAKE3 hashing and message authentication.
+//! BLAKE3 hashing, message authentication, and labelled mesh identity derivation.
 //!
 //! Packets, pages and capabilities use BLAKE3's native keyed mode. The RFC's
 //! “HMAC-BLAKE3” capability tag is a truncated keyed hash, not HMAC.
 //!
 //! Both one-shot and incremental hashing use tree mode above 1024 bytes.
+//! The labelled derivation helpers are independent of any certificate or
+//! handshake encoding so canonical identity and Noise code can share them.
 
 use blake3::Hasher;
 
@@ -12,6 +14,15 @@ pub const BLAKE3_OUT_LEN: usize = 32;
 
 /// The BLAKE3 key length in bytes (keyed mode).
 pub const BLAKE3_KEY_LEN: usize = 32;
+
+/// The auth-domain hash domain separator.
+pub const AUTHDOM_HASH_DOMAIN: &[u8] = b"r9 mesh authdom";
+
+/// The dual-key authority binding domain separator.
+pub const AUTHKEY_BIND_DOMAIN: &[u8] = b"r9 mesh auth key";
+
+/// The node-ID domain separator.
+pub const NODE_ID_DOMAIN: &[u8] = b"r9 mesh node id";
 
 /// The one-shot unkeyed BLAKE3 hash of `msg`, 32-byte output.
 pub fn blake3_hash(msg: &[u8]) -> [u8; BLAKE3_OUT_LEN] {
@@ -50,6 +61,54 @@ impl Blake3 {
     pub fn finalize(&self) -> [u8; BLAKE3_OUT_LEN] {
         *self.hasher.finalize().as_bytes()
     }
+}
+
+/// `BLAKE3_128("r9 mesh authdom" || domain)`.
+pub fn hash_auth_domain(domain: &str) -> [u8; 16] {
+    let mut hasher = Blake3::new();
+    hasher.update(AUTHDOM_HASH_DOMAIN);
+    hasher.update(domain.as_bytes());
+    let full = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+/// `BLAKE3_128("r9 mesh auth key" || static_x25519_pub || ed25519_sign_pub)`:
+/// the 16-byte dual-key commitment an AUTHORITY certificate carries as its
+/// NodeId.
+pub fn authority_binding_id(static_x25519_pub: &[u8; 32], ed25519_sign_pub: &[u8; 32]) -> [u8; 16] {
+    let mut hasher = Blake3::new();
+    hasher.update(AUTHKEY_BIND_DOMAIN);
+    hasher.update(static_x25519_pub);
+    hasher.update(ed25519_sign_pub);
+    let full = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+/// `BLAKE3_128("r9 mesh node id" || pubkey)`.
+pub fn node_id_from_pubkey(pubkey: &[u8; 32]) -> [u8; 16] {
+    let mut hasher = Blake3::new();
+    hasher.update(NODE_ID_DOMAIN);
+    hasher.update(pubkey);
+    let full = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+/// Compare equal-length inputs without exiting on the first mismatch.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        acc |= x ^ y;
+    }
+    acc == 0
 }
 
 /// Verify a keyed BLAKE3 tag over `msg` under `key`.

@@ -2,7 +2,7 @@ use super::{Chunk, Container, IdSet64, Low, RoaringBitmap};
 use crate::roaring::{ARRAY_MAX, BITMAP_BYTES, ContainerValues};
 use alloc::vec::Vec;
 
-const MAGIC: &[u8; 8] = b"R9IDSET1";
+pub const WIRE_MAGIC: &[u8; 8] = b"R9IDSET\0";
 const HEADER: usize = 32;
 pub(super) const ARRAY: u8 = 0;
 pub(super) const RUN: u8 = 1;
@@ -106,7 +106,7 @@ impl IdSet64 {
     pub fn encode_into(&self, dest: &mut [u8]) -> Result<usize, Error> {
         let size = self.encoded_len()?;
         let dest = dest.get_mut(..size).ok_or(Error::OutputTooSmall)?;
-        dest[..8].copy_from_slice(MAGIC);
+        dest[..8].copy_from_slice(WIRE_MAGIC);
         dest[8..16].copy_from_slice(&(size as u64).to_le_bytes());
         dest[16..24].copy_from_slice(&(self.buckets.len() as u64).to_le_bytes());
         dest[24..32].copy_from_slice(&(self.len() as u64).to_le_bytes());
@@ -137,7 +137,7 @@ impl IdSet64 {
             return Err(Error::Limit);
         }
         let mut input = bytes;
-        if take(&mut input, 8)? != MAGIC {
+        if take(&mut input, 8)? != WIRE_MAGIC {
             return Err(Error::Unsupported);
         }
         let frame = u64::from_le_bytes(read(&mut input)?);

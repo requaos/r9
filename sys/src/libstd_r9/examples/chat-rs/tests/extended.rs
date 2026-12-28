@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use chat_rs::{ChatServer, Principal};
+use crypto::identity::Uid;
 use r9_9p::{
     COMPOUND_OK, Exts, FID_CURRENT, Msg, NOFID, NOTAG, OREAD, STREAM_CREDIT, STREAM_DATA,
     STREAM_FIN, STREAM_OPEN_READ, VERSION, VERSION_EXTENDED, decode_ext_msg, encode_ext_msg,
@@ -147,9 +148,9 @@ fn volatility_class(exts: &Exts) -> u8 {
 #[test]
 fn extended_tversion_marks_live_log_stream_and_serves_tstream() {
     let server = ChatServer::seeded();
-    server.append(Principal::native(1001), "lobby", "hello world").unwrap();
+    server.append(Principal::native(Uid::new(1001).unwrap()), "lobby", "hello world").unwrap();
     let expected: Vec<u8> = server
-        .transcript(Principal::native(1001), "lobby")
+        .transcript(Principal::native(Uid::new(1001).unwrap()), "lobby")
         .unwrap()
         .iter()
         .flat_map(|message| message.encode().into_bytes())
@@ -302,7 +303,7 @@ fn extended_tversion_marks_live_log_stream_and_serves_tstream() {
 #[test]
 fn extended_compound_reads_room_listing_and_metadata() {
     let server = ChatServer::seeded();
-    server.append(Principal::native(1001), "lobby", "compound message").unwrap();
+    server.append(Principal::native(Uid::new(1001).unwrap()), "lobby", "compound message").unwrap();
     let mut server = server;
     let mut input = Vec::new();
     input.extend_from_slice(&classic(&Msg::Tversion {
@@ -407,7 +408,7 @@ fn extended_stream_blocks_until_a_new_message_arrives() {
     let appender = thread::spawn(move || {
         thread::sleep(Duration::from_millis(30));
         writer
-            .append(Principal::native(1001), "lobby", "live update")
+            .append(Principal::native(Uid::new(1001).unwrap()), "lobby", "live update")
             .expect("append succeeds");
     });
 
@@ -452,7 +453,7 @@ fn extended_stream_blocks_until_a_new_message_arrives() {
 #[test]
 fn classic_conversation_read_fallback_is_unchanged() {
     let mut server = ChatServer::seeded();
-    server.append(Principal::native(1001), "lobby", "classic").unwrap();
+    server.append(Principal::native(Uid::new(1001).unwrap()), "lobby", "classic").unwrap();
     let mut input = Vec::new();
     input.extend_from_slice(&classic(&Msg::Tversion {
         tag: NOTAG,

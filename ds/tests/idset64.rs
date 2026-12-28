@@ -1,4 +1,4 @@
-use ds::idset64::{Error, IdSet64, Limits};
+use ds::idset64::{Error, IdSet64, Limits, WIRE_MAGIC};
 use roaring::RoaringTreemap;
 use std::collections::BTreeSet;
 
@@ -41,6 +41,22 @@ fn every_pinned_encoding_survives_bulk_reverse_and_decode() {
         let mut trailing = case.wire;
         trailing.push(0);
         assert!(IdSet64::decode_exact(&trailing, GROUP).is_err());
+    }
+}
+
+#[test]
+fn legacy_magic_is_rejected() {
+    assert_eq!(WIRE_MAGIC, b"R9IDSET\0");
+    assert_ne!(WIRE_MAGIC, b"R9IDSET1");
+    for case in fixtures::vectors() {
+        let mut legacy = case.wire;
+        legacy[..8].copy_from_slice(b"R9IDSET1");
+        assert_eq!(
+            IdSet64::decode_exact(&legacy, GROUP).err(),
+            Some(Error::Unsupported),
+            "{}",
+            case.name
+        );
     }
 }
 
@@ -102,7 +118,7 @@ fn all_limits_are_inclusive_and_independent() {
 
 #[test]
 fn full_low_universe_uses_runs_without_expansion() {
-    let mut buf = b"R9IDSET1".to_vec();
+    let mut buf = WIRE_MAGIC.to_vec();
     let size = 40 + 65536 * 12;
     buf.extend((size as u64).to_le_bytes());
     buf.extend(1u64.to_le_bytes());

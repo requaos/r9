@@ -182,6 +182,29 @@ fn cross_arch_overrides_resolve_arch_specific_defaults_identically() {
     }
 }
 
+const INLINE_REXEC_FIXTURE: &str = r#"
+{ ... }:
+{
+  networking = { sysname = "rexec01"; domain = "acme.r9"; };
+  mesh.authority = { enable = true; mode = "standalone"; };
+  services.rexec = {
+    enable = true;
+    listenAddr = "tcp!*!17009";
+    dom = "acme.r9";
+    user = "rexec";
+    uid = "18446744073709551615";
+    profile = "rexec";
+    rpc = "/mnt/factotum/rpc";
+    publication = "/n/dom/acme.r9/publication";
+    receipt = "/n/dom/acme.r9/publication/current.ack";
+    witness = "1111111111111111111111111111111111111111111111111111111111111111";
+    nodeDigest = "2222222222222222222222222222222222222222222222222222222222222222";
+    epochFloor = 1;
+  };
+  system.stateVersion = "2026.12";
+}
+"#;
+
 #[test]
 fn every_services_enable_is_exercised_by_a_positive_fixture() {
     let root = repo_root();
@@ -194,10 +217,20 @@ fn every_services_enable_is_exercised_by_a_positive_fixture() {
     let fixtures = positive_fixtures(&root);
     for arch in ["x86_64", "aarch64"] {
         let mut active: BTreeSet<String> = BTreeSet::new();
+        let mut evaluated_configs = Vec::new();
         for fixture in &fixtures {
             let evaluated =
                 evaluate_node_config(&StdFsLoader, fixture.to_str().expect("fixture path"), arch)
                     .unwrap_or_else(|error| panic!("{} ({arch}): {error}", fixture.display()));
+            evaluated_configs.push(evaluated);
+        }
+        let mut loader = MemoryLoader::new();
+        loader.insert("/cfg/r9/rexec-inline.nix", INLINE_REXEC_FIXTURE);
+        let evaluated =
+            evaluate_node_config(&loader, "/cfg/r9/rexec-inline.nix", arch)
+                .unwrap_or_else(|error| panic!("inline rexec fixture ({arch}): {error}"));
+        evaluated_configs.push(evaluated);
+        for evaluated in &evaluated_configs {
             let value: serde_json::Value =
                 serde_json::from_str(&evaluated.spec.to_canonical_json()).expect("canonical JSON");
             for path in &leaves {

@@ -1,6 +1,6 @@
 use super::*;
-use crypto::cert::{DalekEd25519, Ed25519Signer};
 use crypto::crl::{EPOCH_SECS, MAX_CRL_AGE_EPOCHS};
+use crypto::key::{DalekEd25519, Ed25519Signer};
 use crypto::identity::{
     AuthorityKey, BundledCertificate, CertificateFields, CertificateRef, CredentialError, Domain,
     GROUP_LIMITS, Gid, IssuerId, KeyId, MAX_CRL_ISSUERS, ParsedCredential, Revocations, Serial,
@@ -236,6 +236,7 @@ fn verified_local_decision_observes_independent_revocation() {
         valid_from: 3,
         expires: 10,
         static_x25519_pub: [55; 32],
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[0x11; 32]),
         subject: Subject::User(Uid::new(WIDE).unwrap()),
     };
     let leaf = BundledCertificate::sign(fields, &set(&[1, IMPORT]), &[ROOT; 32]).unwrap();
@@ -307,7 +308,7 @@ fn exact_binding_independent_floors_and_equal_sequence_after_restart() {
     }
     assert!(matches!(store.publish_pair(changed.pair(), NOW), Err(Error::Conflict)));
     let mut altered = policy(WIDE);
-    altered.providers[0].enabled = false;
+    altered.providers[0].ceiling = set(&[64, IMPORT]);
     let collision = Signed::sign(ROOT, USERS, 11, altered, LIMITS);
     assert!(matches!(store.publish_pair(collision.pair(), NOW), Err(Error::Conflict)));
     for p in [signed(10, WIDE + 1), signed(12, WIDE - 1), signed(12, WIDE), signed(1, 1)] {
@@ -580,20 +581,40 @@ fn concurrent_decisions_observe_whole_pairs_and_monotone_lists() {
 #[test]
 fn exact_directory_and_policy_limits_apply_again_on_open() {
     use std::fmt::Write;
+    // 65,536 user rows with no group labels fit MAX_BODY exactly (16 bytes/row),
+    // while group labels are copied into the unified policy arena and a maximum
+    // group directory must be rejected rather than truncated.
     let mut users = String::new();
     for i in 0..directory::MAX_ROWS {
-        let width = 10 - i.to_string().len();
-        writeln!(users, "g{i}:g{i:0width$}::").unwrap();
+        let uid = i + 1;
+        let digits = uid.to_string().len();
+        let width = 11 - digits;
+        writeln!(users, "{uid}:u{uid:0width$}::").unwrap();
     }
     assert_eq!(users.len(), directory::MAX_BODY);
+    let mut group_users = String::new();
+    for i in 0..directory::MAX_ROWS {
+        let width = 10 - i.to_string().len();
+        writeln!(group_users, "g{i}:g{i:0width$}::").unwrap();
+    }
+    assert_eq!(group_users.len(), directory::MAX_BODY);
+    let root = pin(ROOT);
+    let mut unmapped = policy(WIDE);
+    unmapped.mappings.clear();
+    let group_sig = directory::sign(&root, 1, group_users.as_bytes(), &[ROOT; 32]).unwrap();
+    let group_labels =
+        VerifiedLabels::verify_users(&root, DOMAIN, &group_sig, group_users.as_bytes(), 1).unwrap();
+    assert!(matches!(
+        unmapped.sign(&group_labels, &[ROOT; 32], LIMITS),
+        Err(membership::Error::Limit)
+    ));
     let mut p = policy(WIDE);
     p.mappings.clear();
     let mut limits = PolicyLimits { image_bytes: 2 << 20, ..LIMITS };
     let signed = Signed::sign(ROOT, users.as_bytes(), 1, p, limits);
     limits.image_bytes = signed.image.len();
-    limits.referenced_bytes = set(&[IMPORT]).encoded_len().unwrap();
+    limits.referenced_bytes = set(&[IMPORT]).encoded_len().unwrap() + 1;
     let temp = Temp::new();
-    let root = pin(ROOT);
     let list = crl(ROOT, FIELDS, &[]);
     let store = Store::create(temp.path(), root, limits, publication(&list, NOW), NOW).unwrap();
     store.publish_pair(signed.pair(), NOW).unwrap();
@@ -612,10 +633,113 @@ fn exact_directory_and_policy_limits_apply_again_on_open() {
         assert!(Store::open(temp.path(), &[root], smaller, cp).is_err());
     }
     let store = Store::open(temp.path(), &[root], limits, cp).unwrap();
-    assert_eq!(
-        store.with_snapshot(NOW, |s| s.directory.groups().len()).unwrap(),
-        directory::MAX_ROWS
+    assert_eq!(store.with_snapshot(NOW, |s| s.directory.groups().len()).unwrap(), 0);
+}
+
+fn rewrite_stream_magic(file: &Path, floor_file: &Path, magic: &[u8; 8]) {
+    let bytes = fs::read(file).unwrap();
+    assert!(bytes.len() >= 48 + 32);
+    let end = bytes.len() - 32;
+    let mut out = bytes;
+    out[..8].copy_from_slice(magic);
+    let mut hash = crypto::mac::Blake3::new();
+    hash.update(&out[..48]);
+    hash.update(&out[48..end]);
+    let digest = hash.finalize();
+    out[end..].copy_from_slice(&digest);
+    fs::write(file, out).unwrap();
+    fs::write(floor_file, digest).unwrap();
+}
+
+#[test]
+fn old_publication_stream_magics_are_rejected() {
+    for (name, floor, old_magic) in
+        [("pair", "pair.floor", *b"R9PAIR01"), ("crl", "crl.floor", *b"R9LIST01")]
+    {
+        let temp = Temp::new();
+        let store = temp.store();
+        let cp = store.checkpoint().unwrap();
+        drop(store);
+        let file = temp.path().join(name);
+        let canonical = fs::read(&file).unwrap();
+        assert_ne!(&canonical[..8], &old_magic);
+        rewrite_stream_magic(&file, &temp.path().join(floor), &old_magic);
+        assert!(matches!(temp.reopen(cp), Err(Error::Corrupt)));
+    }
+
+    let cache = Temp::new();
+    let remote = Temp::new();
+    let store = cache.store();
+    let cp = store.checkpoint().unwrap();
+    let seed = &[9; 32];
+    let public = DalekEd25519.pubkey_from_seed(seed);
+    let witness = Witness::create(&remote.path(), &store, seed).unwrap();
+    drop(witness);
+    drop(store);
+    let receipt = remote.path().join("receipt");
+    let canonical = fs::read(&receipt).unwrap();
+    assert_ne!(&canonical[..8], b"R9WIT001");
+    rewrite_stream_magic(&receipt, &remote.path().join("receipt.floor"), b"R9WIT001");
+    assert!(matches!(Witness::open(&remote.path(), public, cp), Err(Error::Corrupt)));
+}
+
+#[test]
+fn old_witness_receipt_magic_and_label_are_rejected() {
+    let cache = Temp::new();
+    let remote = Temp::new();
+    let store = cache.store();
+    let cp = store.checkpoint().unwrap();
+    let seed = &[9; 32];
+    let public = DalekEd25519.pubkey_from_seed(seed);
+    let witness = Witness::create(&remote.path(), &store, seed).unwrap();
+    let receipt = witness.receipt().unwrap().to_vec();
+    assert_eq!(verify_receipt(&receipt, &public).unwrap(), cp);
+    let body = RECEIPT_LEN - 64;
+
+    let mut old_magic = receipt.clone();
+    old_magic[..8].copy_from_slice(b"R9ACK002");
+    let signature = DalekEd25519.sign(
+        seed,
+        b"r9 publication witness\0",
+        &crypto::mac::blake3_hash(&old_magic[..body]),
     );
+    old_magic[body..].copy_from_slice(&signature);
+    assert!(matches!(verify_receipt(&old_magic, &public), Err(Error::Unwitnessed)));
+
+    let mut old_label = receipt;
+    let signature = DalekEd25519.sign(
+        seed,
+        b"r9 publication witness v2\0",
+        &crypto::mac::blake3_hash(&old_label[..body]),
+    );
+    old_label[body..].copy_from_slice(&signature);
+    assert!(matches!(verify_receipt(&old_label, &public), Err(Error::Unwitnessed)));
+}
+
+#[test]
+fn old_pin_history_label_is_rejected() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let cp = store.checkpoint().unwrap();
+    drop(store);
+    let root = pin(ROOT);
+    let digest_with = |label: &[u8]| {
+        let mut hash = crypto::mac::Blake3::new();
+        hash.update(label);
+        hash.update(&root.domain.0);
+        hash.update(root.key.issuer_id.as_bytes());
+        hash.update(&root.key.kid.get().to_le_bytes());
+        hash.update(&root.key.ed25519_pub);
+        hash.finalize()
+    };
+    let expected = PinHistory { count: 1, digest: digest_with(b"r9 publication pins\0") };
+    assert_eq!(PinHistory::of(&[root]).unwrap(), expected);
+    assert_eq!(cp.pins, expected);
+    let stale = Checkpoint {
+        pins: PinHistory { count: 1, digest: digest_with(b"r9 publication pins v1\0") },
+        ..cp
+    };
+    assert!(matches!(temp.reopen(stale), Err(Error::Pin)));
 }
 
 #[test]

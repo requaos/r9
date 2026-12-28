@@ -836,16 +836,14 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
             SLOT_SNAP => {
                 let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
                 let pid = c.qid.path / SLOTS;
-                let identity = crate::principal::for_snapshot(pid)?;
                 let data = hooks.capture_proc_snap(pid)?;
                 if u64::from(data.pid) != pid {
                     return Err("devproc: wrong snapshot pid");
                 }
-                let blob = match identity {
-                    Some(_) => proc_mig::encode_identified(&data, crate::migration_wire::PSNAP_WIRE_V3, identity)?,
-                    None => proc_mig::encode_proc_snap(&data)?,
-                };
-                if crate::principal::for_snapshot(pid)? != identity {
+                let identity = crate::principal::for_snapshot(pid)?
+                    .ok_or(crate::principal::EANONYMOUS)?;
+                let blob = proc_mig::encode_identified(&data, identity)?;
+                if crate::principal::for_snapshot(pid)? != Some(identity) {
                     return Err("devproc: snapshot principal changed");
                 }
                 serve_at(&blob, buf, off)

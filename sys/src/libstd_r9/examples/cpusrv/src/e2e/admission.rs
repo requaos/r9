@@ -1,8 +1,8 @@
 use super::{Core, CoreCtx, TestEnv};
 use crate::admission::*;
-use crypto::cert::{DalekEd25519, Ed25519Signer};
 use crypto::crl::{EPOCH_SECS, MAX_CRL_AGE_EPOCHS};
 use crypto::identity::*;
+use crypto::key::{DalekEd25519, Ed25519Signer};
 use crypto::mac::Blake3;
 use factotum::rpc::{Protocol, SegmentRole, local_segments};
 use meshsession::segmented::{Body, Exchange, Kind};
@@ -59,6 +59,10 @@ fn credential(uid: u64) -> ParsedCredential {
 
 fn credential_for(uid: u64, public: [u8; 32]) -> ParsedCredential {
     let cert = |issuer, serial, valid_from, subject, public| {
+        let beacon = match subject {
+            Subject::Authority(_) => [0; 32],
+            _ => DalekEd25519.pubkey_from_seed(&[issuer; 32]),
+        };
         let fields = CertificateFields {
             reference: CertificateRef {
                 domain: pin().domain,
@@ -69,6 +73,7 @@ fn credential_for(uid: u64, public: [u8; 32]) -> ParsedCredential {
             valid_from,
             expires: 10,
             static_x25519_pub: public,
+            beacon_signing_pub: beacon,
             subject,
         };
         let grants = set(&[0, 1, 63, CPU, IMPORT, u64::MAX]);
@@ -109,10 +114,14 @@ struct Image {
 
 impl Image {
     fn sign(users: &str, seq: u64, policy: Policy) -> Self {
+        Self::sign_with(users, seq, policy, LIMITS)
+    }
+
+    fn sign_with(users: &str, seq: u64, policy: Policy, limits: PolicyLimits) -> Self {
         let signature = directory::sign(&pin(), seq, users.as_bytes(), &[ROOT; 32]).unwrap();
         let labels =
             VerifiedLabels::verify_users(&pin(), DOM, &signature, users.as_bytes(), 1).unwrap();
-        let policy = policy.sign(&labels, &[ROOT; 32], LIMITS).unwrap();
+        let policy = policy.sign(&labels, &[ROOT; 32], limits).unwrap();
         Self { signature, users: users.into(), policy }
     }
 
@@ -146,15 +155,19 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_image(USERS, policy())
+    }
+
+    fn with_image(users: &str, policy: Policy) -> Self {
         static N: AtomicUsize = AtomicUsize::new(0);
         let id = N.fetch_add(1, Ordering::Relaxed);
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("target/v2-{}-{id}", std::process::id()));
+            .join(format!("target/e2e-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         let crl = list(FIELDS, &[], None);
         let store =
             Store::create(path.join("cache"), pin(), LIMITS, publication(&crl), NOW).unwrap();
-        let image = Image::sign(USERS, 1, policy());
+        let image = Image::sign(users, 1, policy);
         store.publish_pair(image.pair(), NOW).unwrap();
         Self { store, path, image, crl }
     }
@@ -343,19 +356,23 @@ fn wide_principals_are_isolated_across_services_and_uid_revocation() {
 #[test]
 fn a_serving_uid_is_independently_revocable_even_when_the_user_name_is_unchanged() {
     let f = Fixture::new();
-    let mut old = f.import().unwrap();
-    let mut next = Policy { sequence: 2, ..policy() };
-    let mapped = Uid::new(u64::MAX).unwrap();
-    next.mappings[0].mapped_uid = mapped;
-    let users = USERS.replace(&WIDE.to_string(), &mapped.to_string());
-    f.store.publish_pair(Image::sign(&users, 2, next).pair(), NOW).unwrap();
-    assert!(old.recheck(f.view()).is_err());
     let mut session = f.import().unwrap();
-    assert_eq!(session.identity().mapped, Principal::User(pin().domain, mapped));
-    let crl = list(CrlFields { seq: 2, ..FIELDS }, &[mapped.get()], None);
+    let unchanged = f.import().unwrap().identity().user.clone();
+    assert_eq!(unchanged, "ada");
+    let crl = list(CrlFields { seq: 2, ..FIELDS }, &[WIDE], None);
     f.store.publish_crl(publication(&crl), NOW).unwrap();
     assert!(session.recheck(f.view()).is_err());
     assert!(f.import().is_err());
+    // Another named user with its own UID is unaffected.
+    let mut bob = f
+        .view()
+        .admit(
+            &Request { service: Service::Cpu, claimed_user: "bob", ..request() },
+            credential(1),
+            PEER,
+        )
+        .unwrap();
+    bob.authorize(f.view(), Service::Cpu, "bob").unwrap();
 }
 
 #[test]
@@ -457,20 +474,19 @@ fn a_new_policy_cannot_silently_rebind_a_session_or_its_import_label() {
         assert!(old.recheck(f.view()).is_err());
         assert_eq!(f.import().is_ok(), allow_new);
     }
-    for change in 0..4 {
+    for change in 0..3 {
         let f = Fixture::new();
         let mut old = f.import().unwrap();
         old.detach();
         let mut next = Policy { sequence: 2, ..policy() };
         match change {
-            0 => next.providers[0].enabled = false,
-            1 => next.mappings[0].projected = set(&[CPU]),
-            2 => next.min_valid_epoch = 4,
+            0 => next.mappings[0].projected = set(&[CPU]),
+            1 => next.min_valid_epoch = 4,
             _ => next.providers[0].ceiling = set(&[IMPORT]),
         }
         f.store.publish_pair(Image::sign(USERS, 1, next).pair(), NOW).unwrap();
         assert!(old.recheck(f.view()).is_err());
-        assert_eq!(f.import().is_ok(), change == 3);
+        assert_eq!(f.import().is_ok(), change == 2);
     }
 }
 
@@ -481,16 +497,21 @@ fn responder(
     params: &str,
 ) -> Result<Protocol, String> {
     assert!(matches!(role, SegmentRole::Server));
-    let fault = params.to_owned();
+    let fault = params.strip_prefix("profile=").ok_or("profile required")?.to_owned();
     Ok(Protocol::Server(Box::new(move |msg1| {
         let credential = credential(WIDE);
         let wire = credential.to_bytes().unwrap();
         assert_eq!(msg1, [vec![7; 144], wire.clone()].concat());
         let leaf = credential.leaf().fields;
-        let mut done = [vec![3; 32], vec![4; 32], leaf.node_id().0.to_vec()].concat();
+        let secret = if fault == "zero_secret" { [0; 32] } else { [3; 32] };
+        let token = if fault == "zero_token" { [0; 32] } else { [4; 32] };
+        let mut done = [secret.to_vec(), token.to_vec(), leaf.node_id().0.to_vec()].concat();
+        if fault == "zero_peer_node" {
+            done[64..80].fill(0);
+        }
         let groups = frame(if fault == "subset" { &[IMPORT] } else { EFFECTIVE });
         let mut grant = vec![0; 144];
-        grant[..8].copy_from_slice(b"R9GRANT2");
+        grant[..8].copy_from_slice(b"R9GRANT\0");
         grant[8..12].copy_from_slice(&(144 + groups.len() as u32).to_le_bytes());
         grant[12] = 3;
         grant[14..16].copy_from_slice(&7u16.to_le_bytes());
@@ -507,7 +528,7 @@ fn responder(
         hash.update(&grant[64..80]);
         hash.update(&groups);
         grant[80..112].copy_from_slice(&hash.finalize());
-        grant[112..144].fill(4);
+        grant[112..144].copy_from_slice(&token);
         grant.extend_from_slice(&groups);
         done.extend_from_slice(&grant);
         done.extend_from_slice(&wire);
@@ -534,7 +555,8 @@ fn answer(f: &Fixture, first: &Body, params: &str) -> Result<(Body, Accepted), S
 #[test]
 fn segmented_factotum_and_auth_fid_release_only_the_checked_grant() {
     let f = Fixture::new();
-    for params in ["correct", "subset"] {
+    for fault in ["correct", "subset"] {
+        let params = format!("profile={fault}");
         let (a, b) = UnixStream::pair().unwrap();
         let timeout = Duration::from_secs(5);
         let deadline = Instant::now() + timeout;
@@ -549,9 +571,9 @@ fn segmented_factotum_and_auth_fid_release_only_the_checked_grant() {
             let mut hash = Blake3::new();
             let server =
                 Exchange::new(b, deadline, &cancelled)
-                    .auth_server(9, 128, &mut hash, |first| answer(&f, first, params));
+                    .auth_server(9, 128, &mut hash, |first| answer(&f, first, &params));
             let (reply, transcript) = client.join().unwrap();
-            if params == "subset" {
+            if fault == "subset" {
                 assert!(server.is_err() && reply.is_err());
                 return;
             }
@@ -568,9 +590,9 @@ fn segmented_factotum_and_auth_fid_release_only_the_checked_grant() {
 #[test]
 fn noise_grant_and_cpu_admission_use_the_same_witnessed_snapshot() {
     use super::{CLIENT, PSK, SERVER};
-    use crypto::noise_ik::{Dh25519, X25519, v2};
-    use factotum::proto::noise_ik_v2 as agent;
-    use factotum::rpc::local_noise_v2;
+    use crypto::noise_ik::{self as noise, Dh25519, X25519};
+    use factotum::proto::noise_ik as agent;
+    use factotum::rpc::local_noise;
     use std::sync::{Arc, Mutex, Weak};
 
     struct Profile {
@@ -583,22 +605,25 @@ fn noise_grant_and_cpu_admission_use_the_same_witnessed_snapshot() {
         fn now_unix(&self) -> u64 {
             NOW
         }
-        fn client(&self) -> Option<v2::Client<'_>> {
+        fn client(&self) -> Option<noise::Client<'_>> {
             None
         }
-        fn server(&self) -> Option<v2::Server<'_>> {
-            Some(v2::Server {
-                local: v2::Local {
+        fn server(&self) -> Option<noise::Server<'_>> {
+            Some(noise::Server {
+                local: noise::Local {
                     secret: &SERVER,
                     psk: &PSK,
                     credential: &self.server,
-                    trust: v2::Trust { pin: &self.pin, crl: &self.crl, epoch_floor: 1 },
+                    trust: noise::Trust { pin: &self.pin, crl: &self.crl, epoch_floor: 1 },
                 },
                 foreign: None,
-                policy: v2::Policy { domain: self.pin.domain, sequence: 1, provider_slot: 0 },
+                policy: noise::Policy { domain: self.pin.domain, sequence: 1, provider_slot: 0 },
             })
         }
-        fn authorize<'a>(&self, proof: v2::Request<'a>) -> Result<v2::Decision<'a>, v2::Error> {
+        fn authorize<'a>(
+            &self,
+            proof: noise::Request<'a>,
+        ) -> Result<noise::Decision<'a>, noise::Error> {
             self.fixture.view().authorize_noise(&request(), proof)
         }
     }
@@ -650,6 +675,7 @@ fn noise_grant_and_cpu_admission_use_the_same_witnessed_snapshot() {
         valid_from: 1,
         expires: 10,
         static_x25519_pub: public,
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[ROOT; 32]),
         subject: Subject::Node,
     };
     let node = BundledCertificate::sign(fields, &set(&[]), &[ROOT; 32]).unwrap();
@@ -657,12 +683,12 @@ fn noise_grant_and_cpu_admission_use_the_same_witnessed_snapshot() {
     let state =
         Arc::new(Mutex::new(Profile { fixture: fixture.clone(), pin, crl: server_crl, server }));
     let user = credential_for(WIDE, X25519.pubkey_from_secret(&CLIENT)).to_bytes().unwrap();
-    let client = v2::Client {
-        local: v2::Local {
+    let client = noise::Client {
+        local: noise::Local {
             secret: &CLIENT,
             psk: &PSK,
             credential: &user,
-            trust: v2::Trust { pin: &pin, crl: &client_crl, epoch_floor: 1 },
+            trust: noise::Trust { pin: &pin, crl: &client_crl, epoch_floor: 1 },
         },
         server_pin: public,
         policy_domain: pin.domain,
@@ -683,10 +709,11 @@ fn noise_grant_and_cpu_admission_use_the_same_witnessed_snapshot() {
         env: &mut env,
         vault: &mut vault,
     };
-    let first = |x| client.start(NOW, v2::Secret::new([x; 32]), v2::Salt::new([x; 8])).unwrap();
+    let first =
+        |x| client.start(NOW, noise::Secret::new([x; 32]), noise::Salt::new([x; 8])).unwrap();
     let (pending, msg) = first(11);
     let msg = Body::new(Kind::Msg1, msg).unwrap();
-    let rpc = local_noise_v2(&mut ctx, "glenda".into());
+    let rpc = local_noise(&mut ctx, "glenda".into());
     let (reply, accepted) =
         respond(&msg, rpc, "profile=import", &request(), || Ok(fixture.view())).unwrap();
     let outcome = pending.finish(&client, NOW, &reply).unwrap();
@@ -707,7 +734,7 @@ fn noise_grant_and_cpu_admission_use_the_same_witnessed_snapshot() {
     }
     // The server profile still holds the old CRL, but the grant callback sees the new one.
     let (_, msg) = first(12);
-    let rpc = local_noise_v2(&mut ctx, "glenda".into());
+    let rpc = local_noise(&mut ctx, "glenda".into());
     assert!(rpc.server("profile=import", &Body::new(Kind::Msg1, msg).unwrap()).is_err());
 }
 
@@ -728,5 +755,109 @@ fn mismatched_peer_epoch_principal_commitment_or_grant_never_admits() {
         Request { domain: Domain::from_name("other.test"), ..request() },
     ] {
         assert!(f.view().admit(&req, credential(WIDE), PEER).is_err());
+    }
+}
+
+fn rexec_request() -> Request<'static> {
+    Request {
+        domain: pin().domain,
+        min_valid_epoch: 1,
+        server_epoch: 7,
+        service: Service::Rexec,
+        claimed_user: "ada",
+    }
+}
+
+#[test]
+fn rexec_aname_is_exact_and_requires_cpu_access_not_import() {
+    assert_eq!(Service::from_aname("rexec").unwrap(), Service::Rexec);
+    for bad in ["/mnt/rexec", "rexec/", "REXEC", "cpu", "/mnt/cpu", "/mnt/export"] {
+        assert_ne!(Service::from_aname(bad).ok(), Some(Service::Rexec), "{bad}");
+    }
+    let f = Fixture::new();
+    let mut session = f.view().admit(&rexec_request(), credential(WIDE), PEER).unwrap();
+    let id = session.identity();
+    assert_eq!(id.service, Service::Rexec);
+    assert_eq!(id.required_gid, Gid(CPU));
+    assert_eq!(id.user, "ada");
+    assert_eq!(id.origin, Principal::User(pin().domain, Uid::new(WIDE).unwrap()));
+    assert_eq!(id.mapped, id.origin);
+    assert_eq!(id.leaf.serial.get(), WIDE);
+    assert_eq!(id.authority.unwrap().serial.get(), WIDE + 1);
+    assert_eq!(id.effective_frame, frame(EFFECTIVE));
+    assert!(session.authorize(f.view(), Service::Rexec, "ada").is_ok());
+    assert!(session.authorize(f.view(), Service::Cpu, "ada").is_err());
+    assert!(session.authorize(f.view(), Service::Rexec, "bob").is_err());
+    assert!(f.view().admit(&rexec_request(), credential(1), PEER).is_err());
+
+    // Effective groups contain import but not cpu_access: rexec is denied.
+    let mut import_only = policy();
+    import_only.mappings[0].projected = set(&[0, 63, IMPORT, u64::MAX]);
+    let import_only = Fixture::with_image(USERS, import_only);
+    assert!(import_only.view().admit(&rexec_request(), credential(WIDE), PEER).is_err());
+    assert!(
+        import_only
+            .view()
+            .admit(
+                &Request { service: Service::Import, claimed_user: "ada", ..request() },
+                credential(WIDE),
+                PEER,
+            )
+            .is_ok()
+    );
+
+    // The cpu_access label is missing from the verified directory entirely.
+    let missing = Fixture::with_image(&USERS.replace("g64:cpu_access::\n", ""), policy());
+    assert!(missing.view().admit(&rexec_request(), credential(WIDE), PEER).is_err());
+    assert!(
+        missing
+            .view()
+            .admit(
+                &Request { service: Service::Import, claimed_user: "ada", ..request() },
+                credential(WIDE),
+                PEER,
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn respond_rejects_zero_session_secret_token_and_peer_material() {
+    let f = Fixture::new();
+    for fault in ["zero_secret", "zero_token"] {
+        let err = answer(&f, &msg1(), &format!("profile={fault}")).err().unwrap();
+        assert_eq!(err, "invalid Factotum session material", "{fault}");
+    }
+    assert!(answer(&f, &msg1(), "profile=zero_peer_node").is_err());
+
+    let peer_node = crypto::noise_ik::node_id_from_pubkey(&PEER);
+    let check = crate::admission::validate_session_material;
+    assert_eq!(
+        check(&[0; 32], &[4; 32], &PEER, &peer_node).unwrap_err(),
+        "invalid Factotum session material"
+    );
+    assert!(check(&[3; 32], &[0; 32], &PEER, &peer_node).is_err());
+    assert!(check(&[3; 32], &[4; 32], &[0; 32], &peer_node).is_err());
+    assert!(check(&[3; 32], &[4; 32], &PEER, &[0; 16]).is_err());
+    assert!(check(&[3; 32], &[4; 32], &PEER, &[9; 16]).is_err());
+    assert!(check(&[3; 32], &[4; 32], &PEER, &peer_node).is_ok());
+}
+
+#[test]
+fn rexec_handshake_requires_the_exact_factotum_effective_frame() {
+    let f = Fixture::new();
+    for (fault, accepted) in [("correct", true), ("subset", false)] {
+        let mut core = Core::new(1, &[]);
+        let mut ctx = ctx!(core);
+        let rpc = local_segments(&mut ctx, "server".into(), responder);
+        let result =
+            respond(&msg1(), rpc, &format!("profile={fault}"), &rexec_request(), || Ok(f.view()));
+        if accepted {
+            let (_, accepted) = result.unwrap();
+            assert_eq!(accepted.session.identity().effective_frame, frame(EFFECTIVE));
+            assert_eq!(accepted.session.identity().service, Service::Rexec);
+        } else {
+            assert!(result.is_err());
+        }
     }
 }

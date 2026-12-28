@@ -6,7 +6,8 @@
 //!    segments skipped after a BLAKE3 score check, contiguous dirty pages
 //!    streamed to the target's [`SealedPageStager`].
 //! 3. **Stop-and-copy** — freeze, final `DIRTY_FLAG_FROZEN_FINAL` delta, and
-//!    the `R9PSNAP1` thread/FD snapshot (with optional `#G`/`#V` payloads).
+//!    the `R9PSNAP\0` thread/FD snapshot with mandatory `R9LOGIN\0` identity
+//!    (with optional `#G`/`#V` payloads).
 //! 4. **Revoke-free handover** — `R9TRCLM1` with a Keyed BLAKE3
 //!    `handoff_proof`; only `RECLAIM_STATUS_COMMITTED` may pass.
 //! 5. **Commit or rollback** — target commit and source reap on success; on any
@@ -18,16 +19,19 @@ use std::fmt;
 use port::migration_wire::{
     DIRTY_FLAG_FROZEN_FINAL, DirtyMapHeader, DirtySegmentDesc, GpuResourceDesc, GpuStateHeader,
     MAX_RECLAIM_BATCH, MAX_SNAP_BYTES, MigArch, MigWireError, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE,
-    PSNAP_WIRE_V3, ProcSnapHeader, RECLAIM_FLAG_LIVE_SWAP, RECLAIM_STATUS_COMMITTED,
-    ReclaimSwapEntry, RreclaimBatchHdr, SEG_FLAG_VENTI_BACKED, SEG_FLAG_WRITE, SnapFdPayload,
-    SnapFdRecord, TreclaimBatchHdr, VmStateHeader,
+    ProcSnapHeader, RECLAIM_FLAG_LIVE_SWAP, RECLAIM_STATUS_COMMITTED, ReclaimSwapEntry,
+    RreclaimBatchHdr, SEG_FLAG_VENTI_BACKED, SEG_FLAG_WRITE, SnapFdPayload, SnapFdRecord,
+    TreclaimBatchHdr, VmStateHeader,
 };
-use port::proc_mig::{MigSegmentsLayout, ProcSnapData, ProcSnapThread, decode_proc_snap};
+use port::proc_mig::{
+    MigSegmentsLayout, NsMountEntry, ProcSnapData, ProcSnapThread, SnapProcExt, decode_proc_snap,
+    encode_proc_snap, snapshot_login,
+};
 
 use crate::pager_stage::{PAGE_SIZE, PageSeal, StageError};
 use crate::policy::{ConvergenceTracker, PreCopyDecision, coalesce_dirty_runs};
 
-/// One entry of the final `R9PSNAP1` thread table.
+/// One entry of the final `R9PSNAP\0` thread table.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ThreadUreg {
     pub tid: u32,
@@ -60,6 +64,8 @@ pub struct ProcSnapshot {
     pub ns_blob: Vec<u8>,
     pub gpu: Option<GpuPayload>,
     pub vm: Option<VmPayload>,
+    /// Exact trailing canonical `R9LOGIN\0` identity block.
+    pub identity: Vec<u8>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -475,7 +481,12 @@ fn run_body<S: MigSource, T: MigTarget>(
     let snapshot = source.snapshot()?;
     match source.snapshot_raw()? {
         Some(raw) => target.install_snapshot_raw(sid, &raw)?,
-        None => target.install_snapshot(sid, &snapshot)?,
+        None => {
+            if snapshot.identity.is_empty() {
+                return Err(MigError::Source("proc_mig: snapshot requires a login identity".into()));
+            }
+            target.install_snapshot(sid, &snapshot)?
+        }
     }
 
     // Phase 4: Treclaim(LIVE_SWAP) handover, batched up to the wire ceiling.
@@ -657,94 +668,54 @@ fn filter_dirty<S: MigSource>(
     Ok(pages)
 }
 
-fn parse_v3_header(raw: &[u8]) -> Result<ProcSnapHeader, String> {
-    if raw.len() < ProcSnapHeader::LEN {
-        return Err("shorter than ProcSnapHeader".into());
-    }
-    let u16_at = |at: usize| u16::from_le_bytes([raw[at], raw[at + 1]]);
-    let u32_at = |at: usize| u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
-    let header = ProcSnapHeader {
-        arch: MigArch::from_u16(u16_at(10)).map_err(|e| format!("{e:?}"))?,
-        proc_sec_flags: u32_at(12),
-        pid: u32_at(16),
-        thread_count: u16_at(20),
-        fd_count: u32_at(36),
-        ns_mount_count: u32_at(40),
-        ureg_blob_bytes: u32_at(28),
-        ns_blob_bytes: u32_at(32),
-    };
-    header.validate().map_err(|e| format!("{e:?}"))?;
-    Ok(header)
-}
-
 pub fn decode_snapshot_raw(raw: &[u8]) -> Result<ProcSnapshot, String> {
     if raw.len() < ProcSnapHeader::LEN {
         return Err("shorter than ProcSnapHeader".into());
     }
     let limit = MAX_SNAP_BYTES;
-    match ProcSnapHeader::decode_versioned(raw) {
-        Ok((header, _)) => {
-            let total = header.stream_len();
-            if total > u64::from(limit) {
-                return Err(format!(
-                    "snapshot is {total} bytes, over the {limit}-byte one-write limit"
-                ));
-            }
-            if (raw.len() as u64) < total {
-                return Err(format!(
-                    "snapshot is {total} bytes but the write carried {}; it must arrive in one write of at most {limit} bytes",
-                    raw.len()
-                ));
-            }
-            match decode_proc_snap(raw) {
-                Ok((data, _)) => snapshot_from_data(&header, raw, data),
-                Err(e) => {
-                    if header.ureg_blob_bytes == 0 {
-                        legacy_snapshot(header, raw)
-                    } else {
-                        Err(e.to_string())
-                    }
-                }
-            }
-        }
-        Err(MigWireError::UnsupportedVersion(PSNAP_WIRE_V3)) => {
-            let header = parse_v3_header(raw)?;
-            let login_len =
-                u32::from_le_bytes([raw[44], raw[45], raw[46], raw[47]]);
-            let total = header.stream_len().saturating_add(u64::from(login_len));
-            if total > u64::from(limit) {
-                return Err(format!(
-                    "snapshot is {total} bytes, over the {limit}-byte one-write limit"
-                ));
-            }
-            if (raw.len() as u64) < total {
-                return Err(format!(
-                    "snapshot is {total} bytes but the write carried {}; it must arrive in one write of at most {limit} bytes",
-                    raw.len()
-                ));
-            }
-            let (data, _) = decode_proc_snap(raw).map_err(|e| e.to_string())?;
-            snapshot_from_data(&header, raw, data)
-        }
-        Err(e) => Err(format!("{e:?}")),
+    if raw.len() > limit as usize {
+        return Err(format!(
+            "snapshot is {} bytes, over the {limit}-byte one-write limit",
+            raw.len()
+        ));
     }
+    let (header, identity_len) = ProcSnapHeader::decode_with_identity(raw).map_err(|e| match e {
+        port::migration_wire::MigWireError::NonMigratablePrivateProcess => {
+            port::proc_mig::NON_MIGRATABLE.to_string()
+        }
+        _ => format!("{e:?}"),
+    })?;
+    let total = header.total_len(identity_len);
+    if total > u64::from(limit) {
+        return Err(format!(
+            "snapshot is {total} bytes, over the {limit}-byte one-write limit"
+        ));
+    }
+    if (raw.len() as u64) < total {
+        return Err(format!(
+            "snapshot is {total} bytes but the write carried {}; it must arrive in one write of at most {limit} bytes",
+            raw.len()
+        ));
+    }
+    let (data, _) = decode_proc_snap(raw).map_err(|e| e.to_string())?;
+    let identity = snapshot_login(raw).map_err(|e| e.to_string())?.to_vec();
+    snapshot_from_data(&header, raw, data, identity)
 }
 
 fn snapshot_from_data(
     header: &ProcSnapHeader,
     raw: &[u8],
     data: ProcSnapData,
+    identity: Vec<u8>,
 ) -> Result<ProcSnapshot, String> {
     let ns_start = ProcSnapHeader::LEN
         .checked_add(header.ureg_blob_bytes as usize)
-        .and_then(|at| {
-            at.checked_add(header.fd_count as usize * SnapFdRecord::LEN)
-        })
+        .and_then(|at| at.checked_add(header.fd_count as usize * SnapFdRecord::LEN))
         .ok_or_else(|| "invalid snapshot envelope".to_string())?;
     let ns_end = ns_start
         .checked_add(header.ns_blob_bytes as usize)
         .ok_or_else(|| "invalid snapshot envelope".to_string())?;
-    if ns_end > raw.len() {
+    if ns_end > raw.len() || ns_end != header.data_len() as usize {
         return Err("invalid snapshot envelope".into());
     }
     let threads = data
@@ -759,83 +730,50 @@ fn snapshot_from_data(
         ns_blob: raw[ns_start..ns_end].to_vec(),
         gpu: None,
         vm: None,
-    })
-}
-
-fn legacy_snapshot(header: ProcSnapHeader, raw: &[u8]) -> Result<ProcSnapshot, String> {
-    let count = header.fd_count as usize;
-    let start = ProcSnapHeader::LEN
-        .checked_add(header.ureg_blob_bytes as usize)
-        .ok_or_else(|| "ureg_blob length overflow".to_string())?;
-    let fds_bytes = count
-        .checked_mul(SnapFdRecord::LEN)
-        .ok_or_else(|| "fd table size overflow".to_string())?;
-    let end = start.checked_add(fds_bytes).ok_or_else(|| "fd table offset overflow".to_string())?;
-    if end > raw.len() {
-        return Err("truncated fd/ureg payload".into());
-    }
-    let mut fds = Vec::with_capacity(count);
-    for i in 0..count {
-        let at = start + i * SnapFdRecord::LEN;
-        fds.push(
-            SnapFdRecord::decode(&raw[at..]).map_err(|e| format!("fd record {i}: {e:?}"))?,
-        );
-    }
-    let ns_len = header.ns_blob_bytes as usize;
-    let ns_end = end.checked_add(ns_len).ok_or_else(|| "ns_blob length overflow".to_string())?;
-    if ns_end > raw.len() {
-        return Err("ns_blob exceeds payload length".into());
-    }
-    let threads = (0..header.thread_count)
-        .map(|i| ThreadUreg { tid: i as u32, ureg: Vec::new(), fpu: Vec::new() })
-        .collect();
-    Ok(ProcSnapshot {
-        header,
-        threads,
-        fds,
-        ns_blob: raw[end..ns_end].to_vec(),
-        gpu: None,
-        vm: None,
+        identity,
     })
 }
 
 pub fn encode_snapshot_raw(snapshot: &ProcSnapshot) -> Result<Vec<u8>, String> {
-    let mut ureg_blob = Vec::new();
-    for thread in &snapshot.threads {
-        ProcSnapThread { slot: thread.tid, regs: thread.ureg.clone(), stack: thread.fpu.clone() }
-            .encode(&mut ureg_blob)
-            .map_err(|e| e.to_string())?;
+    let mut ns_mounts = Vec::with_capacity(snapshot.header.ns_mount_count as usize);
+    let mut at = 0usize;
+    for _ in 0..snapshot.header.ns_mount_count {
+        if at >= snapshot.ns_blob.len() {
+            return Err("truncated snapshot mounts".into());
+        }
+        let mount = NsMountEntry::decode(&snapshot.ns_blob[at..]).map_err(|e| e.to_string())?;
+        at = at
+            .checked_add(mount.wire_len())
+            .ok_or_else(|| "invalid snapshot envelope".to_string())?;
+        if at > snapshot.ns_blob.len() {
+            return Err("truncated snapshot mounts".into());
+        }
+        ns_mounts.push(mount);
     }
-    let mut fd_records = vec![0u8; snapshot.fds.len() * SnapFdRecord::LEN];
-    for (i, fd) in snapshot.fds.iter().enumerate() {
-        let at = i * SnapFdRecord::LEN;
-        fd.encode(&mut fd_records[at..at + SnapFdRecord::LEN])
-            .map_err(|e| format!("{e:?}"))?;
-    }
-    let header = ProcSnapHeader {
-        arch: snapshot.header.arch,
-        proc_sec_flags: snapshot.header.proc_sec_flags,
-        pid: snapshot.header.pid,
-        thread_count: u16::try_from(snapshot.threads.len())
-            .map_err(|_| "too many snapshot threads".to_string())?,
-        fd_count: u32::try_from(snapshot.fds.len())
-            .map_err(|_| "too many snapshot fds".to_string())?,
-        ns_mount_count: snapshot.header.ns_mount_count,
-        ureg_blob_bytes: u32::try_from(ureg_blob.len())
-            .map_err(|_| "thread blob too big".to_string())?,
-        ns_blob_bytes: u32::try_from(snapshot.ns_blob.len())
-            .map_err(|_| "namespace blob too big".to_string())?,
+    let ext = if at < snapshot.ns_blob.len() {
+        Some(SnapProcExt::decode(&snapshot.ns_blob[at..])?)
+    } else {
+        None
     };
-    let mut out = vec![0u8; ProcSnapHeader::LEN];
-    header.encode(&mut out).map_err(|e| format!("{e:?}"))?;
-    let total = out.len() + ureg_blob.len() + fd_records.len() + snapshot.ns_blob.len();
-    if total > MAX_SNAP_BYTES as usize {
-        return Err(port::proc_mig::ESNAPTOOBIG.into());
-    }
-    out.extend_from_slice(&ureg_blob);
-    out.extend_from_slice(&fd_records);
-    out.extend_from_slice(&snapshot.ns_blob);
-    Ok(out)
+    let data = ProcSnapData {
+        arch: snapshot.header.arch,
+        pid: snapshot.header.pid,
+        sec_flags: snapshot.header.proc_sec_flags,
+        frozen: true,
+        threads: snapshot
+            .threads
+            .iter()
+            .map(|t| ProcSnapThread {
+                slot: t.tid,
+                regs: t.ureg.clone(),
+                stack: t.fpu.clone(),
+            })
+            .collect(),
+        fds: snapshot.fds.clone(),
+        ns_mounts,
+        ext,
+    };
+    encode_proc_snap(&data, &snapshot.identity).map_err(|e| e.to_string())
 }
 
 fn reclaim_entries(snapshot: &ProcSnapshot) -> Vec<ReclaimSwapEntry> {

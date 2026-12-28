@@ -4,7 +4,12 @@
 
 use std::io::{self, Read, Write};
 
-use crypto::cert::{DalekEd25519, Ed25519Signer, hash_auth_domain};
+use crypto::key::{DalekEd25519, Ed25519Signer};
+use crypto::identity::directory::{self, VerifiedDirectory};
+use crypto::identity::{
+    AuthorityKey, Domain, IssuerId, KeyId, RootPin, Serial, Uid,
+};
+use ds::idset64::IdSet64;
 use ds::tpht::store::BoxedStore;
 use fossil::dir::MAX_NAME;
 use fossil::fs::{Fs, FsOptions};
@@ -14,10 +19,11 @@ use r9_9p::{
     Exts, FID_CURRENT, Msg, NOFID, NOTAG, Stat, VERSION, VERSION_EXTENDED, decode_ext_frame,
     encode_ext_msg, stat_check,
 };
+use r9_rbac::wire::scope_path_hash64;
 use r9_rbac::{
-    ANON_ROLE_ID, ClaimMapRecord, DecodedPolicy, PermMask, PolicyTables, PrincipalRecord,
-    ProviderRecord, ScopeMode, ScopeRecord, ScopeRuleEntry, SigningParams, UserScopeOverride,
-    decode_and_verify, encode_signed_policy,
+    DecodedPolicy, PermMask, PolicyTables, PrincipalRecord, ProviderRecord, ScopeMode,
+    ScopeRecord, ScopeRuleEntry, SigningParams, UserScopeOverride, decode_and_verify,
+    encode_signed_policy,
 };
 use venti::blockdev::SparseDevice;
 use venti::index::WORDS;
@@ -25,6 +31,10 @@ use venti::tag::BLOCK_SIZE;
 
 const MIB: u64 = 1024 * 1024;
 const MSIZE: u32 = 131_072;
+const SEED: [u8; 32] = [0x42; 32];
+const DIRECTORY_SEQ: u64 = 11;
+const ANON_ROLE: u16 = 4;
+const USERS: &[u8] = b"1001:glenda::\n";
 
 type TestHandler = FossilHandler<SparseDevice, BoxedStore<WORDS>>;
 
@@ -35,6 +45,35 @@ fn options() -> FsOptions {
 fn fresh() -> TestHandler {
     let fs = Fs::format(SparseDevice::new(64 * MIB), options()).expect("formats");
     FossilHandler::new(fs, options(), DEFAULT_CTL.to_vec(), None)
+}
+
+fn domain_hash() -> [u8; 16] {
+    Domain::from_name("lab.r9").0
+}
+
+fn uid(value: u64) -> Uid {
+    Uid::new(value).unwrap()
+}
+
+fn pin() -> RootPin {
+    RootPin {
+        domain: Domain::from_name("lab.r9"),
+        key: AuthorityKey {
+            issuer_id: IssuerId::new([0x11; 16]).unwrap(),
+            kid: KeyId::new(1).unwrap(),
+            ed25519_pub: DalekEd25519.pubkey_from_seed(&SEED),
+        },
+    }
+}
+
+fn directory() -> VerifiedDirectory<'static> {
+    let pin = pin();
+    let sig = directory::sign(&pin, DIRECTORY_SEQ, USERS, &SEED).unwrap();
+    VerifiedDirectory::verify(&sig, USERS, &pin, DIRECTORY_SEQ).unwrap()
+}
+
+fn directory_signature() -> [u8; directory::HEADER_LEN] {
+    directory::sign(&pin(), DIRECTORY_SEQ, USERS, &SEED).unwrap()
 }
 
 /// The policy's fixture: `/team` writable in stage 1, read-only in stage 2,
@@ -52,32 +91,29 @@ fn tables(stage: u8) -> PolicyTables {
         2 => read,
         _ => PermMask::WALK.union(PermMask::STAT),
     };
+    let domain_hash = domain_hash();
     PolicyTables {
-        domain_hash: hash_auth_domain("lab.r9"),
+        domain_hash,
         anon_perm_ceiling: read,
+        anon_role: Some(ANON_ROLE),
         providers: vec![ProviderRecord {
             provider_slot: 0,
             enabled: true,
             crl_fail_closed: true,
-            provider_domain_hash: hash_auth_domain("lab.r9"),
-            allowed_groups64_ceiling: u64::MAX,
+            provider_domain_hash: domain_hash,
+            group_ceiling: IdSet64::new(),
             allowed_perm_ceiling: PermMask::ALL_V1,
             default_roles: Vec::new(),
             max_crl_staleness_sec: 300,
         }],
-        claim_maps: vec![ClaimMapRecord {
-            provider_slot: 0,
-            claim_bit_index: 0,
-            required_mask: 1,
-            role_id: 2,
-        }],
+        claims: Vec::new(),
         scopes: vec![
             ScopeRecord {
                 scope_id: 0,
                 parent_scope_id: 0,
                 canon_path: "/".to_string(),
-                path_hash64: 0x101,
-                scope_mode: ScopeMode::LegacyGroups64,
+                path_hash64: scope_path_hash64(&domain_hash, "/"),
+                scope_mode: ScopeMode::PosixGroupSet,
                 stateless_epoch: 1,
                 flags: 0,
             },
@@ -85,7 +121,7 @@ fn tables(stage: u8) -> PolicyTables {
                 scope_id: 1,
                 parent_scope_id: 0,
                 canon_path: "/team".to_string(),
-                path_hash64: 0x102,
+                path_hash64: scope_path_hash64(&domain_hash, "/team"),
                 scope_mode: ScopeMode::ExplicitAcl,
                 stateless_epoch: 1,
                 flags: 0,
@@ -95,24 +131,24 @@ fn tables(stage: u8) -> PolicyTables {
             ScopeRuleEntry { scope_id: 0, role_id: 1, allow: all, guard_deny: PermMask::EMPTY },
             ScopeRuleEntry {
                 scope_id: 0,
-                role_id: ANON_ROLE_ID,
+                role_id: ANON_ROLE,
                 allow: read,
                 guard_deny: PermMask::EMPTY,
             },
             ScopeRuleEntry { scope_id: 1, role_id: 1, allow: team, guard_deny: PermMask::EMPTY },
             ScopeRuleEntry {
                 scope_id: 1,
-                role_id: ANON_ROLE_ID,
+                role_id: ANON_ROLE,
                 allow: PermMask::WALK.union(PermMask::STAT),
                 guard_deny: PermMask::EMPTY,
             },
         ],
         principals: vec![PrincipalRecord {
             provider_slot: 0,
-            flags: 0,
-            principal_uid: 1001,
-            mapped_local_uid: 1001,
-            projected_groups64: 0,
+            flags: 1,
+            uid: uid(1001),
+            mapped_uid: uid(1001),
+            projected_groups: IdSet64::new(),
             active_roles: vec![1],
             overrides: vec![UserScopeOverride {
                 scope_id: 1,
@@ -120,16 +156,19 @@ fn tables(stage: u8) -> PolicyTables {
                 deny: PermMask::EMPTY,
             }],
         }],
+        projections: Vec::new(),
+        quota: r9_rbac::quota::QuotaPolicy::default(),
     }
 }
 
 fn signed(stage: u8, seq: u64) -> (Vec<u8>, [u8; 32]) {
-    let seed = [0x42u8; 32];
-    let key = DalekEd25519.pubkey_from_seed(&seed);
+    let key = DalekEd25519.pubkey_from_seed(&SEED);
+    let directories = directory();
     let bytes = encode_signed_policy(
         &DalekEd25519,
-        &seed,
+        &SEED,
         &tables(stage),
+        &directories,
         &SigningParams {
             issuer_kid: 1,
             flags: 0,
@@ -143,8 +182,10 @@ fn signed(stage: u8, seq: u64) -> (Vec<u8>, [u8; 32]) {
 }
 
 fn policy(stage: u8, seq: u64) -> DecodedPolicy {
-    let (bytes, key) = signed(stage, seq);
-    decode_and_verify(&DalekEd25519, &bytes, &tables(stage).domain_hash, seq, |_| Some(key))
+    let (bytes, _) = signed(stage, seq);
+    let pin = pin();
+    let directory = directory();
+    decode_and_verify(&DalekEd25519, &bytes, &pin.domain.0, seq, 1, &pin, &directory)
         .expect("verifies")
 }
 
@@ -651,6 +692,8 @@ fn a_live_reload_demotes_an_already_open_fid() {
     let (bytes, key) = signed(3, 2);
     std::fs::write(&path, &bytes).unwrap();
     std::fs::write(format!("{}.pub", path.display()), key).unwrap();
+    std::fs::write(dir.join("users"), USERS).unwrap();
+    std::fs::write(dir.join("users.sig"), directory_signature()).unwrap();
 
     let command = format!("rbac-reload {}\n", path.display()).into_bytes();
     let (outcome, replies) = talk(
@@ -961,7 +1004,7 @@ fn failed_attach_does_not_lock_connection_principal_and_federated_cannot_spoof_n
     assert_eq!(
         principal_for(b"federated:1001:1"),
         RbacCaller::anonymous(),
-        "federated prefix with low native UID must fail closed to anonymous"
+        "unverified federated names fail closed to anonymous"
     );
     assert_eq!(
         principal_for(b"federated:2147483649:notanumber"),
@@ -1175,60 +1218,66 @@ fn fossilsrv_ctl_stats_reports_disk_index_mode() {
 /// A root-walk policy for every native persona, so attach binding is tested
 /// independently of each path's ACLs.
 fn pair_tables() -> PolicyTables {
-    let all = PermMask::ALL_V1;
-    let read = PermMask::WALK.union(PermMask::READ).union(PermMask::STAT);
+    let domain_hash = domain_hash();
     PolicyTables {
-        domain_hash: hash_auth_domain("lab.r9"),
-        anon_perm_ceiling: read,
+        domain_hash,
+        anon_perm_ceiling: PermMask::WALK,
+        anon_role: None,
         providers: vec![ProviderRecord {
             provider_slot: 0,
             enabled: true,
             crl_fail_closed: true,
-            provider_domain_hash: hash_auth_domain("lab.r9"),
-            allowed_groups64_ceiling: u64::MAX,
+            provider_domain_hash: domain_hash,
+            group_ceiling: IdSet64::new(),
             allowed_perm_ceiling: PermMask::ALL_V1,
             default_roles: Vec::new(),
             max_crl_staleness_sec: 300,
         }],
-        claim_maps: Vec::new(),
+        claims: Vec::new(),
         scopes: vec![ScopeRecord {
             scope_id: 0,
             parent_scope_id: 0,
             canon_path: "/".to_string(),
-            path_hash64: 0x201,
-            scope_mode: ScopeMode::ExplicitAcl,
+            path_hash64: scope_path_hash64(&domain_hash, "/"),
+            scope_mode: ScopeMode::PosixGroupSet,
             stateless_epoch: 1,
             flags: 0,
         }],
         scope_role_rules: vec![ScopeRuleEntry {
             scope_id: 0,
             role_id: 1,
-            allow: all,
+            allow: PermMask::ALL_V1,
             guard_deny: PermMask::EMPTY,
         }],
-        principals: [1001u32, 1002, 1003, 1005]
+        principals: [1001u64, 1002, 1003, 1005]
             .into_iter()
-            .map(|uid| PrincipalRecord {
+            .map(|id| PrincipalRecord {
                 provider_slot: 0,
-                flags: 0,
-                principal_uid: uid,
-                mapped_local_uid: uid,
-                projected_groups64: 0,
+                flags: 1,
+                uid: uid(id),
+                mapped_uid: uid(id),
+                projected_groups: IdSet64::new(),
                 active_roles: vec![1],
                 overrides: Vec::new(),
             })
             .collect(),
+        projections: Vec::new(),
+        quota: r9_rbac::quota::QuotaPolicy::default(),
     }
 }
 
+const PAIR_USERS: &[u8] = b"1001:larry::\n1002:curly::\n1003:moe::\n1005:eve::\n";
+
 fn pair_policy() -> DecodedPolicy {
     let tables = pair_tables();
-    let seed = [0x43u8; 32];
-    let key = DalekEd25519.pubkey_from_seed(&seed);
+    let pin = pin();
+    let signature = directory::sign(&pin, DIRECTORY_SEQ, PAIR_USERS, &SEED).unwrap();
+    let directories = VerifiedDirectory::verify(&signature, PAIR_USERS, &pin, DIRECTORY_SEQ).unwrap();
     let bytes = encode_signed_policy(
         &DalekEd25519,
-        &seed,
+        &SEED,
         &tables,
+        &directories,
         &SigningParams {
             issuer_kid: 1,
             flags: 0,
@@ -1238,32 +1287,37 @@ fn pair_policy() -> DecodedPolicy {
         },
     )
     .expect("encodes");
-    decode_and_verify(&DalekEd25519, &bytes, &tables.domain_hash, 1, |_| Some(key))
+    decode_and_verify(&DalekEd25519, &bytes, &pin.domain.0, 1, 1, &pin, &directories)
         .expect("verifies")
 }
 
-fn authenticated_handler(uid: u32, groups: u64, uname: &str, flags: u8) -> TestHandler {
+fn authenticated_handler(uid_value: u32, groups: u64, uname: &str) -> TestHandler {
     use fossilsrv::handler::AuthenticatedPeer;
     let mut fs = Fs::format(SparseDevice::new(64 * MIB), options()).expect("formats");
     fs.mkdir(b"usr").unwrap();
     fs.attach_rbac_enforcer(RbacEnforcer::new(pair_policy()));
     let handler = FossilHandler::new(fs, options(), DEFAULT_CTL.to_vec(), None);
+    let granted_groups = if groups == 0 {
+        IdSet64::new()
+    } else {
+        IdSet64::from_sorted_unique(&[u64::from(groups)]).expect("groups")
+    };
     handler.with_authenticated_peer(AuthenticatedPeer {
-        principal_uid: uid,
-        groups_mask: groups,
-        leaf_serial: 100 + uid,
+        uid: uid(u64::from(uid_value)),
+        granted_groups,
+        leaf: crypto::identity::CertificateRef {
+            domain: Domain::from_name("lab.r9"),
+            issuer_id: IssuerId::new([0x11; 16]).unwrap(),
+            serial: Serial::new(100 + u64::from(uid_value)).unwrap(),
+        },
         uname: uname.to_string(),
-        cert_flags: flags,
     })
 }
 
 #[test]
 fn authenticated_peer_binds_cert_uid_and_groups_and_denies_cross_persona_attach() {
-    use crypto::cert::CertFlags;
-
-    let mut moe =
-        authenticated_handler(1003, 0x03, "1003", CertFlags::NODE | CertFlags::USER);
-    assert_eq!(moe.authenticated_peer().expect("bound").groups_mask, 0x03);
+    let mut moe = authenticated_handler(1003, 0x03, "1003");
+    assert_eq!(moe.authenticated_peer().expect("bound").uid, uid(1003));
     let (outcome, replies) = talk(
         &mut moe,
         &[
@@ -1278,8 +1332,7 @@ fn authenticated_peer_binds_cert_uid_and_groups_and_denies_cross_persona_attach(
     assert!(matches!(replies[2], Msg::Rerror { .. }), "Moe claiming Curly: {:?}", replies[2]);
     assert!(matches!(replies[3], Msg::Rattach { .. }), "Moe's own uid: {:?}", replies[3]);
 
-    let mut eve =
-        authenticated_handler(1005, 0x00, "1005", CertFlags::NODE | CertFlags::USER);
+    let mut eve = authenticated_handler(1005, 0x00, "1005");
     let (outcome, replies) = talk(
         &mut eve,
         &[
@@ -1294,8 +1347,7 @@ fn authenticated_peer_binds_cert_uid_and_groups_and_denies_cross_persona_attach(
     assert!(matches!(replies[2], Msg::Rerror { .. }), "Eve claiming Curly: {:?}", replies[2]);
     assert!(matches!(replies[3], Msg::Rattach { .. }), "Eve's own uid: {:?}", replies[3]);
 
-    let mut larry =
-        authenticated_handler(1001, 0x05, "1001", CertFlags::NODE | CertFlags::USER);
+    let mut larry = authenticated_handler(1001, 0x05, "1001");
     let (outcome, replies) = talk(
         &mut larry,
         &[
@@ -1307,10 +1359,4 @@ fn authenticated_peer_binds_cert_uid_and_groups_and_denies_cross_persona_attach(
     outcome.expect("clean");
     assert!(matches!(replies[1], Msg::Rattach { .. }), "{:?}", replies[1]);
     assert!(matches!(replies[2], Msg::Rerror { .. }), "Larry claiming Moe: {:?}", replies[2]);
-
-    let mut node_only =
-        authenticated_handler(1001, 0x05, "1001", CertFlags::NODE);
-    let (outcome, replies) = talk(&mut node_only, &[version(NOTAG), attach(1, 0, b"native:1001")]);
-    outcome.expect("clean");
-    assert!(matches!(replies[1], Msg::Rerror { .. }), "node-only cert: {:?}", replies[1]);
 }

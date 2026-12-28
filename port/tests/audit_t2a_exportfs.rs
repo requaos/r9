@@ -7,7 +7,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crypto::identity::{IssuerId, Uid};
 use crypto::key::Key;
+use ds::idset64::IdSet64;
 use port::chan::NOTAG;
 use port::chan::msg::{self, Msg};
 use port::chan::tlv::Exts;
@@ -20,9 +22,10 @@ use port::exportfs::{
 };
 use port::lease::{LeaseBroker, LeaseControl, LeaseError, LeaseWait};
 use port::mcslock::Lock;
+use r9_rbac::wire::scope_path_hash64;
 use r9_rbac::{
-    DecodedPolicy, DecodedRbacHeader, PermMask, PrincipalRecord, ProviderRecord, ScopeMode,
-    ScopeRecord, ScopeRuleEntry,
+    DecodedPolicy, DecodedRbacHeader, DirectoryLabels, PermMask, PrincipalRecord, ProviderRecord,
+    QuotaPolicy, ScopeMode, ScopeRecord, ScopeRuleEntry,
 };
 
 const SECRET: [u8; 32] = [0x55; 32];
@@ -198,23 +201,33 @@ fn full_policy() -> DecodedPolicy {
         .union(PermMask::READ)
         .union(PermMask::WRITE)
         .union(PermMask::CREATE)
-        .union(PermMask::REMOVE);
+        .union(PermMask::REMOVE)
+        .union(PermMask::STREAM)
+        .union(PermMask::LEASE_READ)
+        .union(PermMask::LEASE_WRITE);
+    let domain_hash = [0u8; 16];
+    let quota = QuotaPolicy::default();
     DecodedPolicy {
         header: DecodedRbacHeader {
-            version: 1,
             issuer_kid: 1,
             flags: 0,
             policy_seq: 1,
             issued_epoch: 1,
             min_valid_epoch: 0,
             anon_perm_ceiling: PermMask::EMPTY,
-            domain_hash: [0u8; 16],
+            anon_flags: 0,
+            anon_role_id: None,
+            domain_hash,
             provider_count: 1,
             claim_count: 0,
             scope_count: 1,
             rule_count: 1,
             principal_count: 1,
+            projection_count: 0,
+            quota_profile_count: quota.profiles.len() as u32,
+            quota_binding_count: quota.bindings.len() as u32,
             arena_byte_len: 0,
+            issuer_id: IssuerId::new([1; 16]).unwrap(),
             body_blake3: [0u8; 32],
             ed25519_sig: [0u8; 64],
         },
@@ -222,18 +235,18 @@ fn full_policy() -> DecodedPolicy {
             provider_slot: 0,
             enabled: true,
             crl_fail_closed: true,
-            provider_domain_hash: [0u8; 16],
-            allowed_groups64_ceiling: u64::MAX,
+            provider_domain_hash: domain_hash,
+            group_ceiling: IdSet64::new(),
             allowed_perm_ceiling: PermMask::ALL_V1,
             default_roles: Vec::new(),
             max_crl_staleness_sec: 0,
         }],
-        claim_maps: Vec::new(),
+        claims: Vec::new(),
         scopes: vec![ScopeRecord {
             scope_id: 0,
             parent_scope_id: 0,
             canon_path: "/".to_string(),
-            path_hash64: 1,
+            path_hash64: scope_path_hash64(&domain_hash, "/"),
             scope_mode: ScopeMode::ExplicitAcl,
             stateless_epoch: 1,
             flags: 0,
@@ -247,12 +260,21 @@ fn full_policy() -> DecodedPolicy {
         principals: vec![PrincipalRecord {
             provider_slot: 0,
             flags: 1,
-            principal_uid: 100,
-            mapped_local_uid: 100,
-            projected_groups64: 0,
+            uid: Uid::new(100).unwrap(),
+            mapped_uid: Uid::new(100).unwrap(),
+            projected_groups: IdSet64::new(),
             active_roles: vec![1],
             overrides: Vec::new(),
         }],
+        projections: Vec::new(),
+        quota,
+        directory: DirectoryLabels {
+            sequence: 1,
+            digest: [0u8; 32],
+            user_labels: Vec::new(),
+            group_labels: Vec::new(),
+            block_len: 56,
+        },
     }
 }
 
@@ -349,11 +371,15 @@ fn exportfs_failed_open_and_failed_remove_clean_up_fid_and_lease_state() {
     let (mut server, mut client) = new_session();
     let lease = Arc::new(TrackingLease::default());
     server.set_lease(lease.clone(), 42, || 0);
-    server.set_principal_uid(100);
-    server.set_rbac_policy(Arc::new(Lock::new(
-        "rbac-test",
-        port::exportfs::rbac_v1_policy(full_policy()),
-    )));
+    server
+        .set_verified_identity(port::quota_enforcer::VerifiedIdentity::domain_member(
+            0,
+            Uid::new(100).unwrap(),
+            Uid::new(100).unwrap(),
+            1,
+        ))
+        .unwrap();
+    server.set_rbac_policy(Arc::new(Lock::new("rbac-test", full_policy())));
 
     let mut inner = SimpleVfs::new();
     inner.add_file(b"f1", b"abc");
@@ -387,7 +413,7 @@ fn exportfs_failed_open_and_failed_remove_clean_up_fid_and_lease_state() {
         3,
         &Msg::Topen { fid: 10, mode: OREAD as u8 },
     );
-    assert!(matches!(r, Msg::Rerror { ref ename } if ename == b"lease conflict"));
+    assert!(matches!(r, Msg::Rerror { ref ename } if ename == b"lease conflict"), "got {r:?}");
     lease.fail_reads.store(false, Ordering::SeqCst);
 
     // Since Topen(OREAD) failed, fid 10 is still unopened; Twrite must NOT be

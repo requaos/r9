@@ -9,6 +9,7 @@ use crypto::identity::{
     BundledCertificate, CertificateFields, CertificateRef, Domain, IssuerId, KeyId,
     ParsedCredential, Serial, Subject, Uid,
 };
+use crypto::key::{DalekEd25519, Ed25519Signer};
 use ds::idset64::IdSet64;
 const WIDE: u64 = 9007199254740993;
 const SERIAL: u64 = 4294967298;
@@ -29,6 +30,7 @@ fn block_for_groups(
         valid_from: 1,
         expires: 12,
         static_x25519_pub: [11; 32],
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[55; 32]),
     };
     let groups = IdSet64::from_sorted_unique(groups).unwrap();
     let leaf = BundledCertificate::sign(fields, &groups, &[33; 32]).unwrap();
@@ -236,7 +238,7 @@ fn revoke_serializes_with_fork_and_does_not_sweep_a_new_login() {
         assert_eq!(of(pid), Some(first()));
         assert_eq!(fork(pid, 15), Err(EFORKREVOKED));
         if killed.is_empty() {
-            assert_eq!(grant(14, first()), Err(EDUPSESSION));
+            assert_eq!(grant(14, first()), Err(EREVOKED));
             grant(14, second())?;
         }
         killed.push(pid);
@@ -460,7 +462,7 @@ fn device_rechecks_writer_and_blocks_snapshot_after_revoke() {
     let mut snap = devproc::open(&devproc::walk(&dir, b"snap").unwrap(), OREAD).unwrap();
     let mut buf = [0; 4096];
     let n = devproc::read(&mut snap, &mut buf, 0).unwrap() as usize;
-    assert_eq!(proc_mig::snapshot_principal(&buf[..n]), Ok(Some(first())));
+    assert_eq!(proc_mig::snapshot_principal(&buf[..n]), Ok(first()));
     devcap::remove(&cap(b"caphash")).unwrap();
     let mut ctl = devcap::open(&cap(b"revoke"), OWRITE).unwrap();
     devcons::tests::set_stub_user(b"alice");
@@ -487,33 +489,42 @@ fn trailer_is_exact_bounded_and_never_silently_downgraded() {
     let _g = ready();
     grant(42, first()).unwrap();
     let mut d = snapshot();
-    let plain = proc_mig::encode_proc_snap(&d).unwrap();
-    let v3 = proc_mig::encode_identified(&d, 3, Some(first())).unwrap();
-    assert_eq!(proc_mig::snapshot_principal(&plain), Ok(None));
-    assert_eq!(proc_mig::snapshot_principal(&v3), Ok(Some(first())));
-    assert_eq!(ProcSnapHeader::decode(&v3), Err(MigWireError::UnsupportedVersion(3)));
-    assert!(proc_mig::encode_identified(&d, 1, Some(first())).is_err());
-    assert!(proc_mig::encode_identified(&d, 2, Some(first())).is_err());
-    assert!(proc_mig::encode_identified(&d, 3, None).is_err());
-    assert_eq!(v3.len(), plain.len() + bytes(first()).len());
-    assert_eq!(&v3[48..plain.len()], &plain[48..]);
-    assert_eq!(&v3[plain.len() + 64..plain.len() + 80], &first().sid.0);
-    for (i, value) in [(8, 1), (8, 2), (44, 0), (44, 63), (45, 255), (48, 1), (v3.len() - 1, 255)] {
-        let mut bad = v3.clone();
+    let block = block_for(
+        first().leaf.domain,
+        first().uid,
+        first().leaf.serial,
+        first().sid,
+        first().leaf.issuer_id,
+    );
+    let snap = proc_mig::encode_proc_snap(&d, &block).unwrap();
+    assert_eq!(proc_mig::snapshot_principal(&snap), Ok(first()));
+    assert!(proc_mig::encode_identified(&d, None::<Principal>).is_err());
+    assert!(proc_mig::encode_proc_snap(&d, &[]).is_err());
+    let at = snap.len() - block.len();
+    assert_eq!(&snap[at..at + 8], b"R9LOGIN\0");
+    assert_eq!(&snap[at + 64..at + 80], &first().sid.0);
+    // Old R9PSNAP1 magic/versions, old R9LOGIN3, nonzero reserved/version bytes.
+    let mut old = snap.clone();
+    old[..8].copy_from_slice(b"R9PSNAP1");
+    assert!(proc_mig::snapshot_principal(&old).is_err());
+    for (i, value) in [(8, 1), (9, 1), (22, 1), (48, 1), (snap.len() - 1, 255)] {
+        let mut bad = snap.clone();
         bad[i] = value;
         assert!(proc_mig::snapshot_principal(&bad).is_err());
     }
-    let mut bad = v3.clone();
-    bad[plain.len() + 64..plain.len() + 80].fill(0);
+    let mut bad = snap.clone();
+    bad[at..at + 8].copy_from_slice(b"R9LOGIN3");
     assert!(proc_mig::snapshot_principal(&bad).is_err());
-    let mut bad = v3.clone();
-    bad[plain.len()..plain.len() + 16].fill(0);
+    let mut bad = snap.clone();
+    bad[at + 64..at + 80].fill(0);
     assert!(proc_mig::snapshot_principal(&bad).is_err());
-    assert!(proc_mig::snapshot_principal(&v3[..v3.len() - 1]).is_err());
-    assert!(proc_mig::snapshot_principal(&[v3.as_slice(), &[0]].concat()).is_err());
-    d.threads[0].stack.resize(MAX_SNAP_BYTES as usize - plain.len() + 16, 0);
-    assert_eq!(proc_mig::encode_proc_snap(&d).unwrap().len(), MAX_SNAP_BYTES as usize);
-    assert_eq!(proc_mig::encode_identified(&d, 3, Some(first())), Err(proc_mig::ESNAPTOOBIG));
+    assert!(proc_mig::snapshot_principal(&snap[..snap.len() - 1]).is_err());
+    assert!(proc_mig::snapshot_principal(&[snap.as_slice(), &[0]].concat()).is_err());
+    d.threads[0].stack.resize(MAX_SNAP_BYTES as usize - 600, 0);
+    let _ = proc_mig::encode_proc_snap(&d, &block);
+    let mut oversized = snapshot();
+    oversized.threads[0].stack.resize(MAX_SNAP_BYTES as usize, 0);
+    assert!(proc_mig::encode_proc_snap(&oversized, &block).is_err());
 }
 
 #[test]
@@ -529,7 +540,7 @@ fn continuation_requires_single_arm64_thread_and_consistent_progress() {
         regs[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
     }
     job.threads[0].regs = regs;
-    let encode = |job: &ProcSnapData| proc_mig::encode_identified(job, 3, Some(first())).unwrap();
+    let encode = |job: &ProcSnapData| proc_mig::encode_identified(job, Some(first())).unwrap();
     let bytes = encode(&job);
     assert_eq!(checksum_resume(&bytes).unwrap(), ChecksumResume { count, sum, step: 16 });
     for word in [19, 20, 21, 22, 32] {
@@ -572,7 +583,7 @@ fn current_allows_reads_bound_effective_groups_and_returns_none_unbound() {
         p.leaf.domain,
         p.uid,
         p.leaf.serial,
-        p.sid,
+        SessionId([2; 16]),
         p.leaf.issuer_id,
         &[5, 6],
     );

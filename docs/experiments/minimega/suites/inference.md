@@ -1,8 +1,8 @@
 # `inference` suite
 
 > **Status:** Planning only; the flow is proposed and unexecuted. The experiment is not runnable until its KV-cache scaling oracle is made measurable.
-> **Verified against:** the planning package dated 2026-12-27.
-> **Scope:** Baseline two-node distributed inference, distinct from C5 inference-stage migration.
+> **Reference baseline:** the canonical experiment catalog and distributed inference design notes as of 2026-12-28.
+> **Scope:** Baseline two-node distributed inference, distinct from the inference-stage migration experiment `mig.c5-infer-stage`.
 
 The proposed subset splits one model across exactly two compute nodes. `cpu01` owns layers 0..15; `cpu02` owns layers 16..31 and the LM head. The activation stream is AEAD-protected.
 
@@ -55,7 +55,7 @@ sequenceDiagram
 
 A future runnable definition must name the reference model/runtime, deterministic generation settings, KV-cache sizes, scaling formula, and acceptance bounds. Until then, even correct token generation cannot make the complete experiment GREEN.
 
-**Sources:** [catalog oracle and runnable-definition blocker](../../../minimega-experiments/EXPERIMENTS.md#10-fleet-vm-and-inference); [distributed LLM plan](../../../r9-distributed-llm-plan.md), lines 233-241.
+**Sources:** [catalog oracle and runnable-definition blocker](../../../minimega-experiments/EXPERIMENTS.md#10-fleet-vm-and-inference); [distributed LLM design notes](../../../r9-distributed-llm-plan.md), lines 233-241.
 
 ## Benchmarks
 

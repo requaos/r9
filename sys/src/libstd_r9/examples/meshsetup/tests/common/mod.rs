@@ -147,6 +147,15 @@ impl FactotumCtl {
     pub fn with_now(now: u64) -> Self {
         Self { fs: FactotumFs::new(FactotumConfig::new("glenda"), TestEnv::new(now)) }
     }
+
+    pub fn seed_domain_files(&mut self, root: &Path, domain: &str) {
+        let dir = root.join("adm/mesh").join(domain);
+        for name in ["revoked.roar", "users", "users.sig"] {
+            if let Ok(bytes) = fs::read(dir.join(name)) {
+                self.fs.env_mut().files.insert(format!("/n/dom/{domain}/{name}"), bytes);
+            }
+        }
+    }
 }
 
 impl Ctl for FactotumCtl {

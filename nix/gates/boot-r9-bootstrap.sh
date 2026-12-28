@@ -6,8 +6,8 @@
 #           standalone authority, passphrase-sealed r9nvram at
 #           /cfg/r9/r9nvram on the root, venti and fossil roles on sdF1..3):
 #           /rc/bin/r9-bootstrap runs `r9-rebuild install --yes`, genesis
-#           prompts for the vault passphrase, mints the personal kid=1 CA and
-#           full-stack 0x07 MeshCert, seals the primary vault, patches
+#           prompts for the vault passphrase, seals the staged canonical
+#           meshsetup identity (kid=1 authority, R9CRED credentials), seals the primary vault, patches
 #           rootCaPub into configuration.nix and promotes gen-0001.  termrc
 #           starts factotum, then boot-activate unseals the vault into
 #           /mnt/factotum/ctl.  The gate checks the unsealed ctl lines and

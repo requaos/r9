@@ -1,10 +1,10 @@
 # Desktop applications and r9term
 
 > **Status:** Current implementation; verification boundaries noted below.
-> **Verified against:** `a725147fdb53a117afc850a36e4553fafa671837`; relevant rio, GPUI, application, and r9term sources are unchanged from the documentation baseline.
+> **Verified against:** 2026-12-28 canonical source check.
 > **Scope:** Native graphical libraries and applications, virtual desktops, the macOS/Linux and Android r9term clients, and related file-oriented audio. Rio configuration and ornament rendering are covered by [Rio appearance and window ornamentation](rio-appearance.md).
 
-Current source paths differ from several historical GPUI plans. Native programs live under `sys/src/libstd_r9/examples/`; there is no current `sys/src/cmd/` tree. The implementation uses the repository's own GPUI-shaped `r9-gpui` crate, not a demonstrated upstream GPUI/`gpui-kit` application stack. Plan documents remain useful rationale, but they are not evidence for unimplemented rich widgets, remote-streaming protocols, or hardware results.
+Native programs live under `sys/src/libstd_r9/examples/`; there is no current `sys/src/cmd/` tree. The implementation uses the repository's own GPUI-shaped `r9-gpui` crate rather than an upstream GPUI/`gpui-kit` application stack. Older design notes remain useful rationale, but they are not evidence for unimplemented rich widgets, remote-streaming protocols, or hardware results.
 
 ## Rendering and window stack
 
@@ -64,7 +64,7 @@ The [`VdeskManager`](../../sys/src/libstd_r9/examples/rio/src/vdesk.rs) inside r
 | `close <id>` | Close a local slot and preserve its windows on another local slot; the last local slot cannot be closed. |
 | `rename <id> <label>`, `swap <a> <b>` | Rename or reorder slots. |
 
-**Remote-boundary caveat:** remote slot records and `VdeskEffect` values exist, but the current tree does not contain the plan's production `remote_rio` frame/input streaming implementation. `r9term-draw` has an RRI1 input-record formatter, but no production vdesk path connects it to remote scanout streaming. `exportRemoteRio` currently emits a `beacon.rio` unit, not a remote renderer. Do not infer working zero-copy remote rio projection from `mount`, that option, or the GPUI.2b plan. The standalone pager's discovery and the registry/control plane are implemented; end-to-end remote scanout streaming is not established here.
+**Remote-boundary caveat:** remote slot records and `VdeskEffect` values exist, but the current tree does not contain the designed production `remote_rio` frame/input streaming implementation. `r9term-draw` has an RRI1 input-record formatter, but no production vdesk path connects it to remote scanout streaming. `exportRemoteRio` currently emits a `beacon.rio` unit, not a remote renderer. Do not infer working zero-copy remote rio projection from `mount`, that option, or earlier remote-rendering design notes. The standalone pager's discovery and the registry/control plane are implemented; end-to-end remote scanout streaming is not established here.
 
 `services.desktop.vdbar.*` supplies launch metadata and workspace count. It is distinct from `services.desktop.bar.*`; neither option should be used as evidence for the unimplemented remote-streaming path.
 
@@ -73,11 +73,11 @@ The [`VdeskManager`](../../sys/src/libstd_r9/examples/rio/src/vdesk.rs) inside r
 [`chat-rs`](../../sys/src/libstd_r9/examples/chat-rs/) contains both a 9P chat server and a transport-agnostic client/workspace model.
 
 - `chat-rs --serve` runs the shared `r9-9p` server on standard input/output and exports `/mnt/chat/{ctl,<room>/{ctl,log,post,members}}`.
-- Room visibility and posting are checked through compiled `R9RBAC01` policies on walks and opens. Rooms have membership and public/private modes; denied callers do not receive transcript bytes.
+- Room visibility and posting are checked through compiled canonical `R9RBAC\0\0` policies on walks and opens. Rooms have membership and public/private modes; denied callers do not receive transcript bytes.
 - The default client negotiates `9P2000` with an in-process loopback server. It supports room listing/selection, transcript refresh, posting, and an interactive stdin command loop. Host tests also cover the server's extended `9P2000.aead-local` compound/stream behavior; that local dialect is not itself an authenticated network session.
 - `--user`, `--room`, and `--send` select identity and an initial post. `--gui` opens an `R9Platform` window on a separate thread and redraws its scene on shared-theme changes; `--headless` disables that window.
 
-The current binary does **not** itself dial an authenticated mesh chat service, and its GUI thread is not the rich interactive `gpui-kit` Markdown client described by the GPUI.4 plan. A mounted or proxied 9P transport can carry the server, but `9P2000.aead`, `RFNOLEGACY` hardening, and cross-node privacy must be demonstrated by the surrounding deployment rather than assumed from the chat crate description.
+The current binary does **not** itself dial an authenticated mesh chat service, and its GUI thread is not the rich interactive `gpui-kit` Markdown client described by earlier design notes. A mounted or proxied 9P transport can carry the server, but `9P2000.aead`, `RFNOLEGACY` hardening, and cross-node privacy must be demonstrated by the surrounding deployment rather than assumed from the chat crate description.
 
 ### guitools
 
@@ -101,42 +101,43 @@ r9term is a host-side drawterm: remote r9 applications use a synthetic terminal 
 |---|---|
 | [`r9term-desktop`](../../tools/r9term/crates/r9term-desktop/) | Native macOS/Linux `winit` window and safe `wgpu` Metal/Vulkan swapchain, local demo, remote sessions, enrollment profiles, clipboard, keyboard, mouse chords, and resize handling. |
 | [`r9term-android-ffi`](../../tools/r9term/crates/r9term-android-ffi/) | JNI session and platform bridge, `ANativeWindow` presentation with Vulkan primary and OpenGL ES fallback, QR decoding, Android audio, and Storage Access Framework file descriptors. |
-| [`r9term-proto`](../../tools/r9term/crates/r9term-proto/) | Pure protocol core for QR enrollment, the r9cpu bootstrap, sealed multi-lane `9P2000.aead` framing, compound messages, and generation cutover. |
+| [`r9term-proto`](../../tools/r9term/crates/r9term-proto/) | Pure protocol core for canonical enrollment (`R9ENROL\0`, `R9QR\0`, `r9enroll://`), the `r9mesh\0\0` r9cpu bootstrap with canonical Noise/grant framing, sealed multi-lane `9P2000.aead` framing, compound messages, and generation cutover. |
 | [`r9term-draw`](../../tools/r9term/crates/r9term-draw/) | `/dev/draw` interpreter, software raster/images, atlas support, and the touch/stylus/mouse-to-Plan-9 chord machine, including 49-byte mouse and compact 20-byte RRI1 input encoders. |
 | [`r9term-vfs`](../../tools/r9term/crates/r9term-vfs/) | Synthetic `/mnt/term` 9P server and generation-1 reverse-session loop for draw, input, snarf, audio, Android devices, and SAF storage. |
 
 ### Desktop client
 
-With no arguments, `r9term-desktop` opens its local demo. Remote mode defaults to TCP port 17010 and remote command `rio`. It supports three login profiles:
+With no arguments, `r9term-desktop` opens its local demo. Remote mode defaults to TCP port 17010 and remote command `rio`. It has two canonical login paths:
 
-1. pinned `--psk` plus `--server-pub`;
-2. certified `--profile-v2` with `--factotum-rpc`;
-3. an enrolled saved profile with a persistent client static key and certificates.
+1. a protected Factotum profile: `--profile <name>` with the default `/mnt/factotum/rpc` or an absolute `--factotum-rpc <path>`;
+2. a saved canonical enrolled profile: `--enrolled-profile <name>` or `connect --name <profile>`.
 
-Desktop input maps physical left/middle/right to B1/B2/B3, Option+Left to B2, Command+Left to B3, and Option+Command+Left to B2|B3. Command+V pastes into `/dev/cons` and `/dev/kbd`; resize records and wheel pulses use the same synthetic input queues as Android.
+The static pinned mode and profile-specific compatibility flags are removed; unknown flags fail closed. Desktop input maps physical left/middle/right to B1/B2/B3, Option+Left to B2, Command+Left to B3, and Option+Command+Left to B2|B3. Command+V pastes into `/dev/cons` and `/dev/kbd`; resize records and wheel pulses use the same synthetic input queues as Android.
 
-Guided enrollment and later reconnection use:
+Guided offline enrollment and later reconnection use:
 
 ```sh
-r9term-desktop enroll --name my-mac
+r9term-desktop enroll --name my-mac [--user glenda] [--domain lab.r9] \
+  [--bundle path] [--qr-file path] [--sas 123456] [--epoch N] [--no-connect]
 r9term-desktop connect --name my-mac
 # Equivalent to connect:
 r9term-desktop --enrolled-profile my-mac
 ```
 
-Enrollment accepts an `r9enroll://v1/...` URI pasted interactively or read with `--uri-file`, plus six-digit SAS confirmation. The client generates its X25519 secret locally; the invitation carries only its certified public key. Profiles are written atomically in per-user `0700` directories with `0600` secret files, and debug/error paths redact secrets. See the [desktop client guide](../../tools/r9term/crates/r9term-desktop/README.md) and [release packaging notes](../releases.md#r9term).
+Enrollment prints the locally generated client X25519 public key, accepts a canonical offline `R9ENROL\0` file plus its `r9enroll://` verification QR (pasted interactively, read as a QR file, or raw `R9QR\0` bytes), verifies the file commitment, trust anchor, both credential chains, domain, and six-digit SAS, and then saves the profile. Online ticket enrollment is refused by the desktop client; use the offline file and verification QR. The client secret never leaves the profile, and a reconnect or repeat save does not rotate it. Profile directories are private `0700` with `0600` files written atomically: `client.key`, an `enrollment` text file with canonical fields (`domain`, `user`, `endpoint`, `root_kid`, `root_issuer`, `root_ed25519_pub`, `observed_epoch`, `user_cred`, `gateway_cred`, `psk`, `server_pub`), and binary `R9CRED\0\0` credential companions named by lowercase hex digest. Profiles carrying old version or certificate fields are rejected without migration; debug and error paths redact secrets. See the [desktop client guide](../../tools/r9term/crates/r9term-desktop/README.md) and [release packaging notes](../releases.md#r9term).
 
 ### Android client
 
 The Android app combines Jetpack Compose controls, a `SurfaceView`, and the shared Rust crates. It provides:
 
-- QR enrollment and managed-profile connection flows;
-- Android Keystore wrapping of each domain X25519 key with a non-exportable AES-256-GCM key and the domain as associated data;
+- canonical QR enrollment (`EnrollmentCoordinator`) for online ticket or offline file invitations: online tickets POST the 80-byte claim request to the QR endpoint and verify the returned `R9ENROL\0` bundle, while offline files verify against the scanned `R9QR\0` kind-2 QR; both check SAS, domain, and pinned root fields before saving;
+- Android Keystore wrapping of each domain X25519 key with a non-exportable AES-256-GCM key and the domain as associated data, with canonical profile fields in `SharedPreferences` and exact `R9CRED\0\0` credentials stored in app-private files named by digest;
+- a managed-profile connection flow through restrictions `r9_endpoint`, `r9_domain`, `r9_profile`, and `r9_factotum_rpc`, using the same protected Factotum profile and sealed terminal as desktop;
 - touch, stylus, mouse, wheel, IME, and accessory-bar input, including B1 hold, B2 Exec/Cut, B3 Look/Paste, snarf, scrolling, and special keys;
 - `/mnt/term/dev/{draw,mouse,cons,consctl,kbd,snarf,audio,audioctl}` and `/mnt/term/android/{storage,sensors,camera,notify,intent}` through the platform host;
 - a bounded S16LE 48 kHz stereo queue to Android `AudioTrack`.
 
-The [Android build guide](../../tools/r9term/android-app/README.md) documents the pinned Nix SDK/NDK/Rust environment and Gradle/cargo-ndk commands. Building an APK is not physical-device evidence.
+The QR screen prompts `Scan an r9enroll:// invitation`. Old profile layouts and old invitation errors are rejected without migration. Offline client profiles carry no independently published CRL snapshot; they verify canonical chain signatures, validity, key bindings, and principal bindings locally, while the live server session enforces current revocation. The [Android build guide](../../tools/r9term/android-app/README.md) documents the pinned Nix SDK/NDK/Rust environment and Gradle/cargo-ndk commands. Building an APK is not physical-device evidence, and no physical-device provisioning run is claimed here.
 
 ### Bootstrap and reverse terminal protocol
 
@@ -147,14 +148,13 @@ sequenceDiagram
     participant T as r9term client
     participant C as cpusrv / CPU node
     participant R as Remote rio and applications
-    T->>C: Plain 9P Tversion(9P2000.aead) and Tauth(/mnt/cpu)
-    T->>C: Noise_IKpsk2 Message 1 with pinned or certified identity
-    C-->>T: Noise Message 2 and capability grant
-    Note over T,C: Dialect, peer key, certificate chain, epoch, and grant mismatches fail closed
+    T->>C: r9mesh\0\0 raw hello and canonical Noise Msg1 with R9CRED\0\0
+    C-->>T: Canonical Noise Msg2 with R9GRANT\0 grant
+    Note over T,C: Gateway key, chain, epoch, grant, and effective groups fail closed
     T->>C: Sealed Tattach(/mnt/cpu) with EXT_CAP_TOKEN
     T->>C: Sealed Tcompound clone, reverse-aead cmd=rio
     C->>R: Start the requested remote session
-    C-->>T: Clone grant and reverse-session parameters
+    C-->>T: OK R9CPU1 clone grant and reverse-session parameters
     Note over T,C: Cut over to generation 1 with fresh lane keys
     loop Reverse /mnt/term session
         C->>T: Sealed 9P T-messages for terminal devices
@@ -163,7 +163,7 @@ sequenceDiagram
     end
 ```
 
-After the plain bootstrap carries the Noise exchange, the sealed `/mnt/cpu` attach and one-RTT compound clone establish the remote command. Generation 1 reverses the file-service direction: `cpusrv` sends T-messages to the client's `/mnt/term` server. The stream mux prefixes a lane byte to each sealed packet. Its authenticated envelope has a 28-byte header, a 16-byte keyed-BLAKE3 Header MAC, ChaCha20 ciphertext, and a 32-byte Payload MAC when a body is present. Generation cutover rederives lane keys and zeroizes generation-zero key material; malformed frames, replay/out-of-order sequences, bad capabilities, and authentication failures close rather than downgrade.
+After the raw `r9mesh\0\0` bootstrap carries the canonical Noise exchange (Msg1 with the client's exact `R9CRED\0\0`, Msg2 with the `R9GRANT\0` grant), the sealed `/mnt/cpu` attach and one-RTT compound clone establish the remote command. Generation 1 reverses the file-service direction: `cpusrv` sends T-messages to the client's `/mnt/term` server. The stream mux prefixes a lane byte to each sealed packet. Its authenticated envelope has a 28-byte header, a 16-byte keyed-BLAKE3 Header MAC, ChaCha20 ciphertext, and a 32-byte Payload MAC when a body is present. Generation cutover rederives lane keys and zeroizes generation-zero key material; malformed frames, replay/out-of-order sequences, bad capabilities, and authentication failures close rather than downgrade.
 
 ## Related network audio
 
@@ -186,7 +186,7 @@ No test suite was rerun solely for this documentation page. The table records im
 |---|---|---|---|
 | GPUI/draw/Venus and native full scene | Unit, integration, in-memory transport, packet, mock, and full-frame oracle suites; see the [full-scene ledger](../rio-gpui-full-scene/VERIFICATION.md) | aarch64 `virt` 2D full-frame evidence is recorded; q35 needs an x86_64-linux venue; this is not Venus pixel evidence | V3D/Venus/VOP2/Mali display evidence pending; Mali production presentation fail-closed |
 | Acme, bar/vdesk, chat-rs, guitools | Crate-local model, protocol, input, filesystem, and scene tests | No current per-application booted-desktop claim is made here | No current per-application physical claim is made here |
-| r9term desktop/protocol | Installer acceptance A33 records desktop/proto tests, stored enrolled-profile composition against the real cpusrv responder, sealed Phase 2, shell launch, and cpusrv end-to-end tests | Guest/QEMU rows remain pending until explicitly run; see [installer acceptance](../installer/acceptance.md) | No recorded macOS/Linux enrolled-client or Android-device run in that ledger; bare-metal A25–A31 are hardware-pending |
+| r9term desktop/protocol | Host suites in `tools/r9term` cover protocol/enrollment, desktop profiles, enrolled sessions, and Android FFI, with `cpusrv` end-to-end and stored enrolled-profile responder tests; not rerun here. The opt-in `gates/mesh/is4-clients.sh` runs the desktop and Android Rust clients against a loopback service | Guest/QEMU rows remain pending until explicitly run; see [installer acceptance](../installer/acceptance.md) | No recorded macOS/Linux enrolled-client or Android physical-device run; Raspberry Pi bare-metal acceptance remains hardware-pending |
 | Network audio | Codec, ring, mixer, resampler, PI-controller, VFS, and deterministic simulation tests | No synchronized multi-node QEMU result claimed here | No physical multi-DAC synchronization result claimed here |
 
 Useful host checks from the repository root are:
@@ -197,7 +197,7 @@ cargo test --manifest-path sys/src/libstd_r9/examples/bar/Cargo.toml
 cargo test --manifest-path sys/src/libstd_r9/examples/chat-rs/Cargo.toml
 cargo test --manifest-path sys/src/libstd_r9/examples/guitools/Cargo.toml
 cargo test --manifest-path sys/src/libstd_r9/examples/audiomux/Cargo.toml
-cargo test --manifest-path tools/r9term/Cargo.toml
+cargo test --manifest-path tools/r9term/Cargo.toml --workspace
 cargo test --manifest-path sys/src/libstd_r9/examples/cpusrv/Cargo.toml e2e::
 ```
 

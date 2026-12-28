@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
-use r9_nixcfg::{StdFsLoader, evaluate_node_config};
+use r9_nixcfg::{MemoryLoader, NixCfgError, StdFsLoader, emit_configuration_nix, evaluate_node_config};
 
 #[path = "../../../sys/src/lib/r9-nixcfg/tests/support/options_audit.rs"]
 mod options_audit;
@@ -42,6 +42,7 @@ fn artifacts_for(path: &str) -> &'static [Artifact] {
         "services.fossil.beacon.enable" => &[Artifact::Unit("beacon.fossil")],
         "services.cpu.enable" => &[Artifact::Unit("beacon.cpu")],
         "services.cpu.migration.enable" => &[Artifact::Unit("migd")],
+        "services.rexec.enable" => &[Artifact::Unit("rexec")],
         "services.gpu.enable" => &[Artifact::Unit("beacon.gpu")],
         "services.gpu.inferDaemon.enable" => &[Artifact::Unit("r9-infer")],
         "services.desktop.enable" => &[Artifact::Unit("rio"), Artifact::File("desktop.cfg")],
@@ -67,7 +68,6 @@ fn artifacts_for(path: &str) -> &'static [Artifact] {
         "services.ccAgent.enable" => &[Artifact::Unit("r9-cc"), Artifact::File("ccAgent.auto")],
         "services.roads.enable" => &[Artifact::Unit("roadssrv")],
         "services.enrollsrv.enable" => &[Artifact::Unit("enrollsrv")],
-        "services.enrollsrv.offlineV2.enable" => &[Artifact::Unit("enrollsrv")],
         "services.crlsync.enable" => &[Artifact::Unit("crlsync")],
         "services.webfs.enable" => &[Artifact::Unit("webfs")],
         "services.upas.enable" => &[Artifact::Unit("upas"), Artifact::File("upas.cfg")],
@@ -252,4 +252,49 @@ fn option_reference_matches_generated_markdown() {
     let checked_in = fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     assert_eq!(checked_in, generated, "docs/r9-nix-options-reference.md is stale");
+}
+
+#[test]
+fn rejects_removed_version_selectors_and_mask_registry() {
+    for (binding, attr_path) in [
+        (r#"security.factotum.vaultVersion = "v2";"#, "security.factotum.vaultVersion"),
+        (r#"security.factotum.noiseIkV2.enable = true;"#, "security.factotum.noiseIkV2"),
+        (r#"services.enrollsrv.offlineV2.enable = true;"#, "services.enrollsrv.offlineV2"),
+        (
+            r#"services.cpu.migration.allowV3Principal = true;"#,
+            "services.cpu.migration.allowV3Principal",
+        ),
+        (r#"mesh.authority.groups = { wheel = 0; };"#, "mesh.authority.groups"),
+    ] {
+        let mut loader = MemoryLoader::new();
+        loader.insert(
+            "/cfg/r9/removed.nix",
+            format!(
+                r#"
+                {{ ... }}:
+                {{
+                  networking = {{ sysname = "sec01"; domain = "acme.r9"; }};
+                  mesh.authority = {{ enable = true; mode = "standalone"; }};
+                  system.stateVersion = "2026.12";
+                  {binding}
+                }}
+                "#
+            )
+            .as_str(),
+        );
+        let error = evaluate_node_config(&loader, "/cfg/r9/removed.nix", "x86_64")
+            .expect_err("removed option must be rejected");
+        match error {
+            NixCfgError::UnknownOption { attr_path: actual, .. } => {
+                assert_eq!(actual, attr_path, "{binding}");
+            }
+            other => panic!("{binding}: expected UnknownOption, got {other:?}"),
+        }
+    }
+    let fixture = repo_root().join("gates/nixcfg/fixtures/valid-git-toolchain-users.nix");
+    let evaluated =
+        evaluate_node_config(&StdFsLoader, fixture.to_str().unwrap(), "x86_64").unwrap();
+    let emitted = emit_configuration_nix(&evaluated.spec);
+    assert!(emitted.contains("uid = \"9007199254740993\";"), "{emitted}");
+    assert!(emitted.contains("uid = \"18446744073709551615\";"), "{emitted}");
 }

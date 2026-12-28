@@ -8,6 +8,7 @@ let
 
   roleSystemPackages = r9pkgs.role_system_packages {
     cpuEnable = config.services.cpu.enable;
+    rexecEnable = config.services.rexec.enable;
     cpuMigrationEnable = config.services.cpu.migration.enable;
     gpuInferEnable = config.services.gpu.enable && config.services.gpu.inferDaemon.enable;
     ventiEnable = config.services.venti.enable;
@@ -86,7 +87,7 @@ let
       ipv6LinkLocal = mkOption {
         type = types.bool;
         default = true;
-        description = "Enable IPv6 link-local MeshBeaconV1 discovery.";
+        description = "Enable IPv6 link-local MeshBeacon discovery.";
       };
       meshRole = mkOption {
         type = types.enum [ "internal" "storage" "display" "public-dmz" ];

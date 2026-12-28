@@ -74,7 +74,7 @@ assertions here. The draft `E_DISK_ALIGNMENT_8K` assertion is likewise omitted:
 break parity.
 
 Rust's type-level codes (`E_INVALID_ARCH`, `E_INVALID_AUTH_MODE`,
-`E_INVALID_ENROLL_METHOD`, `E_INVALID_UNLOCK_POLICY`, `E_GROUP_BIT_RANGE`,
+`E_INVALID_ENROLL_METHOD`, `E_INVALID_UNLOCK_POLICY`,
 `E_INVALID_COMPRESSION`) are enforced by the matching Nix option types and
 surface as `evalModules` type errors rather than `[E_*]` throws.
 

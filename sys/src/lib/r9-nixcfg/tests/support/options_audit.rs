@@ -304,9 +304,6 @@ pub fn format_default(default: DefaultRule) -> String {
             format!("[ {} ]", items.iter().map(i64::to_string).collect::<Vec<_>>().join(" "))
         }
         DefaultRule::EmptyAttrs => "{ }".to_owned(),
-        DefaultRule::GroupsDefault => {
-            "{ wheel = 0; compute = 1; storage = 2; gpu = 3; members = 4; }".to_owned()
-        }
         DefaultRule::SharedMountsDefault => "{ r9host = \"/usr\"; }".to_owned(),
         DefaultRule::Arch => "arch (x86_64, aarch64, or riscv64)".to_owned(),
         DefaultRule::HardwarePlatform => "aarch64 ? \"virt\" : \"q35\"".to_owned(),
@@ -384,9 +381,6 @@ pub fn validation_codes(path: &str) -> Vec<&'static str> {
         "mesh.authority.clusterPskRef" => {
             add_code(&mut codes, "E_INLINE_SECRET_FORBIDDEN");
         }
-        "mesh.authority.groups" => {
-            add_code(&mut codes, "E_GROUP_BIT_RANGE");
-        }
         "mesh.authority.attenuatedGroups" => {
             add_code(&mut codes, "E_DMZ_PRIVILEGE_LEAK");
         }
@@ -412,6 +406,19 @@ pub fn validation_codes(path: &str) -> Vec<&'static str> {
         }
         "security.rbac.trustKeyPath" | "security.rbac.membershipPath" => {
             add_code(&mut codes, "E_INLINE_SECRET_FORBIDDEN");
+        }
+        "mesh.rbac.policySeq" => {
+            add_code(&mut codes, "E_RBAC_QUOTA");
+        }
+        "mesh.rbac.federation"
+        | "mesh.rbac.principalOverrides"
+        | "mesh.rbac.quotaProfiles"
+        | "mesh.rbac.roles"
+        | "mesh.rbac.scopes" => {
+            add_code(&mut codes, "E_RBAC_QUOTA");
+        }
+        "users.principals" => {
+            add_code(&mut codes, "E_INVALID_UID");
         }
         "boot.initrd.profile" => {
             add_code(&mut codes, "E_INITRD_MISSING_BOOT");
@@ -473,6 +480,25 @@ pub fn validation_codes(path: &str) -> Vec<&'static str> {
         "services.roads.storePath"
         | "services.enrollsrv.ticketStorePath"
         | "services.crlsync.targetPath" => add_code(&mut codes, "E_INLINE_SECRET_FORBIDDEN"),
+        "services.rexec.enable"
+        | "services.rexec.listenAddr"
+        | "services.rexec.service"
+        | "services.rexec.dom"
+        | "services.rexec.user"
+        | "services.rexec.profile"
+        | "services.rexec.witness"
+        | "services.rexec.nodeDigest"
+        | "services.rexec.epochFloor" => add_code(&mut codes, "E_REXEC_CONFIG"),
+        "services.rexec.rpc"
+        | "services.rexec.publication"
+        | "services.rexec.receipt" => {
+            add_code(&mut codes, "E_INLINE_SECRET_FORBIDDEN");
+            add_code(&mut codes, "E_REXEC_CONFIG");
+        }
+        "services.rexec.uid" => {
+            add_code(&mut codes, "E_INVALID_UID");
+            add_code(&mut codes, "E_REXEC_CONFIG");
+        }
         "services.desktop.background.image" => add_code(&mut codes, "E_DESKTOP_PATH"),
         "services.desktop.background.fit" => add_code(&mut codes, "E_DESKTOP_FIT"),
         "services.desktop.background.color" => add_code(&mut codes, "E_DESKTOP_COLOR"),
@@ -654,7 +680,6 @@ pub fn rebuild_effect(path: &str) -> &'static str {
         "mesh.authority.clusterPskRef"
         | "mesh.authority.crlValidityHours"
         | "mesh.authority.fleetNodesDir" => "Projected into canonical spec and generation digest.",
-        "mesh.authority.groups" => "Resolves beacon group masks passed to daemon/beacon units.",
         "mesh.authority.attenuatedGroups" => "Written to svc/dmz-enroll.cfg groups line.",
         "mesh.join.enable" => "Projected into canonical spec; enables join-mode validation.",
         "mesh.join.authorityEndpoints"
@@ -670,9 +695,10 @@ pub fn rebuild_effect(path: &str) -> &'static str {
         "mesh.discover.autoMountDom" | "mesh.discover.softUnionMounts" => {
             "Projected into canonical spec and generation digest."
         }
+        "mesh.rbac.policySeq" => {
+            "Projected into canonical spec and generation digest as a full-width decimal string."
+        }
         "security.factotum.vaultPath"
-        | "security.factotum.vaultVersion"
-        | "security.factotum.noiseIkV2.enable"
         | "security.factotum.autoReloadCrl"
         | "security.factotum.residentProfile"
         | "security.factotum.supervise"
@@ -733,7 +759,9 @@ pub fn rebuild_effect(path: &str) -> &'static str {
         "services.desktop.shell.trueColor" => {
             "Written as shell.trueColor in svc/desktop.cfg and exports COLORTERM=truecolor."
         }
-        "users.principals" => "Projected identity map; packages auto-wired into generation set.",
+        "users.principals" => {
+            "Projected identity map with full-width canonical decimal UID strings."
+        }
         "users.users" => "User packages contribute to generation package set; profiles projected.",
         "services.venti.enable" => {
             "Emits venti (ventisrv) and beacon.venti units plus svc/venti.cfg."
@@ -771,7 +799,7 @@ pub fn rebuild_effect(path: &str) -> &'static str {
         "services.fossil.beacon.tags" => "beacon.fossil -t tag CSV.",
         "services.cpu.enable" => "Emits beacon.cpu and exportfs.cpu/migd units as applicable.",
         "services.cpu.exportRoot" => "exportfs.cpu -r argument.",
-        "services.cpu.requiredGroups" => "Resolves compute beacon group mask.",
+        "services.cpu.requiredGroups" => "Projected beacon group labels/GIDs; resolved through the directory.",
         "services.cpu.migration.enable" => {
             "Emits migd daemon and beacon.mig units when CPU is enabled."
         }
@@ -781,13 +809,13 @@ pub fn rebuild_effect(path: &str) -> &'static str {
         | "services.cpu.migration.maxPreCopyRounds"
         | "services.cpu.migration.stopAndCopyThresholdPages"
         | "services.cpu.migration.cutoverDeadlineMs"
-        | "services.cpu.migration.allowV3Principal"
         | "services.cpu.migration.evacuateOnDrain" => {
             "Projected into canonical spec and generation digest."
         }
         "services.gpu.enable" => "Emits beacon.gpu unit.",
-        "services.gpu.devices" | "services.gpu.requiredGroups" => {
-            "Projected; requiredGroups resolves beacon.gpu group mask."
+        "services.gpu.devices" => "Projected into canonical spec and generation digest.",
+        "services.gpu.requiredGroups" => {
+            "Projected beacon group labels/GIDs; resolved through the directory."
         }
         "services.gpu.headless" => "Adds venus,headless tag to beacon.gpu.",
         "services.gpu.inferDaemon.enable" => "Emits r9-infer daemon unit when GPU is enabled.",
@@ -854,7 +882,7 @@ pub fn rebuild_effect(path: &str) -> &'static str {
         "services.enrollsrv.listenAddr" | "services.enrollsrv.certTtlHours" => {
             "Maps to enrollsrv serve addr=/lifetime= arguments."
         }
-        "services.enrollsrv.ticketStorePath" | "services.enrollsrv.offlineV2.enable" => {
+        "services.enrollsrv.ticketStorePath" => {
             "Projected into canonical spec; enrollsrv unit emitted when enabled."
         }
         "services.crlsync.enable" => "Emits crlsync daemon unit.",
@@ -863,6 +891,25 @@ pub fn rebuild_effect(path: &str) -> &'static str {
         }
         "services.crlsync.keyFile" => "Maps to the crlsync -k argument.",
         "services.crlsync.targetPath" => "Projected into canonical spec and generation digest.",
+        "services.rexec.enable" => {
+            "Emits listen1 plus per-call rexexec only when enabled; disabled by default so TCP 17009 is not opened."
+        }
+        "services.rexec.listenAddr" => "listen1 address for the per-call rexexec listener.",
+        "services.rexec.rpc"
+        | "services.rexec.publication"
+        | "services.rexec.receipt" => {
+            "Absolute protected-profile/trust paths passed to per-call rexexec; projected into canonical spec and generation digest."
+        }
+        "services.rexec.service"
+        | "services.rexec.dom"
+        | "services.rexec.user"
+        | "services.rexec.uid"
+        | "services.rexec.profile"
+        | "services.rexec.witness"
+        | "services.rexec.nodeDigest"
+        | "services.rexec.epochFloor" => {
+            "Passed to per-call rexexec canonical argv; projected into canonical spec and generation digest."
+        }
         "services.webfs.enable" => "Emits webfs daemon unit.",
         "services.webfs.mountPoint" | "services.webfs.srvName" | "services.webfs.userAgent" => {
             "Maps to webfs -m/-s/-A unit arguments."
@@ -948,6 +995,6 @@ pub fn render_option_reference(root: &Path) -> Result<String, String> {
         }
         out.push('\n');
     }
-    out.push_str("Type-level validation codes `[E_INVALID_ARCH]`, `[E_INVALID_AUTH_MODE]`, `[E_INVALID_ENROLL_METHOD]`, `[E_INVALID_UNLOCK_POLICY]`, `[E_GROUP_BIT_RANGE]`, and `[E_INVALID_COMPRESSION]` are reported by `r9-nixcfg` and mirrored as Nix option-type rejections.\n");
+    out.push_str("Type-level validation codes `[E_INVALID_ARCH]`, `[E_INVALID_AUTH_MODE]`, `[E_INVALID_ENROLL_METHOD]`, `[E_INVALID_UNLOCK_POLICY]`, and `[E_INVALID_COMPRESSION]` are reported by `r9-nixcfg` and mirrored as Nix option-type rejections.\n");
     Ok(out)
 }

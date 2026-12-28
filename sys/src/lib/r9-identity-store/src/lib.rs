@@ -2,6 +2,7 @@
 //! See IS4-PUBLICATION.md for the trusted clock, checkpoint and filesystem contract.
 
 #![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)]
 #![cfg_attr(not(feature = "host"), no_std)]
 
 extern crate alloc;
@@ -456,7 +457,7 @@ impl PinHistory {
         let first = pins.first().ok_or(Error::Pin)?;
         let count = u16::try_from(pins.len()).map_err(|_| Error::Pin)?;
         let mut hash = Blake3::new();
-        hash.update(b"r9 publication pins v1\0");
+        hash.update(b"r9 publication pins\0");
         hash.update(&first.domain.0);
         hash.update(first.key.issuer_id.as_bytes());
         let mut seen = vec![false; usize::from(u16::MAX) + 1];

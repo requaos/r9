@@ -2,7 +2,7 @@
 //!
 //! The group is edwards25519 and the ciphersuite is the RFC's Ed25519 one,
 //! so an aggregated signature is a standard 64-byte Ed25519 signature and
-//! verifies under `crypto::cert::DalekEd25519` without a threshold-aware
+//! verifies under `crypto::key::DalekEd25519` without a threshold-aware
 //! verifier. Proofs, commitments and shares never leave this module as raw
 //! curve points: the transport forms are the fixed 66-byte commitment and
 //! 34-byte share records of `R9-ROADSSRV-01`.
@@ -16,7 +16,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crypto::cert::{DalekEd25519, Ed25519Verifier};
+use crypto::key::{DalekEd25519, Ed25519Verifier};
+use r9_roads::wire::FROST_PACKAGE_MAGIC;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::Identity;
@@ -29,7 +30,7 @@ pub const COMMITMENT_LEN: usize = 66;
 /// `operator_id_le[2] || share[32]`.
 pub const SIGNATURE_SHARE_LEN: usize = 34;
 /// The signing-package transport magic.
-pub const SIGNING_PACKAGE_MAGIC: &[u8; 8] = b"R9FRST01";
+pub const SIGNING_PACKAGE_MAGIC: &[u8; 8] = FROST_PACKAGE_MAGIC;
 /// The largest participant count a `roads` authority may configure.
 pub const MAX_PARTICIPANTS: u16 = 16;
 

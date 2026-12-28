@@ -2,12 +2,19 @@
 
 use std::io::{self, Read, Write};
 
+use crypto::key::{DalekEd25519, Ed25519Signer};
+use crypto::identity::directory::{self, VerifiedDirectory};
+use crypto::identity::{
+    AuthorityKey, Domain, IssuerId, KeyId, RootPin, Uid,
+};
+use ds::idset64::IdSet64;
 use r9_9p::{Msg, NOFID, Server, Stat, serve};
 use r9_rbac::{
-    ANON_ROLE_ID, DecodedPolicy, DecodedRbacHeader, PRIN_FLAG_HAS_EXPLICIT_ROLES, PermMask,
-    PrincipalRecord, ProviderRecord, ScopeMode, ScopeRecord, ScopeRuleEntry,
+    DecodedPolicy, PRIN_FLAG_HAS_EXPLICIT_ROLES, PermMask, PolicyTables, PrincipalRecord,
+    ProviderRecord, QuotaPolicy, ScopeMode, ScopeRecord, ScopeRuleEntry, SigningParams,
+    encode_signed_policy,
 };
-use upas::mailfs::{MailFs, default_principal};
+use upas::mailfs::{Caller, MailFs, default_principal};
 
 #[derive(Default)]
 struct Duplex {
@@ -367,12 +374,32 @@ fn reading_a_directory_of_a_missing_message_is_an_error() {
     assert!(matches!(replies[4], Msg::Rstat { .. }));
 }
 
-fn scope(id: u16, parent: u16, path: &str) -> ScopeRecord {
+const DOMAIN_NAME: &str = "upas.test";
+const DIRECTORY_BODY: &[u8] =
+    b"1002:curly::\n1003:moe::\n1005:eve::\n2147488308:guest::\n";
+const SEED: [u8; 32] = [0x42; 32];
+
+fn root_pin() -> RootPin {
+    RootPin {
+        domain: Domain::from_name(DOMAIN_NAME),
+        key: AuthorityKey {
+            issuer_id: IssuerId::new([0x11; 16]).unwrap(),
+            kid: KeyId::new(1).unwrap(),
+            ed25519_pub: DalekEd25519.pubkey_from_seed(&SEED),
+        },
+    }
+}
+
+fn uid(value: u64) -> Uid {
+    Uid::new(value).unwrap()
+}
+
+fn scope(id: u16, parent: u16, path: &str, domain_hash: &[u8; 16]) -> ScopeRecord {
     ScopeRecord {
         scope_id: id,
         parent_scope_id: parent,
         canon_path: String::from(path),
-        path_hash64: u64::from(id) + 1,
+        path_hash64: r9_rbac::wire::scope_path_hash64(domain_hash, path),
         scope_mode: ScopeMode::ExplicitAcl,
         stateless_epoch: 1,
         flags: 0,
@@ -383,7 +410,9 @@ fn rule(scope_id: u16, role_id: u16, allow: PermMask) -> ScopeRuleEntry {
     ScopeRuleEntry { scope_id, role_id, allow, guard_deny: PermMask::EMPTY }
 }
 
-fn mail_policy(seq: u64, curly_read: bool, curly_write: bool) -> DecodedPolicy {
+fn mail_policy_tables(curly_read: bool, curly_write: bool) -> PolicyTables {
+    let root = root_pin();
+    let domain_hash = root.domain.0;
     let mut rules =
         vec![rule(0, 1, PermMask::WALK), rule(1, 1, PermMask::WALK), rule(2, 1, PermMask::WALK)];
     let mut curly = PermMask::WALK;
@@ -397,59 +426,34 @@ fn mail_policy(seq: u64, curly_read: bool, curly_write: bool) -> DecodedPolicy {
     for scope_id in 0..=2 {
         let guest = PermMask::WALK.union(PermMask::READ).union(PermMask::STAT);
         rules.push(rule(scope_id, 2, guest));
-        rules.push(rule(scope_id, ANON_ROLE_ID, guest));
+        rules.push(rule(scope_id, 3, guest));
     }
-    rules.sort_by_key(|entry| ((entry.scope_id as u32) << 16) | u32::from(entry.role_id));
+    rules.sort_by_key(|entry| (entry.scope_id, entry.role_id));
 
+    let principal = |slot: u16, origin: u64, mapped: u64, roles: Vec<u16>| PrincipalRecord {
+        provider_slot: slot,
+        flags: PRIN_FLAG_HAS_EXPLICIT_ROLES,
+        uid: uid(origin),
+        mapped_uid: uid(mapped),
+        projected_groups: IdSet64::new(),
+        active_roles: roles,
+        overrides: Vec::new(),
+    };
     let mut principals = vec![
-        PrincipalRecord {
-            provider_slot: 0,
-            flags: PRIN_FLAG_HAS_EXPLICIT_ROLES,
-            principal_uid: 1002,
-            mapped_local_uid: 1002,
-            projected_groups64: 0,
-            active_roles: vec![1],
-            overrides: Vec::new(),
-        },
-        PrincipalRecord {
-            provider_slot: 0,
-            flags: PRIN_FLAG_HAS_EXPLICIT_ROLES,
-            principal_uid: 1003,
-            mapped_local_uid: 1003,
-            projected_groups64: 0,
-            active_roles: vec![2],
-            overrides: Vec::new(),
-        },
-        PrincipalRecord {
-            provider_slot: 0,
-            flags: PRIN_FLAG_HAS_EXPLICIT_ROLES,
-            principal_uid: 1005,
-            mapped_local_uid: 1005,
-            projected_groups64: 0,
-            active_roles: vec![2],
-            overrides: Vec::new(),
-        },
-        PrincipalRecord {
-            provider_slot: 1,
-            flags: PRIN_FLAG_HAS_EXPLICIT_ROLES,
-            principal_uid: 7001,
-            mapped_local_uid: 0x8000_1234,
-            projected_groups64: 0,
-            active_roles: vec![2],
-            overrides: Vec::new(),
-        },
+        principal(0, 1002, 1002, vec![1]),
+        principal(0, 1003, 1003, vec![2]),
+        principal(0, 1005, 1005, vec![2]),
+        principal(1, 7001, 2147488308, vec![2]),
     ];
-    principals.sort_by_key(|principal| {
-        ((principal.provider_slot as u64) << 32) | u64::from(principal.principal_uid)
-    });
+    principals.sort_by_key(|principal| (principal.provider_slot, principal.uid.get()));
 
     let providers = vec![
         ProviderRecord {
             provider_slot: 0,
             enabled: true,
             crl_fail_closed: true,
-            provider_domain_hash: [0u8; 16],
-            allowed_groups64_ceiling: u64::MAX,
+            provider_domain_hash: domain_hash,
+            group_ceiling: IdSet64::new(),
             allowed_perm_ceiling: PermMask::ALL_V1,
             default_roles: Vec::new(),
             max_crl_staleness_sec: 0,
@@ -459,43 +463,58 @@ fn mail_policy(seq: u64, curly_read: bool, curly_write: bool) -> DecodedPolicy {
             enabled: true,
             crl_fail_closed: true,
             provider_domain_hash: [7u8; 16],
-            allowed_groups64_ceiling: u64::MAX,
+            group_ceiling: IdSet64::new(),
             allowed_perm_ceiling: PermMask::ALL_V1,
             default_roles: vec![2],
             max_crl_staleness_sec: 0,
         },
     ];
 
-    DecodedPolicy {
-        header: DecodedRbacHeader {
-            version: 1,
-            issuer_kid: 1,
-            flags: 0,
-            policy_seq: seq,
-            issued_epoch: 1,
-            min_valid_epoch: 1,
-            anon_perm_ceiling: PermMask::WALK.union(PermMask::READ).union(PermMask::STAT),
-            domain_hash: [0u8; 16],
-            provider_count: providers.len() as u16,
-            claim_count: 0,
-            scope_count: 4,
-            rule_count: rules.len() as u32,
-            principal_count: principals.len() as u16,
-            arena_byte_len: 0,
-            body_blake3: [0u8; 32],
-            ed25519_sig: [0u8; 64],
-        },
+    PolicyTables {
+        domain_hash,
+        anon_perm_ceiling: PermMask::WALK.union(PermMask::READ).union(PermMask::STAT),
+        anon_role: Some(3),
         providers,
-        claim_maps: Vec::new(),
+        claims: Vec::new(),
         scopes: vec![
-            scope(0, 0, "/"),
-            scope(1, 0, "/mail"),
-            scope(2, 1, "/mail/fs"),
-            scope(3, 2, "/mail/fs/mbox"),
+            scope(0, 0, "/", &domain_hash),
+            scope(1, 0, "/mail", &domain_hash),
+            scope(2, 1, "/mail/fs", &domain_hash),
+            scope(3, 2, "/mail/fs/mbox", &domain_hash),
         ],
         scope_role_rules: rules,
         principals,
+        projections: Vec::new(),
+        quota: QuotaPolicy::default(),
     }
+}
+
+fn mail_policy(seq: u64, curly_read: bool, curly_write: bool) -> DecodedPolicy {
+    let root = root_pin();
+    let domain_hash = root.domain.0;
+    let directory_sig = directory::sign(&root, 1, DIRECTORY_BODY, &SEED).unwrap();
+    let verified =
+        VerifiedDirectory::verify(&directory_sig, DIRECTORY_BODY, &root, 1).unwrap();
+    let tables = mail_policy_tables(curly_read, curly_write);
+    let params = SigningParams {
+        issuer_kid: root.key.kid.get(),
+        flags: 0,
+        policy_seq: seq,
+        issued_epoch: 1,
+        min_valid_epoch: 1,
+    };
+    let image = encode_signed_policy(&DalekEd25519, &SEED, &tables, &verified, &params)
+        .expect("canonical policy encodes");
+    r9_rbac::decode_and_verify(
+        &DalekEd25519,
+        &image,
+        &domain_hash,
+        seq,
+        1,
+        &root,
+        &verified,
+    )
+    .expect("canonical policy verifies")
 }
 
 fn rpc(server: &mut Server<MailFs>, fs: &mut MailFs, message: Msg) -> Msg {
@@ -549,7 +568,7 @@ fn rbac_authorizes_mailbox_read_and_delete() {
 fn rbac_denies_unauthorized_native_federated_and_anonymous() {
     let mut fs =
         MailFs::with_mbox_rbac(&simple_mbox(), mail_policy(1, true, true), default_principal);
-    for (tag, uname) in [(2u16, "moe"), (2, "eve"), (2, "anonymous"), (2, "federated:2147488308:0")]
+    for (tag, uname) in [(2u16, "moe"), (2, "eve"), (2, "anonymous"), (2, "federated:1:7001")]
     {
         let replies =
             talk(&mut fs, &[version(0), attach_as(1, 0, uname), walk(tag, 0, 1, &["mbox"])]);
@@ -596,14 +615,27 @@ fn rbac_reload_demotes_an_open_body_fid() {
 fn ctl_open_blocks_path_traversal_and_rbac_enforces_open_and_principals() {
     assert_eq!(
         default_principal(b"native:2147488308"),
-        r9_rbac::ANON_UID,
-        "native prefix must not spoof a federated high-bit UID"
+        Caller::User { provider_slot: 0, uid: uid(2_147_488_308) },
+        "full-width numeric UIDs are native identities, not partitioned"
     );
     assert_eq!(
-        default_principal(b"federated:2147488308:notanumber"),
-        r9_rbac::ANON_UID,
-        "malformed federated claims must fail closed to ANON_UID"
+        default_principal(b"federated:1:4294967297"),
+        Caller::User { provider_slot: 1, uid: uid(4_294_967_297) },
+        "federated identities carry explicit provider slot and full-width UID"
     );
+    for malformed in [
+        &b"federated:2147488308:0"[..],
+        &b"federated:1:notanumber"[..],
+        &b"federated:0:7001"[..],
+        &b"native:0"[..],
+        &b"uid:01"[..],
+    ] {
+        assert_eq!(
+            default_principal(malformed),
+            Caller::Anonymous,
+            "malformed identity {malformed:?} must fail closed to anonymous"
+        );
+    }
 
     // 1. Path traversal in ctl open is refused even without RBAC.
     let mut fs = MailFs::with_mbox(&simple_mbox());
@@ -672,4 +704,42 @@ fn ctl_open_blocks_path_traversal_and_rbac_enforces_open_and_principals() {
         "ctl open to unauthorized host path must be denied under RBAC: {:?}",
         replies[4]
     );
+}
+
+
+#[test]
+fn legacy_rbac_images_and_old_labels_are_rejected_without_fallback() {
+    let root = root_pin();
+    let domain_hash = root.domain.0;
+    let directory_sig = directory::sign(&root, 1, DIRECTORY_BODY, &SEED).unwrap();
+    let verified =
+        VerifiedDirectory::verify(&directory_sig, DIRECTORY_BODY, &root, 1).unwrap();
+    let image = encode_signed_policy(
+        &DalekEd25519,
+        &SEED,
+        &mail_policy_tables(true, true),
+        &verified,
+        &SigningParams {
+            issuer_kid: root.key.kid.get(),
+            flags: 0,
+            policy_seq: 1,
+            issued_epoch: 1,
+            min_valid_epoch: 1,
+        },
+    )
+    .unwrap();
+    let decode = |bytes: &[u8]| {
+        r9_rbac::decode_and_verify(&DalekEd25519, bytes, &domain_hash, 1, 1, &root, &verified)
+    };
+    assert!(decode(&image).is_ok());
+    let mut old_magic = image.clone();
+    old_magic[..8].copy_from_slice(b"R9RBAC01");
+    assert!(decode(&old_magic).is_err());
+    let mut old_version = image.clone();
+    old_version[8..10].copy_from_slice(&2u16.to_le_bytes());
+    assert!(decode(&old_version).is_err());
+    let mut old_label = image.clone();
+    let magic_at = old_label.windows(8).position(|window| window == b"R9GROUP\0").unwrap();
+    old_label[magic_at..magic_at + 8].copy_from_slice(b"R9GROUP1");
+    assert!(decode(&old_label).is_err());
 }

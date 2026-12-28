@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">r9term</string>
-    <string name="profile_v2">Certified Factotum profile</string>
+    <string name="profile">Managed Factotum profile</string>
     <string name="profile_domain">Service domain</string>
     <string name="profile_endpoint">CPU endpoint (host:port)</string>
     <string name="profile_rpc">Private mounted Factotum RPC path</string>

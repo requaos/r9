@@ -1064,8 +1064,8 @@ fn aead_checkpoint_rank_private_shard_mapping() {
     // select the first eligible MCREATE member and are not renamed.
     let (t0, mnt0) = make_target();
     let (t1, mnt1) = make_target();
-    let root0 = port::devmnt::attach(&mnt0, b"").expect("attach target 0");
-    let root1 = port::devmnt::attach(&mnt1, b"").expect("attach target 1");
+    let root0 = port::devmnt::attach_as(&mnt0, b"glenda", b"").expect("attach target 0");
+    let root1 = port::devmnt::attach_as(&mnt1, b"glenda", b"").expect("attach target 1");
     let pg_legacy = Lock::new("p6a-legacy", Pgrp::new());
     let mp_legacy = mount_point(b"/legacy", 1);
     {
@@ -1433,7 +1433,7 @@ fn aead_checkpoint_create_then_stream_preserves_compound_contract() {
     // Client helper path: compound Walk -> Create, then separate Tstream or
     // Twrite on the returned fid/handle through the real devmnt engine.
     let (tstate, mnt) = make_target();
-    let root = port::devmnt::attach(&mnt, b"").expect("attach helper target");
+    let root = port::devmnt::attach_as(&mnt, b"glenda", b"").expect("attach helper target");
     let root_fid = root.mnt_fid_value().expect("root fid");
     let created: CompoundCreate = mnt
         .compound_walk_create(root_fid, &[], b"helper-seg", 0o644, OWRITE as u8)
@@ -1466,7 +1466,7 @@ fn aead_checkpoint_create_then_stream_preserves_compound_contract() {
 
     // Soft deadline on compound create reaches the devmnt session.
     let (dtstate, dmnt) = make_target();
-    let droot = port::devmnt::attach(&dmnt, b"").expect("attach deadline target");
+    let droot = port::devmnt::attach_as(&dmnt, b"glenda", b"").expect("attach deadline target");
     let droot_fid = droot.mnt_fid_value().expect("root fid");
     dtstate.lock().unwrap().fail_deadline = true;
     let err = dmnt
@@ -1512,8 +1512,8 @@ fn aead_checkpoint_never_merges_same_name_file_contents() {
         let selected = cfg.selected_layer().expect("selection");
         let pg = Lock::new("p6a-merge", Pgrp::new());
         let mp = mount_point(b"/merge", 10 + rank as u64);
-        let src0 = port::devmnt::attach(&mnt0, b"").expect("attach target0");
-        let src1 = port::devmnt::attach(&mnt1, b"").expect("attach target1");
+        let src0 = port::devmnt::attach_as(&mnt0, b"glenda", b"").expect("attach target0");
+        let src1 = port::devmnt::attach_as(&mnt1, b"glenda", b"").expect("attach target1");
         let options = format!("run=77 rank={rank} layers=2");
         bind_checkpoint_layers(&pg, &mp, &[src0, src1], options.as_bytes(), &[false, false]);
         {
@@ -1562,8 +1562,8 @@ fn aead_checkpoint_never_merges_same_name_file_contents() {
         &pg0,
         &mp0,
         &[
-            port::devmnt::attach(&mnt0, b"").expect("attach r0 t0"),
-            port::devmnt::attach(&mnt1, b"").expect("attach r0 t1"),
+            port::devmnt::attach_as(&mnt0, b"glenda", b"").expect("attach r0 t0"),
+            port::devmnt::attach_as(&mnt1, b"glenda", b"").expect("attach r0 t1"),
         ],
         opts0.as_bytes(),
         &[false, false],
@@ -1572,8 +1572,8 @@ fn aead_checkpoint_never_merges_same_name_file_contents() {
         &pg1,
         &mp1,
         &[
-            port::devmnt::attach(&mnt0, b"").expect("attach r1 t0"),
-            port::devmnt::attach(&mnt1, b"").expect("attach r1 t1"),
+            port::devmnt::attach_as(&mnt0, b"glenda", b"").expect("attach r1 t0"),
+            port::devmnt::attach_as(&mnt1, b"glenda", b"").expect("attach r1 t1"),
         ],
         opts1.as_bytes(),
         &[false, false],
@@ -1671,8 +1671,8 @@ fn aead_checkpoint_degraded_selected_layer_fails_cleanly() {
         &pg,
         &mp,
         &[
-            port::devmnt::attach(&mnt0, b"").expect("attach degraded t0"),
-            port::devmnt::attach(&mnt1, b"").expect("attach degraded t1"),
+            port::devmnt::attach_as(&mnt0, b"glenda", b"").expect("attach degraded t0"),
+            port::devmnt::attach_as(&mnt1, b"glenda", b"").expect("attach degraded t1"),
         ],
         opts.as_bytes(),
         &[true, true],
@@ -1728,8 +1728,8 @@ fn aead_checkpoint_degraded_selected_layer_fails_cleanly() {
         &pg2,
         &mp2,
         &[
-            port::devmnt::attach(&dmnt0, b"").expect("attach deadline t0"),
-            port::devmnt::attach(&dmnt1, b"").expect("attach deadline t1"),
+            port::devmnt::attach_as(&dmnt0, b"glenda", b"").expect("attach deadline t0"),
+            port::devmnt::attach_as(&dmnt1, b"glenda", b"").expect("attach deadline t1"),
         ],
         opts.as_bytes(),
         &[true, true],

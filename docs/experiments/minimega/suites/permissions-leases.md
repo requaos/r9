@@ -1,8 +1,8 @@
 # `permissions.leases` suite
 
 > **Status:** Planning only; all four flows are proposed and unexecuted.
-> **Verified against:** the planning package dated 2026-12-27.
-> **Scope:** Lease cohorts and revocation, pooled-transport fencing, capability validation, and wire replay/splicing resistance.
+> **Reference baseline:** canonical lease, client-set, and wire-framing source and host fixtures as of 2026-12-28.
+> **Scope:** Lease cohorts and revocation, pooled-transport fencing, lease-capability validation, and wire replay/splicing resistance.
 
 The proposed subset places readers and the writer on separate guests so cache hits, revocations, and transport failures are observable. Fossil holds the leased object; the network fault/capture point is a test capability, not an assumed working feature.
 
@@ -70,7 +70,7 @@ sequenceDiagram
   R->>R: Remove fixtures and isolated run resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#32-permissionsleases); `tools/perm-suites/tests/suite2_leases.rs:16-100`; original separate 2.1/2.2 at `docs/r9-mesh-permissions-and-test-plan.md:319-336`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#32-permissionsleases); [host lease suite](../../../../tools/perm-suites/tests/suite2_leases.rs); [permission test plan](../../../r9-mesh-permissions-and-test-plan.md), lines 319-336.
 
 ## `perm.lease-pooled-fence`
 
@@ -106,7 +106,7 @@ sequenceDiagram
   R->>R: Restore fault point and clean isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#32-permissionsleases); `tools/perm-suites/tests/suite2_leases.rs:102-152`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#32-permissionsleases); [host lease suite](../../../../tools/perm-suites/tests/suite2_leases.rs).
 
 ## `perm.lease-capability-validation`
 
@@ -141,7 +141,7 @@ sequenceDiagram
   R->>R: Remove fixtures and isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#32-permissionsleases); `tools/perm-suites/tests/suite2_leases.rs:154-184`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#32-permissionsleases); [host lease suite](../../../../tools/perm-suites/tests/suite2_leases.rs).
 
 ## `perm.wire-anti-splicing-replay`
 
@@ -179,7 +179,7 @@ sequenceDiagram
   R->>R: Remove fault fixtures and isolated resources
 ```
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#32-permissionsleases); `.planning/r9-permissions-and-test-plan.md:296-304`.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#32-permissionsleases); [permission test plan](../../../../.planning/r9-permissions-and-test-plan.md), lines 296-304.
 
 ## Benchmarks
 

@@ -17,6 +17,7 @@ let
 
   roleSystemPackages = r9pkgs.role_system_packages {
     cpuEnable = config.services.cpu.enable;
+    rexecEnable = config.services.rexec.enable;
     cpuMigrationEnable = config.services.cpu.migration.enable;
     gpuEnable = config.services.gpu.enable;
     gpuInferEnable = config.services.gpu.enable && config.services.gpu.inferDaemon.enable;
@@ -247,7 +248,6 @@ in
               clusterPskRef = config.mesh.authority.clusterPskRef;
               crlValidityHours = config.mesh.authority.crlValidityHours;
               fleetNodesDir = config.mesh.authority.fleetNodesDir;
-              groups = config.mesh.authority.groups;
               attenuatedGroups = config.mesh.authority.attenuatedGroups;
             };
             joinSpec = {
@@ -468,10 +468,6 @@ in
               security = {
                 factotum = {
                   vaultPath = config.security.factotum.vaultPath;
-                  vaultVersion = config.security.factotum.vaultVersion;
-                  noiseIkV2 = {
-                    enable = config.security.factotum.noiseIkV2.enable;
-                  };
                   autoReloadCrl = config.security.factotum.autoReloadCrl;
                   residentProfile = config.security.factotum.residentProfile;
                   supervise = config.security.factotum.supervise;
@@ -562,9 +558,23 @@ in
                     maxPreCopyRounds = config.services.cpu.migration.maxPreCopyRounds;
                     stopAndCopyThresholdPages = config.services.cpu.migration.stopAndCopyThresholdPages;
                     cutoverDeadlineMs = config.services.cpu.migration.cutoverDeadlineMs;
-                    allowV3Principal = config.services.cpu.migration.allowV3Principal;
                     evacuateOnDrain = config.services.cpu.migration.evacuateOnDrain;
                   };
+                };
+                rexec = {
+                  enable = config.services.rexec.enable;
+                  listenAddr = config.services.rexec.listenAddr;
+                  service = config.services.rexec.service;
+                  dom = config.services.rexec.dom;
+                  user = config.services.rexec.user;
+                  uid = config.services.rexec.uid;
+                  profile = config.services.rexec.profile;
+                  rpc = config.services.rexec.rpc;
+                  publication = config.services.rexec.publication;
+                  receipt = config.services.rexec.receipt;
+                  witness = config.services.rexec.witness;
+                  nodeDigest = config.services.rexec.nodeDigest;
+                  epochFloor = config.services.rexec.epochFloor;
                 };
                 gpu = {
                   enable = config.services.gpu.enable;
@@ -651,9 +661,6 @@ in
                   listenAddr = config.services.enrollsrv.listenAddr;
                   ticketStorePath = config.services.enrollsrv.ticketStorePath;
                   certTtlHours = config.services.enrollsrv.certTtlHours;
-                  offlineV2 = {
-                    enable = config.services.enrollsrv.offlineV2.enable;
-                  };
                 };
                 crlsync = {
                   enable = config.services.crlsync.enable;

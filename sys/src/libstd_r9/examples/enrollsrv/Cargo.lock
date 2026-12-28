@@ -218,12 +218,13 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "r9-draw",
- "r9-enroll-v2",
+ "r9-enroll",
  "r9-issuer",
  "r9-rbac",
  "r9term-proto",
  "rnix",
  "rowan",
+ "zeroize",
 ]
 
 [[package]]
@@ -258,8 +259,9 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "domctl",
+ "ds",
  "r9-9p",
- "r9-enroll-v2",
+ "r9-enroll",
  "r9-identity-store",
  "r9term-proto",
  "zeroize",
@@ -377,7 +379,7 @@ name = "r9-draw"
 version = "0.1.0"
 
 [[package]]
-name = "r9-enroll-v2"
+name = "r9-enroll"
 version = "0.1.0"
 dependencies = [
  "crypto",

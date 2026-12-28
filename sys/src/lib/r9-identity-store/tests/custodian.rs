@@ -1,6 +1,6 @@
 #![cfg(feature = "host")]
 
-use crypto::cert::{DalekEd25519, Ed25519Signer};
+use crypto::key::{DalekEd25519, Ed25519Signer};
 use crypto::identity::{
     AuthorityKey, CrlFields, Domain, GROUP_LIMITS, IssuerId, KeyId, RootPin, Uid, directory,
 };

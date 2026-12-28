@@ -133,5 +133,7 @@ pub const EXT_LEASE_FENCE: u16 = 1 << 7;
 pub const EXT_SACK_NACK: u16 = 1 << 8;
 /// Locked advisory page-manifest record bit (P4A).
 pub const EXT_PAGE_MANIFEST: u16 = 1 << 9;
+/// Locked advisory detached-session resume selector bit (OD-12); value 32 bytes.
+pub const EXT_RESUME_SELECTOR: u16 = 1 << 10;
 /// Every mandatory `ExtMask` bit this dialect knows.
 pub const EXT_KNOWN: u16 = 0x00FF;

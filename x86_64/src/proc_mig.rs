@@ -1835,8 +1835,8 @@ fn restore_inner(
     leader: &mut Proc,
     pid: u64,
     snap: &ProcSnapData,
-    principal: Option<port::principal::Principal>,
-    login_bytes: Option<&[u8]>,
+    principal: port::principal::Principal,
+    login_bytes: &[u8],
     bound_principal: &mut bool,
     spawned: &mut Vec<u64>,
 ) -> Result<()> {
@@ -1846,15 +1846,10 @@ fn restore_inner(
     if snap.sec_flags & (PROC_SEC_PRIVATE | PROC_SEC_NOSWAP) != 0 {
         return Err(NON_MIGRATABLE);
     }
-    if let Some(p) = principal {
-        let login = login_bytes.ok_or("proc_mig: snapshot v3 requires a login block")?;
-        let bound = port::principal::bind_migrated(pid, login)?;
-        if bound != p {
-            return Err("proc_mig: snapshot principal mismatch");
-        }
-        *bound_principal = true;
-    } else if login_bytes.is_some() {
-        return Err("proc_mig: unexpected login block without a principal");
+    let bound = port::principal::bind_migrated(pid, login_bytes)?;
+    *bound_principal = true;
+    if bound != principal {
+        return Err("proc_mig: snapshot principal mismatch");
     }
     let ext = snap.ext.as_ref().ok_or("proc_mig: snapshot missing proc extension")?;
     let segments = build_segments_layout_ok(&ext.segments)?;
@@ -1887,12 +1882,8 @@ fn restore_inner(
     for pipe in &ext.pipes {
         pipe.validate()?;
     }
-    let user = if ext.user.is_empty() {
-        leader.user.clone()
-    } else {
-        ext.user.clone()
-    };
-    if principal.is_some() && user == b"none" {
+    let user = ext.user.clone();
+    if user.is_empty() || user == b"none" {
         return Err("principal: unrepresentable snapshot identity");
     }
     let no_legacy = snap.sec_flags & PROC_SEC_RFNOLEGACY != 0;
@@ -2653,7 +2644,6 @@ impl ProcMigHooks for Hooks {
                 })
                 .collect();
             members.sort_unstable_by_key(|p| (p.pid != pid, p.pid));
-            let identity = port::principal::for_snapshot(pid)?;
             for p in &members {
                 if p.frozen.load(Ordering::Acquire) == FROZEN_NONE {
                     return Err(SNAP_NOT_FROZEN);
@@ -2664,7 +2654,11 @@ impl ProcMigHooks for Hooks {
                 if p.blocked_in_kernel {
                     return Err(ERR_BLOCKED);
                 }
-                port::principal::check_member(identity, p.pid, &p.user)?;
+            }
+            let identity = port::principal::for_snapshot(pid)?
+                .ok_or(port::principal::EANONYMOUS)?;
+            for p in &members {
+                port::principal::check_member(Some(identity), p.pid, &p.user)?;
             }
             let mut threads = Vec::with_capacity(members.len());
             let mut thread_ext = Vec::with_capacity(members.len());
@@ -2765,8 +2759,8 @@ impl ProcMigHooks for Hooks {
         &self,
         pid: u64,
         snap: &ProcSnapData,
-        principal: Option<port::principal::Principal>,
-        login_bytes: Option<&[u8]>,
+        principal: port::principal::Principal,
+        login_bytes: &[u8],
     ) -> Result<()> {
         let mutate_node = LockNode::new();
         let _mutate = MIG_MUTATE.lock(&mutate_node);
@@ -3145,11 +3139,14 @@ mod tests {
             ns_mounts: Vec::new(),
             ext: None,
         };
-        let err = port::proc_mig::encode_proc_snap(&snap).unwrap_err();
+        let err = port::proc_mig::encode_proc_snap(&snap, b"").unwrap_err();
         assert_eq!(err, NON_MIGRATABLE);
 
         let open = ProcSnapData { sec_flags: proc_sec_flags(false, false), ..snap };
-        assert!(port::proc_mig::encode_proc_snap(&open).is_ok());
+        assert_eq!(
+            port::proc_mig::encode_proc_snap(&open, b""),
+            Err("proc_mig: invalid login block length")
+        );
     }
 
     /// The descriptor table is sorted, non-overlapping, and marks the

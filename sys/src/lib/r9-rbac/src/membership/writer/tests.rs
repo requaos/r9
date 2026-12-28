@@ -70,7 +70,7 @@ fn policy() -> Policy {
             mapping(0, WIDE, WIDE),
             mapping(513, WIDE, MAX),
             mapping(0, 1, 1),
-            mapping(2, WIDE, u32::MAX.into()),
+            mapping(2, WIDE, u32::MAX as u64),
         ],
         projections: vec![
             Projection { slot: 513, origin: Gid(MAX), serving: Gid(IMPORT) },
@@ -92,6 +92,7 @@ fn credential(domain: Domain, id: u64, grants: &[u64]) -> ParsedCredential {
         valid_from: 3,
         expires: 12,
         static_x25519_pub: PEER,
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[7; 32]),
         subject: Subject::User(uid(id)),
     };
     let leaf = BundledCertificate::sign(fields, &set(grants), &seed(domain)).unwrap();
@@ -122,6 +123,8 @@ fn deterministic_image_resolves_full_width_principals_and_domain_local_projectio
     let p = directory.verify_policy(&image, 7, WIDE, LIMITS).unwrap();
     assert_eq!(p.group_id(home(), "import"), Some(Gid(IMPORT)));
     assert_eq!(p.group_id(EAST, "import"), None);
+    assert_eq!(p.resolve_group_token("import").unwrap(), Gid(IMPORT));
+    assert_eq!(p.resolve_group_token("4294967297").unwrap(), Gid(IMPORT));
     for (domain, slot, id, mapped, name, grants, expected) in [
         (
             home(),
@@ -135,7 +138,7 @@ fn deterministic_image_resolves_full_width_principals_and_domain_local_projectio
         (home(), 0, 1, 1, "one", &[1, IMPORT], &[1]),
         (home(), 0, WIDE, WIDE, "wide", &[1], &[1]),
         (EAST, 513, WIDE, MAX, "east", &[MAX], &[IMPORT]),
-        (WEST, 2, WIDE, u32::MAX.into(), "west", &[MAX], &[1]),
+        (WEST, 2, WIDE, u32::MAX as u64, "west", &[MAX], &[1]),
         (EAST, 513, WIDE, MAX, "east", &[1, IMPORT], &[1]),
         (EAST, 513, WIDE, MAX, "east", &[IMPORT], &[]),
     ] {
@@ -229,4 +232,19 @@ fn image_and_all_referenced_frames_are_admitted_under_reader_limits() {
     limits = LIMITS;
     limits.referenced_bytes = 1;
     assert_eq!(policy().sign(&directory, &SEED, limits), Err(Error::Limit));
+}
+
+#[test]
+fn import_token_resolves_only_the_serving_group_label() {
+    let root = pin(home());
+    let users_with_group = b"4294967297:ada::\ng64:import::\n";
+    let sig = directory::sign(&root, 1, users_with_group, &SEED).unwrap();
+    let labels = VerifiedLabels::verify_users(&root, DOMAIN, &sig, users_with_group, 1).unwrap();
+    assert_eq!(labels.resolve_group("import").unwrap(), Gid(64));
+    assert_eq!(labels.resolve_group("64").unwrap(), Gid(64));
+
+    let users_only = b"4294967297:ada::\n4294967298:import::\n";
+    let sig = directory::sign(&root, 2, users_only, &SEED).unwrap();
+    let labels = VerifiedLabels::verify_users(&root, DOMAIN, &sig, users_only, 2).unwrap();
+    assert!(labels.resolve_group("import").is_err());
 }

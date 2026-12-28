@@ -1,3 +1,9 @@
+> **Historical planning note:** This wave document records an earlier design
+> pass and its option names/arguments are superseded by the canonical
+> implementation. Use the generated option reference and
+> [mesh/RBAC documentation](../mesh/rbac-and-quotas.md) for current schema and
+> validation rules; do not apply legacy option names from this file.
+
 # Wave N1 (`N1B`): Security (`factotum`/`rbac`), Identity (`roads`/`enrollsrv`/`crlsync`), Mesh & Migration Options
 
 * **Worktree / Branch:** `../wt-nix-n1b` / `feat/nixcfg-sec-mesh-mig` (branched from merged `N0`)

@@ -1,15 +1,15 @@
 # Live process migration
 
-> **Status:** Partial — general-purpose migration is implemented, with explicit transport, descriptor, lease, and evidence boundaries.
-> **Verified against:** `5e2d25a57f0a45b2946e61298e87039cd68fdf5c`.
+> **Status:** Partial — general-purpose migration is implemented, with explicit transport, identity, descriptor, lease, and evidence boundaries.
+> **Verified against:** 2026-12-28 canonical source check.
 > **Scope:** Native `libstd_r9` processes on `aarch64` and `x86_64`. The ARM64 register-only certified-session protocol is covered separately below. This page does not claim complete GPU, VM, production cluster, or physical-hardware migration.
 
 The current implementation has two related but distinct migration paths:
 
-1. **General-purpose `migd --migrate`:** iterative memory pre-copy, whole-thread-group freeze, a versioned process snapshot, frozen target containers, and commit/rollback. The live peer protocol is currently **classic `9P2000` over TCP**, and the OS targets write plaintext pages through `#p`.
-2. **Certified `migd --send-v3` / `--receive-v3`:** a separate, sealed, policy-bound ARM64 handoff for the single-threaded, register-only `migsum` job. It is not evidence that arbitrary address spaces or descriptors migrate.
+1. **General-purpose `migd --migrate`:** iterative memory pre-copy, whole-thread-group freeze, a canonical identity-bearing `R9PSNAP\0` process snapshot with a mandatory trailing `R9LOGIN\0` identity block, frozen target containers, and commit/rollback. The live peer protocol is **classic `9P2000` over TCP**, and the OS targets write plaintext pages through `#p`. Capture and restore fail closed for anonymous or missing identity.
+2. **Certified `migd --send` / `--receive`:** a separate, sealed, policy-bound ARM64 handoff for the single-threaded, register-only `migsum` job using dedicated Factotum migration profiles and the canonical `R9PSNAP\0`/`R9LOGIN\0` envelope. It is not evidence that arbitrary address spaces or descriptors migrate.
 
-Older M-series documents are design plans, not status ledgers. The implementation and tests linked below take precedence.
+Older design documents record rationale, not current status. The implementation and tests linked below take precedence.
 
 ## Components and trust boundaries
 
@@ -52,7 +52,7 @@ flowchart LR
     FS -. not wired into live migd path .- RECLAIM
 ```
 
-**Reading the diagram:** left-to-right arrows are the live process's state. The dashed lines are deliberate negative evidence: the destination session validates reclaim metadata, but the live `migd` path does not call the server-side atomic lease engine. The TCP path is not the sealed `9P2000.aead` path described in older plans.
+**Reading the diagram:** left-to-right arrows are the live process's state. The dashed lines are deliberate negative evidence: the destination session validates reclaim metadata, but the live `migd` path does not call the server-side atomic lease engine. The classic TCP path is not the sealed `9P2000.aead` path.
 
 Sources: [`migd/src/engine.rs`](../../sys/src/libstd_r9/examples/migd/src/engine.rs), [`migd/src/os_backend.rs`](../../sys/src/libstd_r9/examples/migd/src/os_backend.rs), [`port/src/devproc.rs`](../../port/src/devproc.rs), and the architecture hooks in [`aarch64/src/proc_mig.rs`](../../aarch64/src/proc_mig.rs) and [`x86_64/src/proc_mig.rs`](../../x86_64/src/proc_mig.rs).
 
@@ -83,8 +83,8 @@ sequenceDiagram
     end
     S->>S: ctl freeze (whole RFMEM family)
     S->>S: Final R9DIRTY1 with FROZEN_FINAL
-    S->>R: Final pages + one R9PSNAP1 write
-    R->>T: Restore segments, snapshot, namespace, FDs, threads
+    S->>R: Final pages + one R9PSNAP\0 write with R9LOGIN\0
+    R->>T: Restore segments, identity snapshot, namespace, FDs, threads
     S->>R: reclaim nonce + proof for stateful records
     R->>T: Validate session snapshot and commit gate
     S->>R: commit
@@ -94,7 +94,7 @@ sequenceDiagram
     S-->>Op: MIGRATED src_pid=... dst_pid=... rounds=...
 ```
 
-**Evidence status:** this sequence is **current implementation**, exercised in host loopback tests with simulated process state and fake `#p` backends. The two-guest harness implements the same flow, but this baseline has no named general-purpose QEMU transcript to cite as a fresh pass. The key-install operation is a no-op in `OsTarget` and `RemoteTarget`; the page writes shown here are plaintext.
+**Evidence status:** this sequence is **current implementation**, exercised in host loopback tests with simulated process state and fake `#p` backends. The two-guest harness implements the same flow, but this page does not cite a named general-purpose QEMU transcript as a fresh pass. The key-install operation is a no-op in `OsTarget` and `RemoteTarget`; the page writes shown here are plaintext. Snapshot capture requires a named principal, and the target rejects a missing, zero, old, anonymous, closed, revoked, or mismatched identity block without fallback.
 
 ## Rollback and the commit point
 
@@ -167,7 +167,7 @@ flowchart TD
     J -- More than 64 pages and budget remains --> H
     J -- At most 64 pages --> K[Freeze + final harvest]
     J -- 8 rounds or two >=90% strikes --> K
-    K --> L[Final pages + R9PSNAP1]
+    K --> L[Final pages + R9PSNAP\0 with R9LOGIN\0]
     L --> M{Live target type}
     M -- OsTarget / RemoteTarget --> N[Plaintext writes to target mem]
     M -- SimTarget / pager tests --> O[Sealed tickets, overwrite coalescing, lazy decrypt]
@@ -215,12 +215,12 @@ flowchart TD
 
 ## Namespace and identity restoration
 
-The snapshot carries ordered mount records (`LocalBind`, `DevAttach`, `Remote9p`), environment, root/current directory, process name/argv, segment layout, per-thread `Tos` and private stacks, FD auxiliary data, and pipes. Wire v3 additionally carries the `R9LOGIN3` principal block. `RFNOLEGACY` is latched before replay so an untrusted mount or descriptor cannot be introduced during restore.
+The canonical `R9PSNAP\0` snapshot carries ordered mount records (`LocalBind`, `DevAttach`, `Remote9p`), environment, root/current directory, process name/argv, segment layout, per-thread `Tos` and private stacks, FD auxiliary data, pipes, and one mandatory trailing `R9LOGIN\0` principal block. `RFNOLEGACY` is latched before replay so an untrusted mount or descriptor cannot be introduced during restore. Anonymous capture is refused when the source process has no usable principal; restore rejects missing, zero, old-format, anonymous, closed-SID, revoked, and mismatched login blocks.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant W as R9PSNAP1 + R9PEXT01
+    participant W as R9PSNAP\0 + R9PEXT01
     participant K as Target kernel restore
     participant P as Principal / policy
     participant N as Pgrp + EnvGroup
@@ -229,10 +229,8 @@ sequenceDiagram
     W->>K: Decode exact envelope, arch, counts, padding, security flags
     K->>K: Require frozen migration container, reject private/noswap
     K->>K: Latch RFNOLEGACY first
-    opt Wire v3 principal present
-        K->>P: bind_migrated(R9LOGIN3)
-        P-->>K: Verified principal, bind failure aborts
-    end
+    K->>P: Require R9LOGIN\0 and bind_migrated
+    P-->>K: Verified open principal, bind failure aborts
     K->>N: Fresh Pgrp + root
     loop Mount records in snapshot order
         K->>N: Replay LocalBind / DevAttach / Remote9p or adopt existing mount
@@ -245,7 +243,7 @@ sequenceDiagram
     K->>K: Any failure unwinds all newly created siblings and groups
 ```
 
-**Evidence status:** codecs and restore logic are **current implementation and host evidence**. Remote namespace replay can adopt an existing mount; it does not manufacture a fresh authenticated remote session. Principal binding is checked on restore, while the older certified-session protocol additionally performs its own policy, image, one-use grant, and heartbeat checks.
+**Evidence status:** codecs and restore logic are **current implementation and host evidence**. Remote namespace replay can adopt an existing mount; it does not manufacture a fresh authenticated remote session. `principal::bind_migrated` validates the canonical `R9LOGIN\0` block, requires an open session ID, rejoins a matching active session, refuses a closed, revoked, or mismatched one, and never transfers a display reservation. A separate `principal::check_target` helper can check a snapshot login against a current witnessed publication, live login, peer, epoch floor, and `cpu_access` membership; the general `migd` target path does not call it. The certified handoff additionally verifies image digest, current membership policy, and a burned one-use grant.
 
 ## Lease handoff: session gate versus authoritative server swap
 
@@ -262,10 +260,10 @@ flowchart TB
 
     subgraph R[Separate authoritative server algorithm]
         F[Authenticated Control-lane TRECLAIM + cap token] --> G[Verify proof + principal/node CRL]
-        G --> H[Phase 1: validate every FID, epoch, owner, volatility, lease, fence]
+        G --> H[Validate every FID, epoch, owner, volatility, lease, fence]
         H --> I{Any entry invalid?}
         I -- Yes --> J[ABORTED; zero mutations]
-        I -- No --> K[Phase 2: rotate handle generation and transfer owner]
+        I -- No --> K[Rotate handle generation and transfer owner]
         K --> L[Shared reader: ref-counted ClientSet swap]
         K --> M[Exclusive writer: replace owner]
         L --> N[Preserve lease_generation; emit zero revokes]
@@ -280,18 +278,18 @@ flowchart TB
 
 ## `#p` operator interface
 
-The migration files appear only when architecture hooks are registered. Unlike older plans, current `devproc::open` does **not** require `EXT_OBINARY` for `dirty` or `snap`; only binary `status` uses that open-format negotiation.
+The migration files appear only when architecture hooks are registered. `devproc::open` does **not** require `EXT_OBINARY` for `dirty` or `snap`; only binary `status` uses that open-format negotiation.
 
 | Path | Mode | Current behavior |
 |---|---:|---|
 | `/proc/migclone` | `0600` | Open `OREAD` allocates a frozen migration container; read returns `<target_pid>\n`. |
 | `/proc/<pid>/dirty` | `0400` | Each read harvests and encodes `R9DIRTY1`: 64-byte header, 64-byte segment descriptors, and padded Roaring containers. |
-| `/proc/<pid>/snap` | `0600` | Read emits frozen `R9PSNAP1` v2 or principal-bound v3. Write accepts one buffer up to **1,048,552 bytes**, decodes it, and restores into the addressed container. |
+| `/proc/<pid>/snap` | `0600` | Read emits a frozen canonical `R9PSNAP\0` stream with one mandatory trailing `R9LOGIN\0` identity block; anonymous capture returns `EANONYMOUS`. Write accepts one buffer up to **1,048,552 bytes**, decodes the exact envelope and identity, rejects missing, zero, old-format, anonymous, or closed-SID identity, and restores into the addressed container. |
 | `/proc/<pid>/mem` | `0600` | Read/write whole 4 KiB pages at `vpage << 12`; offsets and buffer lengths must be page-aligned. |
 | `/proc/<pid>/aead_stage` | `0200` | Write one 4,128-byte `AeadStageRecord` (32-byte metadata plus 4 KiB ciphertext). Not selected by live `OsTarget`. |
 | `/proc/<pid>/segments` | `0600` | Read/write `R9SEGS01` (`MigSegmentsLayout`) with segment descriptors and heap/stack/Tos/entry bounds. |
 | `/proc/<pid>/ns` | `0444` | Existing textual namespace view; detailed ordered replay metadata is carried inside the snapshot instead. |
-| `/proc/<pid>/ctl` | `0640` | Migration verbs: `dirtylog on`, `dirtylog off`, `freeze`, `thaw`, `commit`, `reap`. `private` marks the process non-migratable. The current `noswap` verb is a compatibility no-op; `private` sets both wire security bits. |
+| `/proc/<pid>/ctl` | `0640` | Migration verbs: `dirtylog on`, `dirtylog off`, `freeze`, `thaw`, `commit`, `reap`. `private` marks the process non-migratable. `noswap` is accepted as a compatibility no-op; `private` sets both wire security bits. |
 
 Useful commands:
 
@@ -314,21 +312,21 @@ migctl status
 migctl drain --target auto --dry-run
 
 # Separate ARM64 register-only certified handoff
-migd --send-v3 169.254.9.2:564 /client-profile
-migd --receive-v3 169.254.9.1:564 /server-profile
+migd --send 169.254.9.2:564 /client-profile
+migd --receive 169.254.9.1:564 /server-profile
 ```
 
-`migctl --to auto` resolves a discovered `node_hex` and writes the `/mnt/mig` control tree; it does not turn that identifier into a direct `ip:port` live endpoint.
+`migctl --to auto` resolves a discovered `node_hex` and writes the `/mnt/mig` control tree; it does not turn that identifier into a direct `ip:port` live endpoint. `migd --serve` defaults to `--live` on r9 and `--sim` on the host.
 
 ## Verification topology
 
-Host tests exercise the engine against `SimTarget`, real `RemoteTarget` loopback framing, fake `#p` backends, and architecture-independent codecs. The two-guest gate adds real kernels and `migwork` workloads. The 12-node minimega suite is a separate evidence class and remains pending in its own ledger.
+Host tests exercise the engine against `SimTarget`, real `RemoteTarget` loopback framing, fake `#p` backends, and architecture-independent codecs. The two-guest gate adds real kernels and `migwork` workloads. A cluster-scale minimega suite is a separate evidence class and remains pending in its own ledger.
 
 ```mermaid
 flowchart TB
-    subgraph H[Host evidence — run for this page]
-        UT[31 migd tests]
-        WIRE[29 migration wire + 9 snapshot + 6 reclaim tests]
+    subgraph H[Host evidence]
+        UT[migd engine and loopback suites]
+        WIRE[migration wire, snapshot, and reclaim suites]
         SIM[SimTarget + RemoteTarget loopback + fake #p]
         UT --> SIM
         WIRE --> SIM
@@ -346,8 +344,8 @@ flowchart TB
     end
 
     subgraph M[Minimega evidence — pending]
-        MM[12-node topology and M8-C1...C8]
-        PCAP[cpu03 + venti01 packet capture checks]
+        MM[cluster migration topology and packet capture checks]
+        PCAP[cpu03 + venti01 packet capture verification]
         MM --> PCAP
     end
 
@@ -359,24 +357,27 @@ The gate scripts are [`gates/mig/mig-two-vm-a64.sh`](../../gates/mig/mig-two-vm-
 
 ## Architecture and evidence status
 
-| Area | Implementation | Host evidence | QEMU `aarch64` | QEMU `x86_64` | minimega | Physical | Remaining work / boundary |
+This page was checked against the current canonical source; no migration or guest gate was rerun for this documentation update. The table separates current implementation from the venues and boundaries that remain unverified.
+
+| Area | Implementation | Host evidence boundary | QEMU `aarch64` | QEMU `x86_64` | minimega | Physical | Remaining work / boundary |
 |---|---|---|---|---|---|---|---|
-| General native process migration | Both architecture backends and live `migd` path present | **Current run:** 31 `migd` tests; 29 wire + 9 snapshot tests; policy, loopback, rollback, fake-`#p` | Harness present; no named current general-purpose transcript in this baseline | Harness present; requires `x86_64-linux` venue; no current pass claimed | **Pending** in [verification ledger](../minimega-experiments/VERIFICATION.md) | None claimed | Run and record both standalone gates twice; do not infer from host tests |
-| Dirty memory and thread restore | PTE harvest, SMP fence, RFMEM quiesce, W^X, per-thread Tos/FPU/return sanitization | Codec and architecture unit tests; `migwork` definitions | Same as above | Same as above | Pending | None | Booted evidence and performance measurement; 15 ms is a target, not a result |
-| Plaintext live transport | Classic `9P2000`, plaintext `mem` writes | Loopback transport tests | Same as above | Same as above | Pending | None | Sealed transport and actual sealed staging are not integrated into live OS backends |
-| Sealed AEAD staging | `#p/aead_stage`, pager tickets, lazy decrypt paths | **Current run and existing pager tests:** overwrite, rekey drain, abort drain | No live general-purpose selection | No live general-purpose selection | Pending | None | Wire `OsTarget`/`RemoteTarget` to sealed records and authenticated transport |
-| Session-local reclaim | Proof, snapshot membership, committed-count commit gate | Included in `migd` and VFS tests | No independent lease proof | No independent lease proof | Pending | None | Preserve actual lease modes and connect to authoritative servers |
-| Authoritative `Treclaim(LIVE_SWAP)` | Two-phase FID/lease algorithm in `port::reclaim_batch` | **Current run:** 6 tests for atomicity, CRL, reader cohorts, proof, generation | No live handoff evidence | No live handoff evidence | Pending | None | Integrate with real FID/lease stores and live `migd`; test zero revokes on wire |
-| Certified ARM64 register-only handoff | Sealed v3 `migsum` path with policy, one-use grant, heartbeat | Identity/admission tests | **Historical named HVF evidence** in [IS-5 handoff](../../.planning/desktop-milestone/IS5-HANDOFF.md) | Not supported by this backend | Not claimed | None | Keep separate from general-purpose claims; ARM64 only |
-| `#G` / `#V` migration | Wire types and separate coordinators exist | `r9sl` migration host tests | No full guest/Wayland migration claim | No full guest/Wayland migration claim | Pending | None | End-to-end GPU/VM + Wayland continuity and evidence |
+| General native process migration | Both architecture backends and live `migd` path present; canonical `R9PSNAP\0` with mandatory `R9LOGIN\0` | Engine, wire, snapshot, policy, loopback, rollback, fake-`#p` suites exist; not rerun here | Harness present; no named current general-purpose transcript claimed | Harness present; requires `x86_64-linux` venue; no current pass claimed | **Pending** in [verification ledger](../minimega-experiments/VERIFICATION.md) | None claimed | Run and record both standalone gates twice; do not infer from host tests |
+| Dirty memory and thread restore | PTE harvest, SMP fence, RFMEM quiesce, W^X, per-thread Tos/FPU/return sanitization | Codec and architecture unit tests; `migwork` definitions; not rerun here | Same as above | Same as above | Pending | None | Booted evidence and performance measurement; 15 ms is a target, not a result |
+| Anonymous and missing identity rejection | Capture requires a named principal; decode requires mandatory `R9LOGIN\0`; restore rejects missing/zero/old/anonymous/closed/revoked/mismatched identity | Wire, `proc_mig`, `principal`, and `migd` suites include negative rejection cases; not rerun here | Same as above | Same as above | Pending | None | General `migd` restore uses structural `bind_migrated`; `check_target` helper is not wired into `migd --serve` |
+| Plaintext live transport | Classic `9P2000`, plaintext `mem` writes | Loopback transport tests; not rerun here | Same as above | Same as above | Pending | None | Sealed transport and actual sealed staging are not integrated into live OS backends |
+| Sealed AEAD staging | `#p/aead_stage`, pager tickets, lazy decrypt paths | Host pager tests cover overwrite, rekey drain, and abort drain; not rerun here | No live general-purpose selection | No live general-purpose selection | Pending | None | Wire `OsTarget`/`RemoteTarget` to sealed records and authenticated transport |
+| Session-local reclaim | Proof, snapshot membership, committed-count commit gate | Included in `migd` and VFS tests; not rerun here | No independent lease proof | No independent lease proof | Pending | None | Preserve actual lease modes and connect to authoritative servers |
+| Authoritative `Treclaim(LIVE_SWAP)` | Two-phase FID/lease algorithm in `port::reclaim_batch` with full canonical CRL references | Host tests cover atomicity, CRL, reader cohorts, proof, and generation; not rerun here | No live handoff evidence | No live handoff evidence | Pending | None | Integrate with real FID/lease stores and live `migd`; test zero revokes on wire |
+| Certified ARM64 register-only handoff | Sealed `migd --send`/`--receive` `migsum` path with migration profiles, policy, one-use grant, heartbeat | Identity/admission tests; not rerun here | Recorded ARM64 HVF evidence in the [certified handoff record](../../.planning/desktop-milestone/IS5-HANDOFF.md) | Not supported by this backend | Not claimed | None | Keep separate from general-purpose claims; ARM64 only |
+| `#G` / `#V` migration | Wire types and separate coordinators exist | `r9sl` migration host tests; not rerun here | No full guest/Wayland migration claim | No full guest/Wayland migration claim | Pending | None | End-to-end GPU/VM + Wayland continuity and evidence |
 | `riscv64` | No process migration hook registration | Not applicable | Not applicable | Not applicable | Not claimed | Not claimed | Unsupported, not a hidden third architecture target |
 
-For this documentation pass, the following commands completed successfully on the verified commit: `cargo test --manifest-path sys/src/libstd_r9/examples/migd/Cargo.toml` (31 tests) and `cargo test -p port --test migration_wire_test --test proc_snap_wire_v2_test --test reclaim_batch_test` (44 tests). These are host results only.
+Host test entry points include `cargo test --manifest-path sys/src/libstd_r9/examples/migd/Cargo.toml` and `cargo test -p port --test migration_wire_test --test proc_snap_wire_v2_test --test reclaim_batch_test`. Those commands describe the suites; their historical pass counts are not presented as a new result here.
 
 ## Related material
 
 - [Certified sessions](../certified-sessions.md) — operator workflow for authenticated logins and the separate register-only handoff.
 - [General-purpose migration plan and wave contracts](../proc-migration/README.md) — implementation history and design rationale, not an evidence ledger.
-- [Security architecture](security.md) — `RFNOLEGACY`, legacy containment, certified identity, and unsafe-code boundaries.
+- [Security architecture](security.md) — `RFNOLEGACY`, cleartext channel containment, certified identity, and unsafe-code boundaries.
 - [Virtualization and inference](virtualization-and-inference.md) — `#V`, `r9sl`, Wayland, and distributed inference boundaries.
 - [Minimega verification ledger](../minimega-experiments/VERIFICATION.md) — the pending cluster evidence class.

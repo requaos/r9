@@ -1,5 +1,5 @@
 //! Signed CRL cross-boundary profile, one shape per process for external RSS sampling.
-use crypto::cert::{DalekEd25519, Ed25519Signer};
+use crypto::key::{DalekEd25519, Ed25519Signer};
 use crypto::identity::*;
 use ds::idset64::IdSet64;
 use std::time::Instant;

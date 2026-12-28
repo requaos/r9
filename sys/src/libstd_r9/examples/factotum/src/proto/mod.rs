@@ -2,7 +2,6 @@
 
 pub mod mesh_beacon;
 pub mod noise_ik;
-pub mod noise_ik_v2;
 pub mod p9any;
 pub mod p9sk1;
 pub mod pass;
@@ -187,7 +186,6 @@ pub enum ProtoState {
     Pass(pass::PassState),
     P9Sk1(p9sk1::P9Sk1State),
     P9Any(p9any::P9AnyState),
-    NoiseIk(noise_ik::NoiseState),
     MeshBeaconSign(mesh_beacon::BeaconState),
     MeshBeaconVerify(mesh_beacon::BeaconState),
 }
@@ -198,7 +196,6 @@ impl ProtoState {
             Self::Pass(_) => pass::phase_name(phase),
             Self::P9Sk1(_) => p9sk1::phase_name(phase),
             Self::P9Any(_) => p9any::phase_name(phase),
-            Self::NoiseIk(state) => state.phase_name(phase),
             Self::MeshBeaconSign(_) => mesh_beacon::phase_name(phase),
             Self::MeshBeaconVerify(_) => mesh_beacon::phase_name(phase),
         }
@@ -257,7 +254,9 @@ pub fn proto_init<E: Env>(
         ProtoKind::Pass => pass::init(fss, ctx),
         ProtoKind::P9Sk1 => p9sk1::init(fss, ctx),
         ProtoKind::P9Any => p9any::init(fss, ctx),
-        ProtoKind::NoiseIk => noise_ik::init(fss, ctx),
+        ProtoKind::NoiseIk => {
+            fss.fail(ctx, "noise_ik: start requires role=client|server profile=<name>")
+        }
         ProtoKind::MeshBeaconSign | ProtoKind::MeshBeaconVerify => {
             mesh_beacon::init(fss, ctx)
         }
@@ -281,7 +280,7 @@ pub fn proto_read<E: Env>(
         Some(ProtoKind::Pass) => pass::read(fss, out),
         Some(ProtoKind::P9Sk1) => p9sk1::read(fss, out),
         Some(ProtoKind::P9Any) => p9any::read(fss, ctx, out),
-        Some(ProtoKind::NoiseIk) => noise_ik::read(fss, ctx, out),
+        Some(ProtoKind::NoiseIk) => fss.fail(ctx, "noise_ik: no fixed-message state"),
         Some(ProtoKind::MeshBeaconSign) | Some(ProtoKind::MeshBeaconVerify) => {
             mesh_beacon::read(fss, ctx, out)
         }
@@ -295,7 +294,7 @@ pub fn proto_write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[
         Some(ProtoKind::Pass) => pass::write(fss),
         Some(ProtoKind::P9Sk1) => p9sk1::write(fss, ctx, data),
         Some(ProtoKind::P9Any) => p9any::write(fss, ctx, data),
-        Some(ProtoKind::NoiseIk) => noise_ik::write(fss, ctx, data),
+        Some(ProtoKind::NoiseIk) => fss.fail(ctx, "noise_ik: no fixed-message state"),
         Some(ProtoKind::MeshBeaconSign) | Some(ProtoKind::MeshBeaconVerify) => {
             mesh_beacon::write(fss, ctx, data)
         }

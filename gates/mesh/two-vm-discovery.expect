@@ -1,6 +1,8 @@
 #!/usr/bin/expect -f
 # two-vm-discovery.expect — one role (A or B) of the two-guest mesh
 # discovery, lifecycle and roaming gate (plan 06-13, DIST-09/10/11).
+# Canonical MeshBeacon frames are 232..1184 bytes; discover uses
+# 52+1184+1 = 1237 B UDP and 40+1184 = 1224 B overlay receive buffers.
 #
 # A: the mesh exporter and beacon. The host drivers coordinate phase files;
 #    only the guests' actual discovery transitions advance the lifecycle.
@@ -58,7 +60,8 @@ proc wait_file {path} {
 }
 
 proc beacon_start {} {
-    send "beacon -r gpu:compute -p 564 -g 0x4 -s 1 -d mesh &\r"
+    # Canonical CLI: repeatable decimal GIDs (full-width set) and no serial mask.
+    send "beacon -r gpu:compute -p 564 -g 4 -d mesh &\r"
     stage A emitting {beacon: emitted nonce=}
 }
 
@@ -86,7 +89,13 @@ if {$role eq "a"} {
     send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $aip 255.255.0.0; cat /net/ipselftab; echo NET-OK\r"
     stage A net {\nNET-OK\r}
 
-    send "echo export 564 factotum factotum/rpc mesh>'#m/ctl' &\r"
+    set profile [expr {[info exists env(R9_EXPORT_PROFILE)] ? $env(R9_EXPORT_PROFILE) : "export"}]
+    set user [expr {[info exists env(R9_MESH_USER)] ? $env(R9_MESH_USER) : "glenda"}]
+    set uid [expr {[info exists env(R9_MESH_UID)] ? $env(R9_MESH_UID) : "2000"}]
+    set pubdir [expr {[info exists env(R9_PUBLICATION_DIR)] ? $env(R9_PUBLICATION_DIR) : "/tmp/public"}]
+    set receipt [expr {[info exists env(R9_RECEIPT)] ? $env(R9_RECEIPT) : "/tmp/current"}]
+    set witness [expr {[info exists env(R9_WITNESS_PUB)] ? $env(R9_WITNESS_PUB) : "/is4/witness.pub"}]
+    send "echo export 564 $profile /mnt/factotum/rpc $user $uid 1 $pubdir $receipt $witness >'#m/ctl' &\r"
     stage A announce {mesh: announce ok}
     exec touch $env(R9_A_READY)
     wait_file $env(R9_PHASE_MOUNTED)
@@ -137,13 +146,16 @@ send "cat /net/ether0/ifstats\r"
 stage B ifstats {link: 1}
 stage B ifstats-prompt {\n% }
 wait_file $env(R9_A_READY)
-send "echo mount $aip 564 factotum factotum/rpc mesh $anode /n/remote >'#m/ctl' && echo MOUNT-OK\r"
+set mount_profile [expr {[info exists env(R9_MOUNT_PROFILE)] ? $env(R9_MOUNT_PROFILE) : "import"}]
+set mount_user [expr {[info exists env(R9_MESH_USER)] ? $env(R9_MESH_USER) : "glenda"}]
+send "echo mount 564 $mount_profile /mnt/factotum/rpc $mount_user $aip /n/remote >'#m/ctl' && echo MOUNT-OK\r"
 stage B mount {\nMOUNT-OK\r}
 stage B mounted {\n% }
 send "cat /n/remote/lib/namespace >/dev/null && echo M-OK\r"
 stage B mok {\nM-OK\r}
 
-send "discover -d mesh -m 1 -g 0x4 & echo D-OK\r"
+set profile [expr {[info exists env(R9_DISCOVER_PROFILE)] ? $env(R9_DISCOVER_PROFILE) : "discover"}]
+send "discover -d mesh -m 1 -P $profile & echo D-OK\r"
 stage B dok {\nD-OK\r}
 wait_marker $env(R9_B_LOG) {discover: joined 239\.9\.9\.9 on } B joined
 exec touch $env(R9_PHASE_MOUNTED)
@@ -178,8 +190,12 @@ wait_marker $env(R9_B_LOG) {\nROAM-OK} B roamok
 send "test -f /srv/${anode}_gpu_compute && echo PRESENT-REV\r"
 wait_marker $env(R9_B_LOG) {\nPRESENT-REV} B present
 
+# Canonical CRL refresh: replace the signed R9CRL\0\0\0 file at the path
+# named by factotum's mesh_crl key; discover re-verifies it under the pinned
+# root and prunes revoked leaf/parent references.
+set crl_path [expr {[info exists env(R9_CRL_PATH)] ? $env(R9_CRL_PATH) : "/n/dom/mesh/revoked.roar"}]
 set crl_pos $log_pos
-send "echo 'key proto=mesh_crl dom=mesh serials=1 floor=0' > /mnt/factotum/ctl && echo CRL-OK\r"
+send "cat /tmp/revoked.roar > $crl_path && echo CRL-OK\r"
 wait_marker $env(R9_B_LOG) {\nCRL-OK} B crl
 # The revoked prune may precede the shell's CRL-OK echo, so search from
 # the position before the write for the next prune.

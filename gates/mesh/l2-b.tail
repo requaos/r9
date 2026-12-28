@@ -37,13 +37,10 @@ proc tail_main {boot} {
     mesh_stage $client_id rpc-prompt {\n% }
     load_feed $client_id $client_feed $client_id
 
-    if {[info exists env(R9_CERT_HEX)] && $env(R9_CERT_HEX) ne ""} {
-        set domctl [expr {[info exists env(R9_DOMCTL)] ? $env(R9_DOMCTL) : "domctl"}]
-        set dom [expr {[info exists env(R9_MESH_DOM)] ? $env(R9_MESH_DOM) : "mesh"}]
-        load_file $client_id $env(R9_CERT_HEX) /tmp/b.crt
-        send "$domctl inspect 'file=/tmp/b.crt' 'dom=$dom' 'ca_pub=$env(R9_CA_PUB)'\r"
-        mesh_stage $client_id cert-inspect "\ncert dom=$dom serial=$env(R9_CERT_SERIAL) uid=\[0-9\]+ "
-        mesh_stage $client_id cert-inspect-prompt {\n% }
+    if {[info exists env(R9_CERT_SERIAL)] && $env(R9_CERT_SERIAL) ne ""} {
+        send "cat /mnt/factotum/ctl\r"
+        mesh_stage $client_id cert-verified "\nkey proto=mesh_id [^\r\n]*serial=$env(R9_CERT_SERIAL) "
+        mesh_stage $client_id cert-verified-prompt {\n% }
     }
 
     send "cd /mnt; echo CD-OK\r"

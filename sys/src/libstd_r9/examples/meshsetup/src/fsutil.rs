@@ -133,6 +133,15 @@ pub(crate) fn write_if_changed(path: &Path, bytes: &[u8], mode: u32) -> Result<b
     Ok(true)
 }
 
+/// Write a brand-new file with `mode` and fsync it. Never replaces an existing path.
+pub(crate) fn create_new_synced(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(mode);
+    let mut file = options.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.sync_all().map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Write a new secret file, refusing to replace an existing one.
 pub(crate) fn write_secret_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if path.exists() {

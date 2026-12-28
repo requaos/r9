@@ -5,13 +5,10 @@
 //! `docs/enrollsrv-claim-responder-design.md`.
 
 #![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)]
 
-pub mod cert_signer;
-pub mod crl;
-#[cfg(feature = "issue-v2")]
-pub mod issue_v2;
+pub mod issue;
 pub mod namespace;
-pub mod pop_tracker;
 pub mod service;
 pub mod ticket_store;
 pub mod wire_bundle;

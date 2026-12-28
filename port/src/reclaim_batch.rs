@@ -16,8 +16,13 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use crypto::cert::{CrlChecker, RoaringCrl, RoaringSet};
+use crypto::identity::{
+    AuthorityKey, CertificateRef, CrlError, CrlFields, CrlState, Domain, FreshCrl, IssuerId,
+    KeyId, Revocations, RootPin, Serial, Uid, VerifiedCrl,
+};
+use crypto::key::{DalekEd25519, Ed25519Signer};
 use ds::clientset::ClientSet;
+use ds::idset64::IdSet64;
 
 use crate::fid::{StatefulHandle, VolatilityClass};
 use crate::migration_wire::{
@@ -61,11 +66,21 @@ pub struct ReclaimCallerCtx {
     /// The destination node id bound by the transport channel.
     pub dst_node_id: [u8; 16],
     /// The migrating principal, checked against every FID and the CRL.
-    pub principal_uid: u32,
-    /// The source node's certificate serial.
-    pub src_cert_serial: u32,
-    /// The destination node's certificate serial.
-    pub dst_cert_serial: u32,
+    pub principal_uid: Option<Uid>,
+    /// The source node's certificate serial (full-width).
+    pub src_cert_serial: u64,
+    /// The destination node's certificate serial (full-width).
+    pub dst_cert_serial: u64,
+}
+
+/// Complete canonical certificate references for a live-swap caller. The leaf
+/// and optional parent references are rechecked under fresh CRL state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReclaimCertificates {
+    pub src_leaf: CertificateRef,
+    pub src_parent: Option<CertificateRef>,
+    pub dst_leaf: CertificateRef,
+    pub dst_parent: Option<CertificateRef>,
 }
 
 /// The FID facts Phase 1 validates and Phase 2 rebinds.
@@ -74,7 +89,7 @@ pub struct FidSnapshot {
     /// The owning pooled connection.
     pub client_id: u32,
     /// The owning principal (`EXT_CAP_TOKEN` scope).
-    pub principal_uid: u32,
+    pub principal_uid: Option<Uid>,
     /// The authoritative resource path.
     pub qid_path: u64,
     /// The FID's volatility class.
@@ -98,8 +113,15 @@ pub trait ReclaimStore {
     /// The authenticated caller context for this request.
     fn caller(&self) -> ReclaimCallerCtx;
 
-    /// The current `revoked.roar` view.
-    fn crl(&self) -> &dyn CrlChecker;
+    /// The current fresh canonical `R9CRL\0\0\0` view, or `None` when missing/stale.
+    fn crl(&self) -> Option<FreshCrl<'_>> {
+        None
+    }
+
+    /// The full leaf/parent certificate references for the authenticated caller.
+    fn certificates(&self, _caller: ReclaimCallerCtx) -> Option<ReclaimCertificates> {
+        None
+    }
 
     /// Resolve `handle` to its occupied slot, or `None` when the generation
     /// no longer matches (a stale source handle).
@@ -185,11 +207,26 @@ pub fn process_live_swap_batch(
         return abort_reply(RECLAIM_STATUS_ABORTED_VALIDATION, 0, epoch, hdr.batch_nonce);
     }
 
-    // O(1) CRL gate: the principal and both node certificates.
-    let crl = store.crl();
-    if crl.is_principal_revoked(caller.principal_uid)
-        || crl.is_serial_revoked(caller.src_cert_serial)
-        || crl.is_serial_revoked(caller.dst_cert_serial)
+    // Fail-closed fresh CRL gate over complete canonical references and UID.
+    let Some(principal_uid) = caller.principal_uid else {
+        return abort_reply(RECLAIM_STATUS_ABORTED_VALIDATION, 0, epoch, hdr.batch_nonce);
+    };
+    let Some(crl) = store.crl() else {
+        return abort_reply(RECLAIM_STATUS_ABORTED_CRL, 0, epoch, hdr.batch_nonce);
+    };
+    let Some(certs) = store.certificates(caller) else {
+        return abort_reply(RECLAIM_STATUS_ABORTED_CRL, 0, epoch, hdr.batch_nonce);
+    };
+    let domain = crl.domain();
+    if certs.src_leaf.domain != domain
+        || certs.dst_leaf.domain != domain
+        || certs.src_parent.is_some_and(|p| p.domain != domain)
+        || certs.dst_parent.is_some_and(|p| p.domain != domain)
+        || crl.is_certificate_revoked(certs.src_leaf)
+        || certs.src_parent.is_some_and(|p| crl.is_certificate_revoked(p))
+        || crl.is_certificate_revoked(certs.dst_leaf)
+        || certs.dst_parent.is_some_and(|p| crl.is_certificate_revoked(p))
+        || crl.is_user_revoked(domain, principal_uid)
     {
         return abort_reply(RECLAIM_STATUS_ABORTED_CRL, 0, epoch, hdr.batch_nonce);
     }
@@ -246,7 +283,7 @@ pub fn process_live_swap_batch(
             );
         };
         if fid.client_id != caller.src_client_id
-            || fid.principal_uid != caller.principal_uid
+            || fid.principal_uid != Some(principal_uid)
             || fid.volatility != entry.volatility
         {
             return abort_reply(
@@ -413,11 +450,34 @@ struct MemoryLease {
     reader_pins: BTreeMap<u32, u32>,
 }
 
-/// A deterministic in-memory [`ReclaimStore`] for the host pins.
+const DEFAULT_CRL_SEED: [u8; 32] = [0x5A; 32];
+const DEFAULT_CRL_PUBLISHED: u64 = 100;
+const DEFAULT_CRL_NOW: u64 = 100;
+
+fn default_crl_pin() -> RootPin {
+    RootPin {
+        domain: Domain::from_name("reclaim.test"),
+        key: AuthorityKey {
+            issuer_id: IssuerId::new([1; 16]).unwrap(),
+            kid: KeyId::new(1).unwrap(),
+            ed25519_pub: DalekEd25519.pubkey_from_seed(&DEFAULT_CRL_SEED),
+        },
+    }
+}
+
+/// A deterministic in-memory [`ReclaimStore`] over canonical CRL state.
 pub struct MemoryReclaimStore {
     caller: ReclaimCallerCtx,
     server_epoch: u16,
-    crl: RoaringCrl,
+    crl_pin: RootPin,
+    crl_seed: [u8; 32],
+    crl_fields: CrlFields,
+    crl_uids: IdSet64,
+    crl_serials: BTreeMap<IssuerId, IdSet64>,
+    crl_state: CrlState,
+    crl_published_unix: u64,
+    crl_now_unix: u64,
+    certificates: Option<ReclaimCertificates>,
     fids: BTreeMap<(u8, u16), MemoryFid>,
     leases: BTreeMap<u64, MemoryLease>,
     fenced: BTreeSet<(u8, u16)>,
@@ -425,17 +485,71 @@ pub struct MemoryReclaimStore {
 }
 
 impl MemoryReclaimStore {
-    /// An empty store bound to one authenticated caller.
+    /// An empty store bound to one authenticated caller with a fresh empty CRL.
     pub fn new(caller: ReclaimCallerCtx, server_epoch: u16) -> Self {
-        Self {
+        let pin = default_crl_pin();
+        let fields = CrlFields { seq: 1, current_epoch: 1, min_valid_epoch: 0 };
+        let mut store = Self {
             caller,
             server_epoch,
-            crl: RoaringCrl::default(),
+            crl_pin: pin,
+            crl_seed: DEFAULT_CRL_SEED,
+            crl_fields: fields,
+            crl_uids: IdSet64::new(),
+            crl_serials: BTreeMap::new(),
+            crl_state: CrlState::default(),
+            crl_published_unix: DEFAULT_CRL_PUBLISHED,
+            crl_now_unix: DEFAULT_CRL_NOW,
+            certificates: None,
             fids: BTreeMap::new(),
             leases: BTreeMap::new(),
             fenced: BTreeSet::new(),
             revokes_emitted: 0,
+        };
+        store.rebuild_crl();
+        store
+    }
+
+    /// Install a canonical CRL fixture signed by `pin` at `published_unix`.
+    pub fn set_canonical_crl(
+        &mut self,
+        pin: RootPin,
+        bytes: &[u8],
+        published_unix: u64,
+        now_unix: u64,
+    ) -> core::result::Result<(), CrlError> {
+        let verified = VerifiedCrl::verify(bytes, &pin, published_unix)?;
+        let state = CrlState::restore(verified);
+        let _ = state.fresh(now_unix)?;
+        self.crl_pin = pin;
+        self.crl_state = state;
+        self.crl_published_unix = published_unix;
+        self.crl_now_unix = now_unix;
+        Ok(())
+    }
+
+    /// Override the full certificate references checked by the CRL gate.
+    pub fn set_certificates(&mut self, certificates: ReclaimCertificates) {
+        self.certificates = Some(certificates);
+    }
+
+    fn rebuild_crl(&mut self) {
+        let mut sets: Vec<(IssuerId, IdSet64)> = Vec::new();
+        for (issuer, set) in &self.crl_serials {
+            if !set.is_empty() {
+                sets.push((*issuer, set.clone()));
+            }
         }
+        sets.sort_by_key(|(issuer, _)| *issuer);
+        let issuers: Vec<(IssuerId, &IdSet64)> =
+            sets.iter().map(|(issuer, set)| (*issuer, set)).collect();
+        let bytes = self
+            .crl_fields
+            .sign(&self.crl_pin, &self.crl_uids, &issuers, &self.crl_seed)
+            .expect("in-memory canonical CRL signs");
+        let verified = VerifiedCrl::verify(&bytes, &self.crl_pin, self.crl_published_unix)
+            .expect("in-memory canonical CRL verifies");
+        self.crl_state = CrlState::restore(verified);
     }
 
     /// Inserts a `QTVOLATILE` FID with no lease.
@@ -444,7 +558,7 @@ impl MemoryReclaimStore {
         handle: StatefulHandle,
         qid_path: u64,
         client_id: u32,
-        principal_uid: u32,
+        principal_uid: Option<Uid>,
     ) {
         self.insert_fid(
             handle,
@@ -465,7 +579,7 @@ impl MemoryReclaimStore {
         handle: StatefulHandle,
         qid_path: u64,
         client_id: u32,
-        principal_uid: u32,
+        principal_uid: Option<Uid>,
         lease_generation: u64,
     ) {
         let lease = self.lease_mut(qid_path, lease_generation);
@@ -491,7 +605,7 @@ impl MemoryReclaimStore {
         handle: StatefulHandle,
         qid_path: u64,
         client_id: u32,
-        principal_uid: u32,
+        principal_uid: Option<Uid>,
         lease_generation: u64,
     ) {
         let lease = self.lease_mut(qid_path, lease_generation);
@@ -514,18 +628,31 @@ impl MemoryReclaimStore {
         self.fenced.insert(Self::key(handle));
     }
 
-    /// Revokes a certificate serial in the in-memory CRL.
-    pub fn revoke_serial(&mut self, serial: u32) {
-        let mut values = self.crl.serials.values().to_vec();
-        values.push(serial);
-        self.crl.serials = RoaringSet::from_values(values);
+    /// Revokes a certificate serial under the default issuer in the canonical CRL.
+    pub fn revoke_serial(&mut self, serial: impl Into<u64>) {
+        let issuer = self.crl_pin.key.issuer_id;
+        let set = self.crl_serials.entry(issuer).or_insert_with(IdSet64::new);
+        if set.insert(serial.into()) {
+            self.crl_fields.seq = self.crl_fields.seq.saturating_add(1).max(1);
+            self.rebuild_crl();
+        }
     }
 
-    /// Revokes a principal UID in the in-memory CRL.
-    pub fn revoke_principal(&mut self, principal_uid: u32) {
-        let mut values = self.crl.uids.values().to_vec();
-        values.push(principal_uid);
-        self.crl.uids = RoaringSet::from_values(values);
+    /// Revokes a complete issuer-qualified certificate reference.
+    pub fn revoke_certificate(&mut self, reference: CertificateRef) {
+        let set = self.crl_serials.entry(reference.issuer_id).or_insert_with(IdSet64::new);
+        if set.insert(reference.serial.get()) {
+            self.crl_fields.seq = self.crl_fields.seq.saturating_add(1).max(1);
+            self.rebuild_crl();
+        }
+    }
+
+    /// Revokes a principal UID in the canonical CRL.
+    pub fn revoke_principal(&mut self, principal_uid: Uid) {
+        if self.crl_uids.insert(principal_uid.get()) {
+            self.crl_fields.seq = self.crl_fields.seq.saturating_add(1).max(1);
+            self.rebuild_crl();
+        }
     }
 
     /// The `Tlease_revoke` frames this store has emitted (always zero for the
@@ -579,8 +706,23 @@ impl ReclaimStore for MemoryReclaimStore {
         self.caller
     }
 
-    fn crl(&self) -> &dyn CrlChecker {
-        &self.crl
+    fn crl(&self) -> Option<FreshCrl<'_>> {
+        self.crl_state.fresh(self.crl_now_unix).ok()
+    }
+
+    fn certificates(&self, caller: ReclaimCallerCtx) -> Option<ReclaimCertificates> {
+        if let Some(certs) = self.certificates {
+            return Some(certs);
+        }
+        let domain = self.crl_pin.domain;
+        let issuer_id = self.crl_pin.key.issuer_id;
+        let serial = |value: u64| Serial::new(value).ok();
+        Some(ReclaimCertificates {
+            src_leaf: CertificateRef { domain, issuer_id, serial: serial(caller.src_cert_serial)? },
+            src_parent: None,
+            dst_leaf: CertificateRef { domain, issuer_id, serial: serial(caller.dst_cert_serial)? },
+            dst_parent: None,
+        })
     }
 
     fn inspect_fid(&self, handle: StatefulHandle) -> Option<FidSnapshot> {

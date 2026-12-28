@@ -1,5 +1,5 @@
 use factotum::migration::{IMAGE, Job, Link, image_digest, progress, snapshot_login};
-use factotum::proto::noise_ik_v2::Resident;
+use factotum::proto::noise_ik::Resident;
 use std::fs;
 use std::net::TcpStream;
 use std::os::r9::process::CommandExt;
@@ -8,11 +8,11 @@ use std::time::Duration;
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let [action, endpoint, config] = args else {
-        return Err("expected --send-v3|--receive-v3 IP:PORT /profile".into());
+        return Err("expected --send|--receive IP:PORT /profile".into());
     };
-    if action == "--receive-v3" {
+    if action == "--receive" {
         return Err(Command::new("/bin/factotum")
-            .args(["receive-v3", endpoint, config])
+            .args(["receive", endpoint, config])
             .exec()
             .to_string());
     }
@@ -43,7 +43,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if id.to_text() != login {
         return Err("job login changed".into());
     }
-    if port::proc_mig::snapshot_principal(&snapshot)? != Some(id) {
+    if port::proc_mig::snapshot_principal(&snapshot)? != id {
         return Err("invalid snapshot envelope".into());
     }
     let count = progress(&snapshot, 0)?;

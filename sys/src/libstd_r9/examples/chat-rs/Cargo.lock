@@ -70,6 +70,8 @@ dependencies = [
 name = "chat-rs"
 version = "0.1.0"
 dependencies = [
+ "crypto",
+ "ds",
  "r9-9p",
  "r9-desktop-config",
  "r9-draw",

@@ -2,7 +2,7 @@
 
 Generated mechanically from `OPTION_ROOT` in `sys/src/lib/r9-nixcfg/src/schema/` and the option declarations in `nix/modules/r9-node-options.nix` and `nix/modules/r9/*.nix`.
 
-Total leaf options: **463** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
+Total leaf options: **471** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
 
 | Domain | Leaf options |
 | :--- | ---: |
@@ -12,9 +12,9 @@ Total leaf options: **463** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `environment` | 4 |
 | `networking` | 8 |
 | `time` | 3 |
-| `mesh` | 28 |
-| `security` | 10 |
-| `services` | 191 |
+| `mesh` | 27 |
+| `security` | 8 |
+| `services` | 202 |
 | `programs` | 141 |
 | `users` | 2 |
 
@@ -139,7 +139,7 @@ Total leaf options: **463** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `time.ntp.servers` | list of str | [  ] | — | Projected into canonical spec and generation digest. |
 | `time.timeZone` | str | "UTC" | [E_INVALID_TIMEZONE] | Written to svc/timezone. |
 
-## mesh (28)
+## mesh (27)
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
@@ -149,7 +149,6 @@ Total leaf options: **463** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `mesh.authority.crlValidityHours` | int | 168 | — | Projected into canonical spec and generation digest. |
 | `mesh.authority.enable` | bool | false | [E_TOPOLOGY_CONFLICT], [E_TOPOLOGY_UNSET] | Emits domd, exportfs.dom and beacon.dom units. |
 | `mesh.authority.fleetNodesDir` | null or str | null | — | Projected into canonical spec and generation digest. |
-| `mesh.authority.groups` | attrs of int | { wheel = 0; compute = 1; storage = 2; gpu = 3; members = 4; } | [E_GROUP_BIT_RANGE] | Resolves beacon group masks passed to daemon/beacon units. |
 | `mesh.authority.mode` | enum ("company-seed" \| "standalone" \| "subordinate-enroll") | "standalone" | [E_INVALID_AUTH_MODE], [E_DMZ_REQUIRES_SUBORDINATE_MODE] | Selects authority validation profile; projected into spec. |
 | `mesh.authority.rootCaPub` | null or str | null | [E_INVALID_ED25519_PUB_HEX] | Package-index signature key fallback when join rootCaPub is unset. |
 | `mesh.discover.autoMountDom` | bool | true | — | Projected into canonical spec and generation digest. |
@@ -165,29 +164,27 @@ Total leaf options: **463** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `mesh.join.requestedGroups` | list of str | [  ] | — | Projected into canonical spec and generation digest. |
 | `mesh.join.rootCaPub` | null or str | null | [E_INVALID_ED25519_PUB_HEX] | Package-index signature key fallback. |
 | `mesh.join.tokenFile` | null or str | null | [E_MISSING_TOKEN_FILE] | Projected into canonical spec and generation digest. |
-| `mesh.rbac.federation` | attrs | { } | — | Projected into canonical spec and generation digest. |
-| `mesh.rbac.policySeq` | int | 0 | — | Projected into canonical spec and generation digest. |
-| `mesh.rbac.principalOverrides` | attrs | { } | — | Projected into canonical spec and generation digest. |
-| `mesh.rbac.quotaProfiles` | attrs | { } | — | Projected into canonical spec and generation digest. |
-| `mesh.rbac.roles` | attrs | { } | — | Projected into canonical spec and generation digest. |
-| `mesh.rbac.scopes` | attrs | { } | — | Projected into canonical spec and generation digest. |
+| `mesh.rbac.federation` | attrs | { } | [E_RBAC_QUOTA] | Projected into canonical spec and generation digest. |
+| `mesh.rbac.policySeq` | str | "0" | [E_RBAC_QUOTA] | Projected into canonical spec and generation digest as a full-width decimal string. |
+| `mesh.rbac.principalOverrides` | attrs | { } | [E_RBAC_QUOTA] | Projected into canonical spec and generation digest. |
+| `mesh.rbac.quotaProfiles` | attrs | { } | [E_RBAC_QUOTA] | Projected into canonical spec and generation digest. |
+| `mesh.rbac.roles` | attrs | { } | [E_RBAC_QUOTA] | Projected into canonical spec and generation digest. |
+| `mesh.rbac.scopes` | attrs | { } | [E_RBAC_QUOTA] | Projected into canonical spec and generation digest. |
 
-## security (10)
+## security (8)
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
 | `security.factotum.autoReloadCrl` | bool | true | — | Projected into canonical spec/digest; security policy input. |
-| `security.factotum.noiseIkV2.enable` | bool | true | — | Projected into canonical spec/digest; security policy input. |
 | `security.factotum.residentProfile` | null or str | null | — | Projected into canonical spec/digest; security policy input. |
 | `security.factotum.supervise` | bool | true | — | Projected into canonical spec/digest; security policy input. |
 | `security.factotum.vaultPath` | null or str | null | [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec/digest; security policy input. |
-| `security.factotum.vaultVersion` | enum ("v1" \| "v2") | "v2" | — | Projected into canonical spec/digest; security policy input. |
 | `security.rbac.enable` | bool | false | [E_RBAC_POLICY_REQUIRED] | Projected into canonical spec/digest; security policy input. |
 | `security.rbac.membershipPath` | null or str | null | [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec/digest; security policy input. |
 | `security.rbac.policyPath` | null or str | null | [E_RBAC_POLICY_REQUIRED], [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec/digest; security policy input. |
 | `security.rbac.trustKeyPath` | null or str | null | [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec/digest; security policy input. |
 
-## services (191)
+## services (202)
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
@@ -204,7 +201,6 @@ Total leaf options: **463** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `services.chat.srvName` | str | "chat" | — | Projected into canonical spec and generation digest. |
 | `services.cpu.enable` | bool | false | — | Emits beacon.cpu and exportfs.cpu/migd units as applicable. |
 | `services.cpu.exportRoot` | str | "/" | — | exportfs.cpu -r argument. |
-| `services.cpu.migration.allowV3Principal` | bool | true | — | Projected into canonical spec and generation digest. |
 | `services.cpu.migration.cutoverDeadlineMs` | int | 2000 | — | Projected into canonical spec and generation digest. |
 | `services.cpu.migration.enable` | bool | true | — | Emits migd daemon and beacon.mig units when CPU is enabled. |
 | `services.cpu.migration.evacuateOnDrain` | bool | true | — | Projected into canonical spec and generation digest. |
@@ -213,7 +209,7 @@ Total leaf options: **463** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `services.cpu.migration.maxPreCopyRounds` | int | 8 | [E_MIG_ROUNDS_RANGE] | Projected into canonical spec and generation digest. |
 | `services.cpu.migration.mode` | enum ("live" \| "sim") | "live" | — | migd --live or --sim flag. |
 | `services.cpu.migration.stopAndCopyThresholdPages` | int | 256 | — | Projected into canonical spec and generation digest. |
-| `services.cpu.requiredGroups` | list of str | [ "compute" ] | — | Resolves compute beacon group mask. |
+| `services.cpu.requiredGroups` | list of str | [ "compute" ] | — | Projected beacon group labels/GIDs; resolved through the directory. |
 | `services.crlsync.enable` | bool | mesh.join.enable | — | Emits crlsync daemon unit. |
 | `services.crlsync.keyFile` | null or str | null | — | Maps to the crlsync -k argument. |
 | `services.crlsync.pollIntervalSec` | int | 60 | — | Maps to crlsync -i and source arguments. |
@@ -324,7 +320,6 @@ Total leaf options: **463** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `services.enrollsrv.certTtlHours` | int | 720 | — | Maps to enrollsrv serve addr=/lifetime= arguments. |
 | `services.enrollsrv.enable` | bool | services.dmz.enroll.enable | — | Emits enrollsrv daemon unit. |
 | `services.enrollsrv.listenAddr` | str | "tcp!*!17038" | — | Maps to enrollsrv serve addr=/lifetime= arguments. |
-| `services.enrollsrv.offlineV2.enable` | bool | true | — | Projected into canonical spec; enrollsrv unit emitted when enabled. |
 | `services.enrollsrv.ticketStorePath` | str | "/cfg/r9/enroll/tickets" | [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec; enrollsrv unit emitted when enabled. |
 | `services.fossil.beacon.enable` | bool | true | — | Beacon metadata for beacon.fossil (with fossil unit). |
 | `services.fossil.beacon.instance` | str | "main" | — | beacon.fossil -r fossil:<instance>. |
@@ -340,11 +335,11 @@ Total leaf options: **463** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `services.fossil.rbacPolicy` | null or str | null | [E_FOSSIL_RBAC_KEY_REQUIRED] | fossilsrv --rbac/--rbac-key arguments. |
 | `services.fossil.snapshotInterval` | str | "15m" | — | Written to svc/fossil.cfg snaptime -s. |
 | `services.fossil.ventiTarget` | str | services.venti.enable ? "local" : "discover" | [E_FOSSIL_MISSING_LOCAL_VENTI] | Written to svc/fossil.cfg fsys main venti. |
-| `services.gpu.devices` | list of int | [ 0 ] | — | Projected; requiredGroups resolves beacon.gpu group mask. |
+| `services.gpu.devices` | list of int | [ 0 ] | — | Projected into canonical spec and generation digest. |
 | `services.gpu.enable` | bool | false | — | Emits beacon.gpu unit. |
 | `services.gpu.headless` | bool | !services.desktop.enable | — | Adds venus,headless tag to beacon.gpu. |
 | `services.gpu.inferDaemon.enable` | bool | false | — | Emits r9-infer daemon unit when GPU is enabled. |
-| `services.gpu.requiredGroups` | list of str | [ "gpu" ] | — | Projected; requiredGroups resolves beacon.gpu group mask. |
+| `services.gpu.requiredGroups` | list of str | [ "gpu" ] | — | Projected beacon group labels/GIDs; resolved through the directory. |
 | `services.r9sl.enable` | bool | false | — | Emits r9sl unit and svc/r9sl.cfg. |
 | `services.r9sl.initramfs` | str | "/boot/linux/initramfs-waybridge.cpio.zst" | — | Written to svc/r9sl.cfg and r9sl unit arguments. |
 | `services.r9sl.kernel` | str | aarch64 ? "/boot/linux/Image" : "/boot/linux/bzImage" | — | Written to svc/r9sl.cfg and r9sl unit arguments. |
@@ -352,6 +347,19 @@ Total leaf options: **463** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `services.r9sl.seamlessWayland` | bool | true | — | Written to svc/r9sl.cfg and r9sl unit arguments. |
 | `services.r9sl.sharedMounts` | attrs of str | { r9host = "/usr"; } | — | Written as --share arguments and svc/r9sl.cfg lines. |
 | `services.r9sl.vcpus` | int | 4 | — | Written to svc/r9sl.cfg and r9sl unit arguments. |
+| `services.rexec.dom` | null or str | null | [E_REXEC_CONFIG] | Passed to per-call rexexec canonical argv; projected into canonical spec and generation digest. |
+| `services.rexec.enable` | bool | false | [E_REXEC_CONFIG] | Emits listen1 plus per-call rexexec only when enabled; disabled by default so TCP 17009 is not opened. |
+| `services.rexec.epochFloor` | int | 1 | [E_REXEC_CONFIG] | Passed to per-call rexexec canonical argv; projected into canonical spec and generation digest. |
+| `services.rexec.listenAddr` | str | "tcp!*!17009" | [E_REXEC_CONFIG] | listen1 address for the per-call rexexec listener. |
+| `services.rexec.nodeDigest` | null or str | null | [E_REXEC_CONFIG] | Passed to per-call rexexec canonical argv; projected into canonical spec and generation digest. |
+| `services.rexec.profile` | null or str | null | [E_REXEC_CONFIG] | Passed to per-call rexexec canonical argv; projected into canonical spec and generation digest. |
+| `services.rexec.publication` | null or str | null | [E_INLINE_SECRET_FORBIDDEN], [E_REXEC_CONFIG] | Absolute protected-profile/trust paths passed to per-call rexexec; projected into canonical spec and generation digest. |
+| `services.rexec.receipt` | null or str | null | [E_INLINE_SECRET_FORBIDDEN], [E_REXEC_CONFIG] | Absolute protected-profile/trust paths passed to per-call rexexec; projected into canonical spec and generation digest. |
+| `services.rexec.rpc` | null or str | null | [E_INLINE_SECRET_FORBIDDEN], [E_REXEC_CONFIG] | Absolute protected-profile/trust paths passed to per-call rexexec; projected into canonical spec and generation digest. |
+| `services.rexec.service` | enum ("rexec") | "rexec" | [E_REXEC_CONFIG] | Passed to per-call rexexec canonical argv; projected into canonical spec and generation digest. |
+| `services.rexec.uid` | null or str | null | [E_INVALID_UID], [E_REXEC_CONFIG] | Passed to per-call rexexec canonical argv; projected into canonical spec and generation digest. |
+| `services.rexec.user` | null or str | null | [E_REXEC_CONFIG] | Passed to per-call rexexec canonical argv; projected into canonical spec and generation digest. |
+| `services.rexec.witness` | null or str | null | [E_REXEC_CONFIG] | Passed to per-call rexexec canonical argv; projected into canonical spec and generation digest. |
 | `services.roads.crlPublishIntervalSec` | int | 300 | — | Projected into canonical spec and generation digest. |
 | `services.roads.enable` | bool | false | [E_ROADS_ISSUER_REQUIRED] | Emits roadssrv daemon unit. |
 | `services.roads.issuerUrl` | null or str | null | [E_ROADS_ISSUER_REQUIRED] | Projected into canonical spec and generation digest. |
@@ -533,7 +541,7 @@ Total leaf options: **463** (Nix declared == Rust `OPTION_ROOT` == projected int
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
-| `users.principals` | attrs | { } | — | Projected identity map; packages auto-wired into generation set. |
+| `users.principals` | attrs | { } | [E_INVALID_UID] | Projected identity map with full-width canonical decimal UID strings. |
 | `users.users` | attrs | { } | [E_UNKNOWN_PKG] | User packages contribute to generation package set; profiles projected. |
 
-Type-level validation codes `[E_INVALID_ARCH]`, `[E_INVALID_AUTH_MODE]`, `[E_INVALID_ENROLL_METHOD]`, `[E_INVALID_UNLOCK_POLICY]`, `[E_GROUP_BIT_RANGE]`, and `[E_INVALID_COMPRESSION]` are reported by `r9-nixcfg` and mirrored as Nix option-type rejections.
+Type-level validation codes `[E_INVALID_ARCH]`, `[E_INVALID_AUTH_MODE]`, `[E_INVALID_ENROLL_METHOD]`, `[E_INVALID_UNLOCK_POLICY]`, and `[E_INVALID_COMPRESSION]` are reported by `r9-nixcfg` and mirrored as Nix option-type rejections.

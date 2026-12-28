@@ -11,8 +11,9 @@ publish = false
 
 [dependencies]
 beacon = { path = "../beacon" }
-r9-9p = { path = "../r9-9p" }
 crypto = { path = "../../../../../crypto" }
+meshsession = { path = "../meshsession" }
+r9-9p = { path = "../r9-9p" }
 
 [profile.dev]
 panic = "abort"

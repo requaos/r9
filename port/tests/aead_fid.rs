@@ -16,7 +16,7 @@ use port::fid::{
 };
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Once};
 
 /// A boundary-value entry: every field at its maximum, plus the volatile class
 /// byte (D-27).
@@ -1125,6 +1125,13 @@ fn aead_loop_boot_switch_is_exact_and_starts_nothing_by_default() {
 
 #[test]
 fn aead_loop_public_api_reads_a_deterministic_file() {
+    static HOOKS: Once = Once::new();
+    HOOKS.call_once(|| {
+        port::devcons::set_user_hooks(port::devcons::UserHooks {
+            current: || b"glenda".to_vec(),
+            set: |_| {},
+        });
+    });
     let Some(loopback) = port::aead_loop::start("aeadloop=1") else {
         panic!("the exact aeadloop=1 token must start the loopback");
     };

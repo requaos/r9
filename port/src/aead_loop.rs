@@ -1185,7 +1185,7 @@ struct PendingStreamRead {
 /// server-handle map, the tags awaiting a new-fid reply, the raw link halves
 /// the live re-key pump drives, and the factotum seam for each exchange.
 pub(crate) struct ClientSealed {
-    attach_cap: Option<zeroize::Zeroizing<[u8; 32]>>,
+    attach_cap: Lock<Option<zeroize::Zeroizing<[u8; 32]>>>,
     session: Lock<Session>,
     handles: Lock<Vec<(u32, [u8; 8])>>,
     pending: Lock<Vec<(u16, PendingNewFid)>>,
@@ -1214,7 +1214,7 @@ impl ClientSealed {
         volatility: Option<Arc<Volatility>>,
     ) -> ClientSealed {
         ClientSealed {
-            attach_cap: None,
+            attach_cap: Lock::new("aeadloop-client-attach-cap", None),
             session: Lock::new("aeadloop-client-session", session),
             handles: Lock::new("aeadloop-client-handles", Vec::new()),
             pending: Lock::new("aeadloop-client-pending", Vec::new()),
@@ -1233,6 +1233,16 @@ impl ClientSealed {
             routes: Lock::new("aeadloop-client-routes", None),
             me: Lock::new("aeadloop-client-me", Weak::new()),
         }
+    }
+
+    fn attach_cap(&self) -> Option<[u8; 32]> {
+        let node = LockNode::new();
+        self.attach_cap.lock(&node).as_ref().map(|token| **token)
+    }
+
+    fn set_attach_cap(&self, token: [u8; 32]) {
+        let node = LockNode::new();
+        *self.attach_cap.lock(&node) = Some(zeroize::Zeroizing::new(token));
     }
 
     fn enable_multipath_routes(
@@ -1686,6 +1696,30 @@ impl ClientSealed {
 }
 
 impl SealedTransport for ClientSealed {
+    fn fence(&self) -> Result<()> {
+        let old_r = {
+            let node = LockNode::new();
+            Arc::clone(&*self.raw_r.lock(&node))
+        };
+        let old_w = {
+            let node = LockNode::new();
+            Arc::clone(&*self.raw_w.lock(&node))
+        };
+        {
+            let node = LockNode::new();
+            old_r.lock(&node).close_chan();
+        }
+        if !Arc::ptr_eq(&old_r, &old_w) {
+            let node = LockNode::new();
+            old_w.lock(&node).close_chan();
+        }
+        Ok(())
+    }
+
+    fn set_attach_token(&self, token: [u8; 32]) {
+        ClientSealed::set_attach_cap(self, token);
+    }
+
     fn swap_transport(
         &self,
         session: Session,
@@ -2153,8 +2187,11 @@ impl MntIo for SealedWriteIo {
         } else {
             None
         };
+        let selector = if typ == wire::TATTACH { opts.resume_selector } else { None };
+        let attach_cap = if typ == wire::TATTACH { self.sealed.attach_cap() } else { None };
         let exts = crate::chan::tlv::Exts {
-            cap_token: if typ == wire::TATTACH { self.sealed.attach_cap.as_deref() } else { None },
+            cap_token: attach_cap.as_ref(),
+            resume_selector: selector.as_ref(),
             qid_volatility: volatile.then_some(QidVolatility {
                 class: 0x80,
                 lease_gen: 0,
@@ -2494,7 +2531,10 @@ fn wrap_sealed_with_features(
         Arc::clone(&raw_r),
         Some(Arc::clone(&volatility)),
     );
-    client.attach_cap = attach_cap;
+    {
+        let node = LockNode::new();
+        *client.attach_cap.lock(&node) = attach_cap;
+    }
     let sealed = Arc::new(client);
     sealed.settle_self();
     let sealed_r: Box<dyn MntIo> = Box::new(SealedReadIo {
@@ -2555,49 +2595,32 @@ pub(crate) fn finish_mount(
     Ok(mnt)
 }
 
-/// Finish a live `9P2000.aead` client mount whose session secret comes from
-/// a real Noise exchange: `begin` yields Msg1, the server's `Tread` reply
-/// carries Msg2, `exchange` consumes it to `done`, and the secret is
-/// returned by `session_secret`.  The fixed-seam [`finish_mount`] is
-/// unchanged.
-pub(crate) fn finish_mount_noise(
+/// Finish a canonical certified client mount over the protected-profile RPC.
+/// The factotum transport speaks bounded segmented RPC; no fixed seam exists.
+pub(crate) fn finish_mount_protected(
     io_r: alloc::boxed::Box<dyn MntIo>,
     io_w: alloc::boxed::Box<dyn MntIo>,
-    offer: u32,
     mut factotum: Box<dyn FactotumRpcChan>,
+    profile: &str,
+    user: &[u8],
 ) -> Result<Arc<Mnt>> {
-    let negotiated = Mnt::negotiate_dialect(io_r, io_w, offer, Dialect::Aead)?;
-    let Negotiated::Aead(handoff) = negotiated else {
-        return Err("aead: an aead negotiation returned a plain session");
-    };
-    let msize = handoff.msize;
-    let features = handoff.negotiated_features();
-    let epoch = rversion_epoch(&handoff.rversion)?;
-    let config = TransportConfig { msize, datagram_mesh: false, ..TransportConfig::default() };
-    let (mut handshake, mut raw_r, mut raw_w) =
-        handoff.into_handshake(Role::Client, config);
-    let msg1 = factotum.begin(Role::Client).map_err(|_| "aead: factotum begin refused")?;
-    plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tauth_frame()?, wire::RAUTH, msize)?;
-    plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &twrite_frame(&msg1)?, wire::RWRITE, msize)?;
-    let rread = plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tread_frame()?, wire::RREAD, msize)?;
-    let msg2 = rread_data(&rread)?;
-    factotum.exchange(&msg2).map_err(|_| "aead: factotum exchange refused")?;
-    let secret = factotum.session_secret().map_err(|_| "aead: factotum secret refused")?;
-    let peer = factotum.peer_node();
-    let session = handshake.finish(secret);
-    let mnt = wrap_sealed_with_features(session, Some(factotum), None, raw_r, raw_w, msize, features);
-    mnt.set_ras_peer_node(peer);
-    mnt.set_ras_subscription_epoch(epoch);
-    Ok(mnt)
+    let agent = r9_identity_transport::Rpc::new(
+        |line: &[u8]| {
+            factotum
+                .rpc(line)
+                .map_err(|_| alloc::string::String::from("aead: factotum rpc refused"))
+        },
+        4096,
+    )
+    .map_err(|_| "aead: factotum rpc refused")?;
+    finish_certified(io_r, io_w, agent, profile, user)
 }
 
 mod certified;
 pub(crate) use certified::finish_certified;
 
-/// The fresh SealRebind: negotiate, finish the plain afid exchange and the
-/// Noise handshake over new halves, swap the live mount's transport in place,
-/// replay `Treclaim` for every active handle, and resume every open
-/// `Tstream` at its last committed byte cursor.
+/// The fixed-secret loopback rebind used by the gate-only `#M` test device.
+#[cfg(test)]
 pub(crate) fn rebind_mount(
     mnt: &Mnt,
     io_r: alloc::boxed::Box<dyn MntIo>,
@@ -2637,43 +2660,170 @@ pub(crate) fn rebind_mount(
     Ok(())
 }
 
-/// The factotum-certified rebind: a fresh `Noise_IKpsk2` exchange over the
-/// new link yields the session secret, then the same swap/reclaim/resume.
-pub(crate) fn rebind_mount_noise(
+fn read_sealed_frame(io: &mut dyn MntIo, msize: u32, timeout_ms: u64) -> Result<Vec<u8>> {
+    let mut prefix = [0u8; 4];
+    read_exact_deadline(io, &mut prefix, timeout_ms)?;
+    let size = u32::from_le_bytes(prefix) as usize;
+    if !(chan::MIN_PACKET_LEN..=msize as usize).contains(&size) {
+        return Err("aead: bad sealed adoption frame size");
+    }
+    let mut frame = alloc::vec![0u8; size];
+    frame[..4].copy_from_slice(&prefix);
+    read_exact_deadline(io, &mut frame[4..], timeout_ms)?;
+    Ok(frame)
+}
+
+/// Complete the selector-bearing adoption `Tattach` on the fresh certified
+/// session before the mount transport is touched.  The server ignores the
+/// new-fid semantics for this handshake and returns the rotated selector in
+/// the authenticated `Rattach` extension.
+fn adoption_attach(
+    session: &mut Session,
+    raw_r: &mut dyn MntIo,
+    raw_w: &mut dyn MntIo,
+    msize: u32,
+    user: &[u8],
+    cap_token: &[u8; 32],
+    selector: &[u8; 32],
+) -> Result<[u8; 32]> {
+    const ADOPT_TAG: u16 = 1;
+    let body = encoded_body(&Msg::Tattach {
+        fid: 0,
+        afid: crate::chan::NOFID,
+        uname: user.to_vec(),
+        aname: Vec::new(),
+    })?;
+    let exts = tlv::Exts {
+        cap_token: Some(cap_token),
+        resume_selector: Some(selector),
+        ..tlv::Exts::default()
+    };
+    let packet = session
+        .seal_lane(MeshLane::Control, wire::TATTACH, ADOPT_TAG, [0u8; 8], &exts, &body, now())
+        .map_err(|_| "aead: adoption attach seal refused")?;
+    let written = raw_w.write_msg(&packet)? as usize;
+    if written != packet.len() {
+        return Err("aead: short adoption attach write");
+    }
+    let mut packet = read_sealed_frame(raw_r, msize, 30_000)?;
+    let (ext_mask, tlvs) = {
+        let unverified = wire::Unverified::new(&mut packet, msize)?;
+        let verified = session
+            .open_lane(MeshLane::Control, unverified, now(), true)
+            .map_err(|_| "aead: adoption attach reply refused")?;
+        if verified.header().tag != ADOPT_TAG {
+            return Err("aead: adoption attach reply tag mismatch");
+        }
+        let typ = verified.header().typ;
+        if typ == wire::RERROR {
+            return Err("aead: rebind adoption refused");
+        }
+        if typ != wire::RATTACH {
+            return Err("aead: adoption attach reply is not Rattach");
+        }
+        match msg::decode_body(typ, verified.body()) {
+            Ok(Msg::Rattach { .. }) => {}
+            _ => return Err("aead: malformed adoption Rattach"),
+        }
+        (verified.header().ext_mask, verified.tlvs().to_vec())
+    };
+    let extension = tlv::WireExtensions { mask: ext_mask, tlvs };
+    match crate::devmnt::resume_selector_from_extensions(&extension)? {
+        Some(next) => Ok(next),
+        None => Err("aead: adoption Rattach omitted resume selector"),
+    }
+}
+
+/// The fresh SealRebind: negotiate, finish the plain afid exchange and the
+/// canonical certified handshake over new halves, complete the authenticated
+/// selector-bearing adoption attach, fence the old transport, swap the live
+/// mount in place, rotate the selector, refresh reclaim tokens, reclaim every
+/// active handle, and resume every open stream at its committed cursor.
+pub(crate) fn rebind_mount_protected(
     mnt: &Mnt,
     io_r: alloc::boxed::Box<dyn MntIo>,
     io_w: alloc::boxed::Box<dyn MntIo>,
     offer: u32,
     mut factotum: Box<dyn FactotumRpcChan>,
+    profile: &str,
+    user: &[u8],
 ) -> Result<()> {
-    let negotiated = Mnt::negotiate_dialect(io_r, io_w, offer, Dialect::Aead)?;
-    let Negotiated::Aead(handoff) = negotiated else {
-        return Err("aead: a plain negotiation cannot rebind a sealed mount");
-    };
-    let msize = handoff.msize;
-    let epoch = rversion_epoch(&handoff.rversion)?;
-    let config = TransportConfig { msize, datagram_mesh: false, ..TransportConfig::default() };
-    let (mut handshake, mut raw_r, mut raw_w) =
-        handoff.into_handshake(Role::Client, config);
-    let msg1 = factotum.begin(Role::Client).map_err(|_| "aead: factotum begin refused")?;
-    plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tauth_frame()?, wire::RAUTH, msize)?;
-    plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &twrite_frame(&msg1)?, wire::RWRITE, msize)?;
-    let rread = plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tread_frame()?, wire::RREAD, msize)?;
-    let msg2 = rread_data(&rread)?;
-    factotum.exchange(&msg2).map_err(|_| "aead: factotum exchange refused")?;
-    let secret = factotum.session_secret().map_err(|_| "aead: factotum secret refused")?;
-    let cap_token = factotum.cap_token();
-    let session = handshake.finish(secret);
-    let raw_w = Arc::new(Lock::new("aeadloop-rebind-raw-w", raw_w));
-    let raw_r = Arc::new(Lock::new("aeadloop-rebind-raw-r", raw_r));
     let transport = mnt.sealed_transport().ok_or("aead: rebind on a plain mount")?;
-    transport.swap_transport(session, Arc::clone(&raw_r), Arc::clone(&raw_w))?;
-    let sealed_r = transport.sealed_reader(Arc::clone(&raw_r));
-    let sealed_w = transport.sealed_writer(Arc::clone(&raw_w));
-    mnt.rebind(sealed_r, sealed_w)?;
-    if let Some(token) = cap_token {
-        mnt.refresh_reclaim_tokens(token);
+    let owner = mnt.session_user().ok_or("aead: mount has no mapped user")?;
+    let requested = if user.is_empty() {
+        crate::devcons::current_user()?
+    } else {
+        user.to_vec()
+    };
+    if requested != owner {
+        return Err("aead: rebind user does not match the mount");
     }
+    let selector = mnt.resume_selector().ok_or("aead: no resume selector for rebind")?;
+    if mnt.msize() == 0 {
+        return Err("aead: invalid mount msize");
+    }
+    let existing_peer = mnt.ras_peer_node();
+    let (next_selector, peer_node, epoch, cap_token) = mnt.rebind_sealed_with(|| {
+        let agent = r9_identity_transport::Rpc::new(
+            |line: &[u8]| {
+                factotum
+                    .rpc(line)
+                    .map_err(|_| alloc::string::String::from("aead: factotum rpc refused"))
+            },
+            4096,
+        )
+        .map_err(|_| "aead: factotum rpc refused")?;
+        let done = certified::complete_certified(io_r, io_w, agent, profile, &owner, offer)?;
+        let certified::CompletedCertified {
+            mut session,
+            cap_token,
+            peer_node,
+            epoch,
+            features,
+            msize,
+            mut raw_r,
+            mut raw_w,
+            user: done_user,
+        } = done;
+        if done_user != owner {
+            return Err("aead: rebind identity mismatch");
+        }
+        if mnt.msize() != msize {
+            return Err("aead: rebind changed negotiated msize");
+        }
+        if let Some(peer) = existing_peer
+            && peer != peer_node
+        {
+            return Err("aead: rebind peer mismatch");
+        }
+        session.set_features(features);
+        let next_selector = adoption_attach(
+            &mut session,
+            &mut *raw_r,
+            &mut *raw_w,
+            msize,
+            &owner,
+            &cap_token,
+            &selector,
+        )?;
+        if next_selector == selector {
+            return Err("aead: resume selector was not rotated");
+        }
+        let raw_r = Arc::new(Lock::new("aeadloop-rebind-raw-r", raw_r));
+        let raw_w = Arc::new(Lock::new("aeadloop-rebind-raw-w", raw_w));
+        Ok((
+            Arc::clone(&transport),
+            session,
+            raw_r,
+            raw_w,
+            (next_selector, peer_node, epoch, cap_token),
+        ))
+    })?;
+    mnt.set_resume_selector(next_selector);
+    mnt.set_ras_peer_node(Some(peer_node));
+    mnt.set_ras_subscription_epoch(epoch);
+    transport.set_attach_token(cap_token);
+    mnt.refresh_reclaim_tokens(cap_token);
     mnt.reclaim_all(epoch)?;
     mnt.reopen_streams()?;
     Ok(())
@@ -2690,18 +2840,6 @@ fn rversion_epoch(frame: &[u8]) -> Result<u16> {
         Msg::Rversion { epoch, .. } => Ok(epoch.unwrap_or(0)),
         _ => Err("aead: the rebind reply is not an Rversion"),
     }
-}
-
-fn rread_data(frame: &[u8]) -> Result<Vec<u8>> {
-    if frame.len() < 11 || frame[4] != wire::RREAD {
-        return Err("aead: the exchange reply is not an Rread");
-    }
-    let Msg::Rread { data } = msg::decode_body(wire::RREAD, &frame[7..])
-        .map_err(|_| "aead: malformed exchange Rread")?
-    else {
-        return Err("aead: the exchange reply is not an Rread");
-    };
-    Ok(data)
 }
 
 /// Build the full loopback: the server (real `FidTable` + real `Session`)
@@ -3226,62 +3364,47 @@ mod tests {
         (Box::new(PlainVersionIo { rx: Arc::clone(&rx) }), Box::new(PlainVersionIo { rx }))
     }
 
-    /// `mount(2)`'s `MAEAD` leg end to end: spec, Noise bootstrap through a
-    /// (fake) factotum, sealed Tattach and read, `#m` registration, session
-    /// reuse, plain-session refusal, and the factotum kept for re-keys.
+    /// `mount(2)`'s `MAEAD` leg refuses plain servers, requires a canonical
+    /// protected profile, and keeps no factotum conversation on failure.
     #[test]
-    fn maead_mount_seals_attaches_registers_reuses_and_refuses_plain() {
+    fn maead_mount_requires_canonical_profile_and_refuses_plain() {
         use core::sync::atomic::Ordering::SeqCst;
         let _g = global_guard();
         reset_global();
         assert_eq!(
             crate::mesh::parse_aead_spec(b"dom=mesh role=server").err(),
             Some("mount: unknown aead spec attribute"),
-            "the spec takes dom, node and aname only"
+            "the spec rejects unknown attributes"
         );
-        let spec = crate::mesh::parse_aead_spec(b"dom=mesh node=0a").expect("spec");
-        let table = Arc::new(FidTable::synthetic(domain_key(), 1));
-        let (io_r, io_w) = rebind_link(&table);
-        let (factotum, begins, dropped) = fake_factotum();
-        let mnt = crate::mesh::aead_session(None, false, || Ok((io_r, io_w, factotum)))
-            .expect("the MAEAD bootstrap seals the session");
-        assert!(mnt.sealed_transport().is_some(), "the session is 9P2000.aead");
-        assert_eq!(begins.load(SeqCst), 1, "one Noise start");
-
-        let root = crate::mesh::aead_attach(&mnt, &spec).expect("the sealed Tattach");
-        assert_eq!(read_file(&root, 0), expected_file(0), "the sealed mount serves the file");
-        assert_eq!(crate::mesh::registered_count(&mnt), 1, "the mount joined #m");
-        let second = crate::mesh::aead_attach(&mnt, &spec).expect("a second attach");
-        assert_eq!(crate::mesh::registered_count(&mnt), 1, "one record per session");
-
-        let reused = crate::mesh::aead_session(Some(Arc::clone(&mnt)), false, || {
-            panic!("a sealed session is reused, never re-negotiated")
-        })
-        .expect("reuse");
-        assert!(Arc::ptr_eq(&reused, &mnt));
-        assert!(!dropped.load(SeqCst), "the mount keeps its factotum conversation for the re-key");
-
-        let (plain_r, plain_w) = plain_link();
-        let plain = Arc::new(Mnt::negotiate(plain_r, plain_w, 8192).expect("a plain session"));
-        assert_eq!(
-            crate::mesh::aead_session(Some(plain), false, || panic!("no bootstrap over a plain session"))
-                .err(),
-            Some("mount: fd already carries a plain 9P session")
-        );
+        let spec = crate::mesh::parse_aead_spec(b"profile=import aname=/usr/glenda")
+            .expect("spec");
         let (plain_r, plain_w) = plain_link();
         let (factotum, begins, dropped) = fake_factotum();
         assert_eq!(
-            crate::mesh::aead_session(None, false, || Ok((plain_r, plain_w, factotum))).err(),
+            crate::mesh::aead_session(None, false, || Ok((
+                Box::new(UnusedIo) as Box<dyn MntIo>,
+                Box::new(UnusedIo) as Box<dyn MntIo>,
+                factotum,
+                b"".to_vec(),
+            )))
+            .err(),
+            Some("mesh: canonical profile required")
+        );
+        let (factotum, begins2, dropped2) = fake_factotum();
+        assert_eq!(
+            crate::mesh::aead_session(None, false, || Ok((plain_r, plain_w, factotum, spec.profile.clone()))).err(),
             Some("devmnt: server answered plain 9P2000 to a 9P2000.aead offer"),
             "a plain server fails closed"
         );
-        assert_eq!(begins.load(SeqCst), 0, "no Noise start before the dialect is agreed");
-        assert!(dropped.load(SeqCst), "a failed bootstrap keeps no factotum");
+        assert_eq!(begins.load(SeqCst), 0, "no factotum start before valid input");
+        assert_eq!(begins2.load(SeqCst), 0, "no factotum start before dialect agreement");
+        assert!(dropped.load(SeqCst) && dropped2.load(SeqCst), "failed bootstrap keeps no factotum");
+    }
 
-        crate::namec::close_chan(&second);
-        crate::namec::close_chan(&root);
-        drop((second, root, reused));
-        reset_global();
+    struct UnusedIo;
+    impl MntIo for UnusedIo {
+        fn write_msg(&mut self, _: &[u8]) -> Result<u64> { Err("unused") }
+        fn read_some(&mut self, _: &mut [u8]) -> Result<u64> { Err("unused") }
     }
 
     #[test]
@@ -3339,43 +3462,6 @@ mod tests {
         );
         assert_eq!(mnt.stream_committed(file_fid, id), full.len() as u64);
         mnt.stream_fin(file_fid, id).expect("finish the resumed stream");
-        drop(loopback);
-        reset_global();
-    }
-
-    #[test]
-    fn aead_loop_noise_rebind_without_capability_token_preserves_reclaim_tokens() {
-        use core::sync::atomic::Ordering::SeqCst;
-        let _g = global_guard();
-        reset_global();
-        let table = Arc::new(FidTable::synthetic(domain_key(), 1));
-        let loopback = build_with(test_secret(), Arc::clone(&table), CLIENT_ID)
-            .expect("the first loopback mounts");
-        let mnt = loopback.root.mnt.clone().expect("the root is a mounted chan");
-        let root_fid = **loopback.root.mnt_fid.as_ref().expect("the root carries a fid");
-        let (data_fid, _) = mnt.walk(root_fid, b"data0").expect("walk data0");
-        let old_handle = mnt.sealed_handle_for_test(data_fid).expect("data handle");
-        let old_token = mnt.sealed_token_for_test(data_fid).expect("data reclaim token");
-
-        table.set_epoch(2);
-        let (io_r, io_w) = rebind_link(&table);
-        let (factotum, begins, _dropped) = fake_factotum();
-        rebind_mount_noise(&mnt, io_r, io_w, 0, factotum).expect("the Noise transport rebinds");
-        assert_eq!(begins.load(SeqCst), 1, "one fresh Noise exchange");
-        assert_eq!(
-            mnt.sealed_token_for_test(data_fid),
-            Some(old_token),
-            "a handshake with no capability token leaves the reclaim tokens intact"
-        );
-        assert_ne!(
-            mnt.sealed_handle_for_test(data_fid).expect("reclaimed handle"),
-            old_handle,
-            "reclaim moves the handle to the new epoch"
-        );
-        assert_eq!(
-            mnt.read(data_fid, 0, 8).expect("read after Noise rebind"),
-            expected_file(0)[..8]
-        );
         drop(loopback);
         reset_global();
     }
@@ -3966,5 +4052,628 @@ mod tests {
             sealed.sealed_reads.lock(&LockNode::new()).is_empty(),
             "failed read_sealed_page must cancel its sealed_reads entry"
         );
+    }
+}
+
+#[cfg(test)]
+mod certified_rebind_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use alloc::collections::VecDeque;
+    use crate::dat::ORDWR;
+    use crate::devmnt::MntAuthError;
+    use crate::exportfs::{
+        CertifiedExport, ExportAuthority, ExportSession, ExportVfs, ResumeAdopter, ResumedExport,
+        ServerBootstrapDriver, SimpleVfs,
+    };
+    use crate::mcslock::{Lock, LockNode};
+    use crypto::identity::{
+        AuthorityKey, BundledCertificate, CertificateFields, CertificateRef, CrlFields, CrlState,
+        Domain, IssuerId, KeyId, ParsedCredential, RootPin, Serial, Subject, Uid, VerifiedCrl,
+        GROUP_LIMITS, directory,
+    };
+    use crypto::key::{DalekEd25519, Ed25519Signer, Key};
+    use crypto::mac::Blake3;
+    use ds::idset64::IdSet64;
+    use r9_identity_transport::{Body, Kind, Part};
+    use r9_rbac::membership::{PolicyLimits, writer::{Mapping, Policy, Provider, VerifiedLabels}};
+
+    const WIDE: u64 = 4_294_967_297;
+
+    #[derive(Clone, Copy)]
+    struct FixtureIds {
+        cap: [u8; 32],
+        secret: [u8; 32],
+    }
+
+    struct TestAuthority;
+
+    impl ExportAuthority for TestAuthority {
+        fn current(&self, _binding: &CertifiedExport) -> bool {
+            true
+        }
+        fn permits(&self, _binding: &CertifiedExport, _base: &[u8], message: &Msg) -> bool {
+            matches!(
+                message,
+                Msg::Tattach { .. }
+                    | Msg::Twalk { .. }
+                    | Msg::Topen { .. }
+                    | Msg::Tread { .. }
+                    | Msg::Twrite { .. }
+                    | Msg::Tcreate { .. }
+                    | Msg::Tremove { .. }
+                    | Msg::Tstat { .. }
+                    | Msg::Twstat { .. }
+                    | Msg::Tclunk { .. }
+                    | Msg::Tflush { .. }
+                    | Msg::Tsync { .. }
+                    | Msg::Tstream { .. }
+            )
+        }
+    }
+
+    fn fixture_fields() -> (RootPin, CertificateFields, IdSet64) {
+        let seed = [3u8; 32];
+        let pin = RootPin {
+            domain: Domain::from_name("test"),
+            key: AuthorityKey {
+                issuer_id: IssuerId::new([1; 16]).unwrap(),
+                kid: KeyId::new(5).unwrap(),
+                ed25519_pub: DalekEd25519.pubkey_from_seed(&seed),
+            },
+        };
+        let uid = Uid::new(WIDE).unwrap();
+        let groups = IdSet64::from_sorted_unique(&[WIDE]).unwrap();
+        let fields = CertificateFields {
+            reference: CertificateRef {
+                domain: pin.domain,
+                issuer_id: pin.key.issuer_id,
+                serial: Serial::new(WIDE).unwrap(),
+            },
+            issuer_kid: pin.key.kid,
+            subject: Subject::User(uid),
+            static_x25519_pub: [15; 32],
+            beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[9; 32]),
+            valid_from: 1,
+            expires: 20,
+        };
+        (pin, fields, groups)
+    }
+
+    fn test_node_id() -> [u8; 16] {
+        fixture_fields().1.node_id().0
+    }
+
+    fn bind_test_certified(export: &mut ExportSession, cap: [u8; 32]) -> crate::Result<()> {
+        let seed = [3u8; 32];
+        let (pin, fields, groups) = fixture_fields();
+        let domain = pin.domain;
+        let uid = Uid::new(WIDE).unwrap();
+        let static_pub = fields.static_x25519_pub;
+        let parsed = ParsedCredential::new(
+            BundledCertificate::sign(fields, &groups, &seed).unwrap(),
+            None,
+        )
+        .map_err(|_| "mesh: test credential failed")?;
+        let list = CrlFields { seq: 1, min_valid_epoch: 1, current_epoch: 9 }
+            .sign(&pin, &IdSet64::new(), &[], &seed)
+            .map_err(|_| "mesh: test crl failed")?;
+        let state = CrlState::restore(
+            VerifiedCrl::verify(&list, &pin, 100).map_err(|_| "mesh: test crl verify failed")?,
+        );
+        let peer = parsed
+            .verify(&pin, &static_pub, 9, &state.fresh(100).map_err(|_| "mesh: test crl stale")?)
+            .map_err(|_| "mesh: test credential verify failed")?;
+        let users = b"4294967297:ada::\ng4294967297:import::\n";
+        let sig = directory::sign(&pin, 1, users, &seed).map_err(|_| "mesh: test directory")?;
+        let labels = VerifiedLabels::verify_users(&pin, "test", &sig, users, 1)
+            .map_err(|_| "mesh: test labels failed")?;
+        let limits = PolicyLimits { image_bytes: 4096, referenced_bytes: 4096, sets: GROUP_LIMITS };
+        let image = Policy {
+            domain,
+            sequence: WIDE,
+            issued_epoch: 1,
+            min_valid_epoch: 1,
+            providers: vec![Provider {
+                slot: 0,
+                origin: domain,
+                enabled: true,
+                ceiling: groups.clone(),
+            }],
+            mappings: vec![Mapping {
+                slot: 0,
+                uid,
+                mapped_uid: uid,
+                projected: groups.clone(),
+            }],
+            projections: vec![],
+        }
+        .sign(&labels, &seed, limits)
+        .map_err(|_| "mesh: test policy sign failed")?;
+        let policy = labels
+            .verify_policy(&image, 9, 1, limits)
+            .map_err(|_| "mesh: test policy verify failed")?;
+        let effective = policy.resolve(0, &peer).map_err(|_| "mesh: test resolve failed")?;
+        let mut frame = alloc::vec![0u8; groups.encoded_len().unwrap()];
+        groups.encode_into(&mut frame).map_err(|_| "mesh: test group frame")?;
+        let mut grant = alloc::vec![0u8; 144];
+        grant[..8].copy_from_slice(b"R9GRANT\0");
+        grant[8..12].copy_from_slice(&(144 + frame.len() as u32).to_le_bytes());
+        grant[12] = 3;
+        grant[14] = 9;
+        grant[16..32].copy_from_slice(&domain.0);
+        grant[32..48].copy_from_slice(pin.key.issuer_id.as_bytes());
+        grant[48..56].copy_from_slice(&WIDE.to_le_bytes());
+        grant[56..64].copy_from_slice(&WIDE.to_le_bytes());
+        grant[64..80].copy_from_slice(&domain.0);
+        let mut h = Blake3::new();
+        h.update(b"r9 mesh groups\0");
+        h.update(&domain.0);
+        h.update(&frame);
+        grant[80..112].copy_from_slice(&h.finalize());
+        grant[112..144].copy_from_slice(&cap);
+        grant.extend_from_slice(&frame);
+        export
+            .bind_certified(
+                &peer,
+                &effective,
+                &grant,
+                Arc::new(TestAuthority) as Arc<dyn ExportAuthority>,
+            )
+            .map_err(|_| "mesh: test bind failed")
+    }
+
+    struct MockClientFacto {
+        secret: [u8; 32],
+        cap: [u8; 32],
+        peer: [u8; 16],
+        reads: usize,
+    }
+
+    impl MockClientFacto {
+        fn new(fixture: FixtureIds, peer: [u8; 16]) -> Self {
+            Self { secret: fixture.secret, cap: fixture.cap, peer, reads: 0 }
+        }
+    }
+
+    fn reply_part(kind: Kind, payload: &[u8]) -> Vec<u8> {
+        let body = Body::new(kind, payload.to_vec()).expect("valid identity body");
+        let mut out = alloc::vec![0u8; 4096];
+        let (len, sent) = Part::Reply.encode(&body, 0, &mut out).expect("part encodes");
+        assert_eq!(sent, payload.len());
+        out.truncate(len);
+        out
+    }
+
+    impl FactotumRpcChan for MockClientFacto {
+        fn rpc(&mut self, request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+            if request.starts_with(b"start ") {
+                return Ok(b"ok".to_vec());
+            }
+            if request == b"read" {
+                if self.reads == 0 {
+                    self.reads += 1;
+                    return Ok(reply_part(Kind::Msg1, &alloc::vec![0u8; 448]));
+                }
+                self.reads += 1;
+                let mut done = alloc::vec![0u8; 80];
+                done[..32].copy_from_slice(&self.secret);
+                done[32..64].copy_from_slice(&self.cap);
+                done[64..80].copy_from_slice(&self.peer);
+                return Ok(reply_part(Kind::ClientDone, &done));
+            }
+            if request.starts_with(b"part ") {
+                return Ok(b"ok".to_vec());
+            }
+            Err(MntAuthError::Protocol)
+        }
+        fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
+            Err(MntAuthError::NoSecret)
+        }
+    }
+
+    struct MockServerFacto {
+        secret: [u8; 32],
+        cap: [u8; 32],
+        node_id: [u8; 16],
+    }
+
+    impl FactotumRpcChan for MockServerFacto {
+        fn rpc(&mut self, _request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+            Err(MntAuthError::Protocol)
+        }
+        fn exchange(&mut self, _inbound: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+            Ok(alloc::vec![0u8; 240])
+        }
+        fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
+            Ok(Key::from_bytes(self.secret))
+        }
+        fn peer_node(&mut self) -> Option<[u8; 16]> {
+            Some(self.node_id)
+        }
+        fn cap_token(&mut self) -> Option<[u8; 32]> {
+            Some(self.cap)
+        }
+        fn certify_export(
+            &mut self,
+            export: &mut ExportSession,
+        ) -> core::result::Result<(), MntAuthError> {
+            bind_test_certified(export, self.cap).map_err(|_| MntAuthError::Protocol)
+        }
+    }
+
+    struct TestResumeAdopter {
+        detached: Lock<Option<(ExportSession, Box<dyn ExportVfs>)>>,
+        expected: [u8; 32],
+        rotated: [u8; 32],
+        calls: AtomicUsize,
+    }
+
+    impl TestResumeAdopter {
+        fn new(
+            expected: [u8; 32],
+            rotated: [u8; 32],
+            session: ExportSession,
+            vfs: Box<dyn ExportVfs>,
+        ) -> Self {
+            Self {
+                detached: Lock::new("test-resume-detached", Some((session, vfs))),
+                expected,
+                rotated,
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn remaining(&self) -> bool {
+            let node = LockNode::new();
+            self.detached.lock(&node).is_some()
+        }
+    }
+
+    impl ResumeAdopter for TestResumeAdopter {
+        fn adopt_resume(
+            &self,
+            session: &mut ExportSession,
+            binding: &CertifiedExport,
+            selector: [u8; 32],
+            _now: u64,
+        ) -> crate::Result<ResumedExport> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if selector != self.expected {
+                return Err("mesh: unknown resume selector");
+            }
+            if session.certified_binding().as_ref() != Some(binding) {
+                return Err("mesh: resume identity mismatch");
+            }
+            let entry = {
+                let node = LockNode::new();
+                self.detached.lock(&node).take()
+            };
+            let Some((old, vfs)) = entry else {
+                return Err("mesh: unknown resume selector");
+            };
+            session.adopt_certified_export_state(old)?;
+            Ok(ResumedExport { vfs, selector: self.rotated })
+        }
+    }
+
+    struct MockServerState {
+        driver: Option<ServerBootstrapDriver>,
+        export: Option<ExportSession>,
+        vfs: Option<Box<dyn ExportVfs>>,
+        factotum: MockServerFacto,
+        rx: VecDeque<u8>,
+        initial_selector: Option<[u8; 32]>,
+        adopter: Option<Arc<dyn ResumeAdopter>>,
+        reclaims: usize,
+        tattachs: usize,
+        frames: usize,
+        errors: usize,
+    }
+
+    impl MockServerState {
+        fn handle(&mut self, buf: &[u8]) {
+            self.frames += 1;
+            if self.driver.is_some() {
+                let mut driver = self.driver.take().expect("driver");
+                match driver.on_plain_frame(buf, &mut self.factotum) {
+                    Ok((reply, session, _)) => {
+                        self.rx.extend(reply);
+                        if let Some(mut session) = session {
+                            if let Some(selector) = self.initial_selector {
+                                session.set_resume_selector(Some(selector));
+                            }
+                            if let Some(adopter) = &self.adopter {
+                                session.set_resume_adopter(Arc::clone(adopter));
+                            }
+                            self.export = Some(*session);
+                        } else {
+                            self.driver = Some(driver);
+                        }
+                    }
+                    Err(_) => self.errors += 1,
+                }
+                return;
+            }
+            let frame = buf.to_vec();
+            if frame.len() >= chan::HEADER_LEN
+                && let Ok(header) = <&[u8; chan::HEADER_LEN]>::try_from(&frame[..chan::HEADER_LEN])
+            {
+                let header = wire::Header::decode(header);
+                if header.typ == wire::TRECLAIM {
+                    self.reclaims += 1;
+                }
+                if header.typ == wire::TATTACH {
+                    self.tattachs += 1;
+                }
+            }
+            let Self { export, vfs, factotum, rx, errors, .. } = self;
+            let Some(export) = export.as_mut() else {
+                *errors += 1;
+                return;
+            };
+            let Some(mut vfs_now) = vfs.take() else {
+                *errors += 1;
+                return;
+            };
+            let mut packet = frame;
+            let result = export.handle_packet(&mut packet, &mut *vfs_now, super::now(), factotum);
+            if let Some(adopted) = export.take_adopted_vfs() {
+                vfs_now = adopted;
+            }
+            match result {
+                Ok(replies) => {
+                    for reply in replies {
+                        rx.extend(reply);
+                    }
+                }
+                Err(_) => *errors += 1,
+            }
+            *vfs = Some(vfs_now);
+        }
+    }
+
+    struct MockIo {
+        state: Arc<Lock<MockServerState>>,
+        close: Arc<AtomicUsize>,
+    }
+
+    impl MntIo for MockIo {
+        fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+            let node = LockNode::new();
+            self.state.lock(&node).handle(buf);
+            Ok(buf.len() as u64)
+        }
+        fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
+            let node = LockNode::new();
+            let mut state = self.state.lock(&node);
+            let n = buf.len().min(state.rx.len());
+            for slot in buf[..n].iter_mut() {
+                *slot = state.rx.pop_front().unwrap_or(0);
+            }
+            Ok(n as u64)
+        }
+        fn read_deadline(&mut self, buf: &mut [u8], _timeout_ms: u64) -> Result<u64> {
+            self.read_some(buf)
+        }
+        fn close_chan(&mut self) {
+            self.close.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn make_connection(
+        epoch: u16,
+        fixture: FixtureIds,
+        user: &[u8],
+        initial_selector: Option<[u8; 32]>,
+        adopter: Option<Arc<TestResumeAdopter>>,
+        vfs: SimpleVfs,
+    ) -> (
+        Box<dyn MntIo>,
+        Box<dyn MntIo>,
+        Arc<Lock<MockServerState>>,
+        Arc<AtomicUsize>,
+    ) {
+        let state = Arc::new(Lock::new(
+            "test-certified-server",
+            MockServerState {
+                driver: Some(ServerBootstrapDriver::segmented(
+                    epoch,
+                    TransportConfig::default(),
+                    user,
+                )),
+                export: None,
+                vfs: Some(Box::new(vfs)),
+                factotum: MockServerFacto {
+                    secret: fixture.secret,
+                    cap: fixture.cap,
+                    node_id: test_node_id(),
+                },
+                rx: VecDeque::new(),
+                initial_selector,
+                adopter: adopter.map(|a| a as Arc<dyn ResumeAdopter>),
+                reclaims: 0,
+                tattachs: 0,
+                frames: 0,
+                errors: 0,
+            },
+        ));
+        let close = Arc::new(AtomicUsize::new(0));
+        let io_r: Box<dyn MntIo> =
+            Box::new(MockIo { state: Arc::clone(&state), close: Arc::clone(&close) });
+        let io_w: Box<dyn MntIo> =
+            Box::new(MockIo { state: Arc::clone(&state), close: Arc::clone(&close) });
+        (io_r, io_w, state, close)
+    }
+
+    fn mount_initial(
+        fixture: FixtureIds,
+        initial_selector: Option<[u8; 32]>,
+        vfs: SimpleVfs,
+    ) -> (Arc<Mnt>, Chan, Arc<Lock<MockServerState>>, Arc<AtomicUsize>) {
+        let (io_r, io_w, state, closed) =
+            make_connection(9, fixture, b"ada", initial_selector, None, vfs);
+        let mnt = finish_mount_protected(
+            io_r,
+            io_w,
+            Box::new(MockClientFacto::new(fixture, test_node_id())),
+            "profile=import",
+            b"ada",
+        )
+        .expect("initial certified mount");
+        let root = crate::devmnt::attach_as(&mnt, b"ada", b"").expect("initial attach");
+        (mnt, root, state, closed)
+    }
+
+    #[test]
+    fn certified_selector_rebind_fences_reclaims_and_resumes_streams() {
+        let old_selector = [0x66u8; 32];
+        let old_fixture = FixtureIds { cap: [0x41u8; 32], secret: [0x55u8; 32] };
+        let mut vfs = SimpleVfs::new();
+        vfs.add_file(b"file", b"");
+        let (mnt, root, old_state, old_closed) =
+            mount_initial(old_fixture, Some(old_selector), vfs);
+        assert_eq!(mnt.session_user().as_deref(), Some(&b"ada"[..]));
+        assert_eq!(mnt.resume_selector(), Some(old_selector), "initial Rattach selector captured");
+        let root_fid = **root.mnt_fid.as_ref().expect("root fid");
+        let (file_fid, _) = mnt.walk(root_fid, b"file").expect("walk file");
+        mnt.open(file_fid, ORDWR as u8).expect("open file");
+        let stream_id = 0x5151;
+        mnt.stream_open(file_fid, stream_id, msg::STREAM_OPEN_WRITE).expect("open stream");
+        let bytes: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            mnt.stream_write(file_fid, stream_id, 0, &bytes[..4096]).expect("first stream half"),
+            4096
+        );
+        assert_eq!(mnt.stream_committed(file_fid, stream_id), 4096);
+
+        let (old_export, old_vfs) = {
+            let node = LockNode::new();
+            let mut state = old_state.lock(&node);
+            (
+                state.export.take().expect("old export"),
+                state.vfs.take().expect("old vfs"),
+            )
+        };
+        let rotated = [0x77u8; 32];
+        let adopter =
+            Arc::new(TestResumeAdopter::new(old_selector, rotated, old_export, old_vfs));
+        let fresh_fixture = FixtureIds { cap: [0x42u8; 32], secret: [0x56u8; 32] };
+        let (fresh_r, fresh_w, fresh_state, _fresh_closed) =
+            make_connection(9, fresh_fixture, b"ada", None, Some(Arc::clone(&adopter)), SimpleVfs::new());
+        assert_eq!(old_closed.load(Ordering::SeqCst), 0, "old transport intact before rebind");
+        rebind_mount_protected(
+            &mnt,
+            fresh_r,
+            fresh_w,
+            0,
+            Box::new(MockClientFacto::new(fresh_fixture, test_node_id())),
+            "profile=import",
+            b"ada",
+        )
+        .expect("protected certified rebind");
+        assert_eq!(adopter.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mnt.resume_selector(), Some(rotated), "rotated selector installed");
+        assert!(old_closed.load(Ordering::SeqCst) >= 1, "old transport fenced/closed");
+        assert_eq!(mnt.sealed_token_for_test(file_fid), Some(fresh_fixture.cap));
+        let (reclaims, errors, tattachs) = {
+            let node = LockNode::new();
+            let state = fresh_state.lock(&node);
+            (state.reclaims, state.errors, state.tattachs)
+        };
+        assert_eq!(errors, 0, "server handled the adopted session cleanly");
+        assert!(reclaims >= 2, "both live fids were reclaimed ({reclaims})");
+        assert!(tattachs >= 1, "adoption Tattach reached the server");
+        assert_eq!(mnt.stream_committed(file_fid, stream_id), 4096, "stream cursor preserved");
+        assert_eq!(
+            mnt.stream_write(file_fid, stream_id, 0, &bytes).expect("resumed stream write"),
+            4096,
+            "only the uncommitted half crosses the new link"
+        );
+        assert_eq!(mnt.stream_committed(file_fid, stream_id), 8192);
+        mnt.stream_fin(file_fid, stream_id).expect("finish stream");
+        let first_half = mnt.read(file_fid, 0, 4096).expect("read first file half");
+        let second_half = mnt.read(file_fid, 4096, 4096).expect("read second file half");
+        assert_eq!(first_half, bytes[..4096], "adopted VFS first half survives");
+        assert_eq!(second_half, bytes[4096..], "adopted VFS second half survives");
+    }
+
+    #[test]
+    fn certified_selector_rebind_missing_or_wrong_selector_leaves_mount_untouched() {
+        let old_selector = [0x61u8; 32];
+        let old_fixture = FixtureIds { cap: [0x43u8; 32], secret: [0x57u8; 32] };
+        let mut vfs = SimpleVfs::new();
+        vfs.add_file(b"file", b"");
+        let (mnt, root, old_state, old_closed) =
+            mount_initial(old_fixture, Some(old_selector), vfs);
+        let root_fid = **root.mnt_fid.as_ref().expect("root fid");
+        let (file_fid, _) = mnt.walk(root_fid, b"file").expect("walk file");
+        let old_handle = mnt.sealed_handle_for_test(file_fid).expect("old handle");
+
+        let (old_export, old_vfs) = {
+            let node = LockNode::new();
+            let mut state = old_state.lock(&node);
+            (
+                state.export.take().expect("old export"),
+                state.vfs.take().expect("old vfs"),
+            )
+        };
+        let adopter =
+            Arc::new(TestResumeAdopter::new(old_selector, [0x79u8; 32], old_export, old_vfs));
+        let fresh_fixture = FixtureIds { cap: [0x44u8; 32], secret: [0x58u8; 32] };
+        let wrong = [0x62u8; 32];
+        mnt.set_resume_selector(wrong);
+        let (fresh_r, fresh_w, fresh_state, _fresh_closed) =
+            make_connection(9, fresh_fixture, b"ada", None, Some(Arc::clone(&adopter)), SimpleVfs::new());
+        let err = rebind_mount_protected(
+            &mnt,
+            fresh_r,
+            fresh_w,
+            0,
+            Box::new(MockClientFacto::new(fresh_fixture, test_node_id())),
+            "profile=import",
+            b"ada",
+        )
+        .expect_err("wrong selector must fail");
+        assert_eq!(err, "aead: rebind adoption refused");
+        assert_eq!(adopter.calls.load(Ordering::SeqCst), 1);
+        assert!(adopter.remaining(), "detached state not consumed on rejection");
+        assert_eq!(old_closed.load(Ordering::SeqCst), 0, "old transport not fenced");
+        assert_eq!(mnt.resume_selector(), Some(wrong), "selector unchanged");
+        assert_eq!(mnt.sealed_handle_for_test(file_fid), Some(old_handle), "fids unchanged");
+        let (reclaims, errors) = {
+            let node = LockNode::new();
+            let state = fresh_state.lock(&node);
+            (state.reclaims, state.errors)
+        };
+        assert_eq!(reclaims, 0);
+        assert_eq!(errors, 0, "rejection was a sealed Rerror, not a transport error");
+
+        // A mount whose initial Rattach emitted no selector cannot start rebind.
+        let no_sel_fixture = FixtureIds { cap: [0x45u8; 32], secret: [0x59u8; 32] };
+        let (no_sel_mnt, _root, no_sel_state, no_sel_closed) =
+            mount_initial(no_sel_fixture, None, SimpleVfs::new());
+        assert_eq!(no_sel_mnt.resume_selector(), None);
+        let (next_r, next_w, next_state, _) =
+            make_connection(9, fresh_fixture, b"ada", None, None, SimpleVfs::new());
+        let err = rebind_mount_protected(
+            &no_sel_mnt,
+            next_r,
+            next_w,
+            0,
+            Box::new(MockClientFacto::new(fresh_fixture, test_node_id())),
+            "profile=import",
+            b"ada",
+        )
+        .expect_err("missing selector must fail");
+        assert_eq!(err, "aead: no resume selector for rebind");
+        assert_eq!(no_sel_closed.load(Ordering::SeqCst), 0);
+        let untouched = {
+            let node = LockNode::new();
+            let state = next_state.lock(&node);
+            state.frames == 0 && state.export.is_none()
+        };
+        assert!(untouched, "missing selector fails before any network/mount mutation");
+        let _ = no_sel_state;
     }
 }

@@ -1,10 +1,10 @@
-# IdSet64 and the R9IDSET1 wire format
+# IdSet64 and the R9IDSET wire format
 
-IS-0 draft 1 · 2026-12-17 · [Identity scaling work package](../.planning/desktop-milestone/IDENTITY-SCALING.md)
+Draft 1 · 2026-12-17 · [Identity scaling design record](../.planning/desktop-milestone/IDENTITY-SCALING.md)
 
 `IdSet64` represents a mathematical set of unsigned 64-bit integers. Every ID from 0 through `u64::MAX` is valid. There is one encoding per set, including the empty set. A group, UID or certificate serial has meaning only in its enclosing namespace. The set carries no domain, issuer, policy or signing data.
 
-This specification pins the bytes and reference cases for IS-DS. It does not freeze Rust memory layout. `R9IDSET1` is an r9 format, not a portable Roaring file or a concatenation of legacy CRL bodies. Implementation: [adaptive set](src/roaring/idset64.rs), [bounded codec](src/roaring/idset64/wire.rs).
+This specification pins the bytes and reference cases for IS-DS. It does not freeze Rust memory layout. `R9IDSET\0` is an r9 format, not a portable Roaring file or a concatenation of legacy CRL bodies. Implementation: [adaptive set](src/roaring/idset64.rs), [bounded codec](src/roaring/idset64/wire.rs).
 
 ## 1. Shared implementation contract
 
@@ -39,7 +39,7 @@ id        = (u64(high32) << 32) | (u64(middle16) << 16) | u64(low16)
 
 | Offset | Width | Field | Rule |
 |---:|---:|---|---|
-| 0 | 8 | magic | Exact ASCII `R9IDSET1` (`52 39 49 44 53 45 54 31`), including the format version. |
+| 0 | 8 | magic | Exact ASCII `R9IDSET\0` (`52 39 49 44 53 45 54 00`), fixed-width NUL-padded magic with no format version. |
 | 8 | 8 | `frame_bytes` | Length of the entire frame, including this header. Must equal the supplied slice length. |
 | 16 | 8 | `bucket_count` | 0 through 2³². Exactly the number of bucket records. |
 | 24 | 8 | `cardinality` | Sum of all container cardinalities. Zero iff `bucket_count` is zero. |
@@ -95,7 +95,7 @@ Validate in time proportional to encoded bytes; do not enumerate every member to
 The credential's group commitment is the full 32-byte **unkeyed BLAKE3** output over this exact concatenation:
 
 ```text
-ASCII("r9 mesh groups") || 0x00 || authority_domain_hash[16] || R9IDSET1_frame
+ASCII("r9 mesh groups") || 0x00 || authority_domain_hash[16] || R9IDSET\0_frame
 ```
 
 Use raw domain bytes and the entire canonical frame including its header. No hex strings, extra length or trailing NUL. The certificate signs the commitment; the credential bundles the corresponding frame even if empty. Verify the commitment and canonical form before using the set. This commits the issuer's granted groups; local policy and delegation can narrow them. Do not substitute the digest of a locally projected set.
@@ -122,7 +122,7 @@ For revocation, the signed CRL envelope binds one domain-wide UID frame and a st
 The complete `groups` frame in hex (line breaks have no wire meaning):
 
 ```text
-5239494453455431 4a00000000000000 0200000000000000 0500000000000000
+5239494453455400 4a00000000000000 0200000000000000 0500000000000000
 00000000 01000000 0000 00 00 0300 0800 0000 3f00 4000 0020
 01000000 01000000 0000 00 00 0000 0200 0100
 ```

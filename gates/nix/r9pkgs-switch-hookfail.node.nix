@@ -5,9 +5,9 @@
   networking = { sysname = "pkg01"; domain = "glenda.r9"; };
   mesh.join = {
     enable = true;
-    rootCaPub = "0000000000000000000000000000000000000000000000000000000000000000";
+    rootCaPub = "407d5c8efdc7d22ae6827ca549edd1434bb9def736751f856d45ce68f26c00ea";
     enrollmentMethod = "offline-bundle";
-    bundleFile = "/cfg/r9/join.r9join";
+    bundleFile = "/cfg/r9/join.r9join"; # canonical R9ENROL\0; QR at /cfg/r9/join.r9qr
   };
   boot.nvram = {
     partition = "/cfg/r9/r9nvram";
@@ -27,7 +27,6 @@
     maxPreCopyRounds = 6;
     stopAndCopyThresholdPages = 128;
     cutoverDeadlineMs = 1500;
-    allowV3Principal = true;
     evacuateOnDrain = true;
   };
   services.desktop.bar = {

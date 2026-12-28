@@ -21,10 +21,10 @@ use r9_nixcfg::schema::{
     Arch, AudioMuxSpec, AudioRole, AuthorityMode, AuthoritySpec, BootDebugSpec, BootLoaderSpec,
     BootRootSpec, BootSwapSpec, ChatSpec, CpuRole, CrlsyncSpec, DesktopBarSpec, DesktopFbconsSpec,
     DesktopPlumberSpec, DesktopRole, DiscoverSpec, DmzRoles, EnrollsrvSpec, EnrollmentMethod,
-    EnvironmentSpec, FactotumSpec, FactotumVaultVersion, FossilRole, Gfx05Spec, GitSpec, GpuRole,
+    EnvironmentSpec, FactotumSpec, FossilRole, Gfx05Spec, GitSpec, GpuRole,
     HardwareSpec, JoinSpec, MigrationMode, MigrationSpec, NodeSpec, PrincipalSpec, ProgramsSpec,
-    R9SlRole, RbacSpec, RcSpec, RoadsSpec, SecuritySpec, ServiceRoles, StarshipSpec, ToolchainSpec,
-    UnlockPolicy, UpasImapSpec, UpasSpec, UserSpec, UsersSpec, VentiRole, WebfsSpec,
+    R9SlRole, RbacSpec, RcSpec, RexecSpec, RoadsSpec, SecuritySpec, ServiceRoles, StarshipSpec,
+    ToolchainSpec, UnlockPolicy, UpasImapSpec, UpasSpec, UserSpec, UsersSpec, VentiRole, WebfsSpec,
 };
 use r9_nixcfg::{
     EvaluatedGeneration, MemoryLoader, NixValue, StdFsLoader, emit_configuration_nix,
@@ -1619,9 +1619,17 @@ impl WizardCore {
         Ok(())
     }
 
-    pub fn validate_uid(uid: u32) -> Result<(), String> {
-        if uid == 0 || uid > 65_535 {
-            return Err(format!("uid {uid} must be in 1..=65535"));
+    pub fn validate_uid(uid: &str) -> Result<(), String> {
+        let canonical = !uid.is_empty()
+            && uid.len() <= 20
+            && !(uid.len() > 1 && uid.starts_with('0'))
+            && uid.bytes().all(|byte| byte.is_ascii_digit())
+            && uid != "0"
+            && uid.parse::<u64>().is_ok();
+        if !canonical {
+            return Err(format!(
+                "uid '{uid}' must be a canonical unsigned decimal string in 1..=18446744073709551615"
+            ));
         }
         Ok(())
     }
@@ -1635,9 +1643,9 @@ impl WizardCore {
         Ok(())
     }
 
-    pub fn set_first_user_uid(&mut self, uid: u32) -> Result<(), String> {
+    pub fn set_first_user_uid(&mut self, uid: &str) -> Result<(), String> {
         Self::validate_uid(uid)?;
-        self.first_user.uid = uid;
+        self.first_user.uid = uid.to_owned();
         self.regenerate_or_patch_nix();
         Ok(())
     }
@@ -2383,7 +2391,7 @@ impl WizardCore {
             principals.insert(
                 name.clone(),
                 PrincipalSpec {
-                    uid: self.first_user.uid,
+                    uid: self.first_user.uid.clone(),
                     groups: self.first_user.groups.clone(),
                     home: self.first_user.home.clone(),
                 },
@@ -2521,7 +2529,6 @@ impl WizardCore {
                 } else {
                     None
                 },
-                groups: BTreeMap::new(),
                 attenuated_groups: if dmz_enroll { vec!["members".to_owned()] } else { Vec::new() },
             },
             join: JoinSpec {
@@ -2557,8 +2564,6 @@ impl WizardCore {
             security: SecuritySpec {
                 factotum: FactotumSpec {
                     vault_path: None,
-                    vault_version: FactotumVaultVersion::V2,
-                    noise_ik_v2_enable: true,
                     auto_reload_crl: true,
                     resident_profile: None,
                     supervise: true,
@@ -2638,10 +2643,10 @@ impl WizardCore {
                         max_pre_copy_rounds: 8,
                         stop_and_copy_threshold_pages: 256,
                         cutover_deadline_ms: 2000,
-                        allow_v3_principal: true,
                         evacuate_on_drain: true,
                     },
                 },
+                rexec: RexecSpec::default(),
                 gpu: GpuRole {
                     enable: gpu,
                     devices: vec![0],
@@ -2706,7 +2711,6 @@ impl WizardCore {
                     listen_addr: "tcp!*!17038".to_owned(),
                     ticket_store_path: "/cfg/r9/enroll/tickets".to_owned(),
                     cert_ttl_hours: 720,
-                    offline_v2_enable: true,
                 },
                 crlsync: CrlsyncSpec {
                     enable: crlsync_enable,
@@ -3166,7 +3170,7 @@ impl WizardCore {
         if let Err(error) = Self::validate_username(&self.first_user.username) {
             errors.push(error);
         }
-        if let Err(error) = Self::validate_uid(self.first_user.uid) {
+        if let Err(error) = Self::validate_uid(&self.first_user.uid) {
             errors.push(error);
         }
         if !self.user_password_set() {

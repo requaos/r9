@@ -15,7 +15,7 @@ fn parse(args: &[String]) -> Result<(Profile, PathBuf), String> {
     }
     if let Some(addr) = fields.remove("addr") {
         let address =
-            addr.parse::<std::net::SocketAddr>().map_err(|_| "serve-v2 needs a numeric IP:port")?;
+            addr.parse::<std::net::SocketAddr>().map_err(|_| "serve needs a numeric IP:port")?;
         if address.port() == 0 {
             return Err("invalid port".into());
         }
@@ -54,7 +54,7 @@ fn parse(args: &[String]) -> Result<(Profile, PathBuf), String> {
         export_root: root,
     };
     if !fields.is_empty() {
-        return Err("unknown v2 configuration field".into());
+        return Err("unknown configuration field".into());
     }
     Ok((profile, rpc))
 }
@@ -62,7 +62,7 @@ fn parse(args: &[String]) -> Result<(Profile, PathBuf), String> {
 #[cfg(not(target_os = "r9"))]
 pub fn preflight(args: &[String]) -> Result<(), String> {
     parse(args)?;
-    Err("serve-v2 requires the isolated r9 service namespace".into())
+    Err("serve requires the isolated r9 service namespace".into())
 }
 #[cfg(not(target_os = "r9"))]
 pub fn session(args: &[String]) -> Result<i32, String> {
@@ -78,7 +78,7 @@ fn configured(args: &[String]) -> Result<(Profile, std::fs::File), String> {
     let host =
         std::fs::read_to_string("#c/hostowner").map_err(|_| "cannot establish host owner")?;
     if host.trim().is_empty() || user == host.trim() {
-        return Err("run serve-v2 under a dedicated non-hostowner account".into());
+        return Err("run serve under a dedicated non-hostowner account".into());
     }
     profile.preflight(&user)?;
     let agent = std::fs::OpenOptions::new()
@@ -93,13 +93,13 @@ fn configured(args: &[String]) -> Result<(Profile, std::fs::File), String> {
 pub fn preflight(args: &[String]) -> Result<(), String> {
     use std::io::{Read, Write};
     let (profile, mut agent) = configured(args)?;
-    let request = format!("start2 proto=noise_ik role=server profile={}", profile.name);
+    let request = format!("start proto=noise_ik role=server profile={}", profile.name);
     let mut reply = [0; 64];
     if agent.write(request.as_bytes()).map_err(|_| "agent probe failed")? != request.len()
         || agent.read(&mut reply).map_err(|_| "agent not ready")? != 2
         || &reply[..2] != b"ok"
     {
-        return Err("v2 agent not ready".into());
+        return Err("agent not ready".into());
     }
     Ok(())
 }

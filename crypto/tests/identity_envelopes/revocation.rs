@@ -1,5 +1,5 @@
 use super::{CRL_LABEL, DOMAIN, ISSUER, TEST_SEED, domain_crl, idset64};
-use crypto::cert::{DalekEd25519, Ed25519Signer};
+use crypto::key::{DalekEd25519, Ed25519Signer};
 use crypto::crl::{Advance, EPOCH_SECS, Freshness, MAX_CRL_AGE_EPOCHS, Stale};
 use crypto::identity::{CrlError as Error, *};
 use crypto::mac::blake3_hash;
@@ -119,6 +119,7 @@ fn credentials_check_parent_leaf_user_and_valid_from_against_fresh_state() {
         valid_from: 2,
         expires: 100,
         static_x25519_pub: [9; 32],
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&NEXT_SEED),
         subject: Subject::User(uid),
     };
     let parent = CertificateFields {
@@ -126,6 +127,7 @@ fn credentials_check_parent_leaf_user_and_valid_from_against_fresh_state() {
         issuer_kid: root().key.kid,
         subject: Subject::Authority(sub),
         static_x25519_pub: [10; 32],
+        beacon_signing_pub: [0; 32],
         ..leaf
     };
     let parsed = ParsedCredential::new(
@@ -198,13 +200,30 @@ fn pinned_root_only_and_every_region_authenticated() {
     }
 }
 
-fn resign(bytes: &mut [u8]) {
+fn resign_with(bytes: &mut [u8], label: &[u8]) {
     let len = bytes.len() as u32;
     bytes[8..12].copy_from_slice(&len.to_le_bytes());
     let hash = blake3_hash(&bytes[176..]);
     bytes[80..112].copy_from_slice(&hash);
-    let signature = DalekEd25519.sign(&TEST_SEED, CRL_LABEL, &bytes[..112]);
+    let signature = DalekEd25519.sign(&TEST_SEED, label, &bytes[..112]);
     bytes[112..176].copy_from_slice(&signature);
+}
+
+fn resign(bytes: &mut [u8]) {
+    resign_with(bytes, CRL_LABEL);
+}
+
+#[test]
+fn old_crl_magic_and_label_are_rejected() {
+    let wire = sign(FIELDS, &[1], &[(issuer(B), &set(&[WIDE]))]);
+    let mut old_magic = wire.clone();
+    old_magic[..8].copy_from_slice(b"R9CRL002");
+    assert_eq!(VerifiedCrl::verify(&old_magic, &root(), NOW).err(), Some(Error::Unsupported));
+    let header: [u8; CRL_HEADER_LEN] = old_magic[..176].try_into().unwrap();
+    assert_eq!(crl_total_len(&header), Err(Error::Unsupported));
+    let mut old_label = wire;
+    resign_with(&mut old_label, b"r9 mesh crl v2\0");
+    assert_eq!(VerifiedCrl::verify(&old_label, &root(), NOW).err(), Some(Error::Signature));
 }
 
 #[test]
@@ -350,7 +369,7 @@ fn header_bounds_and_directory_limit_precede_body_allocation() {
 
 // A dense run per container; never materialize billions of IDs.
 fn dense(containers: u16) -> Vec<u8> {
-    let mut bytes = b"R9IDSET1".to_vec();
+    let mut bytes = b"R9IDSET\0".to_vec();
     bytes.extend((40 + 12 * u64::from(containers)).to_le_bytes());
     bytes.extend(1u64.to_le_bytes());
     bytes.extend((u64::from(containers) << 16).to_le_bytes());

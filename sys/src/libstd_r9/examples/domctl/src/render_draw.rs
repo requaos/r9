@@ -179,20 +179,11 @@ pub fn sas_parts(invite: &InviteSummary) -> (u32, u32) {
     (invite.sas_digits / 1_000, invite.sas_digits % 1_000)
 }
 
-/// Compatibility alias for the design document's painter name.
-pub fn paint_enrollment_card<T: DrawTransport + 'static>(
-    display: &mut Display<T>,
-    qr: &QrMatrix,
-    invite: &InviteSummary,
-) -> Result<QrDrawLayout, &'static str> {
-    paint_qr_draw(display, qr, invite)
-}
-
 /// The design document's graphical façade.
 pub mod gui {
     pub use super::{
-        QrDrawLayout, layout_for, module_origin, paint_enrollment_card, paint_qr_draw,
-        present_qr_draw_window, rasterize, sas_parts,
+        QrDrawLayout, layout_for, module_origin, paint_qr_draw, present_qr_draw_window, rasterize,
+        sas_parts,
     };
 }
 
@@ -210,7 +201,7 @@ mod tests {
 
     #[test]
     fn layout_scales_to_the_window_and_centers() {
-        let qr = QrMatrix::encode_bytes_ecc_m(b"r9enroll://v1/test").expect("encode");
+        let qr = QrMatrix::encode_bytes_ecc_m(b"r9enroll://test").expect("encode");
         let layout = layout_for(Rectangle::from_coords(0, 0, 320, 240), &qr);
         assert!(layout.scale >= 1);
         assert_eq!(layout.image_rect.dx(), (qr.size + 8) as i32 * layout.scale);
@@ -239,7 +230,6 @@ mod tests {
             label_user: "larry".into(),
             sas_digits: 482_910,
             ttl_secs: Some(300),
-            groups_mask: 5,
             ticket_path: None,
         };
         assert_eq!(sas_parts(&invite), (482, 910));

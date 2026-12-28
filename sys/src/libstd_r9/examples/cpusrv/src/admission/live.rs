@@ -1,6 +1,9 @@
-//! Opt-in v2 service owner. The independent watch is consulted before every effect.
+//! Certified service owner. The independent watch is consulted before every effect.
 
-use super::{Accepted, Identity, Login, Registry, Request, Service, View, noise};
+use super::{
+    Accepted, Identity, Login, Registry, Request, Service, View, noise,
+    validate_session_material,
+};
 use crate::pump::Hangup;
 use crypto::identity::{ParsedCredential, RootPin};
 use r9_identity_store::{
@@ -115,6 +118,12 @@ impl<'a, W: Watch> Live<'a, W> {
         let (reply, done) = server
             .respond(now, ephemeral, token_key, msg1, |proof| view.authorize_noise(request, proof))
             .map_err(|_| "Noise admission refused")?;
+        validate_session_material(
+            &done.outcome.session_secret,
+            done.outcome.token(),
+            &done.outcome.peer_static_pub,
+            &done.outcome.peer_node_id(),
+        )?;
         let (now, _) = self.observe(None)?;
         self.local.get_or_insert(own);
         let credential = ParsedCredential::from_bytes(done.peer_credential())
@@ -170,7 +179,10 @@ impl<'a, W: Watch> Live<'a, W> {
     }
 }
 
-pub(super) fn check_local(view: &View<'_, Authorized<'_>>, own: &ParsedCredential) -> Result<(), String> {
+pub(super) fn check_local(
+    view: &View<'_, Authorized<'_>>,
+    own: &ParsedCredential,
+) -> Result<(), String> {
     view.decide(|current| {
         own.verify(
             current.credential_root(),

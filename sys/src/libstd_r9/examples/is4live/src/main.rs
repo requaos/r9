@@ -4,7 +4,7 @@
 
 use cpusrv::admission::{Accepted, FileWatch, Live, Request, Service};
 use crypto::identity::*;
-use crypto::noise_ik::{Dh25519, X25519, v2};
+use crypto::noise_ik::{self as noise, Dh25519, X25519};
 use r9_identity_store::{Pair, PolicyLimits, RECEIPT_LEN};
 use std::fs;
 use std::io::{Read, Write};
@@ -63,16 +63,16 @@ struct Endpoint {
 
 impl Endpoint {
     fn login(&self, live: &mut Live<'_, FileWatch>, service: Service) -> Result<Accepted, String> {
-        let trust = v2::Trust { pin: &self.pin, crl: &self.list, epoch_floor: 1 };
-        let client = v2::Client {
-            local: v2::Local { secret: &CLIENT, psk: &PSK, credential: &self.client, trust },
+        let trust = noise::Trust { pin: &self.pin, crl: &self.list, epoch_floor: 1 };
+        let client = noise::Client {
+            local: noise::Local { secret: &CLIENT, psk: &PSK, credential: &self.client, trust },
             server_pin: X25519.pubkey_from_secret(&SERVER),
             policy_domain: self.pin.domain,
         };
-        let server = v2::Server {
-            local: v2::Local { secret: &SERVER, psk: &PSK, credential: &self.server, trust },
+        let server = noise::Server {
+            local: noise::Local { secret: &SERVER, psk: &PSK, credential: &self.server, trust },
             foreign: None,
-            policy: v2::Policy { domain: self.pin.domain, sequence: 1, provider_slot: 0 },
+            policy: noise::Policy { domain: self.pin.domain, sequence: 1, provider_slot: 0 },
         };
         let req = Request {
             domain: self.pin.domain,
@@ -82,13 +82,13 @@ impl Endpoint {
             claimed_user: "ada",
         };
         let (pending, first) = client
-            .start(now(), v2::Secret::new(random()), v2::Salt::new(random()))
+            .start(now(), noise::Secret::new(random()), noise::Salt::new(random()))
             .map_err(|_| "client start failed")?;
         let (reply, accepted) = live.respond(
             &server,
             &req,
-            v2::Secret::new(random()),
-            v2::Secret::new(random()),
+            noise::Secret::new(random()),
+            noise::Secret::new(random()),
             &first,
         )?;
         let done = pending.finish(&client, now(), &reply).map_err(|_| "client finish failed")?;
@@ -120,7 +120,7 @@ fn launch() {
     // Command creates a new name group; mount the agent and exec the listener in that group.
     fs::write("/tmp/current", fs::read("/is4/old.ack").unwrap()).unwrap();
     let mut child = Command::new("/bin/rc")
-        .args(["-c", "/arm64/bin/factotum -2 /is4/agent.conf -m /mnt && exec /arm64/bin/is4live tcp /is4 /tmp/current"])
+        .args(["-c", "/arm64/bin/factotum -P /is4/agent.conf -m /mnt && exec /arm64/bin/is4live tcp /is4 /tmp/current"])
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -159,18 +159,18 @@ fn tcp_gate(endpoint: &Endpoint, channel: &Path, root: &Path, witness_key: [u8; 
         let rpc = file_rpc(agent, 4096).unwrap();
         let _connection = profile.accept(&mut call, rpc).unwrap();
     });
-    let client = v2::Client {
-        local: v2::Local {
+    let client = noise::Client {
+        local: noise::Local {
             secret: &CLIENT,
             psk: &PSK,
             credential: &endpoint.client,
-            trust: v2::Trust { pin: &endpoint.pin, crl: &endpoint.list, epoch_floor: 1 },
+            trust: noise::Trust { pin: &endpoint.pin, crl: &endpoint.list, epoch_floor: 1 },
         },
         server_pin: X25519.pubkey_from_secret(&SERVER),
         policy_domain: endpoint.pin.domain,
     };
     let (pending, msg) =
-        client.start(now(), v2::Secret::new(random()), v2::Salt::new(random())).unwrap();
+        client.start(now(), noise::Secret::new(random()), noise::Salt::new(random())).unwrap();
     let call = TcpStream::connect("127.0.0.1:17010").unwrap();
     let cancel = AtomicBool::new(false);
     let exchange = Exchange::new(call, Instant::now() + Duration::from_secs(30), &cancel);

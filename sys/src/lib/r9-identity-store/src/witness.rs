@@ -1,13 +1,13 @@
 //! Independently signed, fixed-width receipts. The verifier pins the witness outside the cache.
 
 use super::*;
-use crypto::cert::{DalekEd25519, Ed25519Verifier};
 use crypto::identity::{AuthorityKey, Domain, IssuerId, KeyId};
+use crypto::key::{DalekEd25519, Ed25519Verifier};
 #[cfg(feature = "host")]
-use {crate::storage::WITNESS, crypto::cert::Ed25519Signer};
+use {crate::storage::WITNESS, crypto::key::Ed25519Signer};
 
-const MAGIC: &[u8; 8] = b"R9ACK002";
-const LABEL: &[u8] = b"r9 publication witness v2\0";
+const MAGIC: &[u8; 8] = b"R9ACK\0\0\0";
+const LABEL: &[u8] = b"r9 publication witness\0";
 const PAIR_LEN: usize = 66 + 16 + 96 + 4;
 const BODY: usize = 8 + 34 + 1 + PAIR_LEN + 66 + 12 + 32 + 8;
 pub const RECEIPT_LEN: usize = BODY + 64;

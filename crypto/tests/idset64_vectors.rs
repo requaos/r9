@@ -9,17 +9,17 @@ const DOMAIN: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 #[rustfmt::skip]
 const ANSWERS: &[(&str, &str)] = &[
-    ("empty",        "887e1bbaf1e2d65bd1799d0b4678321f72396e8854eed6eb0c7614ba3a524670"),
-    ("zero",         "f26f24c2d1efb201bb4508118e10103fd12dc07c1f529a1b58aaaef333c3d585"),
-    ("max",          "733c6b879010b3b5e8304364aa071dabbf0cc479d4f3280c32c7d2f66e2b657e"),
-    ("groups",       "14cd5a8b9adc22e4e1206e150fa5dc834a4add9e4667dc1355b83b960a73a79d"),
-    ("array-run",    "94b005960c432fbb4dc121207aac2d74ab73cc642286c6b51ea6b8db61e731fb"),
-    ("whole",        "9691d6c81f2988e8c81517d54a110d026bce30656e0dc7ef3179a4b407188f5e"),
-    ("boundaries",   "8e8a0f8df9f021830715796e26c69167f09de7596097159aed387991a867783f"),
-    ("array-bitmap", "f653b3dad57da884a8ebb4259bcbaced3b31f524e3c44637da8b79ac84fa9752"),
-    ("run-bitmap",   "d343ee1f97e9b1aab304504db5d78b3958edec95523f60fec7ab209779488d65"),
-    ("triple",       "e8e2b07f2bad5b7890e3233a600529f3a275aa6fd3297d77659b135281931d43"),
-    ("bitmap",       "c030d56fae2af712b52885ffc956a94b561ddc045de496ea2d2c6a2638c2177d"),
+    ("empty",        "8c310ee99adc2275a4c29f7c29df1767a18470705e3da6f8bddb96d1429fc851"),
+    ("zero",         "9ebfae01862129bc7197abab0643c1ecda0fdb6d7d14030d7224001236a96b7d"),
+    ("max",          "97614bfa50890c759c549c7f7a8d574f164012ba8b3d5ac23bdd9ad1c7b0be41"),
+    ("groups",       "692b2999da51ee7ad83e4a2858730cbe56c424f77efe8f80eb7c21515ba0d7ff"),
+    ("array-run",    "9334677c22a1d8de0cb6556fecb6ff3bdda00ed613460e0f73d45d9a7a0770c0"),
+    ("whole",        "e99fecd90921114a51f11078f4ab475ced59f6a9de972fb4cfab5e252a7bcd56"),
+    ("boundaries",   "c29f1b605b4b006ddd49f66daf73b12a8476e8495ca0096aa7c66638ffe414aa"),
+    ("array-bitmap", "3571d7b0a992a5b171322760575bc3836640226a7998b07e1af1379f36500dea"),
+    ("run-bitmap",   "5265c6252d48d2cd25acef1de09226005c9e612539574e2eecdb1eea2106efab"),
+    ("triple",       "99f40fc0dae030b03717df2900b7cdad3d5755fd40c15de04d32d6caa6d135b7"),
+    ("bitmap",       "180fcd8d3ccd2b087b157f1840e84bf16cf5f4e8283771befe48cb8abd80fffb"),
 ];
 
 #[test]

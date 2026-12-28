@@ -1,8 +1,8 @@
 # Testing and CI
 
-> **Status:** Current implementation and recorded verification boundaries; no new test run is claimed by this page.
-> **Verified against:** `5e2d25a57f0a45b2946e61298e87039cd68fdf5c`.
-> **Scope:** Evidence classes, QEMU venues, current workflows, and the contract for adding gates. Historical run counts and timings are intentionally not reproduced as current results.
+> **Status:** Current implementation and recorded verification boundaries; focused host counts below are recorded from the 2026-12-28 canonical full-parity pass, while listed live venues remain unrun.
+> **Verified against:** 2026-12-28 canonical full-parity source and host evidence check.
+> **Scope:** Evidence classes, QEMU venues, host suites, documentation checks, current workflows, canonical live-gate boundaries, and the contract for adding gates. Counts apply to the recorded pass and source state, not an unrelated checkout or venue.
 
 r9 separates implementation from evidence. A test file, Nix app, checked requirement box, or green historical log does not by itself prove current behavior on every venue. Record the exact source revision, command, architecture, accelerator or board, capture, and pass marker for each claim.
 
@@ -10,13 +10,13 @@ r9 separates implementation from evidence. A test file, Nix app, checked require
 
 | Class | What it can establish | Current entry points and boundaries |
 |---|---|---|
-| **Host evidence** | Unit, integration, golden, codec, mock, packet, in-memory, and host-oracle behavior. Fast feedback for pure cores and negative cases. | `cargo xtask check`, `clippy`, `test`, `test-9p`, `test-user`, `ureg-check`, `rfork-header --check`, and `nix flake check`. Host success does not prove boot, driver, or board behavior. |
+| **Host evidence** | Unit, integration, golden, codec, mock, packet, in-memory, and host-oracle behavior. Fast feedback for pure cores and negative cases. | `cargo xtask check`, `clippy`, `test`, `test-9p`, `test-user`, `ureg-check`, `rfork-header --check`, `nix flake check`, and the focused export/rexec host suites and loopback gate below. Host success does not prove boot, driver, or board behavior. |
 | **QEMU evidence** | A named booted-guest scenario on a stated architecture and accelerator, with required serial/capture assertions. | `cargo xtask boot-test`, `nix run .#boot-r9-*`, `cargo xtask gate --full`, and the self-hosting scripts. Standalone QEMU is not minimega evidence. |
 | **Physical evidence** | Behavior on a named physical board, device, firmware/backend, and run. | Raspberry Pi 4B and Orange Pi RV2 have bare-metal paths. A kernel build or QEMU boot is not a physical run; cite the actual board/run artifacts. |
 | **Minimega evidence** | Native minimega orchestration and native `cc` results on a rendered cluster. | **Planning only** in this checkout. No `gates/minimega/` implementation or `mm-*` apps exist, so no current minimega pass may be claimed. |
 | **Performance evidence** | A measured distribution tied to a host, resource budget, workload, and revision. | Keep benchmarks separate from functional pass/fail. A timing target in a design document is not a measurement or a functional oracle. |
 
-The native aarch64 self-hosting results are a particularly strong form of QEMU evidence: r9 compiled its own kernel/userland and booted the result, and Stage-1 built Stage-2 `rustc`. The symmetric x86_64 scripts provide ELF/parity checks, but some live q35 legs remain venue-pending. See [Self-hosting](self-hosting.md) for the exact matrix and the scope of the reproducibility assertion.
+The native aarch64 self-hosting results are a particularly strong form of QEMU evidence: r9 compiled its own kernel/userland and booted the result, and the bootstrap built the next-stage `rustc`. The symmetric x86_64 scripts provide ELF/parity checks, but some live q35 legs remain venue-pending. See [Self-hosting](self-hosting.md) for the exact matrix and the scope of the reproducibility assertion.
 
 ## Host suites
 
@@ -44,6 +44,116 @@ nix develop -c cargo xtask miri --seeds 64
 `test-9p` refuses a missing listed test file. `test-user` refuses a missing pure core, a core that ran no tests, or an unexpectedly slow core. Miri refuses an empty TPHT test set. These are useful models for new suites: an empty selection is a failure, not success.
 
 The devshell supplies the pinned toolchain and QEMU. A different local rustup setup can change which host-compatible legs are available, so use the CI commands when claiming CI-equivalent host evidence.
+
+### Canonical mesh, identity, revocation, and RBAC suites
+
+These focused suites exercise the canonical unversioned formats and negative rejection cases. Run them from the repository root inside the pinned development shell; they are host evidence only, and this page does not claim they were rerun for the documentation update.
+
+```sh
+nix develop -c cargo test -p ds --test idset64
+nix develop -c cargo test -p crypto --test identity
+nix develop -c cargo test -p crypto --test identity_directory
+nix develop -c cargo test -p crypto --test identity_envelopes
+nix develop -c cargo test -p crypto --test idset64_vectors
+nix develop -c cargo test -p crypto --test noise_ik
+
+nix develop -c cargo test --manifest-path sys/src/lib/r9-issuer/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/lib/r9-identity-store/Cargo.toml --all-features
+nix develop -c cargo test --manifest-path sys/src/lib/r9-identity-transport/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/lib/r9-rbac/Cargo.toml
+
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/beacon/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/discover/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/factotum/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/meshsession/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/cpusrv/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/enroll/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/enrollsrv/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/domctl/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/meshsetup/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/crlsync/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/migd/Cargo.toml
+
+nix develop -c cargo test --manifest-path tools/r9term/Cargo.toml --workspace
+nix develop -c cargo test --manifest-path sys/src/lib/r9-nixcfg/Cargo.toml
+nix develop -c cargo test --manifest-path tools/nixcfg-parity/Cargo.toml
+nix develop -c cargo test --manifest-path tools/perm-suites/Cargo.toml
+
+nix develop -c cargo test -p fossil --test rbac
+nix develop -c cargo test -p port --test exportfs_rbac_reclaim
+nix develop -c cargo test -p port --test proc_snap_wire_v2_test --test proc_mig_test
+```
+
+### Canonical export/rexec full-parity suites
+
+These focused targets are host evidence only. `certified_export_parity` is listed in `xtask/src/test9p.rs` under `PORT_TESTS`; `exportfs_multi_client` is a separate port integration target exercised by the focused command and by the canonical loopback gate (as of this check it is not in the `test-9p` list). `meshsession`'s `segmented::stream_tests` cover the generic rexec raw handoff and maximum 33/17/1/50 fragments; `cpusrv` admission tests cover `Service::Rexec`, aname `rexec`, required `cpu_access`, mapped identity, the authenticated byte-session handoff, guards, and maximum fragments; `nettools` lib tests cover `remote::listen` supervision (32-child cap, reaping/backpressure, watchdog, fd-2 sink) and `remote::exec` strict CLI/records, with `tests/rexec_parity.rs` covering real protected profiles, mapped identity, I/O, process isolation, concurrency, and live revocation. The `nixcfg`/`nixcfg-parity`, `meshsetup`, `r9-rebuild` generation, and `inst` lib checks cover the deployment, provisioning, packaging, and installer schema side.
+
+```sh
+nix develop -c cargo test -p port --lib
+nix develop -c cargo test -p port --test certified_export_parity
+nix develop -c cargo test -p port --test exportfs_multi_client
+nix develop -c cargo test -p port --test exportfs_rbac_reclaim \
+  --test quota_enforcer --test aead_exportfs --test aead_lease --test reclaim_batch_test
+
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/meshsession/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/cpusrv/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/nettools/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/lib/r9-nixcfg/Cargo.toml
+nix develop -c cargo test --manifest-path tools/nixcfg-parity/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/meshsetup/Cargo.toml
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/r9-rebuild/Cargo.toml --test generation
+nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/inst/Cargo.toml --lib
+```
+
+Recorded host results for the 2026-12-28 canonical full-parity pass (all commands exited 0; no failed tests):
+
+| Check | Recorded result |
+|---|---|
+| `port --lib` | 723 passed, 2 ignored |
+| `certified_export_parity` | 28 passed |
+| `exportfs_multi_client` | 28 passed |
+| Focused port suites | 58 passed: `exportfs_rbac_reclaim` 26, `aead_exportfs` 6, `aead_lease` 11, `quota_enforcer` 7, `reclaim_batch_test` 8 |
+| `meshsession` | 36 passed (including `segmented::stream_tests`) |
+| `cpusrv` | 51 passed (1 ignored) lib tests plus 5 `role_inversion` tests |
+| `nettools` | 227 passed: 164 lib, 1 binary, 8 `ipwire`, 15 `lifecycle`, 3 `ndb_dns`, 26 `rexec_parity`, 6 `rexec_security`, 4 `streams` |
+| `r9-nixcfg` | 175 lib passed plus 86 integration passed (32 desktop, 13 hardware, 7 options, 20 pkgs, 3 rbac, 1 roundtrip, 10 security_mesh) |
+| `tools/nixcfg-parity` | 28 passed: 1 lib, 9 desktop_content, 6 options, 2 packaging, 7 parity, 3 rbac |
+| `meshsetup` | 16 passed: 6 lib, 1 cli, 9 provisioning |
+| `r9-rebuild --test generation` | 22 passed |
+| `inst --lib` | 10 passed |
+
+These are host results only. The canonical export/rexec loopback gate drives the selected subsets of these suites with fresh canonical fixtures; its 2026-12-28 run passed every selected suite and ended with `ALL STAGES PASS` (port `mesh::certified` 19, `certified_export_parity` 28, `exportfs_multi_client` 28, meshsession stream 9, nettools listen 15 and exec 8, `rexec_parity` 26, cpusrv admission 25). The two-guest QEMU gate is created but unrun. Minimega and physical venues remain unrun.
+
+Cross-target builds for the canonical binaries use the same command shape as the workspace build:
+
+```sh
+for arch in aarch64 x86-64; do
+  for program in beacon discover domctl enroll enrollsrv factotum meshsetup cpusrv exportfs crlsync migd migctl is4live; do
+    cargo xtask std --arch "$arch" --program "$program"
+  done
+done
+```
+
+`is4live` is a disposable test fixture, not a program enabled in ordinary images.
+
+## Documentation validation
+
+Documentation checks are host-only and run without QEMU. The publish-wiki workflow validates links, terminology, and Mermaid before mirroring to the GitHub Wiki on `main`; the `docs` workflow runs link and Mermaid checks for documentation changes.
+
+```sh
+python3 tools/check-docs-links.py
+python3 tools/check-docs-terminology.py
+python3 tools/check-docs-terminology.py --self-test
+python3 tools/tests/test_check_docs_terminology.py
+python3 tools/check-mermaid.py
+
+python3 tools/publish-wiki.py \
+  --destination <temporary-wiki-directory> \
+  --repository <owner>/<repo> \
+  --sha "$(git rev-parse HEAD)"
+```
+
+The terminology checker scans canonical pages for retired wire/API identifiers and high-confidence planning shorthand, with explicit allowances for names such as Plan 9, `Noise_IKpsk2`, algorithm phases, Mermaid `stateDiagram-v2`, and Argon2 `V0x13`. It accepts explicit file paths to check a subset. The GitHub Wiki mirror is read-only; edit `docs/` and let the workflow render it.
 
 ## QEMU venues: TCG, KVM, and HVF
 
@@ -76,6 +186,19 @@ Always record the accelerator that actually ran. The common launcher rejects an 
 
 Run gates serially when they share `target/images`, fixed host-forwarded ports, or heavy TCG CPU budgets. Keep captures under the gate's `R9_GATE_OUT`; a timeout, panic, missing marker, or absent capture is not a pass.
 
+## Canonical mesh, RBAC, export/rexec, and migration live gates
+
+These opt-in gates require their stated venue. They are not substituted for host suites, and a green host test is not a live pass.
+
+- QEMU mesh gates: `nix run .#boot-r9-mesh-discovery-a64`, `nix run .#boot-r9-mesh-discovery-x64`, `nix run .#boot-r9-mesh-telemetry-a64`, `nix run .#boot-r9-mesh-telemetry-x64`, `nix run .#boot-r9-mesh-two-vm-a64`, and `nix run .#boot-r9-mesh-two-vm-x64`. Run discovery gates twice serially when claiming lifecycle or revocation stability.
+- x86_64 CPU session gate: `nix run .#boot-r9-cpu-session-x64`.
+- Certified-session ARM64 guest gate: `R9_ACCEL=hvf R9_IS4_TCP=1 R9_IS4_DEPLOY=1 R9_IS4_NATIVE=1 R9_IS5_SESSIONS=1 R9_IS5_MIGRATE=1 R9_IS5_VIEW=1 bash gates/mesh/is4-live-a64.sh` (use `R9_ACCEL=tcg` on Linux), and the loopback client gate `bash gates/mesh/is4-clients.sh`.
+- **Canonical export/rexec host loopback gate:** `bash gates/mesh/canonical-export-rexec-clients.sh`. This is host evidence, not QEMU: it generates fresh canonical fixture material through `gates/mesh/canonical-export-rexec-fixtures.sh` (authority pin/witness, protected server/client/parent/import-only profiles, private keyblobs, signed directory/policy timeline, and witnessed publication/revocation receipts), then runs the `port` `mesh::certified` tests, `certified_export_parity`, `exportfs_multi_client`, `meshsession` stream handoff tests, `nettools` listen/exec and `rexec_parity`, and `cpusrv` admission tests. Missing targets or named cases print `PENDING` and exit non-zero; there is no skip-as-pass. In the recorded 2026-12-28 run the fixture step and every selected suite passed (port `mesh::certified` 19, `certified_export_parity` 28, `exportfs_multi_client` 28, meshsession stream 9, nettools listen 15, nettools exec 8, `rexec_parity` 26, cpusrv admission 25), and the gate ended with `ALL STAGES PASS`. The script still treats missing targets or named cases as `PENDING` named failures that exit non-zero; there is no skip-as-pass. Fixture secrets are generated at run time into a private directory and are never printed or placed in Nix, argv, logs, or docs.
+- **Canonical export/rexec two-guest QEMU gate:** `nix run .#boot-r9-canonical-export-rexec-x64` (x86_64 q35 stream L2; `R9_ACCEL=kvm` default or `tcg`). Guest A serves a writable `root=/tmp/export-root mode=rw` export on 17011 and runs `listen1` with per-call `rexexec` on 17009; guest B drives `#m/ctl mount` writes/create/rename/remove, nested bind/ramfs/union isolation, two clients and detached rebind, successor demotion and quota, `rx`/`rexexec` stdio/exit/concurrency, unauthorized no-spawn, leaf/parent/UID revocation, and legacy-argument rejection, asserting the named `ce-b: *-OK` markers. **Created and registered in `flake.nix`, but the QEMU venue was not run for this update; no pass is claimed.**
+- General-purpose two-guest migration: `gates/mig/mig-two-vm-a64.sh`; the symmetric x86_64 script requires an `x86_64-linux` venue.
+
+**Venue status for this documentation update:** the host loopback client gate `bash gates/mesh/is4-clients.sh` passed on 2026-12-28. The focused host suites listed above were recorded for the canonical full-parity pass (counts in the table above). The canonical export/rexec host loopback gate passed fresh fixtures, all selected suites, and its final `ALL STAGES PASS` marker on 2026-12-28. No guest or hardware venue was run for this update; the new canonical export/rexec two-guest gate is created but its QEMU venue is unrun. The following remain unverified for the canonical cutover/full-parity work and must be listed as skipped or pending rather than inferred from older runs: QEMU aarch64 and x86_64 discovery, telemetry, two-VM, and canonical export/rexec two-guest gates; the x86_64 CPU-session gate; the ARM64 certified-session guest gate; both two-guest migration gates; native minimega cluster runs (no implementation or CI lane in this checkout); physical Raspberry Pi, Orange Pi, desktop, and Android hardware; and CI host legs not executed on the current commit.
+
 ## Current CI workflows
 
 Workflow definitions show what CI is configured to run, not that the newest run passed. Use the run log and artifacts for current evidence.
@@ -84,10 +207,12 @@ Workflow definitions show what CI is configured to run, not that the newest run 
 |---|---|---|
 | [`xtask.yml`](../../.github/workflows/xtask.yml) | Push or pull request to `main` | Default and architecture-specific check/clippy legs; host tests on x86_64 and aarch64; x86_64, aarch64 (`default`, `virtshell`, `virtchurn`, `virtcpu`), and riscv64 builds; pure `boot-iso` build; three q35 boot profiles under explicit TCG. |
 | [`gates.yml`](../../.github/workflows/gates.yml) | Every push and manual dispatch | Standalone QEMU gates on both architectures: debug/release smoke, one- and two-CPU forms, std/suites, networking, mesh, storage, memory pressure, Fossil roots, and launch-base switching. Hosted jobs use explicit TCG and do not mask failures with `continue-on-error`. |
-| [`x64-venue.yml`](../../.github/workflows/x64-venue.yml) | Manual dispatch or a `ci/x64-venue*` branch | Native amd64 Linux triage for `smoke-smp1`, `net-smoke`, `auth`, and `tier1` at selected refs and accelerators. Enables/probes KVM when possible, records actual accelerators, uploads logs, and classifies venue versus code signatures. It is not the Stage-P5 self-hosting gate. |
+| [`x64-venue.yml`](../../.github/workflows/x64-venue.yml) | Manual dispatch or a `ci/x64-venue*` branch | Native amd64 Linux triage for `smoke-smp1`, `net-smoke`, `auth`, and `tier1` at selected refs and accelerators. Enables/probes KVM when possible, records actual accelerators, uploads logs, and classifies venue versus code signatures. It is not the full self-hosting gate. |
 | [`release.yml`](../../.github/workflows/release.yml) | Every pushed tag | Builds and boot-smokes x86_64/aarch64 ISOs, packages desktop and Android clients, and publishes only when all five assets exist. Release publication is not a replacement for development gates. |
+| [`docs.yml`](../../.github/workflows/docs.yml) | Push or pull request touching `docs/` or doc-check tools, and manual dispatch | Runs link and Mermaid validation on GitHub runners. |
+| [`publish-wiki.yml`](../../.github/workflows/publish-wiki.yml) | Push to `main` touching `docs/` or wiki tooling, and manual dispatch | Runs link, terminology, and Mermaid validation, renders the wiki, and pushes only when the rendered content changed. Requires an initialized GitHub Wiki and a write-capable `GITHUB_TOKEN`. |
 
-Actions are pinned by full commit SHA, and the gate jobs do not receive secrets. The self-hosting Stage-P5 scripts under `gates/selfhost/` are **not** per-push jobs in these workflows. Their evidence comes from the recorded live runs in the requirements ledger, not from assuming that every commit continuously rebuilds `rustc` in CI.
+Actions are pinned by full commit SHA, and the gate jobs do not receive secrets. The self-hosting scripts under `gates/selfhost/` are **not** per-push jobs in these workflows. Their evidence comes from recorded live runs in the requirements ledger, not from assuming that every commit continuously rebuilds `rustc` in CI.
 
 The unified minimega harness has no CI lane because its implementation is still planning only. Do not infer minimega coverage from the many standalone QEMU jobs in `gates.yml`.
 
@@ -106,7 +231,7 @@ A new gate should make its oracle and evidence class obvious before it makes the
 
 ### No silent skips
 
-For a required gate, an unavailable capability is a **named failure**, not a skip: missing QEMU, `/dev/kvm` when KVM is mandatory, native `cc`, Venus, a target architecture, a fixture, a package blob, or a required disk must not produce GREEN. An explicitly optional experiment needs a different requirement ID or an owner-approved venue boundary; it must not silently vanish from a required suite.
+For a required gate, an unavailable capability is a **named failure**, not a skip: missing QEMU, `/dev/kvm` when KVM is mandatory, native `cc`, Venus, a target architecture, a fixture, a package blob, or a required disk must not produce GREEN. An explicitly optional experiment needs a different requirement ID or an owner-approved venue boundary; it must not silently vanish from a required suite. The canonical export/rexec loopback gate treats `PENDING` lines for missing targets or named cases as named failures under this rule; its 2026-12-28 run is a green gate-level pass with no `PENDING` lines.
 
 There is one important existing compatibility pattern to interpret correctly. Several x86_64 self-hosting scripts validate native ELFs on any host, then—off `x86_64-linux`—print `GATE-VENUE not-linux` and exit 0 before the live q35 leg. That result means **host ELF checks passed; live evidence was not obtained**. It is not a live green. Automation requiring the live leg must run on `x86_64-linux` and require the actual pass marker, or fail when that venue is unavailable. Do not generalize this compatibility exit into a silent CI skip.
 

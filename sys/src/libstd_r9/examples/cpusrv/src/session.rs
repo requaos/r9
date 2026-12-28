@@ -1,9 +1,9 @@
 //! One cpu session on the server, end to end: Harvey cpu.c's `remoteside`
 //! inside the mesh channel.
 //!
-//! Phase 1 authenticates the caller through factotum (Noise_IKpsk2, the
-//! domain's MeshCert), Phase 2 takes the clone ctl (the `!cmd` and
-//! directory strings), and after the generation-1 cutover the session
+//! Phase 1 authenticates the caller through the canonical protected Factotum
+//! profile (Noise_IKpsk2 with `R9CRED\0\0`), Phase 2 takes the clone ctl
+//! (the `!cmd` and directory strings), and after the generation-1 cutover the session
 //! does what `remoteside` does: the user's namespace (`newns`), `service=cpu`,
 //! `$user` and `$home`, the working directory (or `$home` and a
 //! `failed to chdir` line), `/mnt/term` mounted from the sealed pipe, the
@@ -12,15 +12,13 @@
 //! shell, and `rc -lc cmd` or `rc -li`.  The process's own effects go
 //! through [`SessionOs`], which a test replaces.
 //!
-//! The domain CRL ([`LiveCrl`]) admits the session (a stale CRL refuses it),
-//! checks every relayed frame, and is re-read every
-//! [`SessionConfig::crl_poll`]; a revocation of the caller hangs the
-//! session up: the sealed channel closes and the shell gets `hangup`.
+//! The certified listener owns admission and the publication/CRL recheck;
+//! a revocation of the caller hangs the session up: the sealed channel
+//! closes and the shell gets `hangup`.
 //!
-//! A `Tauth` naming [`EXPORT_ANAME`] is an import instead
-//! (`.planning/desktop-milestone/IMPORT-MESH-DESIGN.md`): the same identity
-//! checks under the import group, the caller's namespace, and
-//! `exportfs -r <tree>` serving the importer's sealed requests.
+//! An attach naming [`EXPORT_ANAME`] is an import: the same certified
+//! identity checks, the caller's namespace, and `exportfs -r <tree>`
+//! serving the importer's sealed requests.
 
 #![forbid(unsafe_code)]
 
@@ -29,22 +27,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use meshsession::LiveCrl;
 use meshsession::crl::Watch;
-
-use crypto::lane::Direction;
 use r9_9p::{Msg, NOTAG, read_message, write_message};
 use r9term_proto::handshake::ReverseTermSession;
-use r9term_proto::mux::{SealedAeadMux, read_lane_frame, write_lane_frame};
+use r9term_proto::mux::{read_lane_frame, write_lane_frame};
 
-use crate::bootstrap_srv::{FactotumRpc, Phase1Outcome, run_responder};
 use crate::client::Exported;
-use crate::gen1_bridge::{ActiveCapEntry, verify_active_cap_entry};
 use crate::pump::{
     Admit, Hangup, NotePoster, Pump, Reader, Writer, checked_server_pump, plain_frame,
     relay_requests,
 };
-use crate::sealed_session::{ReverseCutover, SealedCpuSession};
+use crate::sealed_session::ReverseCutover;
 use crate::session_spec::shell_launch;
 
 /// A bind's place among what is there.
@@ -127,37 +120,6 @@ pub const EXPORT_ANAME: &str = "/mnt/export";
 /// The `Tauth` anames a cpusrv session answers.
 pub const SERVICE_ANAMES: &[&str] = &["/mnt/cpu", "cpu", EXPORT_ANAME];
 
-/// The daemon's settings for one session.
-#[derive(Clone, Debug)]
-pub struct SessionConfig {
-    pub domain: String,
-    pub max_msize: u32,
-    pub required_groups: u64,
-    /// The groups an importer must carry; 0 exports nothing.
-    pub import_groups: u64,
-    /// exportfs `-P`: the server's patterns narrowing every export.
-    pub export_patterns: Option<String>,
-    pub epoch: u16,
-    /// How often a running session re-reads the domain CRL.
-    pub crl_poll: Duration,
-}
-
-/// The group gate of the service `aname` names: cpu's `required_groups`,
-/// or the import group, which cpu access does not stand in for.
-pub fn service_gate(aname: &str, groups: u64, cfg: &SessionConfig) -> Result<(), String> {
-    if aname == EXPORT_ANAME {
-        if cfg.import_groups == 0 {
-            return Err("Eperm: this cpusrv exports nothing (no import_groups=)".into());
-        }
-        if groups & cfg.import_groups != cfg.import_groups {
-            return Err("Eperm: caller MeshCert lacks the import group".into());
-        }
-    } else if groups & cfg.required_groups != cfg.required_groups {
-        return Err("Eperm: caller MeshCert lacks the cpu_access group".into());
-    }
-    Ok(())
-}
-
 /// The tree an export attach names: `/mnt/export` is `/`, and
 /// `/mnt/export/a/b` is `/a/b`; `.`, `..` and empty elements are refused.
 pub fn export_tree(aname: &str) -> Result<String, String> {
@@ -207,76 +169,7 @@ pub struct Running {
 
 pub(crate) struct Checks {
     pub admit: Admit,
-    pub watch: Box<dyn FnOnce(Hangup) -> Watch>,
-    pub certified: bool,
-}
-
-impl Checks {
-    fn legacy(
-        crl: Arc<LiveCrl>,
-        caller: meshsession::MeshIdentity,
-        cap: ActiveCapEntry,
-        every: Duration,
-    ) -> Self {
-        let verifier = crl.clone();
-        Self {
-            admit: Arc::new(move || verify_active_cap_entry(&*verifier, &cap).is_some()),
-            watch: Box::new(move |end| meshsession::crl::watch(crl, caller, every, move || end())),
-            certified: false,
-        }
-    }
-}
-
-/// Run the bootstraps and start the session; [`Running::shell`] is the
-/// shell to wait for.
-pub fn start_session<O: SessionOs, F: FactotumRpc>(
-    mut conn: Duplex,
-    factotum: &mut F,
-    cfg: &SessionConfig,
-    crl: Arc<LiveCrl>,
-    os: &mut O,
-    now_unix: u64,
-) -> Result<Running, String> {
-    let me = os.current_user();
-    let outcome = run_responder(
-        &mut conn,
-        factotum,
-        &cfg.domain,
-        SERVICE_ANAMES,
-        cfg.max_msize,
-        0,
-        cfg.epoch,
-        true,
-        Some(&crl),
-    )?;
-    service_gate(&outcome.aname, outcome.identity.groups_mask, cfg)?;
-    if outcome.aname == EXPORT_ANAME {
-        return start_export(conn, outcome, cfg, crl, os, &me);
-    }
-    let user = outcome.uname.clone();
-    let caller = meshsession::MeshIdentity {
-        uname: user.clone(),
-        principal_uid: outcome.identity.principal_uid,
-        leaf_serial: outcome.identity.leaf_serial,
-        delegated_parent_serial: outcome.identity.delegated_parent_serial,
-        delegated_parent_uid: outcome.identity.delegated_parent_uid,
-        ..Default::default()
-    };
-    // A CPU server's hostowner is the machine: the caller is switched in
-    // with factotum's capability for the directory's name.
-    let cap = outcome.peer.cap.clone();
-    if user != me && cap.is_empty() {
-        return Err(format!("{user}: sessions here run as {me}; no capability to become {user}"));
-    }
-    let cut = SealedCpuSession::new(outcome)
-        .run_phase2(&mut conn, &*crl, now_unix)
-        .map_err(|e| format!("phase 2: {e:?}"))?;
-
-    if user != me {
-        os.capuse(&cap).map_err(|e| format!("capuse {user}: {e}"))?;
-    }
-    let checks = Checks::legacy(crl, caller, cut.cap, cfg.crl_poll);
-    finish_cpu(conn, cut, checks, os)
+    pub watch: Box<dyn FnOnce(Hangup) -> meshsession::crl::Watch>,
 }
 
 pub(crate) fn finish_cpu<O: SessionOs, C>(
@@ -290,10 +183,7 @@ pub(crate) fn finish_cpu<O: SessionOs, C>(
         return Err("revoked before namespace".into());
     }
     if let Err(e) = os.newns(&user) {
-        if checks.certified {
-            return Err(format!("newns {user}: {e}"));
-        }
-        os.warn(&format!("newns {user}: {e}"));
+        return Err(format!("newns {user}: {e}"));
     }
     let home = format!("/usr/{user}");
     let (dir, banner) = match cut.dir.as_deref() {
@@ -339,10 +229,7 @@ pub(crate) fn finish_cpu<O: SessionOs, C>(
         }
     }
     if let Err(e) = os.nolegacy() {
-        if checks.certified {
-            return Err(format!("RFNOLEGACY: {e}"));
-        }
-        os.warn(&format!("RFNOLEGACY: {e}"));
+        return Err(format!("RFNOLEGACY: {e}"));
     }
 
     let launch = shell_launch(cut.cpu_session_id, cut.cmd.as_deref());
@@ -359,13 +246,13 @@ pub(crate) fn finish_cpu<O: SessionOs, C>(
         dir,
         banner,
     };
-    if checks.certified && !(checks.admit)() {
+    if !(checks.admit)() {
         (pump.hangup)();
         return Err("revoked before shell".into());
     }
     let shell = os.spawn_shell(&spec)?;
     shell_pid.store(shell.pid(), Ordering::SeqCst);
-    if checks.certified && !(checks.admit)() {
+    if !(checks.admit)() {
         poster("hangup");
         return Err("revoked during shell launch".into());
     }
@@ -421,61 +308,6 @@ fn rerror_body(why: &str) -> Vec<u8> {
     out
 }
 
-/// The export session: the caller's namespace, the opening attach's tree
-/// checked there, and `exportfs -r <tree>` behind the sealed lanes.
-fn start_export<O: SessionOs>(
-    conn: Duplex,
-    outcome: Phase1Outcome,
-    cfg: &SessionConfig,
-    crl: Arc<LiveCrl>,
-    os: &mut O,
-    me: &str,
-) -> Result<Running, String> {
-    let user = outcome.uname.clone();
-    let id = outcome.identity;
-    let caller = meshsession::MeshIdentity {
-        uname: user.clone(),
-        principal_uid: id.principal_uid,
-        leaf_serial: id.leaf_serial,
-        delegated_parent_serial: id.delegated_parent_serial,
-        delegated_parent_uid: id.delegated_parent_uid,
-        ..Default::default()
-    };
-    let cap_word = outcome.peer.cap.clone();
-    if user != me && cap_word.is_empty() {
-        return Err(format!("{user}: sessions here run as {me}; no capability to become {user}"));
-    }
-    let msize = outcome.negotiated_msize;
-    let mux = SealedAeadMux::bootstrap(
-        &outcome.session_secret,
-        &outcome.h0,
-        Direction::ServerToClient,
-        Direction::ClientToServer,
-        msize,
-        false,
-    );
-    drop(outcome);
-    let cap = ActiveCapEntry::from(&id);
-    let session = ReverseTermSession {
-        mux,
-        cpu_session_id: 0,
-        server_epoch: id.server_epoch,
-        peer_node_id: id.peer_node_id,
-        identity: r9term_proto::handshake::TerminalIdentity::Legacy {
-            uid: id.principal_uid,
-            groups: id.groups_mask,
-        },
-        expected_term_cap: id.cap_token,
-        term_attached: false,
-    };
-
-    if user != me {
-        os.capuse(&cap_word).map_err(|e| format!("capuse {user}: {e}"))?;
-    }
-    let checks = Checks::legacy(crl, caller, cap, cfg.crl_poll);
-    finish_export(conn, session, user, checks, os, cfg.export_patterns.as_deref(), None)
-}
-
 pub(crate) fn finish_export<O: SessionOs>(
     mut conn: Duplex,
     mut session: ReverseTermSession,
@@ -513,7 +345,7 @@ pub(crate) fn finish_export<O: SessionOs>(
         Err::<Running, String>(why)
     };
     let aname = match attach_names(&attach) {
-        Some((name, a)) if !checks.certified || name == user || name.is_empty() => a,
+        Some((name, a)) if name == user || name.is_empty() => a,
         Some(_) => return refuse(&mut session, &mut conn, "import: wrong user".into()),
         None => return refuse(&mut session, &mut conn, "import: malformed attach".into()),
     };
@@ -521,7 +353,7 @@ pub(crate) fn finish_export<O: SessionOs>(
         Ok(t) => t,
         Err(e) => return refuse(&mut session, &mut conn, e),
     };
-    if checks.certified && (root != Some(tree.as_str()) || tree.contains('\0')) {
+    if root != Some(tree.as_str()) || tree.contains('\0') {
         return refuse(&mut session, &mut conn, "import: tree not authorized".into());
     }
     if !os.exists(&tree) {
@@ -531,10 +363,7 @@ pub(crate) fn finish_export<O: SessionOs>(
         return refuse(&mut session, &mut conn, "import: revoked".into());
     }
     if let Err(e) = os.nolegacy() {
-        if checks.certified {
-            return Err(format!("RFNOLEGACY: {e}"));
-        }
-        os.warn(&format!("RFNOLEGACY: {e}"));
+        return Err(format!("RFNOLEGACY: {e}"));
     }
 
     let local_msize = msize.saturating_sub(80);
@@ -560,7 +389,7 @@ pub(crate) fn finish_export<O: SessionOs>(
             Some((Msg::Rversion { .. }, _)) => {}
             _ => return Err("exportfs refused the version".into()),
         }
-        if checks.certified && !(checks.admit)() {
+        if !(checks.admit)() {
             return Err("revoked before attach".into());
         }
         let plain = plain_frame(104, tag, &attach).map_err(|e| format!("{e:?}"))?;

@@ -176,6 +176,8 @@ fn device_name(dev: usize) -> &'static [u8] {
         DEV_VIRTIO_PORT => b"#P",
         DEV_VM => b"#V",
         crate::devras::DEV_RAS => b"#r",
+        #[cfg(test)]
+        crate::mesh::chan_vfs::test_export_device::DEV => b"#x",
         _ => b"#?",
     }
 }
@@ -186,6 +188,10 @@ fn chan_name(c: &Chan) -> &[u8] {
 
 fn is_single_instance_device(dev: usize) -> bool {
     use crate::dat::*;
+    #[cfg(test)]
+    if dev == crate::mesh::chan_vfs::test_export_device::DEV {
+        return true;
+    }
     matches!(
         dev,
         DEV_CONS
@@ -829,6 +835,13 @@ impl Pgrp {
                         _ => chan_name(&entry.to).to_vec(),
                     };
                     (MountRecordKind::Remote9p, spec)
+                } else if entry.to.dev == crate::dat::DEV_SD {
+                    let spec = if entry.to.path.starts_with(b"#S") {
+                        entry.to.path.clone()
+                    } else {
+                        b"#S".to_vec()
+                    };
+                    (MountRecordKind::DevAttach, spec)
                 } else if is_single_instance_device(entry.to.dev) {
                     (MountRecordKind::DevAttach, device_name(entry.to.dev).to_vec())
                 } else {

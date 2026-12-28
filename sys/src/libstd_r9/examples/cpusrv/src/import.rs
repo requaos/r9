@@ -16,13 +16,11 @@
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-use crypto::cert::NoRevocations;
 use crypto::lane::Direction;
 use r9term_proto::mux::SealedAeadMux;
 
 use crate::client::{Dialed, Duplex, MeshDial, dial_mesh};
-use crate::gen1_bridge::ActiveCapEntry;
-use crate::pump::{Pump, Reader, Writer, start_server_pump};
+use crate::pump::{Pump, Reader, Writer, checked_server_pump};
 pub use crate::session::EXPORT_ANAME;
 
 pub const USAGE: &str = "usage: import [-abcC] [-E clear] [-e clear] [-k keypattern] \
@@ -117,6 +115,17 @@ pub fn parse_args(args: &[String]) -> Result<ImportOpts, String> {
                             "import: -k {value}: authentication is the domain's noise_ik"
                         ));
                     }
+                    if !value.split_whitespace().any(|w| w.starts_with("profile=")) {
+                        return Err(format!("import: -k {value}: a protected profile is required"));
+                    }
+                    if value
+                        .split_whitespace()
+                        .any(|w| !(w.starts_with("profile=") || w.starts_with("user=")))
+                    {
+                        return Err(format!(
+                            "import: -k {value}: only profile=<name> is accepted"
+                        ));
+                    }
                     o.keyspec = format!("{} {value}", o.keyspec).trim().to_string();
                 }
                 's' => o.srvname = Some(value),
@@ -175,23 +184,14 @@ pub fn relay<O: MeshDial + ?Sized>(
         false,
     );
     pipe_w.write_all(b"OK").and_then(|_| pipe_w.flush()).map_err(|e| format!("import: {e}"))?;
-    let unchecked = ActiveCapEntry {
-        cap_token: [0; 32],
-        principal_uid: 0,
-        cert_serial: 0,
-        delegated_parent_serial: 0,
-        delegated_parent_uid: 0,
-        groups_mask: 0,
-    };
-    Ok(start_server_pump(
+    Ok(checked_server_pump(
         mux,
-        unchecked,
         *secrets.token,
         r,
         w,
         pipe_r,
         pipe_w,
-        Arc::new(NoRevocations),
+        Arc::new(|| true),
         Arc::new(|_: &str| {}),
     ))
 }
@@ -238,7 +238,7 @@ pub mod live {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
-    use crate::client::live::{live_crl_fresh, live_dial, live_factotum};
+    use crate::client::live::{live_dial, live_factotum};
 
     /// The live import: its own image and arguments, for the relay.
     pub struct LiveImport {
@@ -255,9 +255,6 @@ pub mod live {
         }
         fn user(&mut self) -> String {
             meshsession::local_user()
-        }
-        fn crl_fresh(&mut self, dom: &str) -> Result<(), String> {
-            live_crl_fresh(dom)
         }
     }
 
@@ -345,7 +342,7 @@ mod tests {
             "-bc",
             "-C",
             "-k",
-            "dom=lab.r9",
+            "profile=work",
             "-s",
             "x",
             "cpu1",
@@ -360,7 +357,7 @@ mod tests {
                 tree: "/usr/glenda".into(),
                 mtpt: "/n/g".into(),
                 want: MountWant { after: false, before: true, create: true, cache: true },
-                keyspec: "dom=lab.r9".into(),
+                keyspec: "profile=work".into(),
                 srvname: Some("x".into()),
             }
         );
@@ -382,6 +379,7 @@ mod tests {
             (&["cpu1:17007", "/n/x"], "17007"),
             (&["-A", "cpu1", "/n/x"], "always authenticates"),
             (&["-k", "proto=p9any dom=x", "cpu1", "/n/x"], "noise_ik"),
+            (&["-k", "profile=work dom=x", "cpu1", "/n/x"], "only profile"),
             (&["-p", "cpu1", "/n/x"], "aan"),
             (&["-E", "ssl", "cpu1", "/n/x"], "only clear"),
             (&["-E", "tls", "cpu1", "/n/x"], "only clear"),
@@ -389,6 +387,7 @@ mod tests {
             (&["-B", "/n/x"], "passive"),
             (&["-o", "cpu1", "/n/x"], "old 9P"),
             (&["-m", "cpu1", "/n/x"], "attach name"),
+            (&["-k", "dom=lab.r9", "cpu1", "/n/x"], "protected profile"),
         ] {
             let err = parse_args(&a(args)).unwrap_err();
             assert!(err.contains(word), "{args:?}: {err}");

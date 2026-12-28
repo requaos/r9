@@ -31,10 +31,7 @@ pub struct Options {
     pub user: String,
     /// The authentication domain.
     pub domain: String,
-    /// The pinned domain PSK.
-    pub psk: Option<[u8; 32]>,
-    /// The pinned CPU server X25519 static public key.
-    pub server_pub: Option<[u8; 32]>,
+    /// A protected Factotum profile.
     pub profile: Option<String>,
     /// A saved enrolled profile to reconnect to.
     pub enrolled_profile: Option<String>,
@@ -54,8 +51,6 @@ impl Default for Options {
             port: DEFAULT_PORT,
             user: default_user(),
             domain: DEFAULT_DOMAIN.to_string(),
-            psk: None,
-            server_pub: None,
             profile: None,
             enrolled_profile: None,
             factotum_rpc: None,
@@ -73,8 +68,6 @@ impl fmt::Debug for Options {
             .field("port", &self.port)
             .field("user", &self.user)
             .field("domain", &self.domain)
-            .field("psk", &self.psk.map(|_| "<redacted>"))
-            .field("server_pub", &self.server_pub.map(|key| crate::profile::hex_encode(&key)))
             .field("profile", &self.profile)
             .field("enrolled_profile", &self.enrolled_profile)
             .field("factotum_rpc", &self.factotum_rpc)
@@ -94,11 +87,6 @@ impl Options {
             format!("{}:{}", self.host, self.port)
         }
     }
-
-    /// The remote mode's pinned credentials, if both halves are present.
-    pub fn pinned_credentials(&self) -> Option<([u8; 32], [u8; 32])> {
-        Some((self.psk?, self.server_pub?))
-    }
 }
 
 /// Parsed arguments for the `enroll` subcommand.
@@ -107,7 +95,10 @@ pub struct EnrollOptions {
     pub name: String,
     pub user: String,
     pub expected_domain: Option<String>,
-    pub uri_file: Option<String>,
+    /// File containing the `r9enroll://` verification QR URI or raw `R9QR\0` bytes.
+    pub qr_file: Option<String>,
+    /// Path to the offline `R9ENROL\0` enrollment file.
+    pub bundle: Option<String>,
     pub sas: Option<u32>,
     pub epoch: Option<u16>,
     pub width: u32,
@@ -196,12 +187,12 @@ fn parse_flags<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation, Cl
                 options.domain = value("--domain")?;
                 saw_connection_override = true;
             }
-            "--psk" => options.psk = Some(parse_key("--psk", &value("--psk")?)?),
-            "--profile-v2" => {
-                let name = value("--profile-v2")?;
-                meshsession::segmented::terminal::profile(&name).map_err(CliError)?;
+            "--profile" => {
+                let name = value("--profile")?;
+                crate::profile::validate_profile_name(&name)
+                    .map_err(|error| CliError(error.message().to_string()))?;
                 if options.profile.replace(name).is_some() {
-                    return Err(CliError("duplicate v2 profile".into()));
+                    return Err(CliError("duplicate profile".into()));
                 }
             }
             "--enrolled-profile" => {
@@ -213,9 +204,6 @@ fn parse_flags<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation, Cl
                 }
             }
             "--factotum-rpc" => options.factotum_rpc = Some(value("--factotum-rpc")?),
-            "--server-pub" => {
-                options.server_pub = Some(parse_key("--server-pub", &value("--server-pub")?)?);
-            }
             "--width" => options.width = parse_dimension("--width", &value("--width")?)?,
             "--height" => options.height = parse_dimension("--height", &value("--height")?)?,
             "--demo" => options.demo = true,
@@ -227,23 +215,19 @@ fn parse_flags<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation, Cl
 
     if options.enrolled_profile.is_some()
         && (options.profile.is_some()
-            || options.psk.is_some()
-            || options.server_pub.is_some()
             || options.factotum_rpc.is_some()
             || options.demo
             || saw_connection_override)
     {
         return Err(CliError("--enrolled-profile requires a dedicated remote session".into()));
     }
-    if options.profile.is_some()
-        && (options.psk.is_some() || options.server_pub.is_some() || options.demo)
-    {
-        return Err(CliError("--profile-v2 requires a dedicated remote session".into()));
+    if options.profile.is_some() && options.demo {
+        return Err(CliError("--profile requires a dedicated remote session".into()));
     }
     if let Some(path) = &options.factotum_rpc
         && (options.profile.is_none() || !std::path::Path::new(path).is_absolute())
     {
-        return Err(CliError("--factotum-rpc requires --profile-v2 and an absolute path".into()));
+        return Err(CliError("--factotum-rpc requires --profile and an absolute path".into()));
     }
     validate_common(&options)?;
     Ok(Invocation::Run(options))
@@ -307,7 +291,8 @@ fn parse_enroll<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation, C
         name: String::new(),
         user: DEFAULT_ENROLL_USER.to_string(),
         expected_domain: None,
-        uri_file: None,
+        qr_file: None,
+        bundle: None,
         sas: None,
         epoch: None,
         width: DEFAULT_WIDTH,
@@ -340,10 +325,11 @@ fn parse_enroll<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation, C
             }
             "--user" | "-u" => options.user = value("--user")?,
             "--domain" | "-d" => options.expected_domain = Some(value("--domain")?),
-            "--uri-file" => options.uri_file = Some(value("--uri-file")?),
+            "--bundle" => options.bundle = Some(value("--bundle")?),
+            "--qr-file" => options.qr_file = Some(value("--qr-file")?),
             "--uri" => {
                 return Err(CliError(
-                    "--uri is not accepted; use --uri-file or paste the URI".into(),
+                    "--uri is not accepted; use --qr-file or paste the verification QR URI".into(),
                 ));
             }
             "--sas" => options.sas = Some(parse_sas(&value("--sas")?)?),
@@ -391,20 +377,6 @@ fn parse_sas(text: &str) -> Result<u32, CliError> {
     normalized.parse::<u32>().map_err(|_| CliError("--sas must be six digits".into()))
 }
 
-fn parse_key(name: &str, text: &str) -> Result<[u8; 32], CliError> {
-    let text = text.strip_prefix("0x").unwrap_or(text);
-    if text.len() != 64 {
-        return Err(CliError(format!("{name} must be 64 hex characters")));
-    }
-    let mut key = [0u8; 32];
-    for (index, slot) in key.iter_mut().enumerate() {
-        let pair = text.get(index * 2..index * 2 + 2).expect("checked length");
-        *slot = u8::from_str_radix(pair, 16)
-            .map_err(|_| CliError(format!("{name} is not hexadecimal")))?;
-    }
-    Ok(key)
-}
-
 fn parse_dimension(name: &str, text: &str) -> Result<u32, CliError> {
     let value = text.parse::<u32>().map_err(|_| CliError(format!("bad {name}: {text}")))?;
     if value == 0 || value > MAX_DIMENSION {
@@ -422,31 +394,28 @@ pub fn usage(program: &str) -> String {
     format!(
         "\
 {program} enroll --name <profile> [--user <name>] [--domain <domain>]
-                  [--uri-file <path>] [--sas <6 digits>] [--epoch <u16>] [--no-connect]
+                  [--bundle <path>] [--qr-file <path>] [--sas <6 digits>] [--epoch <u16>] [--no-connect]
 {program} connect --name <profile> [--width {DEFAULT_WIDTH}] [--height {DEFAULT_HEIGHT}]
-{program} [-h host] [-p port] [-u user] [-d domain]
-                [--psk <hex>] [--server-pub <hex>] [--width {DEFAULT_WIDTH}] [--height {DEFAULT_HEIGHT}]
-                [--demo]
+{program} [-h host] [-p port] [-u user] [-d domain] [--profile <name>] [--factotum-rpc <path>]
+                [--width {DEFAULT_WIDTH}] [--height {DEFAULT_HEIGHT}] [--demo]
 
-  enroll                   create/reuse a local client key and import an offline r9enroll://v1/ bundle
+  enroll                   create/reuse a local client key and import a canonical R9ENROL file with its r9enroll:// verification QR
   connect                  reconnect using a saved enrolled profile without rotating keys
   -h, --host <host>        CPU server host (default {DEFAULT_HOST})
   -p, --port <port>        CPU server port (default {DEFAULT_PORT})
   -u, --user <user>        remote Plan 9 user (default $USER)
   -d, --domain <domain>    authentication domain (default {DEFAULT_DOMAIN})
       --enrolled-profile <name> reconnect using a saved enrolled profile
-      --profile-v2 <name>  certified CPU connection via a protected Factotum profile
-      --factotum-rpc <path> mounted local RPC endpoint for --profile-v2
-      --psk <hex>          pinned 32-byte domain PSK
-      --server-pub <hex>   pinned 32-byte CPU server X25519 key
+      --profile <name>     protected Factotum profile connection
+      --factotum-rpc <path> mounted local RPC endpoint for --profile
       --width <pixels>     initial window width (default {DEFAULT_WIDTH})
       --height <pixels>    initial window height (default {DEFAULT_HEIGHT})
       --demo               open a local DevDraw test pattern, no server
       --help               show this help and exit
   -V, --version            show the version and exit
 
-The remote mode uses the pinned Noise_IKpsk2 / 9P2000.aead drawterm path.
-`enroll` accepts the r9enroll://v1/ URI by paste or from a file; camera input is not required."
+The remote mode uses the canonical enrolled or protected profile path.
+`enroll` accepts the r9enroll:// verification QR by paste or file and the matching offline R9ENROL file; camera input is not required."
     )
 }
 
@@ -472,30 +441,29 @@ mod tests {
     }
 
     #[test]
-    fn certified_profiles_refuse_downgrade_and_mixed_credentials() {
+    fn protected_profiles_refuse_downgrade_and_legacy_flags() {
         let Invocation::Run(options) =
-            parse(args(&["--profile-v2=work", "--factotum-rpc", "/mnt/agent/rpc"])).unwrap()
+            parse(args(&["--profile=work", "--factotum-rpc", "/mnt/agent/rpc"])).unwrap()
         else {
             panic!("run")
         };
         assert_eq!(options.profile.as_deref(), Some("work"));
-        assert!(options.pinned_credentials().is_none());
         for input in [
-            vec!["--profile-v2=work", "--demo"],
-            vec!["--profile-v2=work", "--profile-v2=x"],
-            vec!["--profile-v2=a b"],
+            vec!["--profile=work", "--demo"],
+            vec!["--profile=work", "--profile=x"],
+            vec!["--profile=a b"],
             vec!["--factotum-rpc=/tmp/rpc"],
-            vec!["--profile-v2=work", "--factotum-rpc=relative"],
+            vec!["--profile=work", "--factotum-rpc=relative"],
+            vec!["--profile-v2=work"],
+            vec!["--psk", &"11".repeat(32)],
+            vec!["--server-pub", &"22".repeat(32)],
         ] {
-            assert!(parse(args(&input)).is_err());
+            assert!(parse(args(&input)).is_err(), "{input:?}");
         }
-        assert!(parse(args(&["--profile-v2=work", "--psk", &"11".repeat(32)])).is_err());
     }
 
     #[test]
     fn every_flag_parses_in_both_forms() {
-        let psk = "11".repeat(32);
-        let server = "0x".to_string() + &"22".repeat(32);
         let Invocation::Run(options) = parse(args(&[
             "-h",
             "cpu.lab.r9",
@@ -505,10 +473,6 @@ mod tests {
             "glenda",
             "-d",
             "lab.r9",
-            "--psk",
-            &psk,
-            "--server-pub",
-            &server,
             "--width",
             "800",
             "--height=600",
@@ -521,8 +485,6 @@ mod tests {
         assert_eq!(options.port, 5640);
         assert_eq!(options.user, "glenda");
         assert_eq!(options.domain, "lab.r9");
-        assert_eq!(options.psk, Some([0x11; 32]));
-        assert_eq!(options.server_pub, Some([0x22; 32]));
         assert_eq!((options.width, options.height), (800, 600));
         assert!(options.demo);
     }
@@ -533,14 +495,17 @@ mod tests {
         assert_eq!(parse(args(&["-V"])).unwrap(), Invocation::Version);
         let usage = usage("r9term-desktop");
         assert!(usage.contains("[-h host]"));
-        assert!(usage.contains("--server-pub <hex>"));
+        assert!(usage.contains("--profile <name>"));
         assert!(usage.contains("--demo"));
+        assert!(usage.contains("r9enroll://"));
+        assert!(!usage.contains("r9enroll://v1/"));
+        assert!(!usage.contains("r9enroll://v2/"));
+        assert!(!usage.contains("--profile-v2"));
+        assert!(!usage.contains("--psk"));
     }
 
     #[test]
     fn malformed_values_are_refused() {
-        assert!(parse(args(&["--psk", "abcd"])).is_err());
-        assert!(parse(args(&["--psk", &"zz".repeat(32)])).is_err());
         assert!(parse(args(&["--server-pub"])).is_err());
         assert!(parse(args(&["-p", "0"])).is_err());
         assert!(parse(args(&["-p", "70000"])).is_err());
@@ -562,15 +527,6 @@ mod tests {
     }
 
     #[test]
-    fn pinned_credentials_need_both_halves() {
-        let mut options = Options::default();
-        assert!(options.pinned_credentials().is_none());
-        options.psk = Some([1; 32]);
-        assert!(options.pinned_credentials().is_none());
-        options.server_pub = Some([2; 32]);
-        assert_eq!(options.pinned_credentials(), Some(([1; 32], [2; 32])));
-    }
-    #[test]
     fn enroll_and_connect_subcommands_parse_cleanly() {
         let Invocation::Enroll(enroll) =
             parse(args(&["enroll", "--name", "my-mac", "--user", "glenda"])).unwrap()
@@ -580,13 +536,17 @@ mod tests {
         assert_eq!(enroll.name, "my-mac");
         assert_eq!(enroll.user, "glenda");
         assert_eq!(enroll.expected_domain, None);
+        assert_eq!(enroll.qr_file, None);
+        assert_eq!(enroll.bundle, None);
         assert!(!enroll.no_connect);
         let Invocation::Enroll(enroll) = parse(args(&[
             "enroll",
             "--name=my-mac",
             "--domain",
             "glenda.r9",
-            "--uri-file",
+            "--bundle",
+            "/tmp/invite.r9enrol",
+            "--qr-file",
             "/tmp/invite.txt",
             "--sas",
             "123-456",
@@ -599,7 +559,8 @@ mod tests {
             panic!("enroll flags");
         };
         assert_eq!(enroll.expected_domain.as_deref(), Some("glenda.r9"));
-        assert_eq!(enroll.uri_file.as_deref(), Some("/tmp/invite.txt"));
+        assert_eq!(enroll.bundle.as_deref(), Some("/tmp/invite.r9enrol"));
+        assert_eq!(enroll.qr_file.as_deref(), Some("/tmp/invite.txt"));
         assert_eq!(enroll.sas, Some(123_456));
         assert_eq!(enroll.epoch, Some(2));
         assert_eq!(enroll.width, 800);
@@ -622,12 +583,12 @@ mod tests {
         assert!(parse(args(&["connect"])).is_err());
         assert!(parse(args(&["connect", "--name", "../x"])).is_err());
         assert!(parse(args(&["enroll", "--name", "a/b"])).is_err());
-        assert!(parse(args(&["enroll", "--name", "ok", "--uri", "r9enroll://v1/x"])).is_err());
+        assert!(parse(args(&["enroll", "--name", "ok", "--uri", "r9enroll://x"])).is_err());
+        assert!(parse(args(&["enroll", "--name", "ok", "--uri-file", "/tmp/x"])).is_err());
         assert!(parse(args(&["enroll", "--name", "ok", "--sas", "12"])).is_err());
         assert!(parse(args(&["enroll", "--name", "ok", "--epoch", "0"])).is_err());
         assert!(parse(args(&["connect", "--name", "ok", "--host", "x"])).is_err());
-        assert!(parse(args(&["--enrolled-profile", "ok", "--profile-v2", "work"])).is_err());
-        assert!(parse(args(&["--enrolled-profile", "ok", "--psk", &"11".repeat(32)])).is_err());
+        assert!(parse(args(&["--enrolled-profile", "ok", "--profile", "work"])).is_err());
         assert!(parse(args(&["--enrolled-profile", "ok", "--demo"])).is_err());
         assert!(parse(args(&["--enrolled-profile", "ok", "-h", "other"])).is_err());
         assert!(parse(args(&["--enrolled-profile", "ok", "--port", "17011"])).is_err());
@@ -637,12 +598,13 @@ mod tests {
     }
 
     #[test]
-    fn options_debug_redacts_the_pinned_psk() {
-        let options =
-            Options { psk: Some([0xAB; 32]), server_pub: Some([0xCD; 32]), ..Options::default() };
+    fn options_debug_does_not_expose_credentials() {
+        let options = Options {
+            profile: Some("work".to_string()),
+            ..Options::default()
+        };
         let debug = format!("{options:?}");
-        assert!(!debug.contains("abababab"));
-        assert!(debug.contains("cdcdcdcd"));
-        assert!(debug.contains("<redacted>"));
+        assert!(debug.contains("work"));
+        assert!(!debug.contains("psk"));
     }
 }

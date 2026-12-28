@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # The x86_64 identity gate, mesh-only (owner decision 2026-12-16): the
-# domain authority is domctl's CA, MeshCerts and CRL, and factotum's
-# proto=noise_ik serves 9P2000.aead.  The Harvey p9sk1 sweep this app ran
+# domain authority is canonical meshsetup/R9CRED identities and R9CRL\0\0\0,
+# and factotum's proto=noise_ik serves 9P2000.aead.  The Harvey p9sk1 sweep this app ran
 # (keyfs, authsrv, cs authdom, auth/debug, speaksfor, secuser and the
 # secstore round trip) is retired; see
 # .planning/desktop-milestone/GATE-RESCOPE-MESH-ONLY.md.
 # Venues, R9_ACCEL per venue, cleanup and known failures: docs/r9-x64-gate-venues.md
 #
 # Two q35 guests boot the chain ISO on a QEMU stream link (no root, no
-# daemon).  The host generates a fresh domain: a CA, one MeshCert per
-# node and the domain PSK.  Node A loads its server identity into
-# factotum and exports through `#m'; node B loads its client identity,
-# verifies its own MeshCert with the guest's domctl, mounts A through the
-# sealed noise_ik channel and executes A's rhello.  R9_MESH_EXPECT=refused
-# revokes B's serial in A's CRL and asserts the server refuses the mount.
+# daemon).  The host generates a fresh canonical domain with meshsetup:
+# authority pin, canonical `R9CRED\0\0` credentials and `R9CRL\0\0\0`.
+# Node A loads its server credential into factotum and exports through `#m';
+# node B loads its client credential (factotum verifies chain/CRL on install),
+# mounts A through the sealed noise_ik channel and executes A's rhello.
+# R9_MESH_EXPECT=refused needs a canonical revoked R9CRL (dependency).
 # The drivers are the a64 certified-mesh halves, gates/mesh/two-vm-l2-*.
 #
 # Env: R9_KERNEL_X64_PKG, R9_ISO_BUILDER (required, the flake app exports
@@ -59,52 +59,61 @@ echo "== step 1/4: assembling image chain"
 PAQ="$R9_ROOT/target/images/x86_64/chain.paq"
 [ -s "$PAQ" ] || err "image — $PAQ missing/empty"
 
-echo "== step 2/4: generating the mesh domain (host domctl)"
-DOMCTL_DIR="$R9_ROOT/sys/src/libstd_r9/examples/domctl"
-( cd "$DOMCTL_DIR" && cargo build --quiet ) || err "domain — host domctl build failed"
-DOMCTL="$DOMCTL_DIR/target/debug/domctl"
+echo "== step 2/4: generating the canonical mesh domain (host meshsetup)"
+MESHSETUP_DIR="$R9_ROOT/sys/src/libstd_r9/examples/meshsetup"
+( cd "$MESHSETUP_DIR" && cargo build --quiet ) || err "domain — host meshsetup build failed"
+MESHSETUP="$MESHSETUP_DIR/target/debug/meshsetup"
+[ -x "$MESHSETUP" ] || err "domain — $MESHSETUP missing"
 KEYS="$R9_GATE_OUT/keys"
 rm -rf "$KEYS"
 mkdir -p "$KEYS"
 chmod 700 "$KEYS"
+(od -An -N 32 -tx1 /dev/urandom | tr -d ' \n'; printf '\n') > "$KEYS/meshsetup.pw"
+chmod 600 "$KEYS/meshsetup.pw"
 DOM=mesh
-"$DOMCTL" init-ca dom=$DOM kid=1 epoch=1 out="$KEYS" ca_key="$KEYS/ca.key" > "$KEYS/ca.out"
-CA_LINE=$(grep '^key proto=mesh_ca ' "$KEYS/ca.out")
-CA_PUB=$(printf '%s\n' "$CA_LINE" | sed -n 's/.* pub=\([0-9a-f]*\).*/\1/p')
-PSK=$(tr -d '\n' < "$KEYS/dom.psk")
-AOUT=$("$DOMCTL" gen-node out="$KEYS/a.key")
-APUB=$(printf '%s\n' "$AOUT" | sed -n 's/^pub=//p')
-ANODE=$(printf '%s\n' "$AOUT" | sed -n 's/^node=//p')
-BOUT=$("$DOMCTL" gen-node out="$KEYS/b.key")
-BPUB=$(printf '%s\n' "$BOUT" | sed -n 's/^pub=//p')
-[ -n "$CA_PUB" ] && [ -n "$PSK" ] && [ -n "$APUB" ] && [ -n "$ANODE" ] && [ -n "$BPUB" ] \
-	|| err "domain — init-ca/gen-node output did not parse"
-A_SERIAL=1
-B_SERIAL=2
-AISSUE=$("$DOMCTL" issue-cert dom=$DOM ca_key="$KEYS/ca.key" kid=1 pub="$APUB" serial=$A_SERIAL \
-	out_dir="$KEYS/peers" priv_file="$KEYS/a.key")
-BISSUE=$("$DOMCTL" issue-cert dom=$DOM ca_key="$KEYS/ca.key" kid=1 pub="$BPUB" serial=$B_SERIAL \
-	out_dir="$KEYS/peers" priv_file="$KEYS/b.key")
-AID=$(printf '%s\n' "$AISSUE" | grep '^key proto=mesh_id ' | sed 's/ role=client / role=server /')
-BID=$(printf '%s\n' "$BISSUE" | grep '^key proto=mesh_id ')
-printf '%s\n' "$BISSUE" | sed -n 's/^cert=//p' > "$KEYS/b.cert.hex"
-[ -n "$AID" ] && [ -n "$BID" ] && [ -s "$KEYS/b.cert.hex" ] || err "domain — issue-cert failed"
+if [ "$R9_MESH_EXPECT" = refused ]; then
+	err "domain — canonical revocation fixture unavailable: meshsetup does not sign a revoked R9CRL; supply a canonical revocation fixture generator (WP6 dependency)"
+fi
+"$MESHSETUP" create --root "$KEYS/mesh" --domain "$DOM" --user glenda --uid 1001 \
+	--groups 0 --address 127.0.0.1 --port 17010 \
+	--password-file "$KEYS/meshsetup.pw" --stage-only --no-start-cpusrv \
+	> "$KEYS/create.out" || err "domain — meshsetup create failed"
+MESH_STATE="$KEYS/mesh/adm/mesh/$DOM"
+[ -f "$MESH_STATE/state" ] || err "domain — canonical mesh state missing"
+CA_PUB=$(tr -d ' \n' < "$MESH_STATE/ca.pub")
+MESH_ISSUER=$(sed -n 's/^issuer=//p' "$MESH_STATE/state")
+MESH_KID=$(sed -n 's/^kid=//p' "$MESH_STATE/state")
+MESH_EPOCH=$(sed -n 's/^epoch=//p' "$MESH_STATE/state")
+ANODE=$(sed -n 's/^server_node=//p' "$MESH_STATE/state")
+BNODE=$(sed -n 's/^first_node=//p' "$MESH_STATE/state")
+[ -n "$CA_PUB" ] && [ -n "$MESH_ISSUER" ] && [ -n "$ANODE" ] && [ -n "$BNODE" ] \
+	|| err "domain — meshsetup create output did not parse"
+CA_LINE="key proto=mesh_ca dom=$DOM issuer=$MESH_ISSUER kid=$MESH_KID epoch=$MESH_EPOCH pub=$CA_PUB"
+CRL_LINE="key proto=mesh_crl dom=$DOM path=/n/dom/$DOM/revoked.roar"
+cred_hex() { od -An -v -tx1 "$1" | tr -d ' \n'; }
+cred_serial() { od -An -v -tu8 -j 64 -N 8 "$1" | tr -d ' \n'; }
+A_CRED="$MESH_STATE/peers/$ANODE.cred"
+B_CRED="$MESH_STATE/peers/$BNODE.cred"
+[ -s "$A_CRED" ] && [ -s "$B_CRED" ] || err "domain — canonical credentials missing"
+A_SERIAL=$(cred_serial "$A_CRED")
+B_SERIAL=$(cred_serial "$B_CRED")
+A_CRED_HEX=$(cred_hex "$A_CRED")
+B_CRED_HEX=$(cred_hex "$B_CRED")
+AID="key proto=mesh_id role=server dom=$DOM issuer=$MESH_ISSUER serial=$A_SERIAL cred=$A_CRED_HEX !priv=$(tr -d ' \n' < "$MESH_STATE/server.x25519") !sign=$(tr -d ' \n' < "$MESH_STATE/server.ed25519")"
+BID="key proto=mesh_id role=client dom=$DOM issuer=$MESH_ISSUER serial=$B_SERIAL cred=$B_CRED_HEX"
 {
 	echo "$CA_LINE"
+	echo "$CRL_LINE"
 	echo "$AID"
-	echo "key proto=mesh_peer dom=$DOM !psk=$PSK"
-	if [ "$R9_MESH_EXPECT" = refused ]; then
-		echo "key proto=mesh_crl dom=$DOM serials=$B_SERIAL floor=0"
-	fi
 } > "$KEYS/a.feed"
 {
 	echo "$CA_LINE"
+	echo "$CRL_LINE"
 	echo "$BID"
-	echo "key proto=mesh_peer dom=$DOM node=$ANODE rs=$APUB !psk=$PSK"
-	echo "key proto=mesh_peer dom=$DOM !psk=$PSK"
+	echo "key proto=mesh_peer dom=$DOM node=$ANODE issuer=$MESH_ISSUER serial=$A_SERIAL cred=$A_CRED_HEX"
 } > "$KEYS/b.feed"
-chmod 600 "$KEYS"/*.feed "$KEYS"/*.key
-echo "$TAG: stage ok — domain (CA kid=1, A serial=$A_SERIAL, B serial=$B_SERIAL, mode $R9_MESH_EXPECT)"
+chmod 600 "$KEYS"/*.feed
+echo "$TAG: stage ok — domain (CA kid=$MESH_KID, A serial=$A_SERIAL, B serial=$B_SERIAL, mode $R9_MESH_EXPECT)"
 
 TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
 R9_RUN_TAG="r9x64auth-$$-$(date +%s)"
@@ -145,8 +154,7 @@ export R9_A_FEED="$KEYS/a.feed" R9_B_FEED="$KEYS/b.feed" R9_A_NODE="$ANODE"
 export R9_A_IP="169.254.9.1" R9_B_IP="169.254.9.2"
 export R9_A_MAC="52:54:00:09:00:01" R9_B_MAC="52:54:00:09:00:02"
 export R9_A_LOG="$A_LOG" R9_B_LOG="$B_LOG"
-export R9_CERT_HEX="$KEYS/b.cert.hex" R9_CA_PUB="$CA_PUB" R9_CERT_SERIAL=$B_SERIAL
-export R9_MESH_DOM=$DOM R9_DOMCTL=/amd64/bin/domctl
+export R9_CA_PUB="$CA_PUB" R9_CERT_SERIAL=$B_SERIAL
 
 # Relay the drivers' stage lines in the shared smoke vocabulary
 # (`<tag>: stage ok — …') so the H16 comparator reads this gate's logs.
@@ -189,8 +197,8 @@ relay "$R9_GATE_OUT/node-b.out"
 [ "$RC_A" -eq 0 ] || err "node-a — driver failed (capture: $A_LOG, driver: $R9_GATE_OUT/node-a.out)"
 [ "$RC_B" -eq 0 ] || err "node-b — driver failed (capture: $B_LOG, driver: $R9_GATE_OUT/node-b.out)"
 if [ "$R9_MESH_EXPECT" = refused ]; then
-	echo "$TAG: ALL STAGES PASS — domctl CA + MeshCerts, factotum noise_ik keyring readback, B's MeshCert verified in-guest, B revoked by A's CRL and refused before the mount"
+	echo "$TAG: ALL STAGES PASS — canonical meshsetup R9CRED credential, factotum keyring readback, B's credential verified in-guest, B revoked by A's R9CRL and refused before the mount"
 else
-	echo "$TAG: ALL STAGES PASS — domctl CA + MeshCerts, factotum noise_ik keyring readback, B's MeshCert verified in-guest, sealed 9P2000.aead mount of A and remote ELF64 exec"
+	echo "$TAG: ALL STAGES PASS — canonical meshsetup R9CRED credential, factotum keyring readback, B's credential verified in-guest, sealed 9P2000.aead mount of A and remote ELF64 exec"
 fi
 exit 0

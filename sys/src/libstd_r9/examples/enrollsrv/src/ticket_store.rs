@@ -1,33 +1,50 @@
-//! Atomic one-time ticket redemption.
+//! Atomic one-time canonical ticket redemption.
 //!
 //! A ticket is staged as `<invites>/<ticket_id>.ticket`; redemption renames
 //! it to `.claiming` before reading, so exactly one concurrent claimer can
-//! win.  The file is scrubbed and removed whatever the outcome.
+//! win. The file is scrubbed and removed whatever the outcome.
 
 #![forbid(unsafe_code)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crypto::identity::Domain;
 use crypto::mac::{Blake3, blake3_keyed};
+use ds::idset64::IdSet64;
+use r9term_proto::enrollment::psk_wrap_pad;
 
 use crate::wire_bundle::ClaimRequest;
 
-/// A validated ticket's enrollment parameters.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// A validated ticket's canonical enrollment parameters.
 pub struct StagedTicket {
-    /// The auth domain.
+    /// The auth domain name.
     pub domain: String,
     /// The invitee label.
     pub user: String,
     /// The principal UID.
-    pub principal_uid: u32,
-    /// The groups the invite grants.
-    pub groups_mask: u64,
+    pub principal_uid: u64,
+    /// The full-width groups the invite grants.
+    pub groups: IdSet64,
     /// The Unix expiry.
     pub expires_unix: u64,
-    /// What the certificate makes its holder (`role=`, user when absent).
+    /// What the certificate makes its holder.
     pub role: TicketRole,
+    /// One-time invitation token.
+    pub token: [u8; 32],
+    /// Issuer-signed beacon Ed25519 key.
+    pub beacon_pub: [u8; 32],
+    /// Gateway dial string embedded in the canonical QR.
+    pub gateway_dial: String,
+    /// Enrollment claim endpoint embedded in the canonical QR.
+    pub enroll_endpoint: String,
+}
+
+impl Drop for StagedTicket {
+    fn drop(&mut self) {
+        self.token.fill(0);
+        core::hint::black_box(&self.token);
+    }
 }
 
 /// The kind of certificate a ticket redeems for.
@@ -76,8 +93,7 @@ impl TicketStore {
         self.redeem_with_psk_pad(req, now_unix).map(|(ticket, _)| ticket)
     }
 
-    /// [`Self::redeem_ticket_once`], also answering the pad that wraps the
-    /// domain PSK for this claim (`r9term_proto::qr_enroll::psk_wrap_pad`).
+    /// Redeem once and return the PSK wrapping pad for this claim.
     pub fn redeem_with_psk_pad(
         &self,
         req: &ClaimRequest,
@@ -117,6 +133,9 @@ impl TicketStore {
         let mut role = Some(TicketRole::User);
         let mut raw_token = [0u8; 32];
         let mut has_token = false;
+        let mut beacon_pub = None;
+        let mut gateway_dial = None;
+        let mut enroll_endpoint = None;
         let mut parse_err = None;
 
         for line in content.lines() {
@@ -124,11 +143,11 @@ impl TicketStore {
             match k.trim() {
                 "domain" => domain = Some(v.trim().to_string()),
                 "user" => user = Some(v.trim().to_string()),
-                "uid" => uid = v.trim().parse::<u32>().ok(),
-                "groups" => groups = parse_u64(v.trim()),
+                "uid" => uid = v.trim().parse::<u64>().ok(),
+                "groups" => groups = parse_groups(v.trim()),
                 "expires_unix" => expires_unix = v.trim().parse::<u64>().ok(),
                 "role" => role = TicketRole::parse(v.trim()),
-                "token_blake3_key" => match decode_hex_32(v.trim()) {
+                "token" => match decode_hex_32(v.trim()) {
                     Ok(tok) => {
                         raw_token = tok;
                         has_token = true;
@@ -138,6 +157,15 @@ impl TicketStore {
                         break;
                     }
                 },
+                "beacon_pub" => match decode_hex_32(v.trim()) {
+                    Ok(pubkey) => beacon_pub = Some(pubkey),
+                    Err(e) => {
+                        parse_err = Some(e);
+                        break;
+                    }
+                },
+                "gateway_dial" => gateway_dial = Some(v.trim().to_string()),
+                "enroll_endpoint" => enroll_endpoint = Some(v.trim().to_string()),
                 _ => {}
             }
         }
@@ -154,6 +182,7 @@ impl TicketStore {
             if !has_token {
                 return Err("corrupt ticket: missing token key");
             }
+            let role = role.ok_or("corrupt ticket: unknown role")?;
 
             let mut id_hasher = Blake3::new();
             id_hasher.update(b"r9 invite id");
@@ -176,14 +205,32 @@ impl TicketStore {
                 return Err("claim MAC verification failed");
             }
 
-            let pad = r9term_proto::qr_enroll::psk_wrap_pad(&raw_token, &req.static_x25519_pub);
+            let domain_name = domain.ok_or("missing domain")?;
+            if domain_name.is_empty() || Domain::from_name(&domain_name).0 == [0; 16] {
+                return Err("bad ticket domain");
+            }
+            let groups = groups.ok_or("missing groups")?;
+            let len = groups.encoded_len().map_err(|_| "groups limit")?;
+            let mut frame = vec![0; len];
+            groups.encode_into(&mut frame).map_err(|_| "groups limit")?;
+            let groups = IdSet64::decode_exact(&frame, crypto::identity::GROUP_LIMITS)
+                .map_err(|_| "noncanonical groups")?;
+            let principal_uid = uid.ok_or("missing uid")?;
+            if role == TicketRole::User && principal_uid == 0 {
+                return Err("a user ticket needs a nonzero uid");
+            }
+            let pad = psk_wrap_pad(&raw_token, &req.static_x25519_pub);
             let ticket = StagedTicket {
-                domain: domain.ok_or("missing domain")?,
+                domain: domain_name,
                 user: user.ok_or("missing user")?,
-                principal_uid: uid.ok_or("missing uid")?,
-                groups_mask: groups.ok_or("missing groups")?,
+                principal_uid,
+                groups,
                 expires_unix: exp,
-                role: role.ok_or("corrupt ticket: unknown role")?,
+                role,
+                token: raw_token,
+                beacon_pub: beacon_pub.ok_or("missing beacon_pub")?,
+                gateway_dial: gateway_dial.ok_or("missing gateway_dial")?,
+                enroll_endpoint: enroll_endpoint.ok_or("missing enroll_endpoint")?,
             };
             Ok((ticket, pad))
         })();
@@ -194,11 +241,23 @@ impl TicketStore {
     }
 }
 
-fn parse_u64(s: &str) -> Option<u64> {
-    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        Some(hex) => u64::from_str_radix(hex, 16).ok(),
-        None => s.parse().ok(),
+fn parse_groups(s: &str) -> Option<IdSet64> {
+    if s.is_empty() {
+        return Some(IdSet64::new());
     }
+    let mut ids = Vec::new();
+    for token in s.split(',') {
+        let token = token.trim();
+        let id = if let Some(hex) = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16).ok()?
+        } else {
+            token.parse::<u64>().ok()?
+        };
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    IdSet64::from_sorted_unique(&ids).ok()
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -272,8 +331,9 @@ mod tests {
     fn stage(dir: &Path, token: &[u8; 32], expires: u64) {
         let id = hex_encode(&ticket_id(token));
         let record = format!(
-            "domain=lab.r9\nuser=alice\nuid=1001\ngroups=0x0000000000000005\nexpires_unix={expires}\ntoken_blake3_key={}\nstate=PENDING_POP\n",
+            "domain=lab.r9\nuser=alice\nuid=1001\nrole=user\ngroups=5,64,4294967297\nexpires_unix={expires}\ntoken={}\nbeacon_pub={}\ngateway_dial=tcp!10.0.0.1!564\nenroll_endpoint=tcp!10.0.0.2!5640\n",
             hex_encode(token),
+            hex_encode(&[0x77; 32]),
         );
         fs::write(dir.join(format!("{id}.ticket")), record).unwrap();
     }
@@ -293,12 +353,15 @@ mod tests {
         let ticket = store.redeem_ticket_once(&req, 500).expect("redeem");
         assert_eq!(ticket.domain, "lab.r9");
         assert_eq!(ticket.principal_uid, 1001);
-        assert_eq!(ticket.groups_mask, 0x05);
+        assert_eq!(ticket.groups.len(), 3);
+        assert!(ticket.groups.contains(64));
+        assert!(ticket.groups.contains(4_294_967_297));
         assert_eq!(ticket.expires_unix, 1_000);
+        assert_eq!(ticket.beacon_pub, [0x77; 32]);
         assert!(!dir.join(format!("{}.ticket", hex_encode(&ticket_id(&TOKEN)))).exists());
         assert_eq!(
-            store.redeem_ticket_once(&req, 500),
-            Err("ticket unknown, expired, or already claimed")
+            store.redeem_ticket_once(&req, 500).err(),
+            Some("ticket unknown, expired, or already claimed")
         );
     }
 
@@ -308,7 +371,10 @@ mod tests {
         stage(&dir, &TOKEN, 1_000);
         let store = TicketStore::new(&dir);
         let req = request(&TOKEN, &PEER, &[0u8; 32]);
-        assert_eq!(store.redeem_ticket_once(&req, 500), Err("claim MAC verification failed"));
+        assert_eq!(
+            store.redeem_ticket_once(&req, 500).err(),
+            Some("claim MAC verification failed")
+        );
         assert!(!dir.join(format!("{}.ticket", hex_encode(&ticket_id(&TOKEN)))).exists());
         assert!(!dir.join(format!("{}.claiming", hex_encode(&ticket_id(&TOKEN)))).exists());
     }
@@ -320,6 +386,9 @@ mod tests {
         let store = TicketStore::new(&dir);
         let mac = blake3_keyed(&TOKEN, &PEER);
         let req = request(&TOKEN, &PEER, &mac);
-        assert_eq!(store.redeem_ticket_once(&req, 1_001), Err("enrollment ticket expired"));
+        assert_eq!(
+            store.redeem_ticket_once(&req, 1_001).err(),
+            Some("enrollment ticket expired")
+        );
     }
 }

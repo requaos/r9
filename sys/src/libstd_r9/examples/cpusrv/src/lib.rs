@@ -5,9 +5,9 @@
 #![forbid(unsafe_code)]
 #![allow(unexpected_cfgs)]
 
-/// The `9P2000.aead` bootstrap, which lives in [`meshsession::ninep`].
+/// The canonical verified client identity and bootstrap types.
 pub mod bootstrap_srv {
-    pub use meshsession::ninep::*;
+    pub use meshsession::ninep::AuthenticatedClientIdentity;
 }
 pub mod admission;
 pub mod client;

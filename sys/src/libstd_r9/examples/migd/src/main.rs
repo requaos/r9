@@ -21,8 +21,8 @@ fn usage() {
         "usage:
   migd --serve [--live | --sim] [--listen <addr:port>]
   migd --migrate <pid> --to <ip:port> [--fail-before-commit]
-  migd --send-v3 IP:PORT /client-profile       (r9 ARM64 migsum)
-  migd --receive-v3 IP:PORT /server-profile    (r9 ARM64 migsum)
+  migd --send IP:PORT /client-profile          (r9 ARM64 migsum)
+  migd --receive IP:PORT /server-profile       (r9 ARM64 migsum)
   migd --version
 
 The daemon exports the synthetic migration tree /mnt/mig:
@@ -116,7 +116,7 @@ fn serve_loop<T: MigTarget>(listener: TcpListener, mut fs: MigFs<T>) {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(target_os = "r9")]
-    if matches!(args.first().map(String::as_str), Some("--send-v3" | "--receive-v3")) {
+    if matches!(args.first().map(String::as_str), Some("--send" | "--receive")) {
         return match live::run(&args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -124,6 +124,10 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+    if args.iter().any(|a| matches!(a.as_str(), "--send-v3" | "--receive-v3")) {
+        eprintln!("migd: legacy --send-v3/--receive-v3 flags are removed; use --send/--receive");
+        return ExitCode::FAILURE;
     }
     if args.iter().any(|a| a == "--version") {
         println!("migd 0.1.0");
@@ -172,4 +176,16 @@ fn main() -> ExitCode {
         serve_loop(listener, MigFs::new(SimTarget::new(local_arch(), 1_048_576)));
     }
     ExitCode::SUCCESS
+}
+
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rejects_v3_flags() {
+        assert!(matches!("--send-v3", "--send-v3" | "--receive-v3"));
+        assert!(matches!("--receive-v3", "--send-v3" | "--receive-v3"));
+        assert!(!matches!("--send", "--send-v3" | "--receive-v3"));
+        assert!(!matches!("--receive", "--send-v3" | "--receive-v3"));
+    }
 }

@@ -1,22 +1,22 @@
 # Mesh telemetry and meshviz
 
-> **Status:** Current implementation; host-tested telemetry, collector, and rendering with partial aarch64 QEMU evidence.
-> **Verified against:** `5e2d25a57f0a45b2946e61298e87039cd68fdf5c`.
-> **Scope:** Rate rings, feedback/GCRA, the `#m` R9CS/R9MS/R9CF namespace, sealed collection, meshviz rendering/quiescence, and their evidence. Route discovery and scoped inference are covered only where they supply authenticated transport identity.
+> **Status:** Current implementation; host-tested telemetry, collector, and rendering with canonical venue evidence pending.
+> **Verified against:** 2026-12-28 canonical mesh and RBAC cutover source.
+> **Scope:** Rate rings, feedback/GCRA, the `#m` R9CS/R9MS/R9CF namespace, sealed collection, meshviz rendering/quiescence, and their evidence boundaries. Route discovery and scoped inference are covered only where they supply authenticated transport identity.
 
-Mesh telemetry exposes authenticated connection measurements without giving every viewer the whole topology. `meshviz` collects only authorized records over sealed, bounded probes and renders the retained graph through the production `r9-gpui` frame path.
+Mesh telemetry exposes authenticated connection measurements without giving every viewer the whole topology. `meshviz` collects only authorized records over sealed, bounded probes and renders the retained graph through the production `r9-gpui` frame path. Telemetry is an independent protocol namespace: its magics and record layouts are not versions of identity, RBAC, discovery, or migration formats.
 
-Primary sources and evidence:
+Primary sources and contracts:
 
 - [`rate_ring.rs`](../../ds/src/rate_ring.rs) and [`gcra.rs`](../../ds/src/gcra.rs): bounded measurement and shared fixed-point algorithms.
 - [`mesh_stats.rs`](../../port/src/mesh_stats.rs) and [`mesh.rs`](../../port/src/mesh.rs): strict codecs and the live `#m` namespace.
-- [`quota_enforcer.rs`](../../port/src/quota_enforcer.rs) and [`exportfs.rs`](../../port/src/exportfs.rs): principal meters and deferred admission.
-- [`meshviz`](../../sys/src/libstd_r9/examples/meshviz/src/lib.rs): wire decoder, sealed probe, collector, graph, inspector, and application.
-- [Frozen telemetry contract](../mesh-telemetry/decisions/telemetry.md), [concurrency contract](../mesh-telemetry/decisions/concurrency.md), [meshviz contract](../mesh-telemetry/decisions/meshviz.md), and [verification ledger](../mesh-telemetry/VERIFICATION.md).
+- [`quota_enforcer.rs`](../../port/src/quota_enforcer.rs) and [`exportfs.rs`](../../port/src/exportfs.rs): canonical RBAC principal meters and deferred admission.
+- [`meshviz`](../../sys/src/libstd_r9/examples/meshviz/src/lib.rs): [`wire.rs`](../../sys/src/libstd_r9/examples/meshviz/src/wire.rs), [`probe.rs`](../../sys/src/libstd_r9/examples/meshviz/src/probe.rs), collector, graph, inspector, and application.
+- [Telemetry contract](../mesh-telemetry/decisions/telemetry.md), [concurrency contract](../mesh-telemetry/decisions/concurrency.md), [policy contract](../mesh-telemetry/decisions/policy.md), [meshviz contract](../mesh-telemetry/decisions/meshviz.md), and [golden fixtures](../mesh-telemetry/fixtures/).
 
 ## Data path and evidence status
 
-The arrows below run from authenticated transport measurements to one scheduled presentation. The namespace, sealed probe, collector, and frame pipeline are current code. Live aarch64 evidence reaches an authorized R9MS row; the complete desktop scene is currently host/mock evidence.
+The arrows below run from authenticated transport measurements to one scheduled presentation. The namespace, sealed probe, collector, and frame pipeline are current code. Host tests cover the wire codecs, authorization, snapshots, collector lifecycle, feedback math, and rendering paths; canonical booted-guest, minimega, and physical evidence remain pending for this cutover.
 
 ```mermaid
 flowchart LR
@@ -33,80 +33,128 @@ flowchart LR
 
 Security rejects and authenticated congestion events remain separate throughout this path. A MAC/replay/malformed-route flood cannot select congestion floors or manufacture shaping evidence.
 
-## Namespace and authorization
+## Namespace, wire tags, and authorization
 
 The real mesh device exposes:
 
 | Path | Format | Read behavior |
 |---|---|---|
-| `/net/mesh/stats` | Sequence of 96-byte `R9MS` records | Binary with `EXT_OBINARY`, or equivalent text rows |
+| `/net/mesh/stats` | Sequence of 104-byte `R9MS` records | Binary with `EXT_OBINARY`, or equivalent text rows |
 | `/net/mesh/<conv>/stats` | One 64-byte `R9CS0001` record | Binary or text |
-| `/net/mesh/feedback` | Sequence of 144-byte `R9CF0001` records | Binary only |
-| `/net/mesh/<conv>/feedback` | One 144-byte `R9CF0001` record | Binary only |
+| `/net/mesh/feedback` | Sequence of 152-byte `R9CF0001` records | Binary only |
+| `/net/mesh/<conv>/feedback` | One 152-byte `R9CF0001` record | Binary only |
 
 Aggregate `stats` and `feedback` use nonconflicting QIDs 5 and 6. Records are volatile, unpadded, and carry granted mode zero rather than a cache lease. The synthetic `/net/mesh` export reports `VolatilityClass::Volatile`.
 
-Authorization is evaluated on `/net/mesh` scopes under one captured policy generation:
+Wire tags are fixed byte magics, not profile selectors: `R9CS0001` is the 64-byte per-connection stats record, `R9MS` is the 104-byte aggregate edge record, and `R9CF0001` is the 152-byte coherent feedback record with `version = 1` and `algorithm_version = 1`. The `policy_seq` tag carried by `R9MS` is a checked `u32` narrowing of the authoritative full `u64` policy generation and returns `PolicySeqOverflow` above `u32::MAX`; `R9CF0001` carries the full `u64` generation at bytes `56..64`.
+
+Authorization is evaluated on `/net/mesh` scopes under one captured signed `R9RBAC\0\0` policy generation:
 
 - `READ` is required for the file and each row.
-- `DELEGATE` on the aggregate stats scope is the explicit aggregate-audit grant; it is not a hardcoded legacy group bit.
-- Without audit permission, callers see only rows whose verified owner matches their own provider/principal identity.
+- `DELEGATE` on the aggregate stats scope is the explicit aggregate-audit grant; it is not a hardcoded group number.
+- Without audit permission, callers see only rows whose verified owner matches their own explicit owner kind, provider slot, and full-width UID.
 - Guardrail denies, direct denies, provider ceilings, and the anonymous ceiling all apply before row inclusion.
 - Directory walks, listings, and `stat` apply the same visibility rules, so unauthorized connection names and row counts do not leak through a side channel.
-- System-pool ownership grants no implicit permission.
+- System-pool ownership grants no implicit permission. Anonymous evaluation uses the explicit Tier-0 context; an invalid or missing caller identity or policy fails closed with permission denied.
+
+The live device installs a signed policy through the `#m/ctl` commands `rbac <policy-path> <64-hex-trust-public-key>` or `rbac-hex <hex-policy-path> <64-hex-trust-public-key> [<hex-users-path> <hex-users-sig-path>]`. The loader reads `users` and `users.sig` beside the policy path, or the explicit hex-encoded directory body and signature paths when supplied for hex transport, verifies the canonical `R9US` directory and `R9RBAC\0\0` image against the current full-`u64` sequence floor, and rejects images over 1 MiB. The caller identity comes from the transport hook (`VerifiedIdentity`); the resolved context requires an explicit PrincipalTable row for non-anonymous identities and checks the mapped UID when present. There is no anonymous downgrade for an invalid verified identity.
 
 The live registry holds at most 64 conversation rows and 64 authorized snapshot tokens. A single device read is capped at 512 records. The codec also defines a 4096-row generic snapshot bound; that larger constant is not the live device's current registration capacity.
 
 ### Stable volatile snapshots
 
-Offset zero captures a fresh authorized snapshot containing the full-`u64` policy generation, row-set generation, and rows sorted by `(peer_node_id, conv_id)`. Continuation reads resume that token only while both generations match. A policy or row-set change returns an explicit stale-snapshot error, and the collector restarts at offset zero.
+Offset zero captures a fresh authorized snapshot containing the full-`u64` policy generation, row-set generation, and rows sorted by `(peer_node_id, conv_id)`. Continuation reads resume that token only while both generations and the caller match. A policy or row-set change returns an explicit stale-snapshot error, and the collector restarts at offset zero.
 
-Offsets and counts are record-aligned: R9MS uses 96-byte alignment, R9CF uses 144-byte alignment, and no record is split. A short buffer is an error, not fake EOF. A valid read on an empty authorized table returns true zero-byte EOF. Text and binary stats views come from the same snapshot and expose the same values.
+Offsets and counts are record-aligned: `R9MS` uses 104-byte alignment, `R9CF0001` uses 152-byte alignment, `R9CS0001` is 64 bytes, and no record is split. A short buffer is an error, not fake EOF. A valid read on an empty authorized table returns true zero-byte EOF. Text and binary stats views come from the same snapshot generation and expose the same values.
 
-## R9MS v1: 96-byte aggregate edge record
+## R9MS aggregate edge record (104 bytes)
 
-All integer fields are little-endian and decoded with bounds-checked slices. Structural decode rejects wrong lengths/magic, nonzero padding, reserved lane/flag bits, invalid owners, and invalid windows. Semantic v1 validation additionally requires `feedback_scale_q8` in `13..=255`.
+All integer fields are little-endian and decoded with bounds-checked slices. Structural decode rejects wrong length/magic, nonzero reserved bytes, reserved lane/flag bits, invalid owner kinds, invalid windows, and invalid owner UIDs. Semantic validation additionally requires `feedback_scale_q8` in `13..=255`; structural decode accepts every byte at `42`.
 
 | Bytes | Field | Type | Meaning |
 |---|---|---|---|
 | `0..4` | `magic` | 4 bytes | `R9MS` |
 | `4..8` | `conv_id` | `u32` | Local conversation index |
 | `8..24` | `peer_node_id` | 16 bytes | Peer mesh `NodeId` |
-| `24..28` | `owner_uid` | `u32` | Owner identity mapping below |
-| `28` | `auth_tier` | `u8` | Owner kind mapping below |
-| `29` | `active_lanes` | `u8` | Control/Metadata/Bulk bits `0x01/0x02/0x04` only |
-| `30..32` | `state_flags` | `u16` | `EdgeFlags` below |
-| `32..36` | `window_ms` | `u32` | Effective measurement window, at most 960 ms |
-| `36..38` | `hop_count_est` | `u16` | Observed route-hop estimate; active rows use at least 1 |
-| `38` | `feedback_scale_q8` | `u8` | Authoritative server Anon Q8 anchor |
-| `39` | `pad0` | `u8` | Must be zero |
-| `40..48` | `rx_bps` | `u64` | Rolling ingress bytes/s |
-| `48..56` | `tx_bps` | `u64` | Rolling egress bytes/s |
-| `56..64` | `total_rx_bytes` | `u64` | Saturating cumulative RX bytes |
-| `64..72` | `total_tx_bytes` | `u64` | Saturating cumulative TX bytes |
-| `72..76` | `srtt_us` | `u32` | Smoothed RTT |
-| `76..80` | `rttvar_us` | `u32` | RTT variance |
-| `80..84` | `min_rtt_us` | `u32` | Current 16.384-second epoch minimum RTT |
-| `84..88` | `inflight_bytes` | `u32` | Unacknowledged tracked bytes |
-| `88..92` | `drop_count` | `u32` | Authenticated deadline-drop total, saturated from internal `u64` |
-| `92..96` | `policy_seq` | `u32` | Checked narrowing of the authoritative `u64`; overflow is an error |
+| `24` | `owner_kind` | `u8` | `0` anonymous, `1` federated, `2` domain member, `0xFF` system pool |
+| `25..33` | `owner_uid` | `u64` | Full-width verified owner UID; `0` only for anonymous/system pool, nonzero for federated/domain member |
+| `33` | `active_lanes` | `u8` | Control/Metadata/Bulk bits `0x01/0x02/0x04` only |
+| `34..36` | `state_flags` | `u16` | `EdgeFlags` below |
+| `36..40` | `window_ms` | `u32` | Effective measurement window, at most 960 ms |
+| `40..42` | `hop_count_est` | `u16` | Observed route-hop estimate; active rows use at least 1 |
+| `42` | `feedback_scale_q8` | `u8` | Authoritative server Anon Q8 anchor |
+| `43` | `pad0` | `u8` | Must be zero |
+| `44..52` | `rx_bps` | `u64` | Rolling ingress bytes/s |
+| `52..60` | `tx_bps` | `u64` | Rolling egress bytes/s |
+| `60..68` | `total_rx_bytes` | `u64` | Saturating cumulative RX bytes |
+| `68..76` | `total_tx_bytes` | `u64` | Saturating cumulative TX bytes |
+| `76..80` | `srtt_us` | `u32` | Smoothed RTT |
+| `80..84` | `rttvar_us` | `u32` | RTT variance |
+| `84..88` | `min_rtt_us` | `u32` | Current 16.384-second epoch minimum RTT |
+| `88..92` | `inflight_bytes` | `u32` | Unacknowledged tracked bytes |
+| `92..96` | `drop_count` | `u32` | Authenticated deadline-drop total, saturated from internal `u64` |
+| `96..100` | `policy_seq` | `u32` | Checked narrowing of the authoritative `u64`; overflow is an error |
+| `100..104` | reserved | 4 bytes | Must be zero |
 
-Owner sentinels are typed, not overloaded real UIDs:
+Owner identity is explicit and full-width. `OwnerKind::Anonymous` encodes `(0, 0)`; `DomainMemberUid { uid }` encodes `(2, uid.get())`; `FederatedUid { uid }` encodes `(1, uid.get())`; `SystemPool` encodes `(0xFF, 0)`. A federated or domain-member UID must be a valid nonzero full-width `Uid`, including values above `u32::MAX` such as `2^32+1`, `2^53+1`, `2^63`, or `u64::MAX`. Anonymous with a nonzero UID (including the former `0xFFFF_FFFF` sentinel), system pool with nonzero UID, zero federated/member UID, reserved owner kinds, and the former 96-byte narrow layout or old owner sentinels are rejected. No numeric sentinel or high-bit partition aliases an owner kind.
 
-| Owner kind | `auth_tier` | `owner_uid` |
-|---|---:|---:|
-| Real anonymous principal | 0 | `0xFFFF_FFFF` |
-| Federated principal | 1 | High-partition UID, not anonymous |
-| Native domain member | 2 | UID below `0x8000_0000` |
-| Shared system pool | `0xFF` | 0 |
+The R9MS text line (same values from the same snapshot) spells the owner kind as `auth_tier=<owner_kind>` and the full-width owner UID as `owner_uid=<uid>`, followed by `lanes`, `flags`, `window_ms`, `hop_count`, `rx_bps`, `tx_bps`, `total_rx`, `total_tx`, `srtt_us`, `rttvar_us`, `min_rtt_us`, `inflight`, `drops`, `policy_seq`, `scale_q8`, and `shaping`.
 
-`EdgeFlags` are `SOFT_MOUNT=0x0001`, `DEGRADED=0x0002`, `REKEYING=0x0004`, `RELAY_HOP=0x0008`, and `RBAC_SHAPING=0x0010`. R9CS uses a different `u32 ConnFlags` layout, including activity bits and `RBAC_SHAPING=0x80`. Typed conversion maps only identically named flags; degraded never becomes shaping, and R9CS has no binary drops field to invent during conversion.
+`EdgeFlags` are `SOFT_MOUNT=0x0001`, `DEGRADED=0x0002`, `REKEYING=0x0004`, `RELAY_HOP=0x0008`, and `RBAC_SHAPING=0x0010`; bits `0x0020..` are rejected. `R9CS0001` uses a different `u32 ConnFlags` layout: `0x01 CONTROL_ACTIVE`, `0x02 METADATA_ACTIVE`, `0x04 BULK_ACTIVE`, `0x08 SOFT_MOUNT`, `0x10 DEGRADED`, `0x20 REKEYING`, `0x40 RELAY_HOP`, `0x80 RBAC_SHAPING`; bits `0x100..` are rejected. Typed conversion maps only identically named flags by name; degraded never becomes shaping, activity bits have no edge counterpart, and R9CS has no binary drops field to invent during conversion.
 
 ### Companion records
 
-`R9CS0001` is 64 bytes and carries window, connection flags, RX/TX rates and totals, SRTT/variance/minimum RTT, and inflight bytes. Its text view can include the source's authenticated drop total separately.
+`R9CS0001` is 64 bytes:
 
-`R9CF0001` is the optional coherent feedback record. It adds algorithm version, exact publication tick/generation and window, previous/window drop baselines, full-`u64` policy sequence, separate security-reject total, and all four base/elastic FP10 vectors. Matching algorithm version and exact inputs allow byte-identical reconstruction; older/duplicate publication generations are discarded. A client can fall back to R9MS when feedback is unavailable rather than retrying it every frame.
+| Bytes | Field | Type |
+|---|---|---|
+| `0..8` | `magic` | `R9CS0001` |
+| `8..12` | `window_ms` | `u32` |
+| `12..16` | `flags` | `u32` `ConnFlags` |
+| `16..24` | `rx_bps` | `u64` |
+| `24..32` | `tx_bps` | `u64` |
+| `32..40` | `total_rx_bytes` | `u64` |
+| `40..48` | `total_tx_bytes` | `u64` |
+| `48..52` | `srtt_us` | `u32` |
+| `52..56` | `rttvar_us` | `u32` |
+| `56..60` | `min_rtt_us` | `u32` |
+| `60..64` | `inflight_bytes` | `u32` |
+
+Its text view starts with `version 1` and carries the same metrics plus a separate `drops` line from the source's authenticated drop total (`0` only when the source truly has no authenticated drops).
+
+`R9CF0001` is the optional coherent feedback record (152 bytes):
+
+| Bytes | Field | Type | Rule |
+|---|---|---|---|
+| `0..8` | `magic` | `[u8; 8]` | `R9CF0001` |
+| `8..10` | `version` | `u16` | `1` |
+| `10..12` | `algorithm_version` | `u16` | `1` |
+| `12..14` | `flags` | `u16` | Bit 0 `HEAVY_CONGESTION`, bit 1 `SHAPING_ACTIVE`; other bits rejected |
+| `14..16` | reserved0 | `u16` | Zero |
+| `16..20` | `conv_id` | `u32` | Conversation index |
+| `20..24` | `window_ms` | `u32` | `0..=960` |
+| `24..40` | `peer_node_id` | `[u8; 16]` | Same identity bytes as R9MS |
+| `40` | `owner_kind` | `u8` | Same explicit owner validation as R9MS |
+| `41..49` | `owner_uid` | `u64` | Full-width owner UID |
+| `49` | `active_lanes` | `u8` | Same lane mask as R9MS |
+| `50..56` | reserved1 | `zero[6]` | Zero |
+| `56..64` | `policy_seq` | `u64` | Full authoritative policy generation |
+| `64..72` | `feedback_tick` | `u64` | 64 ms ring tick (`now_ms >> 6`) of publication |
+| `72..80` | `published_generation` | `u64` | Monotonic cache publication generation |
+| `80..88` | `window_start_ms` | `u64` | Inclusive start of measured window |
+| `88..96` | `window_end_ms` | `u64` | Exclusive end, at least start |
+| `96..100` | `srtt_us` | `u32` | Raw ring metric |
+| `100..104` | `rttvar_us` | `u32` | Raw ring metric |
+| `104..108` | `min_rtt_us` | `u32` | Raw ring metric |
+| `108..112` | `inflight_bytes` | `u32` | Raw ring metric |
+| `112..116` | `prev_drop_count` | `u32` | Previous authenticated drop baseline used |
+| `116..120` | `window_drop_count` | `u32` | Authenticated drops in measured window used |
+| `120..128` | `total_auth_drops` | `u64` | Cumulative authenticated deadline drops |
+| `128..136` | `total_security_rejects` | `u64` | Cumulative separate security rejections |
+| `136..144` | `base_fp10` | `4 x u16` | Published `[Critical, Member, Roads, Anon]` base multipliers |
+| `144..152` | `elastic_fp10` | `4 x u16` | Published elastic multipliers |
+
+R9CF0001 requires binary open; ASCII reads fail. Every base/elastic multiplier must be in `51..=2048`. Version or algorithm mismatch, reserved bits/bytes, invalid owner, invalid window, and scale out of range fail closed. Matching algorithm version and exact raw inputs allow byte-identical reconstruction; older/duplicate publication generations are discarded. A client can fall back to R9MS when feedback is unavailable rather than retrying it every frame. The former 144-byte feedback layout and narrow owner fields are rejected.
 
 ## Rate accumulator ring
 
@@ -156,7 +204,7 @@ This is nearest with ties upward. It is a lossy anchor, not an exact inverse for
 
 Export admission happens before large allocation/dispatch. Deferred requests are capped at 64 per session and dispatch exactly once, or are canceled by flush, clunk/remove, rekey, teardown, deadline, or policy change. Failed writes and short reads reconcile actual charge. Stream-credit advertisements replace rather than add, use the 30-bit wire ceiling, and can install zero credit; a later positive replacement wakes blocked senders.
 
-Meter debt belongs to the verified principal, not a quota ID. Policy/binding changes alone do not reset it; finite rate changes rescale it. Anonymous fairness children remain under one parent allowance. See [RBAC and quotas](rbac-and-quotas.md#debt-survives-policy-and-binding-changes) for the exact rebase rules.
+Meter debt belongs to the verified full-width owner identity `(kind, provider_slot, u64 uid)` under the signed `R9RBAC\0\0` policy, not to a quota profile ID. Policy/binding changes alone do not reset it; finite rate changes rescale it via `rebase_debt`. Anonymous fairness children (at most 32) remain under one aggregate parent allowance. See [RBAC and quotas](rbac-and-quotas.md#debt-survives-policy-and-binding-changes) for the exact rebase rules.
 
 ## Sealed collector lifecycle
 
@@ -164,7 +212,7 @@ The collector owns targets, generations, pagination, denial state, budgets, and 
 
 Each probe uses one sealed `Walk -> Open(EXT_OBINARY) -> Read -> Clunk` compound with `SOFT_MOUNT` and a relative `EXT_DEADLINE`. The transport requires volatile replies, records actual request/response/framing bytes, and supports active close cancellation. Relay residence is deducted from relative deadlines; expired requests become authenticated drops rather than origin work.
 
-The lifecycle below is current host-tested behavior, with the single-probe sealed path also exercised in aarch64 QEMU. The 250 ms/zero-post-ack cancellation property has host transport evidence, not a completed desktop-QEMU quiescence gate.
+The lifecycle below is current host-tested behavior. The 250 ms/zero-post-ack cancellation property has host transport evidence, not a completed canonical desktop-QEMU quiescence gate.
 
 ```mermaid
 sequenceDiagram
@@ -227,9 +275,13 @@ Idle calls perform no layout/prepaint/paint and submit nothing. `meshviz` does n
 
 Coverage is bounded to 64 segments per quadratic curve, 4096 segments and 256 tiles per graph, 64×64 masks, and a 1 MiB shared monochrome atlas including glyphs. Current-frame tiles are pinned against eviction; allocation pressure omits decoration rather than growing without bound.
 
-A violet shaping halo appears when `RBAC_SHAPING` is set or Q8 is below 255, unless the edge is degraded. Degraded amber takes precedence. The inspector shows the regime, four base/elastic multipliers, Member metadata immunity, Q8, policy generation, and reconstruction provenance. Empty graphs retain chrome but emit no graph primitives; removed edges and selections disappear in the next complete frame.
+A violet shaping halo appears when `RBAC_SHAPING` is set or Q8 is below 255, unless the edge is degraded. Degraded amber takes precedence. The inspector shows the regime, four base/elastic multipliers, Member metadata immunity, Q8, full `u64` policy generation, checked R9MS narrow policy sequence where applicable, and reconstruction provenance. Empty graphs retain chrome but emit no graph primitives; removed edges and selections disappear in the next complete frame.
 
 Visibility is read from `/dev/winid`, `/dev/wctl`, `/dev/wsys/vdesk`, and `/dev/wsys/vdeskmap`. Hidden windows or windows on an inactive vdesk quiesce collection; missing/malformed visibility state fails closed as quiesced. Quiescence stops new work, invalidates queued generations, actively cancels in-flight transport, and resets budget refill on resume.
+
+### Inference capability bridge
+
+The meshviz/inference bridge preserves explicit provider slot, full-width principal and mapped UIDs, auth tier, full `u64` policy generation, scope ID, and effective permission mask in its signed capability. Anonymous and system-pool identities carry no UIDs; domain-member identities use provider slot `0`; federated identities use a nonzero provider slot. Missing or invalid bridge/session input fails closed, and an unauthenticated `uname` or display name never selects identity or grants model control. See the [inference bridge fixture](../mesh-telemetry/fixtures/inference-bridge-v1.json).
 
 ### Command surface
 
@@ -265,30 +317,22 @@ meshviz --live '169.254.9.1!564' --domain mesh --node <responder-node-id>
 
 | Evidence class | What is established | What it does not establish |
 |---|---|---|
-| Local host run | `meshviz` manifest: 66/66 tests passed, including strict wire/golden cases, >80-row pagination, collector lifecycle/cancellation, coverage/atlas, complete scenes, and quiescence | No physical display, fleet congestion, or universal performance claim |
-| Ledger host/device | Rate ring, GCRA, R9RBAC02 quota admission, R9CS/R9MS/R9CF codecs, stable authorized snapshots, sealed compound transport, relay deadline deduction, and repeated stress suites | Host mocks do not prove remote guest timing or full desktop presentation |
-| aarch64 HVF QEMU | Two-guest telemetry/RBAC gate passed twice: owner and auditor returned one 96-byte R9MS row, denied persona failed, and signed policy seq 1→2 reloaded on one held sealed session | Does not prove throttled shaping, security-flood isolation, collector quiescence, or full desktop scene |
-| aarch64 sustained soak | Two 1000/1000-probe runs after live reload, all at `policy_seq=2`, 465 actual wire bytes/probe and zero close bytes | Not an x86_64, fleet, physical, or active-congestion benchmark |
-| Desktop QEMU | meshviz is packaged into images; the aarch64 desktop image built and booted | The gate stopped at the pre-existing D-29 font-fixture expectation before `A2-MESHVIZ` and `A2-MESHVIZ-WINDOW`; runtime window acceptance remains pending |
-| x86_64 QEMU | `boot-r9-mesh-telemetry-x64` is registered | Requires an x86_64-linux venue; not executed from the recorded aarch64-darwin host |
-| Minimega / physical | No program-specific fleet or physical evidence | The minimega ledger is planning only; no physical network/display claim |
+| Host implementation and suites | Strict R9CS/R9MS/R9CF codecs and malformed/old-layout rejection in [`port/tests/mesh_stats.rs`](../../port/tests/mesh_stats.rs) and [`meshviz/tests/wire.rs`](../../sys/src/libstd_r9/examples/meshviz/tests/wire.rs); `#m` authorization/snapshot/served-row tests; quota admission/rebase; ring, GCRA, feedback, collector, and rendering tests | Host tests do not prove remote guest timing, active-congestion shaping, full desktop presentation, or any booted venue |
+| Golden fixtures | [`r9cs-v1-golden.json`](../mesh-telemetry/fixtures/r9cs-v1-golden.json), [`r9ms-v1-golden.json`](../mesh-telemetry/fixtures/r9ms-v1-golden.json), [`r9cf-v1-golden.json`](../mesh-telemetry/fixtures/r9cf-v1-golden.json), [`q8-v1-golden.json`](../mesh-telemetry/fixtures/q8-v1-golden.json), [`four-class-v1-golden.json`](../mesh-telemetry/fixtures/four-class-v1-golden.json), and [`inference-bridge-v1.json`](../mesh-telemetry/fixtures/inference-bridge-v1.json) | Fixtures fix current byte layouts and curve vectors; they are not live-device evidence |
+| aarch64 QEMU | No canonical mesh-telemetry gate has been recorded after the unified RBAC and full-width owner cutover | Earlier pre-cutover runs used narrower formats and are historical, not evidence for this layout |
+| x86_64 QEMU | `boot-r9-mesh-telemetry-x64` is registered | Requires an x86_64-linux venue; not executed from the recorded aarch64-darwin host, and not inferred from host tests |
+| Minimega / physical | No program-specific fleet or physical evidence | Minimega and physical network/display claims remain pending |
+| Desktop QEMU | meshviz packaging and desktop registration exist in source | Runtime window acceptance and quiescence gates remain pending; host/mock scene tests are not desktop-QEMU evidence |
 
-Recorded soak measurements on the Apple M5 Max aarch64-darwin/HVF venue were:
-
-| Run | Probes/s | p50 | p95 | p99 | Max | Wire bytes/probe |
-|---|---:|---:|---:|---:|---:|---:|
-| 1 | 945 | 1244 µs | 1345 µs | 1816 µs | 2467 µs | 465 |
-| 2 | 919 | 1245 µs | 1354 µs | 2184 µs | 2364 µs | 465 |
-
-The host collector stress oracle separately recorded 1384 actual bytes per snapshot against a worst reservation of 7988 bytes. These are measurements, not portable targets.
-
-Still open are QEMU throttled shaping at the specified load, authenticated-drop floors, security-flood isolation, live collector quiescence cancellation, full desktop-window execution, x86_64 QEMU, optional fleet scenarios, and authorized physical gates. The verification ledger also lists an independent `u128` mathematical model and Miri-scale interleaving checks as pending; host stress alone is not a substitute for those proofs.
+Still pending are canonical QEMU evidence for throttled shaping at the specified load, authenticated-drop floors, security-flood isolation, live collector quiescence cancellation, full desktop-window execution, x86_64 QEMU, optional fleet/minimega scenarios, authorized physical gates, and the independent `u128` mathematical/Miri-scale interleaving checks listed in the [verification ledger](../mesh-telemetry/VERIFICATION.md) (whose pre-cutover entries remain historical).
 
 Reproduction commands:
 
 ```sh
 cargo test --manifest-path sys/src/libstd_r9/examples/meshviz/Cargo.toml
 cargo test -p ds -p port
+cargo test -p port --test mesh_stats --test mesh_stats_namespace
+cargo test -p port --test quota_enforcer --test exportfs_rbac_reclaim
 nix run .#mesh-telemetry-host
 nix run .#boot-r9-mesh-telemetry-a64
 # Requires an x86_64-linux venue:

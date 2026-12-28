@@ -4,6 +4,8 @@
 //! `R9TERM_CONFIG_DIR`.  Directories are `0700`; every profile file is
 //! `0600` and written atomically.  The client's X25519 static secret lives
 //! only in its `client.key` file; debug output and errors redact secrets.
+//! Canonical `R9CRED\0\0` credentials are stored in digest-named companion
+//! files next to the enrollment text.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -13,7 +15,8 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
-use crypto::cert::MeshCert;
+use crypto::identity::MAX_CREDENTIAL_LEN;
+use crypto::mac::blake3_hash;
 use crypto::noise_ik::{Dh25519, X25519};
 use zeroize::Zeroizing;
 
@@ -30,7 +33,6 @@ pub const ENROLLMENT_FILE: &str = "enrollment";
 /// The local X25519 static secret file inside a profile.
 pub const CLIENT_KEY_FILE: &str = "client.key";
 
-const PROFILE_VERSION: &str = "1";
 const MAX_PROFILE_BYTES: usize = 16 * 1024;
 
 /// A refused profile operation.
@@ -136,7 +138,7 @@ impl ProfileStore {
         Ok(ClientIdentity { public_key, static_secret })
     }
 
-    /// Save verified enrollment material, preserving the existing client key.
+    /// Save verified canonical enrollment material, preserving the existing client key.
     pub fn save_enrolled(&self, name: &str, login: &EnrolledLogin) -> Result<(), ProfileError> {
         validate_profile_name(name)?;
         login.verify().map_err(|error| {
@@ -144,25 +146,30 @@ impl ProfileStore {
         })?;
         let dir = self.ensure_profile_dir(name)?;
         let key_path = dir.join(CLIENT_KEY_FILE);
-        if key_path.exists() {
+        let key_exists = key_path.exists();
+        if key_exists {
             let existing = read_client_key(&key_path)?;
             if *existing != *login.client_static_secret {
                 return Err(ProfileError::new("existing client key does not match the enrollment"));
             }
-        } else {
+        }
+
+        let user_digest = write_companion(&dir, &login.user_cred)?;
+        let gateway_digest = write_companion(&dir, &login.gateway_cred)?;
+        if !key_exists {
             write_atomic(&key_path, &login.client_static_secret[..])?;
         }
 
         let mut text = Zeroizing::new(String::new());
-        push_line(&mut text, "version", PROFILE_VERSION);
         push_line(&mut text, "domain", &login.domain);
         push_line(&mut text, "user", &login.uname);
         push_line(&mut text, "endpoint", &login.endpoint);
-        push_line(&mut text, "ca_kid", &login.ca_kid.to_string());
-        push_hex(&mut text, "ca_ed25519_pub", &login.ca_ed25519_pub);
+        push_line(&mut text, "root_kid", &login.root_kid.to_string());
+        push_hex(&mut text, "root_issuer", &login.root_issuer);
+        push_hex(&mut text, "root_ed25519_pub", &login.root_ed25519_pub);
         push_line(&mut text, "observed_epoch", &login.observed_epoch.to_string());
-        push_hex(&mut text, "client_cert", &login.client_cert.to_bytes());
-        push_hex(&mut text, "edge_cert", &login.edge_cert.to_bytes());
+        push_hex(&mut text, "user_cred", &user_digest);
+        push_hex(&mut text, "gateway_cred", &gateway_digest);
         push_hex(&mut text, "psk", &login.psk[..]);
         push_hex(&mut text, "server_pub", &login.server_pub);
         write_atomic(&dir.join(ENROLLMENT_FILE), text.as_bytes())?;
@@ -182,7 +189,7 @@ impl ProfileStore {
         }
         let static_secret = read_client_key(&key_path)?;
         let raw = read_profile_file(&dir.join(ENROLLMENT_FILE))?;
-        let login = parse_profile(&raw, static_secret)?;
+        let login = parse_profile(&raw, &dir, static_secret)?;
         login
             .verify()
             .map_err(|error| ProfileError::new(format!("invalid profile: {}", error.message())))?;
@@ -280,6 +287,19 @@ fn read_client_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, ProfileError> {
     Ok(key)
 }
 
+fn read_private_bytes(path: &Path, max_len: usize) -> Result<Vec<u8>, ProfileError> {
+    inspect_private_file(path, max_len)?;
+    let file = File::open(path).map_err(|_| ProfileError::new("profile file is unreadable"))?;
+    let mut raw = Vec::new();
+    file.take((max_len + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|_| ProfileError::new("profile read failed"))?;
+    if raw.len() > max_len {
+        return Err(ProfileError::new("profile file is too large"));
+    }
+    Ok(raw)
+}
+
 fn read_profile_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, ProfileError> {
     inspect_private_file(path, MAX_PROFILE_BYTES)?;
     let file = File::open(path).map_err(|_| ProfileError::new("profile is unreadable"))?;
@@ -333,6 +353,33 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), ProfileError> {
     Err(ProfileError::new("could not create a temporary profile file"))
 }
 
+fn write_companion(dir: &Path, bytes: &[u8]) -> Result<[u8; 32], ProfileError> {
+    let digest = blake3_hash(bytes);
+    let path = dir.join(hex_encode(&digest));
+    if path.exists() {
+        let existing = read_private_bytes(&path, MAX_CREDENTIAL_LEN)?;
+        if existing != bytes {
+            return Err(ProfileError::new("credential companion digest conflict"));
+        }
+    } else {
+        write_atomic(&path, bytes)?;
+    }
+    Ok(digest)
+}
+
+fn read_companion(dir: &Path, digest: [u8; 32]) -> Result<Vec<u8>, ProfileError> {
+    let name = hex_encode(&digest);
+    let path = dir.join(&name);
+    if !path.exists() {
+        return Err(ProfileError::new("missing credential companion"));
+    }
+    let bytes = read_private_bytes(&path, MAX_CREDENTIAL_LEN)?;
+    if blake3_hash(&bytes) != digest {
+        return Err(ProfileError::new("credential companion digest mismatch"));
+    }
+    Ok(bytes)
+}
+
 fn push_line(out: &mut String, key: &str, value: &str) {
     out.push_str(key);
     out.push('=');
@@ -343,11 +390,7 @@ fn push_line(out: &mut String, key: &str, value: &str) {
 fn push_hex(out: &mut String, key: &str, bytes: &[u8]) {
     out.push_str(key);
     out.push('=');
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    for byte in bytes {
-        out.push(DIGITS[(byte >> 4) as usize] as char);
-        out.push(DIGITS[(byte & 0x0f) as usize] as char);
-    }
+    out.push_str(&hex_encode(bytes));
     out.push('\n');
 }
 
@@ -362,7 +405,9 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn decode_hex_array<const N: usize>(value: &str, what: &str) -> Result<[u8; N], ProfileError> {
-    if value.len() != N * 2 {
+    if value.len() != N * 2
+        || !value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(ProfileError::new(format!("invalid {what}")));
     }
     let mut out = [0u8; N];
@@ -377,18 +422,8 @@ fn decode_hex_array<const N: usize>(value: &str, what: &str) -> Result<[u8; N], 
 }
 
 fn decode_hex_secret(value: &str, what: &str) -> Result<Zeroizing<[u8; 32]>, ProfileError> {
-    let mut out = Zeroizing::new([0u8; 32]);
-    if value.len() != 64 {
-        return Err(ProfileError::new(format!("invalid {what}")));
-    }
-    for (index, slot) in out.iter_mut().enumerate() {
-        let pair = value
-            .get(index * 2..index * 2 + 2)
-            .ok_or_else(|| ProfileError::new(format!("invalid {what}")))?;
-        *slot = u8::from_str_radix(pair, 16)
-            .map_err(|_| ProfileError::new(format!("invalid {what}")))?;
-    }
-    Ok(out)
+    let bytes = decode_hex_array::<32>(value, what)?;
+    Ok(Zeroizing::new(bytes))
 }
 
 fn set_once<T>(slot: &mut Option<T>, value: T, what: &str) -> Result<(), ProfileError> {
@@ -398,60 +433,70 @@ fn set_once<T>(slot: &mut Option<T>, value: T, what: &str) -> Result<(), Profile
     Ok(())
 }
 
+fn parse_nonzero_u16(value: &str, what: &str) -> Result<u16, ProfileError> {
+    let parsed =
+        value.parse::<u16>().map_err(|_| ProfileError::new(format!("invalid {what}")))?;
+    if parsed == 0 {
+        return Err(ProfileError::new(format!("invalid {what}")));
+    }
+    Ok(parsed)
+}
+
+fn missing(what: &str) -> ProfileError {
+    ProfileError::new(format!("missing profile field: {what}"))
+}
+
 fn parse_profile(
     raw: &[u8],
+    dir: &Path,
     static_secret: Zeroizing<[u8; 32]>,
 ) -> Result<EnrolledLogin, ProfileError> {
     let text = std::str::from_utf8(raw).map_err(|_| ProfileError::new("profile is not UTF-8"))?;
-    let mut version = None;
     let mut domain = None;
     let mut uname = None;
     let mut endpoint = None;
-    let mut ca_kid = None;
-    let mut ca_pub = None;
+    let mut root_kid = None;
+    let mut root_issuer = None;
+    let mut root_pub = None;
     let mut observed_epoch = None;
-    let mut client_cert = None;
-    let mut edge_cert = None;
+    let mut user_cred = None;
+    let mut gateway_cred = None;
     let mut psk = None;
     let mut server_pub = None;
     for line in text.lines() {
-        let line = line.trim_end_matches('\r');
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
-            continue;
+            return Err(ProfileError::new("empty profile line"));
         }
         let (key, value) =
             line.split_once('=').ok_or_else(|| ProfileError::new("malformed profile line"))?;
         match key {
-            "version" => set_once(&mut version, value.to_string(), "version")?,
             "domain" => set_once(&mut domain, value.to_string(), "domain")?,
             "user" => set_once(&mut uname, value.to_string(), "user")?,
             "endpoint" => set_once(&mut endpoint, value.to_string(), "endpoint")?,
-            "ca_kid" => {
-                let parsed =
-                    value.parse::<u16>().map_err(|_| ProfileError::new("invalid ca_kid"))?;
-                set_once(&mut ca_kid, parsed, "ca_kid")?;
+            "root_kid" => {
+                let parsed = parse_nonzero_u16(value, "root_kid")?;
+                set_once(&mut root_kid, parsed, "root_kid")?;
             }
-            "ca_ed25519_pub" => {
-                let parsed = decode_hex_array::<32>(value, "ca_ed25519_pub")?;
-                set_once(&mut ca_pub, parsed, "ca_ed25519_pub")?;
+            "root_issuer" => {
+                let parsed = decode_hex_array::<16>(value, "root_issuer")?;
+                set_once(&mut root_issuer, parsed, "root_issuer")?;
+            }
+            "root_ed25519_pub" => {
+                let parsed = decode_hex_array::<32>(value, "root_ed25519_pub")?;
+                set_once(&mut root_pub, parsed, "root_ed25519_pub")?;
             }
             "observed_epoch" => {
-                let parsed = value
-                    .parse::<u16>()
-                    .map_err(|_| ProfileError::new("invalid observed_epoch"))?;
+                let parsed = parse_nonzero_u16(value, "observed_epoch")?;
                 set_once(&mut observed_epoch, parsed, "observed_epoch")?;
             }
-            "client_cert" => {
-                let bytes = decode_hex_array::<152>(value, "client_cert")?;
-                let cert = MeshCert::from_bytes(&bytes)
-                    .map_err(|_| ProfileError::new("invalid client_cert"))?;
-                set_once(&mut client_cert, cert, "client_cert")?;
+            "user_cred" => {
+                let parsed = decode_hex_array::<32>(value, "user_cred")?;
+                set_once(&mut user_cred, parsed, "user_cred")?;
             }
-            "edge_cert" => {
-                let bytes = decode_hex_array::<152>(value, "edge_cert")?;
-                let cert = MeshCert::from_bytes(&bytes)
-                    .map_err(|_| ProfileError::new("invalid edge_cert"))?;
-                set_once(&mut edge_cert, cert, "edge_cert")?;
+            "gateway_cred" => {
+                let parsed = decode_hex_array::<32>(value, "gateway_cred")?;
+                set_once(&mut gateway_cred, parsed, "gateway_cred")?;
             }
             "psk" => {
                 let parsed = decode_hex_secret(value, "psk")?;
@@ -464,20 +509,31 @@ fn parse_profile(
             _ => return Err(ProfileError::new("unknown profile field")),
         }
     }
-    if version.as_deref() != Some(PROFILE_VERSION) {
-        return Err(ProfileError::new("unsupported profile version"));
-    }
+    let domain = domain.ok_or_else(|| missing("domain"))?;
+    let uname = uname.ok_or_else(|| missing("user"))?;
+    let endpoint = endpoint.ok_or_else(|| missing("endpoint"))?;
+    let root_kid = root_kid.ok_or_else(|| missing("root_kid"))?;
+    let root_issuer = root_issuer.ok_or_else(|| missing("root_issuer"))?;
+    let root_ed25519_pub = root_pub.ok_or_else(|| missing("root_ed25519_pub"))?;
+    let observed_epoch = observed_epoch.ok_or_else(|| missing("observed_epoch"))?;
+    let user_digest = user_cred.ok_or_else(|| missing("user_cred"))?;
+    let gateway_digest = gateway_cred.ok_or_else(|| missing("gateway_cred"))?;
+    let psk = psk.ok_or_else(|| missing("psk"))?;
+    let server_pub = server_pub.ok_or_else(|| missing("server_pub"))?;
+    let user_cred = read_companion(dir, user_digest)?;
+    let gateway_cred = read_companion(dir, gateway_digest)?;
     Ok(EnrolledLogin {
         client_static_secret: static_secret,
-        client_cert: client_cert.ok_or_else(|| ProfileError::new("missing profile field"))?,
-        edge_cert: edge_cert.ok_or_else(|| ProfileError::new("missing profile field"))?,
-        psk: psk.ok_or_else(|| ProfileError::new("missing profile field"))?,
-        server_pub: server_pub.ok_or_else(|| ProfileError::new("missing profile field"))?,
-        domain: domain.ok_or_else(|| ProfileError::new("missing profile field"))?,
-        uname: uname.ok_or_else(|| ProfileError::new("missing profile field"))?,
-        endpoint: endpoint.ok_or_else(|| ProfileError::new("missing profile field"))?,
-        ca_kid: ca_kid.ok_or_else(|| ProfileError::new("missing profile field"))?,
-        ca_ed25519_pub: ca_pub.ok_or_else(|| ProfileError::new("missing profile field"))?,
-        observed_epoch: observed_epoch.ok_or_else(|| ProfileError::new("missing profile field"))?,
+        user_cred,
+        gateway_cred,
+        psk,
+        server_pub,
+        domain,
+        uname,
+        endpoint,
+        root_kid,
+        root_issuer,
+        root_ed25519_pub,
+        observed_epoch,
     })
 }

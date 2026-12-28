@@ -1,108 +1,78 @@
-//! noise_ik — the `Noise_IKpsk2_25519_ChaChaBLAKE3_BLAKE3` handshake
-//! (`docs/factotum-mesh-bringup.md` §4 and
-//! `docs/meshcerts_roaringbitmap_crl_integration.md` §2).
+//! Canonical certified Noise IK. All state is per attempt; transport framing lives outside Noise.
 //!
-//! See [`v2`] for the variable-size certified exchange. In the original format,
-//! Message 1 is 296 bytes (`e_c[32]`, sealed `s_c[64]`, sealed
-//! `ClientAuthPayload[200]`); an initiator whose certificate a delegated
-//! authority issued sets [`AUTH_FLAG_HAS_CHAIN`] and appends one more
-//! sealed block, `[MeshCert 152][ed25519 32]` per authority (see
-//! [`msg1_len`]).  Message 2 is 112 bytes (`e_s[32]`, sealed
-//! `CapGrant[80]`).  The symmetric state follows the Noise chaining rules:
-//! `ck`/`k` are HKDF-expanded from each DH mix, a PSK mix also hashes a
-//! derived `temp_h`. ChaCha20 block zero supplies the BLAKE3 key for
-//! `"r9 noise aead" || H(h || ciphertext)`; encryption starts at block one.
-//!
-//! The [`Dh25519`] backend rejects all-zero X25519 outputs to exclude
-//! low-order points (RFC 7748 §6.1).
+//! The symmetric state follows the Noise chaining rules: `ck`/`k` are HKDF-expanded
+//! from each DH mix, and a PSK mix also hashes a derived `temp_h`. ChaCha20 block zero
+//! supplies the BLAKE3 key for `"r9 noise aead" || H(h || ciphertext)`; encryption
+//! starts at block one. Msg1 is `144 + credential` bytes (sealed metadata +
+//! `R9CRED\0\0` credential); Msg2 is `64 + grant` bytes (`R9GRANT\0` 144-byte prefix
+//! plus exactly one effective `R9IDSET\0` frame).
 
+use alloc::vec::Vec;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::cert::{
-    CertError, DELEGATED_AUTH_RECORD_LEN, MAX_CERT_CHAIN_DEPTH, MAX_PRESENTED_AUTHORITIES,
-    MESH_CERT_LEN, MeshCert, PresentedAuthority, decode_delegated_auth_record,
-    encode_delegated_auth_record,
+use crate::identity::{
+    CertificateRef, CredentialError, CrlError, CrlState, Domain, GROUP_LABEL, GROUP_LIMITS,
+    MAX_CREDENTIAL_LEN, ParsedCredential, Principal, RootPin, VerifiedCredential,
 };
-use crate::mac::Blake3;
+pub use crate::key::{Dh25519, X25519};
+pub use crate::mac::node_id_from_pubkey;
+use crate::mac::{Blake3, ct_eq};
+use ds::idset64::{self, IdSet64};
 
-pub mod v2;
+/// Canonical Noise/grant wire constants. Consumers import these instead of repeating them.
+pub mod wire {
+    use crate::identity::{GROUP_LIMITS, MAX_CREDENTIAL_LEN};
 
-/// The Noise protocol name, exactly as the RFC and docs spell it.
-pub const NOISE_PROTOCOL_NAME: &[u8] = b"Noise_IKpsk2_25519_ChaChaBLAKE3_BLAKE3";
-/// The 168-byte `ClientAuthPayload` (16-byte metadata + 152-byte `MeshCert`).
-pub const CLIENT_AUTH_PAYLOAD_LEN: usize = 16 + MESH_CERT_LEN;
-/// The 48-byte `CapGrant`.
-pub const CAP_GRANT_LEN: usize = 48;
-/// Message 1: ephemeral public + sealed static public + sealed auth payload.
-pub const MSG1_LEN: usize = 32 + (32 + 32) + (CLIENT_AUTH_PAYLOAD_LEN + 32);
-/// Message 2: ephemeral public + sealed `CapGrant`.
-pub const MSG2_LEN: usize = 32 + (CAP_GRANT_LEN + 32);
-
-/// The `ClientAuthPayload.auth_flags` bit that says a certificate follows.
-pub const AUTH_FLAG_HAS_CERT: u8 = 0x01;
-/// The `ClientAuthPayload.auth_flags` bit that says Message 1 carries a
-/// sealed block of delegated authority records after the payload.
-pub const AUTH_FLAG_HAS_CHAIN: u8 = 0x02;
-
-/// Message 1's length with `authorities` presented delegated authorities:
-/// the 296 bytes, then `[record 184]*n` sealed as one more block.
-pub const fn msg1_len(authorities: usize) -> usize {
-    if authorities == 0 {
-        MSG1_LEN
-    } else {
-        MSG1_LEN + authorities * DELEGATED_AUTH_RECORD_LEN + 32
-    }
+    /// The Noise protocol name, exactly as the RFC and docs spell it.
+    pub const NOISE_PROTOCOL_NAME: &[u8] = b"Noise_IKpsk2_25519_ChaChaBLAKE3_BLAKE3";
+    /// The handshake prologue; transport framing is bound outside Noise.
+    pub const PROLOGUE: &[u8] = b"9P2000.aead/factotum";
+    /// The node-ID domain label.
+    pub const NODE_ID_LABEL: &[u8] = crate::mac::NODE_ID_DOMAIN;
+    /// The AEAD tag domain label.
+    pub const AEAD_LABEL: &[u8] = b"r9 noise aead";
+    /// The capability grant magic.
+    pub const GRANT_MAGIC: &[u8; 8] = b"R9GRANT\0";
+    /// The grant's fixed signed prefix (including the token).
+    pub const GRANT_PREFIX_LEN: usize = 144;
+    /// The capability token domain label.
+    pub const GRANT_LABEL: &[u8] = b"r9 mesh grant\0";
+    /// Minimum grant: empty canonical set.
+    pub const MIN_GRANT: usize = GRANT_PREFIX_LEN + 32;
+    /// Maximum grant: 144-byte prefix plus one 65,536-byte canonical set.
+    pub const MAX_GRANT: usize = GRANT_PREFIX_LEN + GROUP_LIMITS.bytes;
+    /// Minimum Msg1: empty-set direct credential.
+    pub const MIN_MSG1: usize = 144 + 16 + 256 + 32;
+    /// Maximum Msg1: delegated credential at its maximum size.
+    pub const MAX_MSG1: usize = 144 + MAX_CREDENTIAL_LEN;
+    /// Minimum Msg2: empty-set grant.
+    pub const MIN_MSG2: usize = 64 + MIN_GRANT;
+    /// Maximum Msg2: maximum grant.
+    pub const MAX_MSG2: usize = 64 + MAX_GRANT;
+    /// Fixed ClientDone size.
+    pub const CLIENT_DONE_LEN: usize = 80;
+    /// Minimum ServerDone: shared result plus minimum grant and direct credential.
+    pub const MIN_SERVER_DONE: usize = CLIENT_DONE_LEN + MIN_GRANT + 16 + 256 + 32;
+    /// Maximum ServerDone: shared result plus maximum grant and credential.
+    pub const MAX_SERVER_DONE: usize = CLIENT_DONE_LEN + MAX_GRANT + MAX_CREDENTIAL_LEN;
 }
 
-/// The longest Message 1 a responder reads.
-pub const MSG1_MAX_LEN: usize = msg1_len(MAX_PRESENTED_AUTHORITIES);
+pub use wire::{
+    AEAD_LABEL, CLIENT_DONE_LEN, GRANT_LABEL, GRANT_MAGIC, GRANT_PREFIX_LEN, MAX_GRANT, MAX_MSG1,
+    MAX_MSG2, MAX_SERVER_DONE, MIN_GRANT, MIN_MSG1, MIN_MSG2, MIN_SERVER_DONE, NODE_ID_LABEL,
+    NOISE_PROTOCOL_NAME, PROLOGUE,
+};
 
-/// The delegated authorities a Message 1 presented, nearest issuer first.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct PresentedChain {
-    len: usize,
-    hops: [PresentedAuthority; MAX_PRESENTED_AUTHORITIES],
-}
+#[cfg(test)]
+mod tests;
 
-impl PresentedChain {
-    /// No authorities: a root-signed (or pinned-static) initiator.
-    pub const fn empty() -> PresentedChain {
-        PresentedChain { len: 0, hops: [(MeshCert::empty(), [0u8; 32]); MAX_PRESENTED_AUTHORITIES] }
-    }
+pub type Secret = Zeroizing<[u8; 32]>;
+pub type Salt = Zeroizing<[u8; 8]>;
 
-    /// The presented authorities.
-    pub fn as_slice(&self) -> &[PresentedAuthority] {
-        &self.hops[..self.len]
-    }
-}
-
-/// X25519 operations behind r9's own byte-array API.
-pub trait Dh25519 {
-    /// The public key for a 32-byte secret scalar.
-    fn pubkey_from_secret(&self, secret: &[u8; 32]) -> [u8; 32];
-    /// The shared secret, or `None` for the all-zero low-order point.
-    fn dh(&self, secret: &[u8; 32], peer_pub: &[u8; 32]) -> Option<Zeroizing<[u8; 32]>>;
-}
-
-/// The pinned `x25519-dalek` backend.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct X25519;
-
-impl Dh25519 for X25519 {
-    fn pubkey_from_secret(&self, secret: &[u8; 32]) -> [u8; 32] {
-        x25519_dalek::x25519(*secret, x25519_dalek::X25519_BASEPOINT_BYTES)
-    }
-
-    fn dh(&self, secret: &[u8; 32], peer_pub: &[u8; 32]) -> Option<Zeroizing<[u8; 32]>> {
-        let shared = Zeroizing::new(x25519_dalek::x25519(*secret, *peer_pub));
-        if ct_eq(&shared[..], &[0u8; 32]) { None } else { Some(shared) }
-    }
-}
-
-/// The Noise refusals.
+/// Lower-level symmetric/AEAD refusals.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum NoiseError {
-    /// A buffer had the wrong fixed length.
+    /// A buffer had the wrong length.
     BufferSizeMismatch,
     /// A DH output was the all-zero low-order point.
     LowOrderPoint,
@@ -110,130 +80,421 @@ pub enum NoiseError {
     MacVerificationFailed,
     /// A method was called in the wrong state.
     InvalidStateTransition,
-    /// The client auth payload's reserved bytes or certificate were malformed.
-    MalformedAuthPayload,
-    /// The carried certificate was malformed or inconsistent.
-    Certificate(CertError),
 }
 
-/// The 168-byte plaintext encrypted in Message 1 after `es` and `ss`.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct ClientAuthPayload {
-    /// 0: `AUTH_FLAG_HAS_CERT` or 0 in pinned-static mode.
-    pub auth_flags: u8,
-    /// 1..4: zero.
-    pub reserved: [u8; 3],
-    /// 4..6: the initiator's observed domain epoch.
-    pub client_epoch_le: [u8; 2],
-    /// 6..8: requested mount policy flags.
-    pub mount_flags_le: [u8; 2],
-    /// 8..16: fresh per-mount client entropy.
-    pub nonce_salt: [u8; 8],
-    /// 16..168: the initiator's Ed25519 `MeshCert`.
-    pub cert: MeshCert,
+/// Canonical certified exchange refusals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Length,
+    Allocation,
+    Noise(NoiseError),
+    Credential(CredentialError),
+    Crl(CrlError),
+    Set(idset64::Error),
+    Metadata,
+    Grant,
+    Denied,
 }
 
-const _: () = assert!(core::mem::size_of::<ClientAuthPayload>() == CLIENT_AUTH_PAYLOAD_LEN);
-const _: () = assert!(core::mem::align_of::<ClientAuthPayload>() == 1);
-
-impl ClientAuthPayload {
-    /// The 168-byte wire form.
-    pub fn to_bytes(&self) -> [u8; CLIENT_AUTH_PAYLOAD_LEN] {
-        let mut out = [0u8; CLIENT_AUTH_PAYLOAD_LEN];
-        out[0] = self.auth_flags;
-        out[1..4].copy_from_slice(&self.reserved);
-        out[4..6].copy_from_slice(&self.client_epoch_le);
-        out[6..8].copy_from_slice(&self.mount_flags_le);
-        out[8..16].copy_from_slice(&self.nonce_salt);
-        out[16..168].copy_from_slice(&self.cert.to_bytes());
-        out
+impl From<NoiseError> for Error {
+    fn from(e: NoiseError) -> Self {
+        Self::Noise(e)
     }
+}
 
-    /// Decode the 168-byte wire form.
-    pub fn from_bytes(
-        buf: &[u8; CLIENT_AUTH_PAYLOAD_LEN],
-    ) -> Result<ClientAuthPayload, NoiseError> {
-        if buf[1..4] != [0u8; 3] {
-            return Err(NoiseError::MalformedAuthPayload);
+impl From<CredentialError> for Error {
+    fn from(e: CredentialError) -> Self {
+        Self::Credential(e)
+    }
+}
+
+impl From<idset64::Error> for Error {
+    fn from(e: idset64::Error) -> Self {
+        Self::Set(e)
+    }
+}
+
+fn buffer(len: usize) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| Error::Allocation)?;
+    bytes.resize(len, 0);
+    Ok(bytes)
+}
+
+struct Plain(Vec<u8>);
+
+impl Drop for Plain {
+    fn drop(&mut self) {
+        self.0.as_mut_slice().zeroize();
+    }
+}
+
+/// One trusted publication point, maintained under this pin (including trusted rotations).
+#[derive(Clone, Copy)]
+pub struct Trust<'a> {
+    pub pin: &'a RootPin,
+    pub crl: &'a CrlState,
+    pub epoch_floor: u16,
+}
+
+impl Trust<'_> {
+    fn verify<'a>(
+        self,
+        credential: &'a ParsedCredential,
+        public: &[u8; 32],
+        now: u64,
+    ) -> Result<(VerifiedCredential<'a>, u16), Error> {
+        let fresh = self.crl.fresh(now).map_err(Error::Crl)?;
+        let epoch = crate::crl::current_epoch(fresh.fields().current_epoch, self.epoch_floor);
+        Ok((credential.verify(self.pin, public, epoch, &fresh)?, epoch))
+    }
+}
+
+/// Borrow protected material only while processing a complete message.
+pub struct Local<'a> {
+    pub secret: &'a [u8; 32],
+    pub psk: &'a [u8; 32],
+    pub credential: &'a [u8],
+    pub trust: Trust<'a>,
+}
+
+pub struct Client<'a> {
+    pub local: Local<'a>,
+    pub server_pin: [u8; 32],
+    pub policy_domain: Domain,
+}
+
+pub struct Pending {
+    sym: SymmetricState,
+    ephemeral: Secret,
+    server_pin: [u8; 32],
+    policy_domain: Domain,
+    credential_hash: [u8; 32],
+}
+
+pub struct Outcome {
+    pub session_secret: Secret,
+    pub peer_static_pub: [u8; 32],
+    grant: Plain,
+}
+
+impl Outcome {
+    pub fn peer_node_id(&self) -> [u8; 16] {
+        node_id_from_pubkey(&self.peer_static_pub)
+    }
+    pub fn token(&self) -> &[u8; 32] {
+        self.grant.0[112..144].try_into().unwrap()
+    }
+    pub fn grant(&self) -> &[u8] {
+        &self.grant.0
+    }
+}
+
+pub struct ServerOutcome {
+    pub outcome: Outcome,
+    auth: Plain,
+}
+
+impl ServerOutcome {
+    pub fn peer_credential(&self) -> &[u8] {
+        &self.auth.0[16..]
+    }
+}
+
+fn flags(credential: &ParsedCredential) -> u8 {
+    const HAS_CERT: u8 = 0x01;
+    const HAS_CHAIN: u8 = 0x02;
+    HAS_CERT | if credential.authority().is_some() { HAS_CHAIN } else { 0 }
+}
+
+fn covers(peer: &VerifiedCredential<'_>, epoch: u16) -> bool {
+    core::iter::once(peer.leaf())
+        .chain(peer.authority())
+        .all(|c| (c.fields.valid_from..=c.fields.expires).contains(&epoch))
+}
+
+impl Client<'_> {
+    /// Supply a new ephemeral secret and salt for every attempt. No mount flags are defined.
+    pub fn start(
+        &self,
+        now: u64,
+        ephemeral: Secret,
+        salt: Salt,
+    ) -> Result<(Pending, Vec<u8>), Error> {
+        let local = &self.local;
+        let public = X25519.pubkey_from_secret(local.secret);
+        let credential = ParsedCredential::from_bytes(local.credential)?;
+        let (_, epoch) = local.trust.verify(&credential, &public, now)?;
+        let mut auth = Plain(buffer(16 + local.credential.len())?);
+        auth.0[0] = flags(&credential);
+        auth.0[4..6].copy_from_slice(&epoch.to_le_bytes());
+        auth.0[8..16].copy_from_slice(&*salt);
+        auth.0[16..].copy_from_slice(local.credential);
+        let mut msg1 = buffer(144 + local.credential.len())?;
+        let mut sym = SymmetricState::initialize(PROLOGUE);
+        sym.mix_hash(&self.server_pin);
+        sym.send_first(&X25519, &ephemeral, local.secret, &public, &self.server_pin, &mut msg1)?;
+        sym.encrypt_and_hash(&auth.0, &mut msg1[96..])?;
+        let pending = Pending {
+            sym,
+            ephemeral,
+            server_pin: self.server_pin,
+            policy_domain: self.policy_domain,
+            credential_hash: crate::mac::blake3_hash(local.credential),
+        };
+        Ok((pending, msg1))
+    }
+}
+
+impl Pending {
+    /// Reacquire current local state after receiving the entire reply.
+    pub fn finish(mut self, client: &Client<'_>, now: u64, msg2: &[u8]) -> Result<Outcome, Error> {
+        if !(MIN_MSG2..=MAX_MSG2).contains(&msg2.len()) {
+            return Err(Error::Length);
         }
-        let cert = MeshCert::from_bytes(&buf[16..168]).map_err(NoiseError::Certificate)?;
-        Ok(ClientAuthPayload {
-            auth_flags: buf[0],
-            reserved: [0; 3],
-            client_epoch_le: [buf[4], buf[5]],
-            mount_flags_le: [buf[6], buf[7]],
-            nonce_salt: [buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]],
-            cert,
+        let local = &client.local;
+        if client.server_pin != self.server_pin
+            || client.policy_domain != self.policy_domain
+            || local.credential.len() > MAX_CREDENTIAL_LEN
+            || crate::mac::blake3_hash(local.credential) != self.credential_hash
+        {
+            return Err(Error::Denied);
+        }
+        let re = msg2[..32].try_into().unwrap();
+        self.sym.second(&X25519, re, (&self.ephemeral, re), (local.secret, re), local.psk)?;
+        let mut grant = Plain(buffer(msg2.len() - 64)?);
+        self.sym.decrypt_and_hash(&msg2[32..], &mut grant.0)?;
+        let credential = ParsedCredential::from_bytes(local.credential)?;
+        let public = X25519.pubkey_from_secret(local.secret);
+        let (verified, epoch) = local.trust.verify(&credential, &public, now)?;
+        let parsed = Grant::check(&grant.0, &verified, self.policy_domain)?;
+        if self.policy_domain == local.trust.pin.domain && parsed.server_epoch < epoch {
+            return Err(Error::Grant);
+        }
+        Ok(Outcome {
+            session_secret: self.sym.split_session_secret(),
+            peer_static_pub: self.server_pin,
+            grant,
         })
     }
-
-    /// Whether a certificate is present.
-    pub const fn has_cert(&self) -> bool {
-        (self.auth_flags & AUTH_FLAG_HAS_CERT) != 0
-    }
 }
 
-/// The 48-byte capability grant encrypted in Message 2.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct CapGrant {
-    /// 0..32: the `EXT_CAP_TOKEN` (Keyed BLAKE3 over principal + serial + epoch).
-    pub cap_token: [u8; 32],
-    /// 32..36: the authenticated client id / UID.
-    pub principal_uid_le: [u8; 4],
-    /// 36..40: the initiator's certificate serial for live CRL checks.
-    pub cert_serial_le: [u8; 4],
-    /// 40..48: the authorized group / volume bitmask.
-    pub groups_mask_le: [u8; 8],
+/// Values from the current serving policy and locally selected Roads route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Policy {
+    pub domain: Domain,
+    pub sequence: u64,
+    pub provider_slot: u16,
 }
 
-const _: () = assert!(core::mem::size_of::<CapGrant>() == CAP_GRANT_LEN);
-const _: () = assert!(core::mem::align_of::<CapGrant>() == 1);
+pub struct Server<'a> {
+    pub local: Local<'a>,
+    /// None selects the serving domain itself (slot 0).
+    pub foreign: Option<Trust<'a>>,
+    pub policy: Policy,
+}
 
-impl CapGrant {
-    /// The 48-byte wire form.
-    pub fn to_bytes(&self) -> [u8; CAP_GRANT_LEN] {
-        let mut out = [0u8; CAP_GRANT_LEN];
-        out[0..32].copy_from_slice(&self.cap_token);
-        out[32..36].copy_from_slice(&self.principal_uid_le);
-        out[36..40].copy_from_slice(&self.cert_serial_le);
-        out[40..48].copy_from_slice(&self.groups_mask_le);
-        out
+/// The only way to approve a request is to bind an explicit decision to this verified peer.
+pub struct Request<'a> {
+    peer: &'a VerifiedCredential<'a>,
+    policy: Policy,
+    server_epoch: u16,
+}
+
+pub struct Decision<'a> {
+    peer: &'a VerifiedCredential<'a>,
+    grant: Plain,
+}
+
+impl<'a> Request<'a> {
+    pub fn peer(&self) -> &'a VerifiedCredential<'a> {
+        self.peer
+    }
+    pub fn policy(&self) -> Policy {
+        self.policy
+    }
+    pub fn server_epoch(&self) -> u16 {
+        self.server_epoch
     }
 
-    /// Decode the 48-byte wire form.
-    pub fn from_bytes(buf: &[u8; CAP_GRANT_LEN]) -> CapGrant {
-        CapGrant {
-            cap_token: buf[0..32].try_into().expect("the cap token is 32 bytes"),
-            principal_uid_le: buf[32..36].try_into().expect("the principal is 4 bytes"),
-            cert_serial_le: buf[36..40].try_into().expect("the serial is 4 bytes"),
-            groups_mask_le: buf[40..48].try_into().expect("the groups mask is 8 bytes"),
+    /// Call only after service authorization. Pass the actual policy result's fields.
+    pub fn allow(
+        self,
+        origin: Principal,
+        certificates: (CertificateRef, Option<CertificateRef>),
+        slot: u16,
+        sequence: u64,
+        effective: (Domain, &IdSet64),
+    ) -> Result<Decision<'a>, Error> {
+        let peer = self.peer;
+        let (domain, groups) = effective;
+        if self.policy != (Policy { domain, sequence, provider_slot: slot })
+            || origin != peer.principal()
+            || certificates
+                != (peer.leaf().fields.reference, peer.authority().map(|c| c.fields.reference))
+        {
+            return Err(Error::Denied);
         }
+        let len = groups.encoded_len()?;
+        if len > GROUP_LIMITS.bytes {
+            return Err(Error::Length);
+        }
+        let mut grant = Plain(buffer(GRANT_PREFIX_LEN + len)?);
+        groups.encode_into(&mut grant.0[GRANT_PREFIX_LEN..])?;
+        check_groups(&grant.0[GRANT_PREFIX_LEN..], peer, domain)?;
+        Ok(Decision { peer, grant })
     }
 }
 
-/// The handshake's output: the session secret, the peer identity and the grant.
-pub struct HandshakeOutcome {
-    /// `S_session`, scrubbed on drop.
-    pub session_secret: Zeroizing<[u8; 32]>,
-    /// The peer's X25519 static public key.
-    pub peer_static_pub: [u8; 32],
-    /// `BLAKE3_128("r9 mesh node id" || peer_static_pub)`.
-    pub peer_node_id: [u8; 16],
-    /// The capability grant the responder issued.
-    pub cap_grant: CapGrant,
+fn check_groups(
+    frame: &[u8],
+    peer: &VerifiedCredential<'_>,
+    domain: Domain,
+) -> Result<IdSet64, Error> {
+    let groups = IdSet64::decode_exact(frame, GROUP_LIMITS)?;
+    if domain == peer.leaf().fields.reference.domain
+        && !groups.difference(peer.granted_groups()).is_empty()
+    {
+        return Err(Error::Denied);
+    }
+    Ok(groups)
 }
 
-/// `BLAKE3_128("r9 mesh node id" || pubkey)`.
-pub fn node_id_from_pubkey(pubkey: &[u8; 32]) -> [u8; 16] {
-    let mut hasher = Blake3::new();
-    hasher.update(b"r9 mesh node id");
-    hasher.update(pubkey);
-    let full = hasher.finalize();
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&full[..16]);
-    out
+fn header(
+    peer: &VerifiedCredential<'_>,
+    domain: Domain,
+    epoch: u16,
+    frame: &[u8],
+) -> Result<[u8; 112], Error> {
+    let mut h = [0; 112];
+    h[..8].copy_from_slice(GRANT_MAGIC);
+    let total = u32::try_from(GRANT_PREFIX_LEN + frame.len()).map_err(|_| Error::Length)?;
+    h[8..12].copy_from_slice(&total.to_le_bytes());
+    h[12] = match peer.principal() {
+        Principal::Node(..) => 1,
+        Principal::User(_, uid) => {
+            h[56..64].copy_from_slice(&uid.get().to_le_bytes());
+            3
+        }
+        Principal::Anonymous => return Err(Error::Denied),
+    };
+    h[14..16].copy_from_slice(&epoch.to_le_bytes());
+    let leaf = peer.leaf().fields.reference;
+    h[16..32].copy_from_slice(&leaf.domain.0);
+    h[32..48].copy_from_slice(leaf.issuer_id.as_bytes());
+    h[48..56].copy_from_slice(&leaf.serial.get().to_le_bytes());
+    h[64..80].copy_from_slice(&domain.0);
+    let mut digest = Blake3::new();
+    digest.update(GROUP_LABEL);
+    digest.update(&domain.0);
+    digest.update(frame);
+    h[80..112].copy_from_slice(&digest.finalize());
+    Ok(h)
+}
+
+/// Checked contents of an authenticated grant. An opaque token is not proof by itself.
+pub struct Grant<'a> {
+    pub server_epoch: u16,
+    pub token: &'a [u8; 32],
+    pub effective: IdSet64,
+}
+
+impl<'a> Grant<'a> {
+    pub fn check(
+        bytes: &'a [u8],
+        peer: &VerifiedCredential<'_>,
+        domain: Domain,
+    ) -> Result<Self, Error> {
+        if !(MIN_GRANT..=MAX_GRANT).contains(&bytes.len()) {
+            return Err(Error::Length);
+        }
+        let server_epoch = u16::from_le_bytes([bytes[14], bytes[15]]);
+        let frame = &bytes[GRANT_PREFIX_LEN..];
+        let token: &[u8; 32] = bytes[112..144].try_into().unwrap();
+        if server_epoch == 0
+            || (peer.leaf().fields.reference.domain == domain && !covers(peer, server_epoch))
+            || bytes[..112] != header(peer, domain, server_epoch, frame)?
+            || ct_eq(token, &[0; 32])
+        {
+            return Err(Error::Grant);
+        }
+        Ok(Self { server_epoch, token, effective: check_groups(frame, peer, domain)? })
+    }
+}
+
+impl Server<'_> {
+    /// Both secrets must be independently fresh. The callback may run once, after all Msg1 checks.
+    pub fn respond(
+        &self,
+        now: u64,
+        ephemeral: Secret,
+        token_key: Secret,
+        msg1: &[u8],
+        authorize: impl for<'a> FnOnce(Request<'a>) -> Result<Decision<'a>, Error>,
+    ) -> Result<(Vec<u8>, ServerOutcome), Error> {
+        if !(MIN_MSG1..=MAX_MSG1).contains(&msg1.len()) {
+            return Err(Error::Length);
+        }
+        let local = &self.local;
+        let domain = self.policy.domain;
+        if domain != local.trust.pin.domain {
+            return Err(Error::Denied);
+        }
+        let origin = match (self.foreign, self.policy.provider_slot) {
+            (None, 0) => local.trust,
+            (Some(trust), slot) if slot != 0 && trust.pin.domain != domain => trust,
+            _ => return Err(Error::Denied),
+        };
+        let public = X25519.pubkey_from_secret(local.secret);
+        let mut sym = SymmetricState::initialize(PROLOGUE);
+        sym.mix_hash(&public);
+        let (re, rs) = sym.receive_first(&X25519, local.secret, msg1)?;
+        let mut auth = Plain(buffer(msg1.len() - 128)?);
+        sym.decrypt_and_hash(&msg1[96..], &mut auth.0)?;
+        let bytes = &auth.0[16..];
+        let credential = ParsedCredential::from_bytes(bytes)?;
+        let client_epoch = u16::from_le_bytes([auth.0[4], auth.0[5]]);
+        if auth.0[0] != flags(&credential)
+            || auth.0[1..4] != [0; 3]
+            || auth.0[6..8] != [0; 2]
+            || client_epoch == 0
+        {
+            return Err(Error::Metadata);
+        }
+        let (peer, epoch) = origin.verify(&credential, &rs, now)?;
+        if client_epoch > epoch || !covers(&peer, client_epoch) {
+            return Err(Error::Metadata);
+        }
+        let server_epoch = {
+            let own = ParsedCredential::from_bytes(local.credential)?;
+            let (server, epoch) = local.trust.verify(&own, &public, now)?;
+            if !matches!(server.principal(), Principal::Node(..)) {
+                return Err(Error::Denied);
+            }
+            epoch
+        };
+        let Decision { peer, mut grant } =
+            authorize(Request { peer: &peer, policy: self.policy, server_epoch })?;
+        let prefix = header(peer, domain, server_epoch, &grant.0[GRANT_PREFIX_LEN..])?;
+        grant.0[..112].copy_from_slice(&prefix);
+        let mut context = [0; 176];
+        context[..112].copy_from_slice(&prefix);
+        context[112..144].copy_from_slice(&crate::mac::blake3_hash(bytes));
+        context[144..].copy_from_slice(&sym.h);
+        let token = Secret::new(keyed_tag(&token_key, GRANT_LABEL, &context));
+        if ct_eq(&token[..], &[0; 32]) {
+            return Err(Error::Grant);
+        }
+        grant.0[112..144].copy_from_slice(&*token);
+        let mut msg2 = buffer(64 + grant.0.len())?;
+        let e = X25519.pubkey_from_secret(&ephemeral);
+        msg2[..32].copy_from_slice(&e);
+        sym.second(&X25519, &e, (&ephemeral, &re), (&ephemeral, &rs), local.psk)?;
+        sym.encrypt_and_hash(&grant.0, &mut msg2[32..])?;
+        let outcome =
+            Outcome { session_secret: sym.split_session_secret(), peer_static_pub: rs, grant };
+        Ok((msg2, ServerOutcome { outcome, auth }))
+    }
 }
 
 /// The Noise symmetric state.
@@ -354,7 +615,7 @@ impl SymmetricState {
         crate::page::chacha20_xor(k, &nonce, 0, &mut mac_subkey[..])
             .map_err(|_| NoiseError::BufferSizeMismatch)?;
         let digest = pair(&self.h, ct);
-        let tag = keyed_tag(&mac_subkey, b"r9 noise aead", &digest);
+        let tag = keyed_tag(&mac_subkey, AEAD_LABEL, &digest);
         tag_out.copy_from_slice(&tag);
         self.mix_hash(out_ct_and_tag);
         self.n += 1;
@@ -378,7 +639,7 @@ impl SymmetricState {
         crate::page::chacha20_xor(k, &nonce, 0, &mut mac_subkey[..])
             .map_err(|_| NoiseError::BufferSizeMismatch)?;
         let digest = pair(&self.h, ct);
-        let expected = keyed_tag(&mac_subkey, b"r9 noise aead", &digest);
+        let expected = keyed_tag(&mac_subkey, AEAD_LABEL, &digest);
         if !ct_eq(&expected, wire_tag) {
             return Err(NoiseError::MacVerificationFailed);
         }
@@ -407,303 +668,6 @@ impl SymmetricState {
     }
 }
 
-/// The initiator (`role=client`) state.
-pub struct InitiatorHandshake {
-    sym: SymmetricState,
-    local_static_sec: Zeroizing<[u8; 32]>,
-    local_static_pub: [u8; 32],
-    local_ephem_sec: Zeroizing<[u8; 32]>,
-    remote_static_pub: [u8; 32],
-    psk: Zeroizing<[u8; 32]>,
-    msg1_sent: bool,
-    poisoned: bool,
-}
-
-impl InitiatorHandshake {
-    /// Start an initiator for `prologue` and the four 32-byte inputs.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new<D: Dh25519>(
-        dh: &D,
-        prologue: &[u8],
-        local_static_sec: [u8; 32],
-        local_ephem_sec: [u8; 32],
-        remote_static_pub: [u8; 32],
-        psk: [u8; 32],
-    ) -> InitiatorHandshake {
-        let mut sym = SymmetricState::initialize(prologue);
-        sym.mix_hash(&remote_static_pub);
-        let local_static_pub = dh.pubkey_from_secret(&local_static_sec);
-        InitiatorHandshake {
-            sym,
-            local_static_sec: Zeroizing::new(local_static_sec),
-            local_static_pub,
-            local_ephem_sec: Zeroizing::new(local_ephem_sec),
-            remote_static_pub,
-            psk: Zeroizing::new(psk),
-            msg1_sent: false,
-            poisoned: false,
-        }
-    }
-
-    /// Write the 296-byte Message 1.
-    pub fn write_msg1<D: Dh25519>(
-        &mut self,
-        dh: &D,
-        auth_payload: &ClientAuthPayload,
-        out: &mut [u8; MSG1_LEN],
-    ) -> Result<(), NoiseError> {
-        self.write_msg1_inner(dh, &auth_payload.to_bytes(), &[], out)
-    }
-
-    /// Write Message 1 presenting the delegated authorities above the
-    /// payload's certificate, nearest issuer first: `out` is
-    /// [`msg1_len`]`(chain.len())` bytes.  An empty chain writes the
-    /// 296-byte form.
-    pub fn write_msg1_chained<D: Dh25519>(
-        &mut self,
-        dh: &D,
-        auth_payload: &ClientAuthPayload,
-        chain: &[PresentedAuthority],
-        out: &mut [u8],
-    ) -> Result<(), NoiseError> {
-        if chain.len() > MAX_PRESENTED_AUTHORITIES {
-            return Err(NoiseError::Certificate(CertError::ChainDepthExceeded {
-                max_depth: MAX_CERT_CHAIN_DEPTH as u8,
-            }));
-        }
-        let mut payload = *auth_payload;
-        if chain.is_empty() {
-            payload.auth_flags &= !AUTH_FLAG_HAS_CHAIN;
-        } else {
-            if !payload.has_cert() {
-                return Err(NoiseError::MalformedAuthPayload);
-            }
-            payload.auth_flags |= AUTH_FLAG_HAS_CHAIN;
-        }
-        self.write_msg1_inner(dh, &payload.to_bytes(), chain, out)
-    }
-
-    fn write_msg1_inner<D: Dh25519>(
-        &mut self,
-        dh: &D,
-        payload: &[u8; CLIENT_AUTH_PAYLOAD_LEN],
-        chain: &[PresentedAuthority],
-        out: &mut [u8],
-    ) -> Result<(), NoiseError> {
-        if self.msg1_sent || self.poisoned {
-            return Err(NoiseError::InvalidStateTransition);
-        }
-        if chain.len() > MAX_CERT_CHAIN_DEPTH || out.len() != msg1_len(chain.len()) {
-            return Err(NoiseError::BufferSizeMismatch);
-        }
-        let result = (|| {
-            self.sym.send_first(
-                dh,
-                &self.local_ephem_sec,
-                &self.local_static_sec,
-                &self.local_static_pub,
-                &self.remote_static_pub,
-                out,
-            )?;
-
-            let plain = Zeroizing::new(*payload);
-            self.sym.encrypt_and_hash(&plain[..], &mut out[96..MSG1_LEN])?;
-            if !chain.is_empty() {
-                let mut records = [0u8; MAX_CERT_CHAIN_DEPTH * DELEGATED_AUTH_RECORD_LEN];
-                let len = chain.len() * DELEGATED_AUTH_RECORD_LEN;
-                for (slot, (cert, sign_pub)) in
-                    records.chunks_exact_mut(DELEGATED_AUTH_RECORD_LEN).zip(chain)
-                {
-                    slot.copy_from_slice(&encode_delegated_auth_record(cert, sign_pub));
-                }
-                self.sym.encrypt_and_hash(&records[..len], &mut out[MSG1_LEN..])?;
-            }
-            Ok(())
-        })();
-        match result {
-            Ok(()) => {
-                self.msg1_sent = true;
-                Ok(())
-            }
-            Err(e) => {
-                self.poisoned = true;
-                out.zeroize();
-                Err(e)
-            }
-        }
-    }
-
-    /// Read the 112-byte Message 2 and finish.
-    pub fn read_msg2<D: Dh25519>(
-        mut self,
-        dh: &D,
-        msg2: &[u8; MSG2_LEN],
-    ) -> Result<HandshakeOutcome, NoiseError> {
-        if !self.msg1_sent || self.poisoned {
-            return Err(NoiseError::InvalidStateTransition);
-        }
-        let peer_ephem_pub: [u8; 32] =
-            msg2[0..32].try_into().expect("the peer ephemeral is 32 bytes");
-        self.sym.second(
-            dh,
-            &peer_ephem_pub,
-            (&self.local_ephem_sec, &peer_ephem_pub),
-            (&self.local_static_sec, &peer_ephem_pub),
-            &self.psk,
-        )?;
-
-        let mut raw_grant = Zeroizing::new([0u8; CAP_GRANT_LEN]);
-        self.sym.decrypt_and_hash(&msg2[32..MSG2_LEN], &mut raw_grant[..])?;
-
-        let session_secret = self.sym.split_session_secret();
-        let peer_node_id = node_id_from_pubkey(&self.remote_static_pub);
-        Ok(HandshakeOutcome {
-            session_secret,
-            peer_static_pub: self.remote_static_pub,
-            peer_node_id,
-            cap_grant: CapGrant::from_bytes(&raw_grant),
-        })
-    }
-}
-
-/// The responder (`role=server`) state.
-pub struct ResponderHandshake {
-    sym: SymmetricState,
-    local_static_sec: Zeroizing<[u8; 32]>,
-    local_ephem_sec: Zeroizing<[u8; 32]>,
-    psk: Zeroizing<[u8; 32]>,
-    peer_ephem_pub: Option<[u8; 32]>,
-    peer_static_pub: Option<[u8; 32]>,
-    msg1_read_attempted: bool,
-}
-
-impl ResponderHandshake {
-    /// Start a responder for `prologue` and its three 32-byte inputs.
-    pub fn new<D: Dh25519>(
-        dh: &D,
-        prologue: &[u8],
-        local_static_sec: [u8; 32],
-        local_ephem_sec: [u8; 32],
-        psk: [u8; 32],
-    ) -> ResponderHandshake {
-        let mut sym = SymmetricState::initialize(prologue);
-        let local_static_pub = dh.pubkey_from_secret(&local_static_sec);
-        sym.mix_hash(&local_static_pub);
-        ResponderHandshake {
-            sym,
-            local_static_sec: Zeroizing::new(local_static_sec),
-            local_ephem_sec: Zeroizing::new(local_ephem_sec),
-            psk: Zeroizing::new(psk),
-            peer_ephem_pub: None,
-            peer_static_pub: None,
-            msg1_read_attempted: false,
-        }
-    }
-
-    /// Read Message 1: return the initiator's static key and auth payload.
-    pub fn read_msg1<D: Dh25519>(
-        &mut self,
-        dh: &D,
-        msg1: &[u8; MSG1_LEN],
-    ) -> Result<([u8; 32], ClientAuthPayload), NoiseError> {
-        self.read_msg1_chained(dh, msg1).map(|(peer, auth, _)| (peer, auth))
-    }
-
-    /// Read a Message 1 of any [`msg1_len`]: the initiator's static key,
-    /// its auth payload and the delegated authorities it presented.  The
-    /// chain block is sealed and in the transcript, so Message 2 binds it.
-    pub fn read_msg1_chained<D: Dh25519>(
-        &mut self,
-        dh: &D,
-        msg1: &[u8],
-    ) -> Result<([u8; 32], ClientAuthPayload, PresentedChain), NoiseError> {
-        if self.msg1_read_attempted || self.peer_static_pub.is_some() {
-            return Err(NoiseError::InvalidStateTransition);
-        }
-        self.msg1_read_attempted = true;
-        if msg1.len() < MSG1_LEN {
-            return Err(NoiseError::BufferSizeMismatch);
-        }
-        let (re, initiator_static_pub) =
-            self.sym.receive_first(dh, &self.local_static_sec, msg1)?;
-
-        let mut raw_auth = Zeroizing::new([0u8; CLIENT_AUTH_PAYLOAD_LEN]);
-        self.sym.decrypt_and_hash(&msg1[96..MSG1_LEN], &mut raw_auth[..])?;
-        let auth_payload = ClientAuthPayload::from_bytes(&raw_auth)?;
-        if auth_payload.has_cert()
-            && !ct_eq(&auth_payload.cert.static_x25519_pub, &initiator_static_pub)
-        {
-            return Err(NoiseError::Certificate(CertError::PublicKeyMismatch));
-        }
-
-        let rest = &msg1[MSG1_LEN..];
-        let mut chain = PresentedChain::empty();
-        if auth_payload.auth_flags & AUTH_FLAG_HAS_CHAIN == 0 {
-            if !rest.is_empty() {
-                return Err(NoiseError::BufferSizeMismatch);
-            }
-        } else {
-            if !auth_payload.has_cert() {
-                return Err(NoiseError::MalformedAuthPayload);
-            }
-            let body = rest.len().checked_sub(32).ok_or(NoiseError::BufferSizeMismatch)?;
-            if body == 0 || body % DELEGATED_AUTH_RECORD_LEN != 0 {
-                return Err(NoiseError::BufferSizeMismatch);
-            }
-            let n = body / DELEGATED_AUTH_RECORD_LEN;
-            if n > MAX_PRESENTED_AUTHORITIES {
-                return Err(NoiseError::Certificate(CertError::ChainDepthExceeded {
-                    max_depth: MAX_CERT_CHAIN_DEPTH as u8,
-                }));
-            }
-            let mut records = [0u8; MAX_PRESENTED_AUTHORITIES * DELEGATED_AUTH_RECORD_LEN];
-            self.sym.decrypt_and_hash(rest, &mut records[..body])?;
-            for (slot, record) in
-                chain.hops.iter_mut().zip(records[..body].chunks_exact(DELEGATED_AUTH_RECORD_LEN))
-            {
-                *slot = decode_delegated_auth_record(record).map_err(NoiseError::Certificate)?;
-            }
-            chain.len = n;
-        }
-        self.peer_ephem_pub = Some(re);
-        self.peer_static_pub = Some(initiator_static_pub);
-        Ok((initiator_static_pub, auth_payload, chain))
-    }
-
-    /// Write the 112-byte Message 2 and finish.
-    pub fn write_msg2<D: Dh25519>(
-        mut self,
-        dh: &D,
-        grant: &CapGrant,
-        out: &mut [u8; MSG2_LEN],
-    ) -> Result<HandshakeOutcome, NoiseError> {
-        let re = self.peer_ephem_pub.ok_or(NoiseError::InvalidStateTransition)?;
-        let rs = self.peer_static_pub.ok_or(NoiseError::InvalidStateTransition)?;
-
-        let ephem_pub = dh.pubkey_from_secret(&self.local_ephem_sec);
-        out[0..32].copy_from_slice(&ephem_pub);
-        self.sym.second(
-            dh,
-            &ephem_pub,
-            (&self.local_ephem_sec, &re),
-            (&self.local_ephem_sec, &rs),
-            &self.psk,
-        )?;
-
-        let raw_grant = Zeroizing::new(grant.to_bytes());
-        self.sym.encrypt_and_hash(&raw_grant[..], &mut out[32..MSG2_LEN])?;
-
-        let session_secret = self.sym.split_session_secret();
-        let peer_node_id = node_id_from_pubkey(&rs);
-        Ok(HandshakeOutcome {
-            session_secret,
-            peer_static_pub: rs,
-            peer_node_id,
-            cap_grant: *grant,
-        })
-    }
-}
-
 /// `BLAKE3(a || b)`.
 fn pair(left: &[u8], right: &[u8]) -> [u8; 32] {
     let mut hasher = Blake3::new();
@@ -724,161 +688,4 @@ fn keyed_tag(key: &[u8; 32], domain: &[u8], data: &[u8]) -> [u8; 32] {
 fn expand(prk: &[u8; 32], info: &[u8], out: &mut [u8; 32]) {
     crate::kdf::hkdf_expand(prk, info, out)
         .expect("a 32-byte HKDF-SHA256 expand is within the RFC 5869 limit");
-}
-
-/// Compare equal-length inputs without exiting on the first mismatch.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut acc = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        acc |= x ^ y;
-    }
-    acc == 0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn noise_ik_node_id_is_the_first_16_bytes_of_the_labelled_blake3() {
-        let pubkey = X25519.pubkey_from_secret(&[0x21; 32]);
-        let id = node_id_from_pubkey(&pubkey);
-        let mut hasher = Blake3::new();
-        hasher.update(b"r9 mesh node id");
-        hasher.update(&pubkey);
-        assert_eq!(&id[..], &hasher.finalize()[..16]);
-    }
-
-    #[test]
-    fn noise_ik_rejects_the_all_zero_low_order_point() {
-        assert!(X25519.dh(&[0x22; 32], &[0u8; 32]).is_none());
-    }
-
-    #[test]
-    fn failed_write_msg1_poisons_initiator_state() {
-        let mut init = InitiatorHandshake::new(
-            &X25519, b"r9-test", [0x11; 32], [0x22; 32],
-            [0u8; 32], // low-order remote static pubkey triggers LowOrderPoint after mix_hash
-            [0x33; 32],
-        );
-        let auth = ClientAuthPayload {
-            auth_flags: 0,
-            reserved: [0; 3],
-            client_epoch_le: [0; 2],
-            mount_flags_le: [0; 2],
-            nonce_salt: [0; 8],
-            cert: MeshCert::empty(),
-        };
-        let mut msg1 = [0u8; MSG1_LEN];
-        assert_eq!(init.write_msg1(&X25519, &auth, &mut msg1), Err(NoiseError::LowOrderPoint));
-        assert_eq!(
-            init.write_msg1(&X25519, &auth, &mut msg1),
-            Err(NoiseError::InvalidStateTransition),
-            "second write_msg1 after partial mutation must be refused"
-        );
-    }
-
-    fn chain_pair()
-    -> (InitiatorHandshake, ResponderHandshake, ClientAuthPayload, PresentedAuthority) {
-        let server_sec = [0x44; 32];
-        let client_sec = [0x45; 32];
-        let init = InitiatorHandshake::new(
-            &X25519,
-            b"r9-test",
-            client_sec,
-            [0x46; 32],
-            X25519.pubkey_from_secret(&server_sec),
-            [0x47; 32],
-        );
-        let resp = ResponderHandshake::new(&X25519, b"r9-test", server_sec, [0x48; 32], [0x47; 32]);
-        let mut cert = MeshCert::empty();
-        cert.version = 1;
-        cert.static_x25519_pub = X25519.pubkey_from_secret(&client_sec);
-        let auth = ClientAuthPayload {
-            auth_flags: AUTH_FLAG_HAS_CERT,
-            reserved: [0; 3],
-            client_epoch_le: [0; 2],
-            mount_flags_le: [0; 2],
-            nonce_salt: [0; 8],
-            cert,
-        };
-        let mut sub = MeshCert::empty();
-        sub.version = 1;
-        sub.serial_id_le = 501u32.to_le_bytes();
-        (init, resp, auth, (sub, [0x49; 32]))
-    }
-
-    #[test]
-    fn a_chained_msg1_carries_the_authorities_and_binds_msg2() {
-        let (mut init, mut resp, auth, sub) = chain_pair();
-        let mut msg1 = [0u8; msg1_len(1)];
-        init.write_msg1_chained(&X25519, &auth, &[sub], &mut msg1).expect("chained Msg1");
-        assert_eq!(msg1.len(), MSG1_LEN + DELEGATED_AUTH_RECORD_LEN + 32);
-        let (_, got, chain) = resp.read_msg1_chained(&X25519, &msg1).expect("read");
-        assert_ne!(got.auth_flags & AUTH_FLAG_HAS_CHAIN, 0);
-        assert_eq!(chain.as_slice(), &[sub]);
-        let grant = CapGrant::from_bytes(&[0u8; CAP_GRANT_LEN]);
-        let mut msg2 = [0u8; MSG2_LEN];
-        let server = resp.write_msg2(&X25519, &grant, &mut msg2).expect("Msg2");
-        let client = init.read_msg2(&X25519, &msg2).expect("finish");
-        assert_eq!(*server.session_secret, *client.session_secret);
-    }
-
-    #[test]
-    fn a_chained_msg1_must_match_its_flag_and_length() {
-        let (mut init, mut resp, auth, sub) = chain_pair();
-        let mut msg1 = [0u8; msg1_len(1)];
-        init.write_msg1_chained(&X25519, &auth, &[sub], &mut msg1).expect("chained Msg1");
-        assert_eq!(
-            resp.read_msg1_chained(&X25519, &msg1[..MSG1_LEN]),
-            Err(NoiseError::BufferSizeMismatch),
-            "the flag promises a chain the message lacks"
-        );
-
-        let (mut init, mut resp, auth, _) = chain_pair();
-        let mut msg1 = [0u8; MSG1_LEN];
-        init.write_msg1(&X25519, &auth, &mut msg1).expect("Msg1");
-        let mut longer = msg1.to_vec();
-        longer.extend_from_slice(&[0u8; DELEGATED_AUTH_RECORD_LEN + 32]);
-        assert_eq!(resp.read_msg1_chained(&X25519, &longer), Err(NoiseError::BufferSizeMismatch));
-
-        let (mut init, mut resp, auth, _) = chain_pair();
-        init.write_msg1_chained(&X25519, &auth, &[], &mut msg1).expect("empty chain");
-        let (_, got, chain) = resp.read_msg1_chained(&X25519, &msg1).expect("296-byte form");
-        assert_eq!((got.auth_flags & AUTH_FLAG_HAS_CHAIN, chain.as_slice().len()), (0, 0));
-    }
-
-    #[test]
-    fn an_over_long_chain_is_refused_on_both_ends() {
-        let (mut init, mut resp, auth, sub) = chain_pair();
-        let mut out = [0u8; msg1_len(3)];
-        assert_eq!(
-            init.write_msg1_chained(&X25519, &auth, &[sub, sub, sub], &mut out),
-            Err(NoiseError::Certificate(CertError::ChainDepthExceeded { max_depth: 3 }))
-        );
-        let mut payload = auth;
-        payload.auth_flags |= AUTH_FLAG_HAS_CHAIN;
-        init.write_msg1_inner(&X25519, &payload.to_bytes(), &[sub, sub, sub], &mut out)
-            .expect("the raw writer forges three");
-        assert_eq!(
-            resp.read_msg1_chained(&X25519, &out),
-            Err(NoiseError::Certificate(CertError::ChainDepthExceeded { max_depth: 3 }))
-        );
-    }
-
-    #[test]
-    fn failed_read_msg1_poisons_responder_state() {
-        let mut resp =
-            ResponderHandshake::new(&X25519, b"r9-test", [0x44; 32], [0x55; 32], [0x66; 32]);
-        let bad_msg1 = [0x77u8; MSG1_LEN];
-        assert_eq!(resp.read_msg1(&X25519, &bad_msg1), Err(NoiseError::MacVerificationFailed));
-        assert_eq!(
-            resp.read_msg1(&X25519, &bad_msg1),
-            Err(NoiseError::InvalidStateTransition),
-            "second read_msg1 after partial mutation must be refused"
-        );
-    }
 }

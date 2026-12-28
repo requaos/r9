@@ -6,18 +6,26 @@
 //! input, audio, and VFS state live here so they are host-testable.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crypto::identity::{
+    AuthorityKey, CertificateRef, Domain, IssuerId, KeyId, ParsedCredential, Revocations, RootPin,
+    Subject, Uid,
+};
+use crypto::noise_ik::Dh25519;
+use crypto::noise_ik::X25519;
 use r9term_draw::Point;
 use r9term_draw::chord::{
     ChordTuning, InlinePacketBatch, MobileChordMachine, P9_BTN_1, P9_BTN_2, P9_BTN_3,
     P9_BTN_WHEEL_DOWN, P9_BTN_WHEEL_UP, PointerTool, TouchAction,
 };
-use r9term_proto::handshake::{HandshakeError, TerminalDialCredentials, run_initiator_phase1};
+use r9term_proto::handshake::{
+    EnrolledCredentials, HandshakeError, ReverseTermSession, complete_sealed_bootstrap,
+    reverse_ctl, run_enrolled_phase1,
+};
 use r9term_vfs::devs::PlatformHost;
 use r9term_vfs::server::Term9pServer;
 use zeroize::Zeroizing;
@@ -44,19 +52,42 @@ pub const TOOL_STYLUS: i32 = 1;
 /// `PointerTool::Mouse`.
 pub const TOOL_MOUSE: i32 = 2;
 
-/// The dial and identity parameters for one session.
+/// The dial and canonical enrolled-profile parameters for one session.
 pub struct ConnectParams {
     pub endpoint: String,
     pub domain: String,
     pub uname: String,
     pub private_key: Zeroizing<[u8; 32]>,
-    pub user_cert: Vec<u8>,
-    pub edge_cert: Vec<u8>,
-    pub ca_kid: u16,
-    pub ca_ed25519_pub: [u8; 32],
+    pub user_cred: Vec<u8>,
+    pub gateway_cred: Vec<u8>,
+    pub root_kid: u16,
+    pub root_issuer: [u8; 16],
+    pub root_ed25519_pub: [u8; 32],
+    pub observed_epoch: u16,
     pub psk: Zeroizing<[u8; 32]>,
-    pub current_epoch: u16,
     pub msize: u32,
+}
+
+/// Offline profiles carry no independently published CRL snapshot. Chain
+/// signatures, validity, principal bindings and delegated ceilings are still
+/// checked; live revocation is enforced by the canonical session.
+struct OfflineRevocations {
+    domain: Domain,
+}
+
+impl Revocations for OfflineRevocations {
+    fn domain(&self) -> Domain {
+        self.domain
+    }
+    fn min_valid_epoch(&self) -> u16 {
+        0
+    }
+    fn is_certificate_revoked(&self, _reference: CertificateRef) -> bool {
+        false
+    }
+    fn is_user_revoked(&self, _domain: Domain, _uid: Uid) -> bool {
+        false
+    }
 }
 
 /// A refused connect, with a JNI-friendly negative code.
@@ -80,28 +111,36 @@ impl From<HandshakeError> for SessionError {
 
 /// The negotiated session summary.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SessionSummary {
+    pub uid: u64,
+    pub serial: u64,
+    pub groups: Vec<u64>,
+    pub server_epoch: u16,
+}
+
 pub struct SessionInfo {
     pub endpoint: String,
     pub domain: String,
     pub uname: String,
     pub peer_node_id: [u8; 16],
     pub msize: u32,
-    pub legacy: Option<LegacySummary>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LegacySummary {
-    pub uid: u32,
-    pub serial: u32,
-    pub groups: u64,
+    /// Full-width authenticated identity when the client knows it (enrolled
+    /// profile); protected Factotum profiles carry no principal assertion.
+    pub summary: Option<SessionSummary>,
 }
 
 impl SessionInfo {
     /// A JSON object for `NativeBridge.nativeSessionInfo`.
     pub fn to_json(&self) -> String {
-        let auth = match &self.legacy {
-            Some(v) => format!("\"uid\":{},\"serial\":{},\"groups\":{}", v.uid, v.serial, v.groups),
-            None => "\"identity\":\"certified-v2\"".into(),
+        let auth = match &self.summary {
+            Some(v) => format!(
+                "\"identity\":\"certified\",\"uid\":\"{}\",\"serial\":\"{}\",\"server_epoch\":{},\"groups\":[{}]",
+                v.uid,
+                v.serial,
+                v.server_epoch,
+                v.groups.iter().map(|g| format!("\"{g}\"")).collect::<Vec<_>>().join(",")
+            ),
+            None => "\"identity\":\"certified\"".into(),
         };
         format!(
             "{{\"endpoint\":{},\"domain\":{},\"uname\":{},\"peer_node_id\":\"{}\",\
@@ -293,16 +332,6 @@ impl<H: PlatformHost> Session<H> {
             .notify_resize(width, height, msec);
     }
 
-    /// Write one already-framed byte packet to the transport.
-    pub fn write_transport(&self, bytes: &[u8]) -> Result<(), &'static str> {
-        if self.info.legacy.is_none() {
-            return Err("certified transport is owned by the sealed pump");
-        }
-        let mut transport = self.transport.lock().unwrap_or_else(|e| e.into_inner());
-        let stream = transport.as_mut().ok_or("session transport is closed")?;
-        stream.write_all(bytes).map_err(|_| "session transport write failed")
-    }
-
     fn push_batch(&self, batch: &InlinePacketBatch) -> usize {
         self.push_batch_locked(batch)
     }
@@ -356,56 +385,81 @@ impl<H: PlatformHost> SessionRuntime<H> {
         }
     }
 
-    fn try_connect(&self, params: ConnectParams) -> Result<i32, SessionError> {
-        let user_cert = crypto::cert::MeshCert::from_bytes(&params.user_cert)
-            .map_err(|e| SessionError::new(-3, format!("user MeshCert refused: {e:?}")))?;
-        let edge_cert = crypto::cert::MeshCert::from_bytes(&params.edge_cert)
-            .map_err(|e| SessionError::new(-3, format!("edge MeshCert refused: {e:?}")))?;
+    fn try_connect(self: &Arc<Self>, params: ConnectParams) -> Result<i32, SessionError> {
         let addr = parse_endpoint(&params.endpoint)?;
-        let mut stream = dial(&addr)?;
-        let mut ephemeral = Zeroizing::new([0u8; 32]);
+        if params.observed_epoch == 0 {
+            return Err(SessionError::new(-3, "enrollment epoch must be nonzero"));
+        }
+        if params.root_ed25519_pub == [0u8; 32] {
+            return Err(SessionError::new(-3, "root public key is all zero"));
+        }
+        let root = RootPin {
+            domain: Domain::from_name(&params.domain),
+            key: AuthorityKey {
+                issuer_id: IssuerId::new(params.root_issuer)
+                    .map_err(|_| SessionError::new(-3, "root issuer must be nonzero"))?,
+                kid: KeyId::new(params.root_kid)
+                    .map_err(|_| SessionError::new(-3, "root key id must be nonzero"))?,
+                ed25519_pub: params.root_ed25519_pub,
+            },
+        };
+        let local_pub = X25519.pubkey_from_secret(&params.private_key);
+        let revocations = OfflineRevocations { domain: root.domain };
+        let user_parsed = ParsedCredential::from_bytes(&params.user_cred)
+            .map_err(|e| SessionError::new(-3, format!("client credential refused: {e:?}")))?;
+        let user = user_parsed
+            .verify(&root, &local_pub, params.observed_epoch, &revocations)
+            .map_err(|e| SessionError::new(-3, format!("client credential refused: {e:?}")))?;
+        if !matches!(user.leaf().fields.subject, Subject::User(_)) {
+            return Err(SessionError::new(-3, "client credential must carry a named user"));
+        }
+        let gateway = ParsedCredential::from_bytes(&params.gateway_cred)
+            .map_err(|e| SessionError::new(-3, format!("server credential refused: {e:?}")))?;
+        if gateway.leaf().fields.subject != Subject::Node {
+            return Err(SessionError::new(-3, "server credential must carry the node role"));
+        }
+        let gateway_pub = gateway.leaf().fields.static_x25519_pub;
+        gateway
+            .verify(&root, &gateway_pub, params.observed_epoch, &revocations)
+            .map_err(|e| SessionError::new(-3, format!("server credential refused: {e:?}")))?;
+
+        let mut ephemeral_secret = Zeroizing::new([0u8; 32]);
+        getrandom_fill(&mut ephemeral_secret[..])?;
         let mut nonce_salt = [0u8; 8];
-        getrandom::fill(&mut *ephemeral)
-            .map_err(|_| SessionError::new(-4, "platform RNG failed"))?;
-        getrandom::fill(&mut nonce_salt)
-            .map_err(|_| SessionError::new(-4, "platform RNG failed"))?;
-        let creds = TerminalDialCredentials {
+        getrandom_fill(&mut nonce_salt)?;
+        let credentials = EnrolledCredentials {
             domain: params.domain.clone(),
             uname: params.uname.clone(),
-            remote_cmd: "rio".to_string(),
             local_static_priv: *params.private_key,
             psk: *params.psk,
-            ephemeral_secret: *ephemeral,
+            ephemeral_secret: *ephemeral_secret,
             nonce_salt,
-            user_cert,
-            edge_cert,
-            trust_dir: crypto::cert::InlineAuthorityDir {
-                root_kid: params.ca_kid,
-                root_ed25519_pub: params.ca_ed25519_pub,
-                delegated: None,
-            },
-            observed_epoch: params.current_epoch,
-            requested_msize: params.msize.max(16_384),
+            user_cred: params.user_cred.clone(),
+            gateway_cred: params.gateway_cred.clone(),
+            root,
+            server_pub: gateway_pub,
+            observed_epoch: params.observed_epoch,
+            requested_msize: params.msize,
         };
-        let outcome = run_initiator_phase1(&creds, &crypto::cert::NoRevocations, &mut stream)
+        let mut stream = dial(&addr)?;
+        let secrets = run_enrolled_phase1(&credentials, &mut stream).map_err(SessionError::from)?;
+        let ctl = reverse_ctl(secrets.negotiated_msize, "rio").map_err(SessionError::from)?;
+        let reverse = complete_sealed_bootstrap(&secrets, &params.uname, &ctl, &mut stream)
             .map_err(SessionError::from)?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let info = SessionInfo {
-            endpoint: params.endpoint,
-            domain: params.domain,
-            uname: params.uname,
-            peer_node_id: outcome.peer_node_id,
-            msize: outcome.negotiated_msize,
-            legacy: Some(LegacySummary {
-                uid: outcome.user.principal_uid,
-                serial: outcome.user.leaf_serial,
-                groups: outcome.user.effective_groups_mask,
+            endpoint: params.endpoint.clone(),
+            domain: params.domain.clone(),
+            uname: params.uname.clone(),
+            peer_node_id: secrets.peer_node_id,
+            msize: secrets.negotiated_msize,
+            summary: Some(SessionSummary {
+                uid: secrets.uid,
+                serial: secrets.serial,
+                groups: secrets.effective_groups.clone(),
+                server_epoch: secrets.server_epoch,
             }),
         };
-        let session = Arc::new(Session::new(id, self.host.clone(), info));
-        session.with_transport(stream);
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(id, session);
-        Ok(id)
+        self.register_terminal(stream, reverse, info)
     }
 
     /// Managed devices use the same protected profile and sealed terminal as desktop.
@@ -432,53 +486,63 @@ impl<H: PlatformHost> SessionRuntime<H> {
             let mut stream = dial(&parse_endpoint(&endpoint)?)?;
             let channel = terminal::dial(&mut stream, agent, profile, "/mnt/cpu", &uname)
                 .map_err(|e| SessionError::new(-5, e))?;
-            let ctl = r9term_proto::handshake::reverse_ctl(channel.msize, "rio")?;
-            let reverse = channel.bootstrap().finish(&uname, &ctl, &mut stream)?;
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let ctl = reverse_ctl(channel.msize, "rio").map_err(SessionError::from)?;
+            let reverse = channel.bootstrap().finish(&uname, &ctl, &mut stream)
+                .map_err(SessionError::from)?;
             let info = SessionInfo {
                 endpoint,
                 domain,
                 uname,
                 peer_node_id: channel.peer,
                 msize: channel.msize,
-                legacy: None,
+                summary: None,
             };
-            let session = Session::new(id, self.host.clone(), info);
-            let input = session
-                .server
-                .lock()
-                .map_err(|_| SessionError::new(-5, "terminal unavailable"))?
-                .input
-                .clone();
-            let mut term = r9term_vfs::session::TermSession::new(
-                reverse,
-                Term9pServer::new_shared_with_input(self.host.clone(), input),
-            );
-            stream
-                .set_read_timeout(None)
-                .map_err(|_| SessionError::new(-4, "transport unavailable"))?;
-            session.with_transport(
-                stream.try_clone().map_err(|_| SessionError::new(-4, "transport unavailable"))?,
-            );
-            let runtime = Arc::downgrade(self);
-            self.register(session);
-            if std::thread::Builder::new()
-                .spawn(move || {
-                    let _ = term.serve(&mut stream);
-                    if let Some(runtime) = runtime.upgrade() {
-                        runtime.disconnect(id);
-                    }
-                })
-                .is_err()
-            {
-                self.disconnect(id);
-                return Err(SessionError::new(-5, "terminal worker unavailable"));
-            }
-            Ok(id)
+            self.register_terminal(stream, reverse, info)
         };
         connect().inspect_err(|err| {
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = err.message.clone()
         })
+    }
+
+    fn register_terminal(
+        self: &Arc<Self>,
+        mut stream: TcpStream,
+        reverse: ReverseTermSession,
+        info: SessionInfo,
+    ) -> Result<i32, SessionError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let session = Session::new(id, self.host.clone(), info);
+        let input = session
+            .server
+            .lock()
+            .map_err(|_| SessionError::new(-5, "terminal unavailable"))?
+            .input
+            .clone();
+        let mut term = r9term_vfs::session::TermSession::new(
+            reverse,
+            Term9pServer::new_shared_with_input(self.host.clone(), input),
+        );
+        stream
+            .set_read_timeout(None)
+            .map_err(|_| SessionError::new(-4, "transport unavailable"))?;
+        session.with_transport(
+            stream.try_clone().map_err(|_| SessionError::new(-4, "transport unavailable"))?,
+        );
+        let runtime = Arc::downgrade(self);
+        self.register(session);
+        if std::thread::Builder::new()
+            .spawn(move || {
+                let _ = term.serve(&mut stream);
+                if let Some(runtime) = runtime.upgrade() {
+                    runtime.disconnect(id);
+                }
+            })
+            .is_err()
+        {
+            self.disconnect(id);
+            return Err(SessionError::new(-5, "terminal worker unavailable"));
+        }
+        Ok(id)
     }
 
     /// Register a pre-built session (tests and loopback harnesses).
@@ -530,6 +594,10 @@ fn parse_endpoint(endpoint: &str) -> Result<String, SessionError> {
         host.to_string()
     };
     Ok(format!("{host}:{port}"))
+}
+
+fn getrandom_fill(bytes: &mut [u8]) -> Result<(), SessionError> {
+    getrandom::fill(bytes).map_err(|_| SessionError::new(-4, "platform RNG failed"))
 }
 
 fn dial(addr: &str) -> Result<TcpStream, SessionError> {
@@ -629,7 +697,12 @@ mod tests {
             uname: "alice".into(),
             peer_node_id: [0xAB; 16],
             msize: 65_536,
-            legacy: Some(LegacySummary { uid: 1001, serial: 7, groups: 5 }),
+            summary: Some(SessionSummary {
+                uid: (1u64 << 53) + 1,
+                serial: 7,
+                groups: vec![0, (1u64 << 32) + 1],
+                server_epoch: 4,
+            }),
         }
     }
 
@@ -696,7 +769,10 @@ mod tests {
         let s = Session::new(42, Arc::new(MockHost), info());
         assert_eq!(runtime.register(s), 42);
         assert_eq!(runtime.len(), 1);
-        assert_eq!(runtime.session(42).unwrap().info.legacy.as_ref().unwrap().uid, 1001);
+        assert_eq!(
+            runtime.session(42).unwrap().info.summary.as_ref().unwrap().uid,
+            (1u64 << 53) + 1
+        );
         assert!(!runtime.disconnect(42));
         assert!(runtime.is_empty());
         assert!(runtime.session(42).is_none());
@@ -712,14 +788,15 @@ mod tests {
     }
 
     #[test]
-    fn certified_metadata_does_not_fabricate_legacy_ids() {
-        let summary = SessionInfo { legacy: None, ..info() }.to_json();
-        assert!(summary.contains("certified-v2"));
-        assert!(
-            !summary.contains("\"uid\"")
-                && !summary.contains("\"serial\"")
-                && !summary.contains("\"groups\"")
-        );
+    fn certified_metadata_uses_full_width_identity_and_no_legacy_ids() {
+        let summary = SessionInfo { summary: None, ..info() }.to_json();
+        assert!(summary.contains("\"identity\":\"certified\""));
+        assert!(!summary.contains("\"uid\"") && !summary.contains("\"serial\""));
+        let full = info().to_json();
+        assert!(full.contains("\"identity\":\"certified\""));
+        assert!(full.contains(&format!("\"uid\":\"{}\"", (1u64 << 53) + 1)));
+        assert!(full.contains(&format!("\"groups\":[\"0\",\"{}\"]", (1u64 << 32) + 1)));
+        assert!(!full.contains("legacy"));
         let runtime = Arc::new(SessionRuntime::new(MockHost));
         assert!(
             runtime
@@ -739,7 +816,7 @@ mod tests {
     fn info_json_is_valid_kotlin_json_input() {
         let json = info().to_json();
         assert!(json.contains("\"domain\":\"lab.r9\""));
-        assert!(json.contains("\"uid\":1001"));
+        assert!(json.contains(&format!("\"uid\":\"{}\"", (1u64 << 53) + 1)));
         assert!(json.contains("\"peer_node_id\":\"abab"));
         assert_eq!(r9term_proto::handshake::NOISE_PROLOGUE, b"9P2000.aead/factotum");
     }

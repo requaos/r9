@@ -14,6 +14,10 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::cli::Args;
 
@@ -359,6 +363,543 @@ fn flag(b: bool) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// Per-call supervision, reaping/backpressure, rexec handshake watchdog, and
+// fd-2 isolation
+// ---------------------------------------------------------------------------
+
+/// The hard ceiling on simultaneously active per-call children per listener.
+pub const MAX_CALL_CHILDREN: usize = 32;
+
+/// The default per-call rexec handshake watchdog.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The bounded sleep between reap/backpressure retries when at the cap.
+pub const BACKPRESSURE_WAIT: Duration = Duration::from_millis(50);
+
+/// How often the parent supervision thread reaps and checks watchdogs.
+pub const WATCHDOG_TICK: Duration = Duration::from_millis(50);
+
+/// Passed to rexec children: handshake timeout in milliseconds.
+pub const HANDSHAKE_TIMEOUT_ENV: &str = "R9_LISTEN_HANDSHAKE_TIMEOUT_MS";
+
+/// Passed to rexec children: file to create when the handshake completes.
+pub const HANDSHAKE_MARKER_ENV: &str = "R9_LISTEN_HANDSHAKE_MARKER";
+
+/// Parse a positive millisecond handshake timeout value.
+pub fn handshake_timeout_from_value(value: Option<&str>) -> Option<Duration> {
+    let ms: u64 = value?.trim().parse().ok()?;
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// The handshake timeout advertised to a per-call child, if set.
+pub fn handshake_timeout_from_env() -> Option<Duration> {
+    handshake_timeout_from_value(std::env::var(HANDSHAKE_TIMEOUT_ENV).ok().as_deref())
+}
+
+/// Test/operator hook selecting a restricted append-only stderr log for
+/// rexec calls; unset selects the deliberate [`STDERR_SINK`].
+pub const CALL_STDERR_ENV: &str = "R9_LISTEN_CALL_STDERR_LOG";
+
+/// The deliberate sink for per-call rexec fd 2.
+pub const STDERR_SINK: &str = "/dev/null";
+
+/// Where a rexec call's process fd 2 goes. It is never the call's data file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallStderr {
+    /// Discard: the deliberate `/dev/null` sink.
+    Sink,
+    /// Append to this restricted (mode 0600 when created) log file.
+    Log(String),
+}
+
+impl CallStderr {
+    pub fn path(&self) -> &str {
+        match self {
+            CallStderr::Sink => STDERR_SINK,
+            CallStderr::Log(path) => path,
+        }
+    }
+}
+
+pub fn call_stderr_from_value(value: Option<&str>) -> CallStderr {
+    match value.map(str::trim).filter(|v| !v.is_empty() && *v != STDERR_SINK) {
+        Some(path) => CallStderr::Log(path.to_string()),
+        None => CallStderr::Sink,
+    }
+}
+
+fn open_restricted_append(path: &str) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).append(true).create(true);
+    #[cfg(all(unix, not(target_os = "r9")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(target_os = "r9")]
+    {
+        use std::os::r9::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(all(unix, not(target_os = "r9")))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(target_os = "r9")]
+    {
+        use std::os::r9::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// Open a fresh fd-2 destination for a rexec call. It is never a clone of the
+/// call's network data file.
+pub fn open_call_stderr(target: &CallStderr) -> io::Result<File> {
+    match target {
+        CallStderr::Sink => OpenOptions::new().write(true).open(STDERR_SINK),
+        CallStderr::Log(path) => open_restricted_append(path),
+    }
+}
+
+/// The `Stdio` wiring for a rexec call's fd 2 (kept out of the data file).
+pub fn call_stderr_stdio(target: &CallStderr) -> io::Result<Stdio> {
+    Ok(Stdio::from(open_call_stderr(target)?))
+}
+
+/// Whether a per-call program is the rexec server (`rexexec` or its alias).
+pub fn is_rexec_program(prog: &str) -> bool {
+    let base = prog.rsplit('/').find(|part| !part.is_empty()).unwrap_or(prog);
+    matches!(base, "rexexec" | "hrexexec")
+}
+
+/// Whether a service directory entry names the canonical rexec port 17009.
+pub fn is_rexec_service(proto: &str, serv: &str) -> bool {
+    serv == format!("{proto}{}", crate::remote::exec::REXEXEC_PORT)
+}
+
+/// Per-call policy derived from the service being started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallPolicy {
+    pub rexec: bool,
+    pub handshake_timeout: Duration,
+    pub stderr: CallStderr,
+}
+
+impl CallPolicy {
+    pub fn new(rexec: bool, stderr: CallStderr) -> Self {
+        Self { rexec, handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT, stderr }
+    }
+
+    pub fn rexec_policy(stderr: CallStderr) -> Self {
+        Self::new(true, stderr)
+    }
+
+    pub fn for_listen1(prog: &str, stderr_value: Option<&str>) -> Self {
+        let rexec = is_rexec_program(prog);
+        let stderr = if rexec { call_stderr_from_value(stderr_value) } else { CallStderr::Sink };
+        Self::new(rexec, stderr)
+    }
+
+    pub fn for_service(
+        proto: &str,
+        serv: &str,
+        prog: &str,
+        stderr_value: Option<&str>,
+    ) -> Self {
+        let rexec = is_rexec_program(prog) || is_rexec_service(proto, serv);
+        let stderr = if rexec { call_stderr_from_value(stderr_value) } else { CallStderr::Sink };
+        Self::new(rexec, stderr)
+    }
+}
+
+/// Write the handshake-ready marker at `path` (called by the per-call rexec
+/// server after authentication succeeds and before spawning its command).
+pub fn mark_handshake_complete_at(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let mut file = match OpenOptions::new().write(true).append(true).create(true).open(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    file.write_all(b"1").is_ok()
+}
+
+/// Child-side convenience for the rexec server: create the marker path named
+/// by [`HANDSHAKE_MARKER_ENV`], disarming the listener's parent watchdog.
+pub fn mark_handshake_complete() -> bool {
+    match std::env::var(HANDSHAKE_MARKER_ENV) {
+        Ok(path) => mark_handshake_complete_at(&path),
+        Err(_) => false,
+    }
+}
+
+fn private_dir_builder() -> std::fs::DirBuilder {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(all(unix, not(target_os = "r9")))]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    #[cfg(target_os = "r9")]
+    {
+        use std::os::r9::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+}
+
+/// Per-listener directory of handshake-ready marker paths. The directory is
+/// created 0700 under the temp directory and removed when the listener stops.
+pub struct HandshakeMarkers {
+    dir: PathBuf,
+    next: u64,
+}
+
+impl HandshakeMarkers {
+    pub fn new(label: &str) -> Option<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "r9-listen-{}-{label}-{seq}",
+            std::process::id()
+        ));
+        match private_dir_builder().create(&dir) {
+            Ok(()) if dir.is_dir() => Some(Self { dir, next: 0 }),
+            _ => None,
+        }
+    }
+
+    /// Whether the marker directory still exists and accepts a private probe
+    /// file. Spawning rexec calls fails closed when this is false.
+    pub fn is_healthy(&self) -> bool {
+        if !self.dir.is_dir() {
+            return false;
+        }
+        let probe = self.dir.join(format!(".probe-{}-{}", std::process::id(), self.next));
+        match OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&probe);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Allocate a fresh marker path, or `None` when marker health or
+    /// collision checks fail.
+    pub fn next_marker(&mut self) -> Option<String> {
+        if !self.is_healthy() {
+            return None;
+        }
+        let path = self.dir.join(format!("call-{}", self.next));
+        if path.exists() {
+            return None;
+        }
+        self.next += 1;
+        Some(path.to_string_lossy().into_owned())
+    }
+}
+
+impl Drop for HandshakeMarkers {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A child process under listener supervision.
+pub trait ManagedChild {
+    /// Reap the child if it has exited; `true` once no child remains.
+    fn reap_if_exited(&mut self) -> bool;
+    /// Post a kill to the child without blocking.
+    fn kill(&mut self);
+    /// Reap the child after `kill` (or its natural exit); idempotent.
+    fn reap(&mut self);
+}
+
+/// Parent-side handshake watchdog configuration for one child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandshakeWatch {
+    pub timeout: Duration,
+    pub marker: Option<PathBuf>,
+}
+
+/// Build the watchdog for one spawn. Rexec calls fail closed unless a fresh,
+/// healthy marker path is available; other services need no watchdog.
+pub fn prepare_watch(
+    policy: &CallPolicy,
+    marker: Option<PathBuf>,
+) -> io::Result<Option<HandshakeWatch>> {
+    if !policy.rexec {
+        return Ok(None);
+    }
+    if policy.handshake_timeout.is_zero() {
+        return Err(io::Error::other("rexec handshake timeout must be positive"));
+    }
+    let marker = marker.ok_or_else(|| io::Error::other("rexec handshake marker unavailable"))?;
+    if marker.as_os_str().is_empty() {
+        return Err(io::Error::other("rexec handshake marker unavailable"));
+    }
+    let Some(parent) = marker.parent().filter(|parent| !parent.as_os_str().is_empty()) else {
+        return Err(io::Error::other("rexec handshake marker directory unavailable"));
+    };
+    if !parent.is_dir() {
+        return Err(io::Error::other("rexec handshake marker directory unavailable"));
+    }
+    if marker.exists() {
+        return Err(io::Error::other("rexec handshake marker already exists"));
+    }
+    Ok(Some(HandshakeWatch { timeout: policy.handshake_timeout, marker: Some(marker) }))
+}
+
+/// Advice for the accept loop before taking the next call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capacity {
+    /// A slot is free; accepting is allowed.
+    Ready,
+    /// At the cap: sleep for this bounded duration, reap, and retry.
+    Backpressure(Duration),
+}
+
+/// Result of asking the supervisor to spawn one per-call child.
+#[derive(Debug)]
+pub enum SpawnResult {
+    Spawned(u64),
+    AtCapacity,
+    Failed(io::Error),
+}
+
+struct ActiveCall<C> {
+    id: u64,
+    child: C,
+    marker: Option<PathBuf>,
+    deadline: Option<Instant>,
+}
+
+/// Accounting and lifecycle state for one listener's per-call children.
+pub struct CallSupervisor<C: ManagedChild> {
+    limit: usize,
+    backpressure: Duration,
+    next_id: u64,
+    active: Vec<ActiveCall<C>>,
+    reaped_total: u64,
+    timed_out_total: u64,
+}
+
+impl<C: ManagedChild> CallSupervisor<C> {
+    pub fn new(limit: usize) -> Self {
+        Self::with_backpressure(limit, BACKPRESSURE_WAIT)
+    }
+
+    pub fn with_backpressure(limit: usize, backpressure: Duration) -> Self {
+        Self {
+            limit: limit.max(1),
+            backpressure: if backpressure.is_zero() {
+                Duration::from_millis(1)
+            } else {
+                backpressure
+            },
+            next_id: 1,
+            active: Vec::new(),
+            reaped_total: 0,
+            timed_out_total: 0,
+        }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn active(&self) -> usize {
+        self.active.len()
+    }
+
+    pub fn at_cap(&self) -> bool {
+        self.active.len() >= self.limit
+    }
+
+    pub fn reaped_total(&self) -> u64 {
+        self.reaped_total
+    }
+
+    pub fn timed_out_total(&self) -> u64 {
+        self.timed_out_total
+    }
+
+    pub fn handshaking(&self) -> usize {
+        self.active.iter().filter(|call| call.deadline.is_some()).count()
+    }
+
+    /// Reap every finished child. Returns the number reaped.
+    pub fn reap(&mut self, _now: Instant) -> usize {
+        let mut reaped = 0;
+        let mut index = 0;
+        while index < self.active.len() {
+            if self.active[index].child.reap_if_exited() {
+                let call = self.active.remove(index);
+                if let Some(path) = call.marker {
+                    let _ = std::fs::remove_file(path);
+                }
+                self.reaped_total += 1;
+                reaped += 1;
+            } else {
+                index += 1;
+            }
+        }
+        reaped
+    }
+
+    /// Disarm watchdogs whose child created its handshake-ready marker.
+    pub fn refresh_markers(&mut self) -> usize {
+        let mut ready = 0;
+        for call in &mut self.active {
+            if call.deadline.is_none() {
+                continue;
+            }
+            if call.marker.as_ref().is_some_and(|path| path.exists()) {
+                if let Some(path) = call.marker.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+                call.deadline = None;
+                ready += 1;
+            }
+        }
+        ready
+    }
+
+    /// Mark a child's handshake complete, disarming its watchdog.
+    pub fn handshake_complete(&mut self, id: u64) -> bool {
+        if let Some(call) = self.active.iter_mut().find(|call| call.id == id) {
+            call.deadline = None;
+            if let Some(path) = call.marker.take() {
+                let _ = std::fs::remove_file(path);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Spawn only when below the cap. At the cap the closure is not invoked.
+    pub fn spawn(
+        &mut self,
+        now: Instant,
+        handshake: Option<HandshakeWatch>,
+        spawn: impl FnOnce() -> io::Result<C>,
+    ) -> SpawnResult {
+        if self.active.len() >= self.limit {
+            return SpawnResult::AtCapacity;
+        }
+        let child = match spawn() {
+            Ok(child) => child,
+            Err(error) => return SpawnResult::Failed(error),
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let (deadline, marker) = match handshake {
+            Some(watch) => (
+                Some(now.checked_add(watch.timeout).unwrap_or(now)),
+                watch.marker,
+            ),
+            None => (None, None),
+        };
+        self.active.push(ActiveCall { id, child, marker, deadline });
+        SpawnResult::Spawned(id)
+    }
+
+    /// Spawn with policy-derived handshake supervision. Rexec calls refuse
+    /// before invoking `spawn` when marker provisioning fails.
+    pub fn spawn_guarded(
+        &mut self,
+        now: Instant,
+        policy: &CallPolicy,
+        marker: Option<PathBuf>,
+        spawn: impl FnOnce() -> io::Result<C>,
+    ) -> SpawnResult {
+        let watch = match prepare_watch(policy, marker) {
+            Ok(watch) => watch,
+            Err(error) => return SpawnResult::Failed(error),
+        };
+        self.spawn(now, watch, spawn)
+    }
+
+    fn kill_and_reap(&mut self, mut call: ActiveCall<C>) {
+        call.child.kill();
+        call.child.reap();
+        if let Some(path) = call.marker {
+            let _ = std::fs::remove_file(path);
+        }
+        self.reaped_total += 1;
+    }
+
+    /// Kill, reap, and retire children whose handshake deadline passed.
+    pub fn enforce_watchdog(&mut self, now: Instant) -> Vec<u64> {
+        self.refresh_markers();
+        let expired: Vec<u64> = self
+            .active
+            .iter()
+            .filter(|call| call.deadline.is_some_and(|deadline| now >= deadline))
+            .map(|call| call.id)
+            .collect();
+        for id in &expired {
+            if let Some(index) = self.active.iter().position(|call| call.id == *id) {
+                let call = self.active.remove(index);
+                self.kill_and_reap(call);
+                self.timed_out_total += 1;
+            }
+        }
+        expired
+    }
+
+    /// One supervision tick: reap finished calls, then enforce handshakes.
+    pub fn watchdog_tick(&mut self, now: Instant) -> Vec<u64> {
+        self.reap(now);
+        self.enforce_watchdog(now)
+    }
+
+    /// Reap finished children and report whether the next call may be accepted.
+    pub fn capacity(&mut self, now: Instant) -> Capacity {
+        self.reap(now);
+        if self.active.len() < self.limit {
+            Capacity::Ready
+        } else {
+            Capacity::Backpressure(self.backpressure)
+        }
+    }
+
+    /// Reap and sleep in bounded backpressure slices until a slot is free.
+    pub fn wait_for_slot<F, S>(&mut self, mut now: F, mut sleep: S)
+    where
+        F: FnMut() -> Instant,
+        S: FnMut(Duration),
+    {
+        loop {
+            match self.capacity(now()) {
+                Capacity::Ready => return,
+                Capacity::Backpressure(wait) => sleep(wait),
+            }
+        }
+    }
+
+    /// Kill and reap every active child (listener shutdown/cleanup).
+    pub fn shutdown(&mut self) {
+        let active = std::mem::take(&mut self.active);
+        for call in active {
+            self.kill_and_reap(call);
+        }
+    }
+}
+
+impl<C: ManagedChild> Drop for CallSupervisor<C> {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
 
@@ -444,11 +985,35 @@ mod target {
     use std::os::r9::{MountFlags, bind};
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     use init::newns::{LiveNamespace, NamespaceOps, NsFlags};
 
     use super::*;
+
+    impl ManagedChild for Child {
+        fn reap_if_exited(&mut self) -> bool {
+            match self.try_wait() {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(_) => {
+                    let _ = self.wait();
+                    true
+                }
+            }
+        }
+
+        fn kill(&mut self) {
+            let _ = Child::kill(self);
+        }
+
+        fn reap(&mut self) {
+            let _ = Child::wait(self);
+        }
+    }
 
     /// This image again, named so it dispatches to `tool`.
     fn self_command(tool: &str) -> io::Result<Command> {
@@ -462,6 +1027,113 @@ mod target {
     /// spawn's `RFNAMEG|RFENVG|RFNOTEG`.
     pub fn detach(tool: &str, mode: &[String]) -> io::Result<Child> {
         self_command(tool)?.args(mode).spawn()
+    }
+
+    /// Parent-side supervision thread: reaps finished children and kills/reaps
+    /// any rexec child whose handshake watchdog expired.
+    struct Watchdog {
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl Watchdog {
+        fn start(calls: Arc<Mutex<CallSupervisor<Child>>>) -> Watchdog {
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !thread_stop.load(AtomicOrdering::Acquire) {
+                    let now = Instant::now();
+                    if let Ok(mut calls) = calls.lock() {
+                        let _ = calls.watchdog_tick(now);
+                    }
+                    std::thread::sleep(WATCHDOG_TICK);
+                }
+            });
+            Watchdog { stop, handle: Some(handle) }
+        }
+    }
+
+    impl Drop for Watchdog {
+        fn drop(&mut self) {
+            self.stop.store(true, AtomicOrdering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// The supervised per-call state of one `listen1` or `dolisten` loop.
+    struct ListenerCalls {
+        calls: Arc<Mutex<CallSupervisor<Child>>>,
+        _watchdog: Watchdog,
+        markers: Option<HandshakeMarkers>,
+        stderr_value: Option<String>,
+        handshake_timeout: Duration,
+    }
+
+    impl ListenerCalls {
+        fn new(label: &str) -> Self {
+            let calls = Arc::new(Mutex::new(CallSupervisor::with_backpressure(
+                MAX_CALL_CHILDREN,
+                BACKPRESSURE_WAIT,
+            )));
+            let watchdog = Watchdog::start(Arc::clone(&calls));
+            let markers = HandshakeMarkers::new(label);
+            let stderr_value = std::env::var(CALL_STDERR_ENV).ok();
+            let handshake_timeout =
+                handshake_timeout_from_env().unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT);
+            Self {
+                calls,
+                _watchdog: watchdog,
+                markers,
+                stderr_value,
+                handshake_timeout,
+            }
+        }
+
+        fn wait_for_slot(&self) {
+            loop {
+                let capacity = match self.calls.lock() {
+                    Ok(mut calls) => calls.capacity(Instant::now()),
+                    Err(_) => return,
+                };
+                match capacity {
+                    Capacity::Ready => return,
+                    Capacity::Backpressure(wait) => std::thread::sleep(wait),
+                }
+            }
+        }
+
+        fn next_marker(&mut self) -> Option<String> {
+            self.markers.as_mut().and_then(HandshakeMarkers::next_marker)
+        }
+
+        fn policy(&self, prog: &str, service: Option<(&str, &str)>) -> CallPolicy {
+            let value = self.stderr_value.as_deref();
+            let mut policy = match service {
+                Some((proto, serv)) => CallPolicy::for_service(proto, serv, prog, value),
+                None => CallPolicy::for_listen1(prog, value),
+            };
+            policy.handshake_timeout = self.handshake_timeout;
+            policy
+        }
+
+        fn spawn_call<F>(
+            &self,
+            now: Instant,
+            policy: &CallPolicy,
+            marker: Option<&str>,
+            spawn: F,
+        ) -> SpawnResult
+        where
+            F: FnOnce() -> io::Result<Child>,
+        {
+            let marker = marker.map(PathBuf::from);
+            match self.calls.lock() {
+                Ok(mut calls) => calls.spawn_guarded(now, policy, marker, spawn),
+                Err(_) => SpawnResult::Failed(io::Error::other("call supervisor unavailable")),
+            }
+        }
     }
 
     /// `newns`'s commands fail one by one without ending it (libauth
@@ -520,7 +1192,10 @@ mod target {
             .map_err(|e| format!("can't build namespace: {e}"))
     }
 
-    /// Spawn the per-call program on `data`.
+    /// Spawn the per-call program on `data`. For rexec calls fd 2 is opened
+    /// fresh from the restricted sink/log before the child runs, so it is
+    /// never a clone of the network call; stdout stays on the call.
+    #[allow(clippy::too_many_arguments)]
     fn newcall(
         tool: &str,
         data: File,
@@ -529,15 +1204,36 @@ mod target {
         bin_retry: bool,
         prog: &str,
         rest: &[String],
+        policy: &CallPolicy,
+        marker: Option<&str>,
     ) -> io::Result<Child> {
+        if policy.rexec && marker.is_none() {
+            return Err(io::Error::other("rexec handshake marker unavailable"));
+        }
         let out = data.try_clone()?;
-        let err = data.try_clone()?;
+        let err = if policy.rexec { None } else { Some(data.try_clone()?) };
         let mut command = self_command(tool)?;
         command
             .args(call_args(ndir, bin_retry, prog, rest))
             .stdin(Stdio::from(data))
-            .stdout(Stdio::from(out))
-            .stderr(Stdio::from(err));
+            .stdout(Stdio::from(out));
+        match err {
+            Some(err) => {
+                command.stderr(Stdio::from(err));
+            }
+            None => {
+                command.stderr(call_stderr_stdio(&policy.stderr)?);
+            }
+        }
+        if policy.rexec {
+            command.env(
+                HANDSHAKE_TIMEOUT_ENV,
+                policy.handshake_timeout.as_millis().to_string(),
+            );
+            if let Some(marker) = marker {
+                command.env(HANDSHAKE_MARKER_ENV, marker);
+            }
+        }
         if net_env {
             command.env("net", ndir);
         }
@@ -561,7 +1257,13 @@ mod target {
                 return 1;
             }
         };
+        let (prog, rest) = opts.command.split_first().expect("parse keeps a command");
+        let mut calls = ListenerCalls::new("listen1");
+        let policy = calls.policy(prog.as_str(), None);
         loop {
+            // Backpressure before taking another call: reap finished children
+            // and sleep in bounded slices until a slot is free.
+            calls.wait_for_slot();
             let (mut nctl, ndir) = match listen(&ann.dir) {
                 Ok(l) => l,
                 Err(e) => {
@@ -584,9 +1286,27 @@ mod target {
                 remote_host(&ndir)
             );
             let _ = verb(&mut nctl, "keepalive");
-            let (prog, rest) = opts.command.split_first().expect("parse keeps a command");
-            if newcall("listen1", data, &ndir, true, true, prog, rest).is_err() {
-                reject(&mut nctl, &ndir, "host overloaded");
+            let marker = if policy.rexec { calls.next_marker() } else { None };
+            let result = calls.spawn_call(Instant::now(), &policy, marker.as_deref(), || {
+                newcall(
+                    "listen1",
+                    data,
+                    &ndir,
+                    true,
+                    true,
+                    prog.as_str(),
+                    rest,
+                    &policy,
+                    marker.as_deref(),
+                )
+            });
+            match result {
+                SpawnResult::Spawned(_) => {}
+                SpawnResult::AtCapacity => reject(&mut nctl, &ndir, "host overloaded"),
+                SpawnResult::Failed(e) => {
+                    let _ = writeln!(stderr, "listen1: call refused: {e}");
+                    reject(&mut nctl, &ndir, "host overloaded");
+                }
             }
         }
     }
@@ -740,7 +1460,10 @@ mod target {
     }
 
     fn dolisten(proto: &str, ann: &Announced, srvdir: &str, quiet: bool, stderr: &mut dyn Write) {
+        let mut calls = ListenerCalls::new("serve");
         loop {
+            // Backpressure before taking/accepting another call.
+            calls.wait_for_slot();
             let (mut nctl, ndir) = match listen(&ann.dir) {
                 Ok(l) => l,
                 Err(e) => {
@@ -776,8 +1499,30 @@ mod target {
                 );
             }
             let rest = [serv.clone(), proto.to_string(), ndir.clone()];
-            if newcall("listen", data, &ndir, false, false, &prog, &rest).is_err() {
-                reject(&mut nctl, &ndir, "host overloaded");
+            let policy = calls.policy(&prog, Some((proto, &serv)));
+            let marker = if policy.rexec { calls.next_marker() } else { None };
+            let result = calls.spawn_call(Instant::now(), &policy, marker.as_deref(), || {
+                newcall(
+                    "listen",
+                    data,
+                    &ndir,
+                    false,
+                    false,
+                    &prog,
+                    &rest,
+                    &policy,
+                    marker.as_deref(),
+                )
+            });
+            match result {
+                SpawnResult::Spawned(_) => {}
+                SpawnResult::AtCapacity => reject(&mut nctl, &ndir, "host overloaded"),
+                SpawnResult::Failed(e) => {
+                    if !quiet {
+                        log(stderr, &format!("{proto}: call refused: {e}"));
+                    }
+                    reject(&mut nctl, &ndir, "host overloaded");
+                }
             }
         }
     }
@@ -809,6 +1554,7 @@ mod target {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
@@ -962,5 +1708,402 @@ mod tests {
         assert_eq!(scanned, vec![Scan::Add("tcp!*!9901".into()), Scan::Del("tcp!*!17010".into())]);
         assert!(service_entries(&format!("{srvdir}/absent")).is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct MockChild {
+        state: Arc<Mutex<MockState>>,
+    }
+
+    #[derive(Default)]
+    struct MockState {
+        exited: bool,
+        killed: bool,
+        reaped: bool,
+    }
+
+    impl MockChild {
+        fn new() -> (MockChild, Arc<Mutex<MockState>>) {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            (MockChild { state: Arc::clone(&state) }, state)
+        }
+    }
+
+    impl ManagedChild for MockChild {
+        fn reap_if_exited(&mut self) -> bool {
+            let state = self.state.lock().unwrap();
+            state.exited || state.reaped
+        }
+
+        fn kill(&mut self) {
+            self.state.lock().unwrap().killed = true;
+        }
+
+        fn reap(&mut self) {
+            self.state.lock().unwrap().reaped = true;
+        }
+    }
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("listen-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn listen_caps_32_children_reaps_and_backpressures() {
+        let mut sup = CallSupervisor::with_backpressure(MAX_CALL_CHILDREN, Duration::from_millis(25));
+        let now = Instant::now();
+        let mut states = Vec::new();
+        for i in 0..MAX_CALL_CHILDREN {
+            let (child, state) = MockChild::new();
+            match sup.spawn(now, None, || Ok(child)) {
+                SpawnResult::Spawned(id) => assert_eq!(id, i as u64 + 1),
+                other => panic!("unexpected spawn result: {other:?}"),
+            }
+            states.push(state);
+        }
+        assert_eq!(sup.active(), MAX_CALL_CHILDREN);
+        assert!(sup.at_cap());
+
+        // The 33rd call is refused before spawning; the closure must not run.
+        let mut called = false;
+        match sup.spawn(now, None, || {
+            called = true;
+            let (child, _) = MockChild::new();
+            Ok(child)
+        }) {
+            SpawnResult::AtCapacity => {}
+            other => panic!("unexpected spawn result at cap: {other:?}"),
+        }
+        assert!(!called);
+        assert_eq!(sup.active(), MAX_CALL_CHILDREN);
+
+        // At the cap the loop is told to sleep in a bounded slice, not spin.
+        match sup.capacity(now) {
+            Capacity::Backpressure(wait) => {
+                assert_eq!(wait, Duration::from_millis(25));
+            }
+            Capacity::Ready => panic!("at cap without a backpressure bound"),
+        }
+
+        // Backpressure retries with bounded sleeps; finished children are reaped.
+        let mut sleeps = 0;
+        let clock = std::cell::Cell::new(now);
+        sup.wait_for_slot(
+            || clock.get(),
+            |wait| {
+                assert!(wait > Duration::ZERO && wait <= Duration::from_millis(25));
+                sleeps += 1;
+                clock.set(clock.get() + wait);
+                if sleeps == 2 {
+                    states[9].lock().unwrap().exited = true;
+                    states[10].lock().unwrap().exited = true;
+                }
+            },
+        );
+        assert_eq!(sleeps, 2);
+        assert_eq!(sup.active(), MAX_CALL_CHILDREN - 2);
+        assert_eq!(sup.reaped_total(), 2);
+
+        // A spawn failure consumes no slot; a subsequent call can take it.
+        match sup.spawn(now, None, || Err(io::Error::other("spawn refused"))) {
+            SpawnResult::Failed(e) => assert!(e.to_string().contains("spawn refused")),
+            other => panic!("unexpected failed spawn result: {other:?}"),
+        }
+        assert_eq!(sup.active(), MAX_CALL_CHILDREN - 2);
+        let (child, _) = MockChild::new();
+        assert!(matches!(sup.spawn(now, None, || Ok(child)), SpawnResult::Spawned(_)));
+        let (child, _) = MockChild::new();
+        assert!(matches!(sup.spawn(now, None, || Ok(child)), SpawnResult::Spawned(_)));
+        assert_eq!(sup.active(), MAX_CALL_CHILDREN);
+    }
+
+    #[test]
+    fn listen_rexec_fails_closed_without_healthy_handshake_marker() {
+        let policy = CallPolicy::rexec_policy(CallStderr::Sink);
+        let mut sup = CallSupervisor::with_backpressure(4, Duration::from_millis(10));
+        let t0 = Instant::now();
+
+        // No marker path: refuse before invoking spawn.
+        let mut called = false;
+        match sup.spawn_guarded(t0, &policy, None, || {
+            called = true;
+            Ok(MockChild::new().0)
+        }) {
+            SpawnResult::Failed(e) => assert!(e.to_string().contains("marker")),
+            other => panic!("unexpected spawn result: {other:?}"),
+        }
+        assert!(!called);
+        assert_eq!(sup.active(), 0);
+
+        let dir = test_dir("marker-health");
+        let missing_parent = dir.join("absent").join("ready");
+        called = false;
+        match sup.spawn_guarded(t0, &policy, Some(missing_parent), || {
+            called = true;
+            Ok(MockChild::new().0)
+        }) {
+            SpawnResult::Failed(e) => assert!(e.to_string().contains("directory")),
+            other => panic!("unexpected spawn result: {other:?}"),
+        }
+        assert!(!called);
+        assert_eq!(sup.active(), 0);
+
+        let collision = dir.join("already");
+        std::fs::write(&collision, b"1").unwrap();
+        called = false;
+        match sup.spawn_guarded(t0, &policy, Some(collision), || {
+            called = true;
+            Ok(MockChild::new().0)
+        }) {
+            SpawnResult::Failed(e) => assert!(e.to_string().contains("already")),
+            other => panic!("unexpected spawn result: {other:?}"),
+        }
+        assert!(!called);
+        assert_eq!(sup.active(), 0);
+
+        let mut zero = policy.clone();
+        zero.handshake_timeout = Duration::ZERO;
+        let marker = dir.join("ready");
+        called = false;
+        match sup.spawn_guarded(t0, &zero, Some(marker.clone()), || {
+            called = true;
+            Ok(MockChild::new().0)
+        }) {
+            SpawnResult::Failed(e) => assert!(e.to_string().contains("timeout")),
+            other => panic!("unexpected spawn result: {other:?}"),
+        }
+        assert!(!called);
+        assert_eq!(sup.active(), 0);
+
+        // A healthy marker path permits the rexec spawn; if the child never
+        // marks the handshake the watchdog still kills and reaps it.
+        let (child, state) = MockChild::new();
+        let id = match sup.spawn_guarded(t0, &policy, Some(marker.clone()), || Ok(child)) {
+            SpawnResult::Spawned(id) => id,
+            other => panic!("unexpected spawn result: {other:?}"),
+        };
+        assert_eq!(sup.handshaking(), 1);
+        assert_eq!(sup.enforce_watchdog(t0 + policy.handshake_timeout), vec![id]);
+        {
+            let state = state.lock().unwrap();
+            assert!(state.killed && state.reaped);
+        }
+
+        // If the marker directory disappears after spawn, marker creation
+        // fails and the watchdog remains armed (bounded, never fail-open).
+        let gone_dir = dir.join("gone");
+        std::fs::create_dir_all(&gone_dir).unwrap();
+        let gone_marker = gone_dir.join("ready");
+        let (child2, state2) = MockChild::new();
+        let id2 = match sup.spawn_guarded(t0, &policy, Some(gone_marker.clone()), || Ok(child2))
+        {
+            SpawnResult::Spawned(id) => id,
+            other => panic!("unexpected spawn result: {other:?}"),
+        };
+        std::fs::remove_dir_all(&gone_dir).unwrap();
+        assert!(!mark_handshake_complete_at(&gone_marker.to_string_lossy()));
+        assert_eq!(sup.enforce_watchdog(t0 + policy.handshake_timeout), vec![id2]);
+        {
+            let state2 = state2.lock().unwrap();
+            assert!(state2.killed && state2.reaped);
+        }
+
+        // Non-rexec services still spawn without marker provisioning.
+        let non_rexec = CallPolicy::for_listen1("/bin/authsrv", None);
+        let (child3, _) = MockChild::new();
+        assert!(matches!(
+            sup.spawn_guarded(t0, &non_rexec, None, || Ok(child3)),
+            SpawnResult::Spawned(_)
+        ));
+
+        // The marker directory health check fails closed after removal and
+        // refuses reuse of an existing path.
+        let mut markers = HandshakeMarkers::new("health").unwrap();
+        let path = markers.next_marker().unwrap();
+        let marker_dir = PathBuf::from(&path).parent().unwrap().to_path_buf();
+        assert!(markers.is_healthy());
+        assert!(marker_dir.is_dir());
+        let _ = std::fs::remove_dir_all(&marker_dir);
+        assert!(!markers.is_healthy());
+        assert!(markers.next_marker().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listen_call_watchdog_closes_blocked_handshake() {
+        let mut sup = CallSupervisor::with_backpressure(4, Duration::from_millis(10));
+        let t0 = Instant::now();
+
+        // A child blocked in its handshake is killed and reaped at the deadline.
+        let (blocked, state) = MockChild::new();
+        let id = match sup.spawn(
+            t0,
+            Some(HandshakeWatch { timeout: Duration::from_millis(100), marker: None }),
+            || Ok(blocked),
+        ) {
+            SpawnResult::Spawned(id) => id,
+            other => panic!("unexpected spawn result: {other:?}"),
+        };
+        assert!(sup.enforce_watchdog(t0 + Duration::from_millis(50)).is_empty());
+        assert!(!state.lock().unwrap().killed);
+        assert_eq!(sup.active(), 1);
+        assert_eq!(sup.handshaking(), 1);
+        assert_eq!(sup.enforce_watchdog(t0 + Duration::from_millis(100)), vec![id]);
+        {
+            let state = state.lock().unwrap();
+            assert!(state.killed && state.reaped);
+        }
+        assert_eq!(sup.active(), 0);
+        assert_eq!(sup.timed_out_total(), 1);
+        assert_eq!(sup.reaped_total(), 1);
+
+        // Completing the handshake disarms the watchdog.
+        let (serving, serving_state) = MockChild::new();
+        let id2 = match sup.spawn(
+            t0,
+            Some(HandshakeWatch { timeout: Duration::from_millis(100), marker: None }),
+            || Ok(serving),
+        ) {
+            SpawnResult::Spawned(id) => id,
+            other => panic!("unexpected spawn result: {other:?}"),
+        };
+        assert!(sup.handshake_complete(id2));
+        assert!(!sup.handshake_complete(id2 + 99));
+        assert!(sup.watchdog_tick(t0 + Duration::from_secs(10)).is_empty());
+        {
+            let serving_state = serving_state.lock().unwrap();
+            assert!(!serving_state.killed && !serving_state.reaped);
+        }
+        assert_eq!(sup.handshaking(), 0);
+        assert_eq!(sup.active(), 1);
+
+        // A marker created after a successful handshake also disarms it.
+        let dir = test_dir("watchdog");
+        let marker = dir.join("ready");
+        let (marked, marked_state) = MockChild::new();
+        match sup.spawn(
+            t0,
+            Some(HandshakeWatch {
+                timeout: Duration::from_millis(100),
+                marker: Some(marker.clone()),
+            }),
+            || Ok(marked),
+        ) {
+            SpawnResult::Spawned(_) => {}
+            other => panic!("unexpected spawn result: {other:?}"),
+        }
+        std::fs::write(&marker, b"1").unwrap();
+        assert!(sup.watchdog_tick(t0 + Duration::from_secs(1)).is_empty());
+        assert!(!marker.exists());
+        assert!(sup.watchdog_tick(t0 + Duration::from_secs(100)).is_empty());
+        {
+            let marked_state = marked_state.lock().unwrap();
+            assert!(!marked_state.killed && !marked_state.reaped);
+        }
+
+        // Normal exit is reaped without a kill.
+        let (exited, exited_state) = MockChild::new();
+        match sup.spawn(t0, None, || Ok(exited)) {
+            SpawnResult::Spawned(_) => {}
+            other => panic!("unexpected spawn result: {other:?}"),
+        }
+        exited_state.lock().unwrap().exited = true;
+        assert_eq!(sup.reap(t0), 1);
+        assert!(!exited_state.lock().unwrap().killed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listen_redirects_child_fd2_to_restricted_sink() {
+        assert!(is_rexec_program("/bin/rexexec"));
+        assert!(is_rexec_program("hrexexec"));
+        assert!(!is_rexec_program("/bin/authsrv"));
+        assert!(is_rexec_service("tcp", "tcp17009"));
+        assert!(!is_rexec_service("tcp", "tcp17010"));
+        assert_eq!(call_stderr_from_value(None), CallStderr::Sink);
+        assert_eq!(call_stderr_from_value(Some("")), CallStderr::Sink);
+        assert_eq!(call_stderr_from_value(Some(STDERR_SINK)), CallStderr::Sink);
+        assert_eq!(
+            call_stderr_from_value(Some("/tmp/rexec.log")),
+            CallStderr::Log("/tmp/rexec.log".into())
+        );
+        assert_eq!(
+            handshake_timeout_from_value(Some("60000")),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(handshake_timeout_from_value(Some("0")), None);
+        assert_eq!(handshake_timeout_from_value(Some("not-a-number")), None);
+
+        let p = CallPolicy::for_listen1("/bin/rexexec", None);
+        assert!(p.rexec && p.stderr == CallStderr::Sink);
+        let p = CallPolicy::for_service("tcp", "tcp17009", "/bin/service/tcp17009", Some("/tmp/x"));
+        assert!(p.rexec && p.stderr == CallStderr::Log("/tmp/x".into()));
+        let p = CallPolicy::for_service("tcp", "tcp17010", "/bin/service/tcp17010", Some("/tmp/x"));
+        assert!(!p.rexec);
+        let p = CallPolicy::for_listen1("/bin/authsrv", Some("/tmp/x"));
+        assert!(!p.rexec && p.stderr == CallStderr::Sink);
+
+        let dir = test_dir("fd2");
+        let data_path = dir.join("data");
+        let data = OpenOptions::new().read(true).write(true).create(true).open(&data_path).unwrap();
+        let out = data.try_clone().unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf stdout; printf secret >&2")
+            .stdin(Stdio::from(data.try_clone().unwrap()))
+            .stdout(Stdio::from(out))
+            .stderr(call_stderr_stdio(&CallStderr::Sink).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(&data_path).unwrap(), "stdout");
+
+        // A restricted append-only log captures fd2; stdout stays on the call.
+        let log_path = dir.join("rexec.stderr.log");
+        let log = CallStderr::Log(log_path.to_string_lossy().into_owned());
+        let data2_path = dir.join("data2");
+        let data2 = OpenOptions::new().read(true).write(true).create(true).open(&data2_path).unwrap();
+        let out2 = data2.try_clone().unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf out2; printf secret2 >&2")
+            .stdin(Stdio::from(data2.try_clone().unwrap()))
+            .stdout(Stdio::from(out2))
+            .stderr(call_stderr_stdio(&log).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(&data2_path).unwrap(), "out2");
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "secret2");
+        #[cfg(all(unix, not(target_os = "r9")))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Append, never truncate.
+        let data3_path = dir.join("data3");
+        let data3 = OpenOptions::new().read(true).write(true).create(true).open(&data3_path).unwrap();
+        let out3 = data3.try_clone().unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf out3; printf more >&2")
+            .stdin(Stdio::from(data3.try_clone().unwrap()))
+            .stdout(Stdio::from(out3))
+            .stderr(call_stderr_stdio(&log).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(&data3_path).unwrap(), "out3");
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "secret2more");
+
+        // The marker helper writes the disarm signal.
+        let marker = dir.join("ready");
+        assert!(mark_handshake_complete_at(&marker.to_string_lossy()));
+        assert!(marker.exists());
+        assert!(!mark_handshake_complete_at(""));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

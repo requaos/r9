@@ -13,13 +13,11 @@
 #![forbid(unsafe_code)]
 
 use std::io::{Read, Write};
-use std::net::IpAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use meshsession::segmented::{Rpc, terminal};
-use meshsession::{Framing, Params, Role, RpcLine, handshake_with};
+use meshsession::RpcLine;
+use meshsession::segmented::terminal;
 use r9_9p::{Msg, NOTAG, read_message, write_message};
 
 use crate::notefs::NoteFs;
@@ -39,8 +37,8 @@ pub const USAGE: &str =
 pub struct ClientOpts {
     pub system: Option<String>,
     pub user: Option<String>,
-    /// factotum attributes: `dom=<dom> [node=<hex>]`; without `node=` the
-    /// server's node is looked up ([`meshsession::peers`]).
+    /// local protected Factotum profile selection: `profile=<name>` (and
+    /// optionally the matching `user=<name>`).
     pub keyspec: String,
     pub patternfile: Option<String>,
     pub debug: bool,
@@ -153,22 +151,12 @@ pub trait Exported {
     fn kill(&mut self);
 }
 
-/// How a mesh client reaches a cpusrv: the dial, its factotum, and the
-/// lookups the handshake needs.  `cpu` and `import` share it.
+/// How a mesh client reaches a cpusrv: the dial and its protected Factotum
+/// profile RPC. `cpu` and `import` share it.
 pub trait MeshDial {
     fn dial(&mut self, host: &str, port: u16) -> Result<(Reader, Writer), String>;
     fn factotum(&mut self) -> Result<Box<dyn RpcLine>, String>;
     fn user(&mut self) -> String;
-    /// The domain's tree, where the server's node id is found.
-    fn dom_root(&mut self, dom: &str) -> PathBuf {
-        meshsession::peers::dom_root(dom)
-    }
-    /// The server's addresses.
-    fn host_addrs(&mut self, host: &str) -> Vec<IpAddr> {
-        meshsession::peers::host_addrs(host)
-    }
-    /// Refuse a mesh dial while this node's view of the domain CRL is stale.
-    fn crl_fresh(&mut self, dom: &str) -> Result<(), String>;
 }
 
 /// What the cpu client does to its process.
@@ -251,8 +239,8 @@ pub struct Dialed {
     pub user: String,
 }
 
-/// Dial `system` and run the `9P2000.aead` handshake for `aname`; errors
-/// are prefixed `who:`.
+/// Dial `system` and run the canonical `r9mesh\0\0` bootstrap for `aname`
+/// using the local protected Factotum profile. Errors are prefixed `who:`.
 pub fn dial_mesh<O: MeshDial + ?Sized>(
     system: &str,
     user: Option<&str>,
@@ -263,55 +251,25 @@ pub fn dial_mesh<O: MeshDial + ?Sized>(
 ) -> Result<Dialed, String> {
     let (host, port) = dial_target(system)?;
     let user = user.map(str::to_string).unwrap_or_else(|| os.user());
-    if keyspec.split_whitespace().any(|field| field.starts_with("profile=")) {
-        let mut profile = None;
-        for field in keyspec.split_whitespace() {
-            if let Some(name) = field.strip_prefix("profile=") {
-                terminal::profile(name)?;
-                if profile.replace(name).is_some() {
-                    return Err("duplicate v2 profile".into());
-                }
-            } else if field.strip_prefix("user=") != Some(&user) {
-                return Err("v2 profiles cannot be mixed with key attributes".into());
+    let mut profile = None;
+    for field in keyspec.split_whitespace() {
+        if let Some(name) = field.strip_prefix("profile=") {
+            terminal::profile(name)?;
+            if profile.replace(name).is_some() {
+                return Err(format!("{who}: duplicate profile"));
             }
+        } else if field.strip_prefix("user=") != Some(&user) {
+            return Err(format!("{who}: a protected profile is required (profile=<name>)"));
         }
-        let (r, w) = os.dial(&host, port)?;
-        let mut conn = Duplex(r, w);
-        let mut file = os.factotum()?;
-        let rpc = Rpc::new(move |line: &[u8]| file.rpc(line), 4096)?;
-        let secrets =
-            terminal::dial(&mut conn, rpc, profile.ok_or("missing profile")?, aname, &user)?;
-        return Ok(Dialed { conn, secrets, user });
     }
-    let keyspec = if keyspec.contains("dom=") {
-        keyspec.to_string()
-    } else {
-        match std::env::var("dom") {
-            Ok(d) => format!("dom={d} {keyspec}"),
-            Err(_) => return Err(format!("{who}: no dom= in -k keypattern (or $dom)")),
-        }
-    };
-    let dom = keyspec
-        .split_whitespace()
-        .find_map(|w| w.strip_prefix("dom="))
-        .unwrap_or_default()
-        .to_string();
-    let rest: Vec<&str> = keyspec.split_whitespace().filter(|w| !w.starts_with("dom=")).collect();
-    let root = os.dom_root(&dom);
-    let addrs = os.host_addrs(&host);
-    let rest = meshsession::peers::with_node(&rest.join(" "), &root, &host, &addrs)
-        .map_err(|e| format!("{who}: {e}"))?;
-    os.crl_fresh(&dom).map_err(|e| format!("{who}: {e}"))?;
+    let profile = profile.ok_or_else(|| format!("{who}: no profile= in -k keypattern"))?;
     let (r, w) = os.dial(&host, port).map_err(|e| format!("{who}: can't dial: {system}: {e}"))?;
     let mut conn = Duplex(r, w);
-    let mut p = Params::new(&dom, aname);
-    p.framing = Framing::Ninep;
-    p.uname = &user;
-    p.keyspec = &rest;
-    let rpc = os.factotum()?;
-    let mesh =
-        handshake_with(&mut conn, rpc, Role::Client, &p).map_err(|e| format!("{who}: {e}"))?;
-    Ok(Dialed { conn, secrets: mesh.into_bootstrap().into(), user })
+    let file = os.factotum().map_err(|e| format!("{who}: {e}"))?;
+    let rpc = meshsession::line_rpc(file, 4096)?;
+    let secrets =
+        terminal::dial(&mut conn, rpc, profile, aname, &user).map_err(|e| format!("{who}: {e}"))?;
+    Ok(Dialed { conn, secrets, user })
 }
 
 /// Return exportfs's status unless we stopped it ourselves after a clean peer EOF.
@@ -427,10 +385,6 @@ pub mod live {
         fn user(&mut self) -> String {
             meshsession::local_user()
         }
-
-        fn crl_fresh(&mut self, dom: &str) -> Result<(), String> {
-            live_crl_fresh(dom)
-        }
     }
 
     pub fn live_dial(host: &str, port: u16) -> Result<(Reader, Writer), String> {
@@ -441,11 +395,6 @@ pub mod live {
 
     pub fn live_factotum() -> Result<Box<dyn RpcLine>, String> {
         Ok(Box::new(meshsession::FileRpc::open(meshsession::FACTOTUM_RPC)?))
-    }
-
-    pub fn live_crl_fresh(dom: &str) -> Result<(), String> {
-        let ctl = meshsession::FACTOTUM_RPC.replace("/rpc", "/ctl");
-        meshsession::LiveCrl::for_domain(dom, &ctl)?.admit_new()
     }
 
     impl ClientOs for LiveClient {
@@ -493,6 +442,70 @@ pub mod live {
             let bytes: Vec<u8> = NOTE[..n].iter().map(|b| b.load(Ordering::Relaxed)).collect();
             NOTE_PENDING.store(false, Ordering::Release);
             Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn harvey_flags_parse_and_legacy_methods_are_refused() {
+        let o = parse_args(&a(&[
+            "-h",
+            "tcp!cpu1!564",
+            "-k",
+            "profile=work",
+            "-u",
+            "glenda",
+            "-c",
+            "ls",
+            "-l",
+        ]))
+        .unwrap();
+        assert_eq!(o.system.as_deref(), Some("tcp!cpu1!564"));
+        assert_eq!(o.keyspec, "profile=work user=glenda");
+        assert_eq!(o.cmd.as_deref(), Some(" ls -l"));
+        assert!(parse_args(&a(&["-a", "p9"])).unwrap_err().contains("noise_ik"));
+        assert!(parse_args(&a(&["-e", "rc4_256 sha1"])).unwrap_err().contains("refused"));
+        assert!(parse_args(&a(&["-R"])).is_err());
+        assert!(parse_args(&a(&["stray"])).is_err());
+        assert_eq!(dial_target("cpu1"), Ok(("cpu1".into(), 17010)));
+        assert_eq!(dial_target("tcp!cpu1"), Ok(("cpu1".into(), 17010)));
+        assert_eq!(dial_target("tcp!cpu1!ncpu"), Ok(("cpu1".into(), 17010)));
+        assert_eq!(dial_target("tcp!cpu1!564"), Ok(("cpu1".into(), 564)));
+        assert_eq!(dial_target("tcp!cpu1!17019"), Ok(("cpu1".into(), 17019)));
+        assert_eq!(dial_target("10.0.0.2:999"), Ok(("10.0.0.2".into(), 999)));
+        assert!(dial_target("il!cpu1!1").is_err());
+    }
+
+    #[test]
+    fn canonical_profile_is_required_and_legacy_key_attributes_are_refused() {
+        struct NoOs;
+        impl MeshDial for NoOs {
+            fn dial(&mut self, _: &str, _: u16) -> Result<(Reader, Writer), String> {
+                Err("network must not be reached".into())
+            }
+            fn factotum(&mut self) -> Result<Box<dyn RpcLine>, String> {
+                Err("factotum must not be reached".into())
+            }
+            fn user(&mut self) -> String {
+                "glenda".into()
+            }
+        }
+        for keyspec in ["dom=lab.r9 node=ab", "profile=../work", "profile=work profile=two"] {
+            let err = dial_mesh("cpu1", None, keyspec, CPU_ANAME, &mut NoOs, "cpu")
+                .err()
+                .expect("refused");
+            assert!(
+                err.contains("profile") || err.contains("protected") || err.contains("network"),
+                "{keyspec}: {err}"
+            );
         }
     }
 }

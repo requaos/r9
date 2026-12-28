@@ -2,7 +2,8 @@
 //!
 //! [`SimProcess`] owns the deterministic multi-threaded `RFMEM` image and its
 //! mutation schedule.  This adapter keeps that behaviour but builds every
-//! `R9DIRTY1` and `R9PSNAP1` stream through the real `port::proc_mig`
+//! `R9DIRTY1` and `R9PSNAP\0` streams (with the mandatory `R9LOGIN\0`
+//! identity block) through the real `port::proc_mig`
 //! encoders, then hands `migd` the decoded wire records.
 
 #![forbid(unsafe_code)]
@@ -131,6 +132,7 @@ impl MigSource for ProcMigrationSource {
     fn snapshot(&mut self) -> Result<ProcSnapshot, MigError> {
         let snapshot = self.sim.snapshot()?;
         let decoded = round_trip_snapshot(
+            &snapshot.identity,
             snapshot.header.arch,
             snapshot.header.pid,
             snapshot.header.proc_sec_flags,
@@ -155,6 +157,7 @@ impl MigSource for ProcMigrationSource {
             ns_blob: decoded.ns_blob,
             gpu: snapshot.gpu,
             vm: snapshot.vm,
+            identity: decoded.identity,
         })
     }
 

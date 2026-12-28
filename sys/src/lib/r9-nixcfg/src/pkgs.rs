@@ -1700,7 +1700,29 @@ impl RoleAutoWire {
     }
 }
 
+/// Packages staged for a canonical rexec service (`services.rexec.enable`):
+/// nettools provides `rx`/`rexexec`/`listen`/`listen1`, cpusrv provides the
+/// canonical admission handoff, and factotum provides the protected-profile
+/// service.  Selecting packages never enables the TCP 17009 listener; the
+/// service stays disabled unless `services.rexec.enable` is explicitly set.
+pub const REXEC_SYSTEM_PACKAGES: &[&str] = &["nettools", "cpusrv", "factotum"];
+
+/// Mirrored by `rexec_system_packages` in `nix/pkgs/r9pkgs.nix`.
+pub fn rexec_system_packages(enable: bool) -> Vec<String> {
+    if !enable {
+        return Vec::new();
+    }
+    REXEC_SYSTEM_PACKAGES.iter().map(|name| (*name).to_owned()).collect()
+}
+
 pub fn role_system_packages(selection: &RoleAutoWire) -> Vec<String> {
+    role_system_packages_with_rexec(selection, false)
+}
+
+/// Role auto-wiring plus the canonical rexec packages when
+/// `services.rexec.enable` is true.  Kept alongside `role_system_packages` so
+/// existing callers are unchanged until the service schema passes the flag.
+pub fn role_system_packages_with_rexec(selection: &RoleAutoWire, rexec: bool) -> Vec<String> {
     let enabled = selection.enabled_contributors();
     let mut packages = Vec::new();
     for record in CONTRIBUTORS {
@@ -1714,6 +1736,7 @@ pub fn role_system_packages(selection: &RoleAutoWire) -> Vec<String> {
             packages.push(name.clone());
         }
     }
+    packages.extend(rexec_system_packages(rexec));
     packages
 }
 

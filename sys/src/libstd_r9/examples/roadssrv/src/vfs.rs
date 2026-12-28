@@ -1,10 +1,10 @@
 //! The synthetic `/mnt/roads` 9P namespace.
 //!
 //! The tree follows `R9-ROADSSRV-01`: `claim` burns an invitation and
-//! returns a 500-byte `R9EB1` bundle, `pop` completes the one-RTT
-//! `Noise_IKpsk2` proof and flips `PENDING_POP -> ACTIVE`, `crl` is the
-//! current signed `revoked.roar` header plus bitmaps, `status` reports the
-//! serial lifecycle, `issue_pairwise` mints an unlinkable sub-certificate,
+//! returns a canonical `R9ENROL\0` credential bundle, `pop` completes the
+//! one-RTT `Noise_IKpsk2` proof and flips `PENDING_POP -> ACTIVE`, `crl` is
+//! the current canonical `R9CRL\0\0\0` list, `status` reports the serial
+//! lifecycle, `issue_pairwise` mints an unlinkable sub-certificate,
 //! and `frost/...` drives the k-of-n ceremony (propose, round-1
 //! commitment, frozen package, round-2 share, issued certificate).
 //!
@@ -16,14 +16,16 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crypto::cert::{MESH_CERT_LEN, MeshCert};
-use crypto::mac::blake3_hash;
+use crypto::identity::{GROUP_LIMITS, ParsedCredential, Uid};
+use crypto::key::{DalekEd25519, Ed25519Signer};
+use crypto::mac::{Blake3, blake3_hash};
+use ds::idset64::IdSet64;
 use r9_9p::{DMDIR, Fid, Handler, ORDWR, OWRITE, Qid, Result, Stat, VolatilityClass};
 
 use crate::pop_registry::{IssuedUserRecord, PopError, PopRegistry, SerialLifecycle};
 use crate::signing::{AuthoritySigner, CeremonyStatus, SigningError};
 use crate::types::{
-    CLAIM_REQ_LEN, ClaimRequest, POP_PROOF_LEN, PopProofRecord, UnsignedRoadsCert,
+    CLAIM_REQ_LEN, ClaimRequest, POP_LEN, PopProofRecord, UnsignedRoadsCert,
     encode_enroll_bundle,
 };
 
@@ -42,57 +44,65 @@ const FROST_PROPOSE_PATH: u64 = 11;
 const PROPOSAL_QID_BASE: u64 = 0x1_0000_0000;
 
 const ANON_NAME: &[u8] = b"none";
-const PAIRWISE_REQUEST_LEN: usize = 36;
-const PROPOSE_LEN: usize = 69;
+const PAIRWISE_REQUEST_LEN: usize = 40;
 
 /// The authenticated session caller, from the attach `uname`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct SessionIdentity {
-    pub uid: u32,
-    pub serial: Option<u32>,
+pub enum SessionIdentity {
+    Anonymous,
+    User { uid: Uid, serial: Option<u64> },
 }
 
 impl Default for SessionIdentity {
     fn default() -> Self {
-        Self { uid: r9_rbac::ANON_UID, serial: None }
+        Self::Anonymous
     }
 }
 
 impl SessionIdentity {
+    pub fn uid(self) -> Option<Uid> {
+        match self {
+            Self::Anonymous => None,
+            Self::User { uid, .. } => Some(uid),
+        }
+    }
+
+    pub fn serial(self) -> Option<u64> {
+        match self {
+            Self::Anonymous => None,
+            Self::User { serial, .. } => serial,
+        }
+    }
+
     fn parse(raw: &[u8]) -> Self {
         if raw.is_empty() || raw == ANON_NAME || raw == b"anon" {
-            return Self::default();
+            return Self::Anonymous;
         }
         let text = match core::str::from_utf8(raw) {
             Ok(text) => text,
-            Err(_) => return Self::default(),
+            Err(_) => return Self::Anonymous,
         };
         if let Some(rest) = text.strip_prefix("roads-master:") {
             let mut parts = rest.split(':');
-            let uid = parts.next().and_then(|part| part.parse::<u32>().ok());
-            let serial = parts.next().and_then(|part| part.parse::<u32>().ok());
+            let uid = parts.next().and_then(|part| part.parse::<Uid>().ok());
+            let serial = parts.next().and_then(|part| part.parse::<u64>().ok());
             if let (Some(uid), Some(serial)) = (uid, serial)
                 && parts.next().is_none()
-                && uid != 0
-                && uid != r9_rbac::ANON_UID
                 && serial != 0
             {
-                return Self { uid, serial: Some(serial) };
+                return Self::User { uid, serial: Some(serial) };
             }
-            return Self::default();
+            return Self::Anonymous;
         }
         if let Some(rest) = text.strip_prefix("roads:") {
-            if let Ok(uid) = rest.parse::<u32>()
-                && uid != 0
-                && uid != r9_rbac::ANON_UID
-            {
-                return Self { uid, serial: None };
+            if let Ok(uid) = rest.parse::<Uid>() {
+                return Self::User { uid, serial: None };
             }
-            return Self::default();
+            return Self::Anonymous;
         }
-        match text.parse::<u32>() {
-            Ok(uid) if uid != 0 && uid != r9_rbac::ANON_UID => Self { uid, serial: None },
-            _ => Self::default(),
+        match text.parse::<Uid>() {
+            Ok(uid) => Self::User { uid, serial: None },
+            Err(_) => Self::Anonymous,
         }
     }
 }
@@ -106,7 +116,7 @@ pub enum Node {
     Crl,
     Status,
     StatusInfo,
-    StatusSerial(u32),
+    StatusSerial(u64),
     IssuePairwise,
     Frost,
     FrostInfo,
@@ -158,7 +168,7 @@ struct Proposal {
     qid_base: u64,
     unsigned: UnsignedRoadsCert,
     created_ms: u64,
-    cert: Option<[u8; MESH_CERT_LEN]>,
+    cert: Option<Vec<u8>>,
 }
 
 /// The `/mnt/roads` server over one authority, registry and CRL.
@@ -170,7 +180,7 @@ pub struct RoadsVfs {
     epoch: u16,
     lifetime: u16,
     pop_window_ms: u64,
-    edge_cert: MeshCert,
+    edge_cert: ParsedCredential,
     proposals: BTreeMap<[u8; 16], Proposal>,
     next_proposal_qid: u64,
 }
@@ -184,7 +194,7 @@ impl RoadsVfs {
         epoch: u16,
         lifetime: u16,
         pop_window_ms: u64,
-        edge_cert: MeshCert,
+        edge_cert: ParsedCredential,
     ) -> Self {
         let mut vfs = Self {
             authority,
@@ -243,7 +253,7 @@ impl RoadsVfs {
         }
     }
 
-    pub fn revoke_serial(&mut self, serial: u32) -> bool {
+    pub fn revoke_serial(&mut self, serial: u64) -> bool {
         let changed = self.crl.revoke_serial(serial);
         if changed {
             let _ = self.refresh_crl();
@@ -251,7 +261,7 @@ impl RoadsVfs {
         changed
     }
 
-    pub fn revoke_uid(&mut self, uid: u32) -> bool {
+    pub fn revoke_uid(&mut self, uid: Uid) -> bool {
         let changed = self.crl.revoke_uid(uid);
         if changed {
             let _ = self.refresh_crl();
@@ -261,7 +271,7 @@ impl RoadsVfs {
 
     /// Revokes a master identity, every pairwise sub-serial it owns and the
     /// UID itself in one CRL update.
-    pub fn revoke_master_uid(&mut self, master_uid: u32) -> Vec<u32> {
+    pub fn revoke_master_uid(&mut self, master_uid: Uid) -> Vec<u64> {
         let serials = self.registry.revoke_master_uid(master_uid);
         for serial in &serials {
             self.crl.revoke_serial(*serial);
@@ -272,7 +282,7 @@ impl RoadsVfs {
     }
 
     /// Sweeps expired `PENDING_POP` serials into the CRL, never the UID.
-    pub fn sweep_expired(&mut self, now_ms: u64) -> Vec<u32> {
+    pub fn sweep_expired(&mut self, now_ms: u64) -> Vec<u64> {
         let expired = self.registry.sweep_expired_pending_pop(now_ms);
         if !expired.is_empty() {
             for serial in &expired {
@@ -339,7 +349,7 @@ impl RoadsVfs {
         let (name, mode, length): (Vec<u8>, u32, i64) = match node {
             Node::Root => (b"roads".to_vec(), DMDIR | 0o555, 0),
             Node::Claim => (b"claim".to_vec(), 0o666, CLAIM_REQ_LEN as i64),
-            Node::Pop => (b"pop".to_vec(), 0o222, POP_PROOF_LEN as i64),
+            Node::Pop => (b"pop".to_vec(), 0o222, POP_LEN as i64),
             Node::Crl => (b"crl".to_vec(), 0o444, self.crl_bytes.len() as i64),
             Node::Status => (b"status".to_vec(), DMDIR | 0o555, 0),
             Node::StatusInfo => (b"info".to_vec(), 0o444, self.status_text().len() as i64),
@@ -357,17 +367,17 @@ impl RoadsVfs {
                 (b"operators".to_vec(), 0o444, self.frost_operators_text().len() as i64)
             }
             Node::FrostPending => (b"pending".to_vec(), DMDIR | 0o555, 0),
-            Node::FrostPropose => (b"propose".to_vec(), 0o222, PROPOSE_LEN as i64),
+            Node::FrostPropose => (b"propose".to_vec(), 0o222, 0),
             Node::PendingReq(req_id) => (hex(req_id).into_bytes(), DMDIR | 0o555, 0),
             Node::PendingFile { file, .. } => {
                 let (name, mode, length) = match file {
                     PendingFile::Manifest => (b"manifest".to_vec(), 0o444, 0),
-                    PendingFile::Tbs => (b"tbs.bin".to_vec(), 0o444, 88),
+                    PendingFile::Tbs => (b"tbs.bin".to_vec(), 0o444, 192),
                     PendingFile::Round1Commit => (b"round1_commit".to_vec(), 0o222, 66),
                     PendingFile::Round2Package => (b"round2_package".to_vec(), 0o444, 0),
                     PendingFile::Round2Share => (b"round2_share".to_vec(), 0o222, 34),
                     PendingFile::Status => (b"status".to_vec(), 0o444, 0),
-                    PendingFile::Cert => (b"cert".to_vec(), 0o444, MESH_CERT_LEN as i64),
+                    PendingFile::Cert => (b"cert".to_vec(), 0o444, 0),
                 };
                 (name, mode, length)
             }
@@ -467,7 +477,7 @@ impl RoadsVfs {
             PendingFile::Status => Ok(pending_status_text(&req_id, proposal, status).into_bytes()),
             PendingFile::Cert => proposal
                 .cert
-                .map(|cert| cert.to_vec())
+                .clone()
                 .ok_or_else(|| "certificate is not issued yet".to_string()),
         }
     }
@@ -559,15 +569,15 @@ impl RoadsVfs {
     fn manifest_text(&self, req_id: &[u8; 16], proposal: &Proposal) -> Vec<u8> {
         let unsigned = &proposal.unsigned;
         format!(
-            "req={}\nkind={:?}\nserial={}\nuid={}\nclaims=0x{:016x}\ndomain_hash={}\nvalid_from={}\nexpires={}\n",
+            "req={}\nkind={:?}\nserial={}\nuid={:?}\ngroups={}\ndomain_hash={}\nvalid_from={}\nexpires={}\n",
             hex(req_id),
             proposal.kind,
-            unsigned.serial_id,
-            unsigned.principal_uid,
-            unsigned.roads_claims_mask,
-            hex(&unsigned.roads_domain_hash),
-            unsigned.valid_from_epoch,
-            unsigned.expires_epoch,
+            unsigned.serial_id(),
+            unsigned.principal_uid(),
+            unsigned.groups.len(),
+            hex(&unsigned.roads_domain_hash()),
+            unsigned.fields.valid_from,
+            unsigned.fields.expires,
         )
         .into_bytes()
     }
@@ -586,8 +596,9 @@ impl RoadsVfs {
                     .authority
                     .threshold_mut()
                     .ok_or_else(|| "threshold mode is not active".to_string())?;
+                let uid = session.uid().ok_or_else(|| "permission denied".to_string())?;
                 signer
-                    .submit_frost_round1(session.uid, req_id, data)
+                    .submit_frost_round1(uid, req_id, data)
                     .map_err(|error| error.to_string())?;
                 Ok(())
             }
@@ -597,28 +608,35 @@ impl RoadsVfs {
                         .authority
                         .threshold_mut()
                         .ok_or_else(|| "threshold mode is not active".to_string())?;
+                    let uid = session.uid().ok_or_else(|| "permission denied".to_string())?;
                     signer
-                        .submit_frost_round2(session.uid, req_id, data)
+                        .submit_frost_round2(uid, req_id, data)
                         .map_err(|error| error.to_string())?
                 };
                 if signature.is_some() {
-                    let cert = self
+                    let cred = self
                         .authority
                         .threshold_mut()
                         .ok_or_else(|| "threshold mode is not active".to_string())?
                         .finish_mesh_cert(req_id)
                         .map_err(|error| error.to_string())?;
+                    let bytes = cred.to_bytes().map_err(|_| "invalid credential".to_string())?;
                     let proposal = self.proposal_mut(&req_id)?;
-                    proposal.cert = Some(cert.to_bytes());
+                    proposal.cert = Some(bytes.clone());
                     if proposal.kind == ProposalKind::UserCert {
-                        let unsigned = proposal.unsigned;
+                        let unsigned = proposal.unsigned.clone();
+                        let Some(master_uid) = unsigned.principal_uid() else {
+                            return Err("user proposal lacks a UID".into());
+                        };
                         let record = IssuedUserRecord {
-                            serial_id: unsigned.serial_id,
-                            master_roads_uid: unsigned.principal_uid,
+                            serial_id: unsigned.serial_id(),
+                            master_roads_uid: master_uid,
                             is_pairwise: false,
-                            expected_x25519_pub: unsigned.static_x25519_pub,
-                            claims_mask: unsigned.roads_claims_mask,
-                            signed_cert_bytes: cert.to_bytes(),
+                            expected_x25519_pub: unsigned.fields.static_x25519_pub,
+                            groups: unsigned.groups.clone(),
+                            domain_hash: unsigned.fields.reference.domain.0,
+                            issuer_id: unsigned.fields.reference.issuer_id,
+                            signed_credential_bytes: bytes,
                             pop_deadline_ms: now_ms.saturating_add(self.pop_window_ms),
                             state: SerialLifecycle::PendingPop,
                         };
@@ -632,60 +650,65 @@ impl RoadsVfs {
     }
 
     fn propose(&mut self, data: &[u8], session: SessionIdentity, now_ms: u64) -> Result<[u8; 16]> {
-        if data.len() != PROPOSE_LEN {
-            return Err(format!("proposal must be exactly {PROPOSE_LEN} bytes"));
+        // Layout: kind:u8, serial:u64, uid:u64, domain[16], static_x25519[32],
+        // beacon_signing_pub[32], valid_from:u16, expires:u16, groups frame.
+        const FIXED: usize = 1 + 8 + 8 + 16 + 32 + 32 + 2 + 2;
+        if data.len() < FIXED + 32 {
+            return Err(format!("proposal must be at least {} bytes", FIXED + 32));
         }
-        let Some(signer) = self.authority.threshold() else {
+        let Some(session_uid) = session.uid() else {
+            return Err("principal is not a bound partner operator".into());
+        };
+        let Some(threshold) = self.authority.threshold() else {
             return Err("frost proposals require threshold mode".into());
         };
-        if signer.operator(session.uid).is_none() {
-            return Err(format!("principal {} is not a bound partner operator", session.uid));
+        if threshold.operator(session_uid).is_none() {
+            return Err(format!("principal {session_uid} is not a bound partner operator"));
         }
         let kind = match data[0] {
             1 => ProposalKind::UserCert,
             2 => ProposalKind::GatewayCert,
             _ => return Err("unknown proposal kind".into()),
         };
-        let serial = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+        let serial = u64::from_le_bytes(data[1..9].try_into().unwrap());
         if serial == 0 {
             return Err("proposal serial must be non-zero".into());
         }
         if self.registry.record(serial).is_some()
             || self.crl.is_serial_revoked(serial)
-            || self.proposals.values().any(|p| p.unsigned.serial_id == serial)
+            || self.proposals.values().any(|p| p.unsigned.serial_id() == serial)
         {
             return Err(format!("serial {serial} is already issued, pending, or revoked"));
         }
-        let uid = u32::from_le_bytes([data[5], data[6], data[7], data[8]]);
-        let claims = u64::from_le_bytes([
-            data[9], data[10], data[11], data[12], data[13], data[14], data[15], data[16],
-        ]);
-        let mut domain_hash = [0u8; 16];
-        domain_hash.copy_from_slice(&data[17..33]);
-        let mut pubkey = [0u8; 32];
-        pubkey.copy_from_slice(&data[33..65]);
-        let valid_from = u16::from_le_bytes([data[65], data[66]]);
-        let expires = u16::from_le_bytes([data[67], data[68]]);
+        let raw_uid = u64::from_le_bytes(data[9..17].try_into().unwrap());
+        let domain_hash: [u8; 16] = data[17..33].try_into().unwrap();
+        let pubkey: [u8; 32] = data[33..65].try_into().unwrap();
+        let beacon_pub: [u8; 32] = data[65..97].try_into().unwrap();
+        let valid_from = u16::from_le_bytes([data[97], data[98]]);
+        let expires = u16::from_le_bytes([data[99], data[100]]);
+        let groups = IdSet64::decode_exact(&data[FIXED..], GROUP_LIMITS)
+            .map_err(|_| "invalid proposal group set".to_string())?;
+        if domain_hash != self.authority.roads_hash() {
+            return Err("proposal domain hash is not this authority's".into());
+        }
         let unsigned = match kind {
             ProposalKind::UserCert => {
-                if uid == 0 || uid == r9_rbac::ANON_UID {
-                    return Err("user proposal needs a non-zero UID".into());
-                }
+                let uid = Uid::new(raw_uid).map_err(|_| "user proposal needs a non-zero UID")?;
                 UnsignedRoadsCert::new_user(
                     self.authority.ca_kid(),
                     valid_from,
                     expires,
                     serial,
                     uid,
-                    false,
-                    claims,
+                    groups,
                     domain_hash,
                     pubkey,
+                    beacon_pub,
                 )
                 .map_err(|error| error.to_string())?
             }
             ProposalKind::GatewayCert => {
-                if uid != 0 {
+                if raw_uid != 0 {
                     return Err("gateway proposal must carry uid=0".into());
                 }
                 UnsignedRoadsCert::new_domain_gateway(
@@ -695,13 +718,11 @@ impl RoadsVfs {
                     serial,
                     domain_hash,
                     pubkey,
+                    beacon_pub,
                 )
                 .map_err(|error| error.to_string())?
             }
         };
-        if domain_hash != self.authority.roads_hash() {
-            return Err("proposal domain hash is not this authority's".into());
-        }
         let mut_hash = blake3_hash(&[b"r9 roads proposal", data].concat());
         let mut req_id = [0u8; 16];
         req_id.copy_from_slice(&mut_hash[..16]);
@@ -712,7 +733,7 @@ impl RoadsVfs {
             .authority
             .threshold_mut()
             .ok_or_else(|| "threshold mode is not active".to_string())?;
-        signer.begin_mesh_cert(req_id, unsigned).map_err(|error| error.to_string())?;
+        signer.begin_mesh_cert(req_id, unsigned.clone()).map_err(|error| error.to_string())?;
         let qid_base = PROPOSAL_QID_BASE + self.next_proposal_qid;
         self.next_proposal_qid = self.next_proposal_qid.saturating_add(16);
         self.proposals
@@ -729,45 +750,52 @@ impl RoadsVfs {
         if data.len() != PAIRWISE_REQUEST_LEN {
             return Err(format!("pairwise request must be exactly {PAIRWISE_REQUEST_LEN} bytes"));
         }
-        let caller_serial = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-        if session.uid == r9_rbac::ANON_UID || session.serial != Some(caller_serial) {
+        let caller_serial = u64::from_le_bytes(data[0..8].try_into().unwrap());
+        let Some(master_uid) = session.uid() else {
+            return Err("pairwise requester is not an authenticated master identity".into());
+        };
+        if session.serial() != Some(caller_serial) {
             return Err("pairwise requester is not an authenticated master identity".into());
         }
-        let claims = self
+        let groups = self
             .registry
-            .validate_pairwise_requester(session.uid, caller_serial)
+            .validate_pairwise_requester(master_uid, caller_serial)
             .map_err(pop_to_string)?;
         let mut pairwise_pub = [0u8; 32];
-        pairwise_pub.copy_from_slice(&data[4..36]);
+        pairwise_pub.copy_from_slice(&data[8..40]);
         if pairwise_pub == [0u8; 32] {
             return Err("pairwise X25519 public key must be non-zero".into());
         }
         let serial = self.registry.alloc_serial().map_err(pop_to_string)?;
-        let unsigned = UnsignedRoadsCert::new_user(
+        let domain_hash = self.authority.roads_hash();
+        let beacon_pub = derived_beacon_pub("pairwise", domain_hash, serial, &pairwise_pub);
+        let unsigned = UnsignedRoadsCert::new_pairwise(
             self.authority.ca_kid(),
             self.epoch,
             self.epoch.saturating_add(self.lifetime),
             serial,
-            0,
-            true,
-            claims,
-            self.authority.roads_hash(),
+            groups.clone(),
+            domain_hash,
             pairwise_pub,
+            beacon_pub,
         )
         .map_err(|error| error.to_string())?;
-        let cert = self.authority.sign_user_cert(&unsigned).map_err(|error| error.to_string())?;
+        let cred = self.authority.sign_user_cert(&unsigned).map_err(|error| error.to_string())?;
+        let bytes = cred.to_bytes().map_err(|_| "invalid credential".to_string())?;
         let record = IssuedUserRecord {
             serial_id: serial,
-            master_roads_uid: session.uid,
+            master_roads_uid: master_uid,
             is_pairwise: true,
             expected_x25519_pub: pairwise_pub,
-            claims_mask: claims,
-            signed_cert_bytes: cert.to_bytes(),
+            groups,
+            domain_hash,
+            issuer_id: unsigned.fields.reference.issuer_id,
+            signed_credential_bytes: bytes.clone(),
             pop_deadline_ms: now_ms.saturating_add(self.pop_window_ms),
             state: SerialLifecycle::PendingPop,
         };
         self.registry.stage_issued(record).map_err(pop_to_string)?;
-        Ok(cert.to_bytes().to_vec())
+        Ok(bytes)
     }
 
     fn claim(&mut self, data: &[u8], now_ms: u64) -> Result<Vec<u8>> {
@@ -782,38 +810,47 @@ impl RoadsVfs {
         }
         let ticket = self.registry.claim_authenticated(&claim, now_ms).map_err(pop_to_string)?;
         let serial = self.registry.alloc_serial().map_err(pop_to_string)?;
+        let domain_hash = self.authority.roads_hash();
+        let beacon_pub = derived_beacon_pub("user", domain_hash, serial, &applicant_pub);
         let unsigned = UnsignedRoadsCert::new_user(
             self.authority.ca_kid(),
             self.epoch,
             self.epoch.saturating_add(self.lifetime),
             serial,
             ticket.assigned_roads_uid,
-            false,
-            ticket.granted_claims_mask,
-            self.authority.roads_hash(),
+            ticket.granted_groups.clone(),
+            domain_hash,
             applicant_pub,
+            beacon_pub,
         )
         .map_err(|error| error.to_string())?;
-        let cert = self.authority.sign_user_cert(&unsigned).map_err(|error| error.to_string())?;
+        let cred = self.authority.sign_user_cert(&unsigned).map_err(|error| error.to_string())?;
+        let cred_bytes = cred.to_bytes().map_err(|_| "invalid credential".to_string())?;
         let record = IssuedUserRecord {
             serial_id: serial,
             master_roads_uid: ticket.assigned_roads_uid,
             is_pairwise: false,
             expected_x25519_pub: applicant_pub,
-            claims_mask: ticket.granted_claims_mask,
-            signed_cert_bytes: cert.to_bytes(),
+            groups: ticket.granted_groups,
+            domain_hash,
+            issuer_id: unsigned.fields.reference.issuer_id,
+            signed_credential_bytes: cred_bytes,
             pop_deadline_ms: now_ms.saturating_add(self.pop_window_ms),
             state: SerialLifecycle::PendingPop,
         };
         self.registry.stage_issued(record).map_err(pop_to_string)?;
-        let bundle = encode_enroll_bundle(
-            self.authority.ca_kid(),
-            &self.authority.ca_pub(),
-            &cert,
+        let pop_ttl_secs =
+            u16::try_from((self.pop_window_ms / 1000).max(1)).unwrap_or(u16::MAX);
+        encode_enroll_bundle(
+            &self.authority.root_pin(),
+            self.epoch,
+            pop_ttl_secs,
+            &cred,
             &self.edge_cert,
-        );
-        Ok(bundle.to_vec())
+        )
+        .map_err(|error| error.to_string())
     }
+
 }
 
 fn pop_to_string(error: PopError) -> String {
@@ -830,13 +867,13 @@ fn slice_read(data: &[u8], offset: i64, buf: &mut [u8]) -> Result<usize> {
     Ok(n)
 }
 
-fn status_serial_path(serial: u32) -> u64 {
-    0x4000_0000_0000_0000 | serial as u64
+fn status_serial_path(serial: u64) -> u64 {
+    0x4000_0000_0000_0000 | serial
 }
 
-fn serial_status_text(serial: u32, record: &IssuedUserRecord) -> String {
+fn serial_status_text(serial: u64, record: &IssuedUserRecord) -> String {
     format!(
-        "serial={}\nuid={}\npairwise={}\nstate={}\nclaims=0x{:016x}\npop_deadline_ms={}\n",
+        "serial={}\nuid={}\npairwise={}\nstate={}\ngroups={}\npop_deadline_ms={}\n",
         serial,
         record.master_roads_uid,
         record.is_pairwise,
@@ -846,9 +883,20 @@ fn serial_status_text(serial: u32, record: &IssuedUserRecord) -> String {
             SerialLifecycle::ExpiredSquatted => "EXPIRED_SQUATTED",
             SerialLifecycle::Revoked => "REVOKED",
         },
-        record.claims_mask,
+        record.groups.len(),
         record.pop_deadline_ms,
     )
+}
+
+fn derived_beacon_pub(tag: &str, domain_hash: [u8; 16], serial: u64, x25519_pub: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = Blake3::new();
+    hasher.update(b"r9 roads beacon signing key\0");
+    hasher.update(tag.as_bytes());
+    hasher.update(&domain_hash);
+    hasher.update(&serial.to_le_bytes());
+    hasher.update(x25519_pub);
+    let seed = hasher.finalize();
+    DalekEd25519.pubkey_from_seed(&seed)
 }
 
 fn pending_status_text(
@@ -897,16 +945,18 @@ fn parse_hex_16(text: &[u8]) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn parse_hex_u32(text: &[u8]) -> Option<u32> {
-    if text.len() != 8 {
+
+
+fn parse_hex_serial(text: &[u8]) -> Option<u64> {
+    if text.len() != 16 {
         return None;
     }
-    let mut bytes = [0u8; 4];
+    let mut bytes = [0u8; 8];
     for (index, chunk) in text.chunks_exact(2).enumerate() {
         let pair = core::str::from_utf8(chunk).ok()?;
         bytes[index] = u8::from_str_radix(pair, 16).ok()?;
     }
-    Some(u32::from_le_bytes(bytes))
+    Some(u64::from_le_bytes(bytes))
 }
 
 fn now_ms() -> u64 {
@@ -944,7 +994,7 @@ impl Handler for RoadsVfs {
             (Node::Root, b"frost") => Node::Frost,
             (Node::Status, b"info") => Node::StatusInfo,
             (Node::Status, name) => {
-                let serial = parse_hex_u32(name).ok_or("file does not exist")?;
+                let serial = parse_hex_serial(name).ok_or("file does not exist")?;
                 if self.registry.record(serial).is_none() {
                     return Err("file does not exist".into());
                 }
@@ -1058,8 +1108,8 @@ impl Handler for RoadsVfs {
                 self.maintain(now);
             }
             Node::Pop => {
-                if data.len() != POP_PROOF_LEN {
-                    return Err(format!("pop record must be exactly {POP_PROOF_LEN} bytes"));
+                if data.len() != POP_LEN {
+                    return Err(format!("pop record must be exactly {POP_LEN} bytes"));
                 }
                 let proof = PopProofRecord::from_bytes(data).map_err(|error| error.to_string())?;
                 self.registry.verify_and_activate_pop(&proof, now).map_err(pop_to_string)?;

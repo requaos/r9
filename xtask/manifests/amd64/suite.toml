@@ -339,13 +339,65 @@ source = "rust"
 from = "target/std/x86_64/factotum.elf"
 mode = "0755"
 
+# Canonical remote execution and export deployment: nettools supplies rx,
+# rexexec, listen and listen1; cpusrv supplies the canonical admission
+# handoff and userland exportfs is available for local exports.  Trust and
+# publication inputs come from canonical config/fixtures, never inline secrets.
+[[file]]
+path = "/amd64/bin/rx"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/rexexec"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/listen"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/listen1"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/cpusrv"
+source = "rust"
+from = "target/std/x86_64/cpusrv.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/cpu"
+source = "rust"
+from = "target/std/x86_64/cpusrv.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/import"
+source = "rust"
+from = "target/std/x86_64/cpusrv.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/exportfs"
+source = "rust"
+from = "target/std/x86_64/exportfs.elf"
+mode = "0755"
+
 # Plan 06-05 (DIST-14): the Domain Authority CLI.
 [[file]]
 path = "/amd64/bin/domctl"
 source = "rust"
 from = "target/std/x86_64/domctl.elf"
 
-# Plan 06-13 (DIST-09/10/11): the signed MeshBeaconV1 broadcaster and the
+# Plan 06-13 (DIST-09/10/11): the signed canonical MeshBeacon (R9BEACON) broadcaster and the
 # discovery listener.
 [[file]]
 path = "/amd64/bin/beacon"
@@ -356,6 +408,12 @@ from = "target/std/x86_64/beacon.elf"
 path = "/amd64/bin/discover"
 source = "rust"
 from = "target/std/x86_64/discover.elf"
+
+# M5.4/M6.1: native mesh telemetry visualizer and live probe client.
+[[file]]
+path = "/amd64/bin/meshviz"
+source = "rust"
+from = "target/std/x86_64/meshviz.elf"
 
 # Discovery creates the projection tree and checks service publication and removal.
 [[file]]

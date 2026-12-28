@@ -1,4 +1,5 @@
-//! R9LOGIN3 is a transport envelope. Its claims need current target-side verification.
+//! R9LOGIN\0 is a transport envelope. Its claims need current target-side verification.
+use super::wire::LOGIN_MAGIC as MAGIC;
 use super::{
     CertificateRef, CredentialError as Error, Domain, GROUP_LIMITS, MAX_CREDENTIAL_LEN,
     ParsedCredential, Subject, Uid, credential::digest_frame,
@@ -6,9 +7,7 @@ use super::{
 use alloc::vec::Vec;
 use ds::idset64::IdSet64;
 
-pub const HEADER: usize = 128;
-pub const MAX_BYTES: usize = HEADER + MAX_CREDENTIAL_LEN + GROUP_LIMITS.bytes;
-const MAGIC: &[u8; 8] = b"R9LOGIN3";
+pub use super::wire::{LOGIN_HEADER_LEN as HEADER, LOGIN_MAX_BYTES as MAX_BYTES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SessionId(pub [u8; 16]);

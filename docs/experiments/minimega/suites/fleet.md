@@ -1,36 +1,36 @@
 # `fleet` suite
 
-> **Status:** Planning only; the flow is proposed and unexecuted.
-> **Verified against:** the planning package dated 2026-12-27.
+> **Status:** Planning only; the flow is proposed and unexecuted on minimega.
+> **Reference baseline:** the canonical experiment catalog, Nix rollout design, and current `r9-rebuild`/`QTLEASED` fixtures as of 2026-12-28.
 > **Scope:** One declarative join/rollback experiment with two explicit topology profiles, not two scenario IDs.
 
-The canonical attempt declares all 13 nodes below. Each peer pulls its Scenario 2 configuration after `da01` installs Scenario 1A; `cpu02` is the intentional rollback target.
+The canonical attempt declares all 13 nodes below. Each peer pulls the next declarative configuration generation after `da01` installs the baseline generation; `cpu02` is the intentional rollback target.
 
 ```mermaid
 flowchart LR
-  DA[da01<br/>Scenario 1A and domain records]
-  FS[fossil01<br/>Scenario 2 peer]
+  DA[da01<br/>baseline generation and domain records]
+  FS[fossil01<br/>joining peer]
   V1[venti01]
   V2[venti02]
   V3[venti03]
-  C1[cpu01]
-  C2[cpu02<br/>broken route and rollback]
-  C3[cpu03]
-  C4[cpu04]
-  C5[cpu05]
-  C6[cpu06<br/>canonical-only peer]
+  CPU1[cpu01]
+  CPU2[cpu02<br/>broken route and rollback]
+  CPU3[cpu03]
+  CPU4[cpu04]
+  CPU5[cpu05]
+  CPU6[cpu06<br/>canonical-only peer]
   T1[term01]
   T2[term02]
   DA --> FS
   DA --> V1
   DA --> V2
   DA --> V3
-  DA --> C1
-  DA --> C2
-  DA --> C3
-  DA --> C4
-  DA --> C5
-  DA --> C6
+  DA --> CPU1
+  DA --> CPU2
+  DA --> CPU3
+  DA --> CPU4
+  DA --> CPU5
+  DA --> CPU6
   DA --> T1
   DA --> T2
 ```
@@ -54,7 +54,7 @@ Both diagrams are proposed node sets. The canonical run has 12 joining peers; th
 
 ## `fleet.declarative-join-rollback`
 
-**Functional oracle:** `da01` installs Scenario 1A; selected peers join via Scenario 2 and single-use tokens; a broken `cpu02` route triggers lease wakeup and automatic rollback to the prior generation within the **15 s specification benchmark**. Run the declared 13-node profile and optionally the 12-node compatibility profile as separate attempts, not separate IDs.
+**Functional oracle:** `da01` installs the baseline configuration generation; selected peers join by pulling the next declarative configuration with single-use tokens; a broken `cpu02` route triggers lease wakeup and automatic rollback to the prior generation within the **15 s specification benchmark**. Run the declared 13-node profile and optionally the 12-node compatibility profile as separate attempts, not separate IDs.
 
 This **proposed flow** verifies autonomous joins and token single-use before pushing the broken route. It then checks `QTLEASED` wakeup, failed domain connectivity, and watchdog reversion without operator intervention. Rollback time is recorded separately from the functional verdict.
 
@@ -62,16 +62,16 @@ This **proposed flow** verifies autonomous joins and token single-use before pus
 sequenceDiagram
   autonumber
   participant R as Runner
-  participant DA as da01 Scenario 1A
+  participant DA as da01 baseline generation
   participant P as Selected joining peers
   participant C as cpu02 config agent
   participant FS as fossil01 domain records
   Note over R,FS: Proposed setup, unexecuted, choose 13-node or optional 12-node profile
-  R->>DA: Install Scenario 1A and publish peer manifests
-  R->>P: Issue one Scenario 2 single-use join token per selected peer
+  R->>DA: Install baseline generation and publish peer manifests
+  R->>P: Issue one next-generation single-use join token per selected peer
   R->>C: Establish known-good prior generation on cpu02
   Note over R,FS: Proposed stimulus and messages
-  P->>DA: Join autonomously with Scenario 2 manifests and tokens
+  P->>DA: Join autonomously with next-generation manifests and tokens
   DA-->>P: Accept each selected peer and consume each token
   P--xDA: Attempt token replay and verify rejection
   DA->>FS: Push intentionally broken cpu02 route through n/dom
@@ -81,7 +81,7 @@ sequenceDiagram
   C->>C: Automatically revert cpu02 to prior generation without operator action
   C->>FS: Verify restored domain connectivity and healthy generation
   Note over R,FS: Proposed assertions
-  R->>R: Verify Scenario 1A all selected Scenario 2 joins and single-use tokens
+  R->>R: Verify baseline all selected next-generation joins and single-use tokens
   R->>R: Verify lease wakeup broken-route failure and automatic prior-generation rollback
   R->>R: Record 15 s rollback target separately as specification benchmark
   Note over R,FS: Proposed teardown
@@ -89,9 +89,9 @@ sequenceDiagram
   R->>R: Destroy only this profile attempt namespace and disks
 ```
 
-A canonical GREEN attempt must include `cpu06`; a compatibility GREEN attempt must document its 11 peers. Neither can substitute for the other's topology evidence. NIX.4 and `GATE_FLEET_12VM` are source labels for this one scenario.
+A canonical GREEN attempt must include `cpu06`; a compatibility GREEN attempt must document its 11 peers. Neither can substitute for the other's topology evidence; both use the one `fleet.declarative-join-rollback` scenario ID.
 
-**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#10-fleet-vm-and-inference); [NIX.4 fleet gate](../../../r9-nixcfg-rebuild-plan.md), lines 582-591; [12-VM compatibility definition](../../../r9-inst-cmd-design.md), line 2782.
+**Sources:** [catalog oracle](../../../minimega-experiments/EXPERIMENTS.md#10-fleet-vm-and-inference); [declarative fleet rollout design](../../../r9-nixcfg-rebuild-plan.md), lines 582-591; [twelve-node compatibility definition](../../../r9-inst-cmd-design.md), line 2782.
 
 ## Benchmarks
 

@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::Path;
 
+use crypto::identity::Uid;
 use roadssrv::{CrlPublisher, SingleOperatorSigner};
 
 fn usage() -> ! {
@@ -64,11 +65,11 @@ fn cmd_sign_crl(args: &[String]) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let mut publisher =
         CrlPublisher::with_state(signer.ca_kid, signer.roads_hash, seq.saturating_sub(1), 1);
-    for serial in parse_list(flag(args, "serials").as_deref())? {
+    for serial in parse_u64_list(flag(args, "serials").as_deref())? {
         publisher.revoke_serial(serial);
     }
-    for uid in parse_list(flag(args, "uids").as_deref())? {
-        publisher.revoke_uid(uid);
+    for uid in parse_u64_list(flag(args, "uids").as_deref())? {
+        publisher.revoke_uid(Uid::new(uid).map_err(|_| "UID must be nonzero".to_owned())?);
     }
     let published = signer.sign_crl(&mut publisher);
     write_atomic(&out, &published.bytes)?;
@@ -106,13 +107,13 @@ fn parse_u64(raw: Option<&str>, default: u64) -> Result<u64, String> {
     raw.map_or(Ok(default), |text| text.parse().map_err(|_| format!("not a u64: {text}")))
 }
 
-fn parse_list(raw: Option<&str>) -> Result<Vec<u32>, String> {
+fn parse_u64_list(raw: Option<&str>) -> Result<Vec<u64>, String> {
     let Some(raw) = raw else {
         return Ok(Vec::new());
     };
     raw.split(',')
         .filter(|item| !item.trim().is_empty())
-        .map(|item| item.trim().parse().map_err(|_| format!("not a u32: {item}")))
+        .map(|item| item.trim().parse().map_err(|_| format!("not a u64: {item}")))
         .collect()
 }
 

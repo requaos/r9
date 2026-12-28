@@ -121,7 +121,7 @@ impl Directory {
     }
 }
 
-const MAGIC: &[u8; 8] = b"R9ISSU01";
+const MAGIC: &[u8; 8] = b"R9ISSU\0\0";
 const HEADER: usize = 52;
 const ENTRY: usize = 34;
 const DIGEST: usize = 32;
@@ -215,10 +215,53 @@ mod tests {
         };
         let bytes = record.encode();
         assert_eq!(bytes.len(), MAX_BYTES);
+        assert_eq!(MAX_BYTES, 2_228_274);
+        assert_eq!(&bytes[..8], b"R9ISSU\0\0");
         let mut decoded = Record::decode(&bytes, issuer).unwrap();
         assert!(matches!(decoded.install(record.bindings[0]), Err(Error::KeyExhausted)));
         assert_eq!(decoded, record);
         record.bindings[0].kid = 2;
         assert!(matches!(Record::decode(&record.encode(), issuer), Err(Error::Corrupt)));
+    }
+
+    fn reseal(bytes: &mut Vec<u8>) {
+        let end = bytes.len() - DIGEST;
+        let digest = blake3_hash(&bytes[..end]);
+        bytes[end..].copy_from_slice(&digest);
+    }
+
+    #[test]
+    fn old_magic_and_nonzero_reserved_or_retired_are_rejected() {
+        let issuer = IssuerId { domain: [1; 16], issuer_id: [2; 16] };
+        let record = Record {
+            issuer,
+            bindings: vec![Binding { kid: 1, public_key: [3; 32] }],
+            last_reserved: 0,
+            retired: false,
+        };
+        let canonical = record.encode();
+        assert!(Record::decode(&canonical, issuer).is_ok());
+        for bad in [
+            {
+                let mut bytes = canonical.clone();
+                bytes[..8].copy_from_slice(b"R9ISSU01");
+                reseal(&mut bytes);
+                bytes
+            },
+            {
+                let mut bytes = canonical.clone();
+                bytes[51] = 1;
+                reseal(&mut bytes);
+                bytes
+            },
+            {
+                let mut bytes = canonical.clone();
+                bytes[50] = 2;
+                reseal(&mut bytes);
+                bytes
+            },
+        ] {
+            assert!(matches!(Record::decode(&bad, issuer), Err(Error::Corrupt)));
+        }
     }
 }

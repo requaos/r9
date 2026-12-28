@@ -2,7 +2,7 @@
 //!
 //! * `-1`: one pass, then exit (status: every domain synced);
 //! * `-i secs`: the poll interval (default 600);
-//! * `-k keys`: where the `mesh_ca` keys are read (default
+//! * `-k keys`: where the canonical `mesh_ca` pins are read (default
 //!   `/mnt/factotum/ctl`; a `login.keys` file works too);
 //! * `-d root`: the install root (default `/n/dom`);
 //! * `dom=srcdir`: the directory holding the authority's `revoked.roar`
@@ -13,8 +13,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crlsync::{DOMROOT, Domain, Synced, Syncer};
-use factotum::supervise::authority_from_ctl;
+use crlsync::{DOMROOT, Domain, Synced, Syncer, root_pin_from_ctl};
 
 const USAGE: &str = "usage: auth/crlsync [-1] [-i secs] [-k keys] [-d root] dom[=srcdir] ...";
 
@@ -71,11 +70,15 @@ fn main() {
             eprintln!("crlsync: {e}");
             std::process::exit(1);
         });
-        let Some((authority, _)) = authority_from_ctl(&keys, &domain.dom) else {
-            eprintln!("crlsync: no mesh_ca for dom {} in {}", domain.dom, o.keys);
+        let root = root_pin_from_ctl(&keys, &domain.dom).unwrap_or_else(|e| {
+            eprintln!("crlsync: {e} in {}", o.keys);
             std::process::exit(1);
-        };
-        syncers.push((Syncer::new(domain, authority), None::<String>));
+        });
+        let syncer = Syncer::open(domain, root).unwrap_or_else(|e| {
+            eprintln!("crlsync: {e}");
+            std::process::exit(1);
+        });
+        syncers.push((syncer, None::<String>));
     }
     loop {
         let mut all = true;

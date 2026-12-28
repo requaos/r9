@@ -4,8 +4,9 @@
 #
 # Two q35 guests boot the cpu image on a QEMU stream link: A with
 # init=/amd64/init -c (cpurc starts factotum and cpusrv on tcp 17010), B as
-# a terminal.  The host generates a fresh domctl domain; A gets the server
-# MeshCert, B the client MeshCert and A's peer pin.  B runs the r9-native
+# a terminal.  The host generates a fresh canonical meshsetup domain; A gets
+# the server R9CRED credential, B the first-user client R9CRED credential and
+# A's canonical peer credential.  B runs the r9-native
 # client (`cpu -h <A> -c <cmd>') and the gate passes when the remote
 # command's output comes back and A logs the authenticated identity.
 #
@@ -56,34 +57,51 @@ echo "== step 1/4: assembling image cpu"
 PAQ="$R9_ROOT/target/images/x86_64/cpu.paq"
 [ -s "$PAQ" ] || err "image — $PAQ missing/empty"
 
-echo "== step 2/4: generating the mesh domain (host domctl)"
-DOMCTL_DIR="$R9_ROOT/sys/src/libstd_r9/examples/domctl"
-( cd "$DOMCTL_DIR" && cargo build --quiet ) || err "domain — host domctl build failed"
-DOMCTL="$DOMCTL_DIR/target/debug/domctl"
+echo "== step 2/4: generating the canonical mesh domain (host meshsetup)"
+MESHSETUP_DIR="$R9_ROOT/sys/src/libstd_r9/examples/meshsetup"
+( cd "$MESHSETUP_DIR" && cargo build --quiet ) || err "domain — host meshsetup build failed"
+MESHSETUP="$MESHSETUP_DIR/target/debug/meshsetup"
+[ -x "$MESHSETUP" ] || err "domain — $MESHSETUP missing"
 KEYS="$R9_GATE_OUT/keys"
 rm -rf "$KEYS"
 mkdir -p "$KEYS"
 chmod 700 "$KEYS"
+(od -An -N 32 -tx1 /dev/urandom | tr -d ' \n'; printf '\n') > "$KEYS/meshsetup.pw"
+chmod 600 "$KEYS/meshsetup.pw"
 # cpurc serves dom=$meshdom, default mesh.
 DOM=mesh
-"$DOMCTL" init-ca dom=$DOM kid=1 epoch=1 out="$KEYS" ca_key="$KEYS/ca.key" > "$KEYS/ca.out"
-CA_LINE=$(grep '^key proto=mesh_ca ' "$KEYS/ca.out")
-PSK=$(tr -d '\n' < "$KEYS/dom.psk")
-AOUT=$("$DOMCTL" gen-node out="$KEYS/a.key")
-APUB=$(printf '%s\n' "$AOUT" | sed -n 's/^pub=//p')
-ANODE=$(printf '%s\n' "$AOUT" | sed -n 's/^node=//p')
-BOUT=$("$DOMCTL" gen-node out="$KEYS/b.key")
-BPUB=$(printf '%s\n' "$BOUT" | sed -n 's/^pub=//p')
-[ -n "$PSK" ] && [ -n "$APUB" ] && [ -n "$ANODE" ] && [ -n "$BPUB" ] || err "domain — init-ca/gen-node output did not parse"
-AID=$("$DOMCTL" issue-cert dom=$DOM ca_key="$KEYS/ca.key" kid=1 pub="$APUB" serial=1 \
-	out_dir="$KEYS/peers" priv_file="$KEYS/a.key" | grep '^key proto=mesh_id ' | sed 's/ role=client / role=server /')
-BID=$("$DOMCTL" issue-cert dom=$DOM ca_key="$KEYS/ca.key" kid=1 pub="$BPUB" serial=2 uid=1001 \
-	out_dir="$KEYS/peers" priv_file="$KEYS/b.key" | grep '^key proto=mesh_id ')
-[ -n "$AID" ] && [ -n "$BID" ] || err "domain — issue-cert failed"
-printf '%s\n' "$CA_LINE" "$AID" "key proto=mesh_peer dom=$DOM !psk=$PSK" > "$KEYS/a.feed"
-printf '%s\n' "$CA_LINE" "$BID" "key proto=mesh_peer dom=$DOM node=$ANODE rs=$APUB !psk=$PSK" \
-	"key proto=mesh_peer dom=$DOM !psk=$PSK" > "$KEYS/b.feed"
-chmod 600 "$KEYS"/*.feed "$KEYS"/*.key
+"$MESHSETUP" create --root "$KEYS/mesh" --domain "$DOM" --user glenda --uid 1001 \
+	--groups cpu_access,compute --address 127.0.0.1 --port 17010 \
+	--password-file "$KEYS/meshsetup.pw" --stage-only --no-start-cpusrv \
+	> "$KEYS/create.out" || err "domain — meshsetup create failed"
+MESH_STATE="$KEYS/mesh/adm/mesh/$DOM"
+[ -f "$MESH_STATE/state" ] || err "domain — canonical mesh state missing"
+CA_PUB=$(tr -d ' \n' < "$MESH_STATE/ca.pub")
+MESH_ISSUER=$(sed -n 's/^issuer=//p' "$MESH_STATE/state")
+MESH_KID=$(sed -n 's/^kid=//p' "$MESH_STATE/state")
+MESH_EPOCH=$(sed -n 's/^epoch=//p' "$MESH_STATE/state")
+ANODE=$(sed -n 's/^server_node=//p' "$MESH_STATE/state")
+BNODE=$(sed -n 's/^first_node=//p' "$MESH_STATE/state")
+[ -n "$CA_PUB" ] && [ -n "$MESH_ISSUER" ] && [ -n "$ANODE" ] && [ -n "$BNODE" ] \
+	|| err "domain — meshsetup create output did not parse"
+CA_LINE="key proto=mesh_ca dom=$DOM issuer=$MESH_ISSUER kid=$MESH_KID epoch=$MESH_EPOCH pub=$CA_PUB"
+CRL_LINE="key proto=mesh_crl dom=$DOM path=/n/dom/$DOM/revoked.roar"
+cred_hex() { od -An -v -tx1 "$1" | tr -d ' \n'; }
+cred_serial() { od -An -v -tu8 -j 64 -N 8 "$1" | tr -d ' \n'; }
+A_CRED="$MESH_STATE/peers/$ANODE.cred"
+B_CRED="$MESH_STATE/peers/$BNODE.cred"
+[ -s "$A_CRED" ] && [ -s "$B_CRED" ] || err "domain — canonical credentials missing"
+A_SERIAL=$(cred_serial "$A_CRED")
+B_SERIAL=$(cred_serial "$B_CRED")
+A_CRED_HEX=$(cred_hex "$A_CRED")
+B_CRED_HEX=$(cred_hex "$B_CRED")
+AID="key proto=mesh_id role=server dom=$DOM issuer=$MESH_ISSUER serial=$A_SERIAL cred=$A_CRED_HEX !priv=$(tr -d ' \n' < "$MESH_STATE/server.x25519") !sign=$(tr -d ' \n' < "$MESH_STATE/server.ed25519")"
+BID="key proto=mesh_id role=client dom=$DOM issuer=$MESH_ISSUER serial=$B_SERIAL cred=$B_CRED_HEX"
+printf '%s\n' "$CA_LINE" "$CRL_LINE" "$AID" > "$KEYS/a.feed"
+printf '%s\n' "$CA_LINE" "$CRL_LINE" "$BID" \
+	"key proto=mesh_peer dom=$DOM node=$ANODE issuer=$MESH_ISSUER serial=$A_SERIAL cred=$A_CRED_HEX" \
+	> "$KEYS/b.feed"
+chmod 600 "$KEYS"/*.feed
 
 TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
 TMPD2=$(mktemp -d "$R9_GATE_OUT/run-term.XXXXXX")

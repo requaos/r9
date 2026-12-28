@@ -159,8 +159,12 @@ fn core_is_source_of_truth_for_identity_user_and_secrets() {
     assert_eq!(core.join_method, r9_nixcfg::schema::EnrollmentMethod::OfflineBundle);
     flow.set_field_any(&mut core, FieldId::BundlePath, "/tmp/approved.r9join");
     assert_eq_join_bundle(&core);
+    flow.set_field_any(&mut core, FieldId::BundlePath, "r9enroll://abc");
+    assert_eq!(core.join_bundle_path.as_deref(), Some("r9enroll://abc"));
     flow.set_field_any(&mut core, FieldId::BundlePath, "r9enroll://v1/abc");
-    assert_eq!(core.join_bundle_path.as_deref(), Some("r9enroll://v1/abc"));
+    assert!(flow.field_error(FieldId::BundlePath).is_some());
+    flow.set_field_any(&mut core, FieldId::BundlePath, "/tmp/approved.r9join");
+    assert_eq_join_bundle(&core);
     flow.set_field_any(&mut core, FieldId::BundlePath, "not-a-path");
     assert!(flow.field_error(FieldId::BundlePath).is_some());
     flow.apply_topology(&mut core, TopologyChoice::StandaloneFullNode);
@@ -170,7 +174,7 @@ fn core_is_source_of_truth_for_identity_user_and_secrets() {
     assert_eq!(core.first_user.username, "alice");
     assert_eq!(core.first_user.home, "/usr/alice");
     flow.set_field_any(&mut core, FieldId::Uid, "1001");
-    assert_eq!(core.first_user.uid, 1001);
+    assert_eq!(core.first_user.uid, "1001");
     flow.set_field_any(&mut core, FieldId::Uid, "0");
     assert!(flow.field_error(FieldId::Uid).is_some());
     flow.set_field_any(&mut core, FieldId::Uid, "1001");
@@ -321,6 +325,9 @@ fn desktop_controls_update_core_validate_and_review_exact_changes() {
             "shell.font.path" => "/lib/font/bit/fixed/unicode.7x13.font",
             "shell.font.fallbackPaths" => "/lib/font/a.ttf",
             "input.scroll.linesPerStep" => "page",
+            "ornaments.defaultTheme" => "moss",
+            "ornaments.pillarLedges" => "screen-bottom",
+            "ornaments.pillarFade" => "smooth-alpha",
             p if p.starts_with("input.mouse.bindings") => "ctrl+right=button2",
             p if p.contains("enable") || p.ends_with("antialias") || p.ends_with("trueColor") => {
                 "true"

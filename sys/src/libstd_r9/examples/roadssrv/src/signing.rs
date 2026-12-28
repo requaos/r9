@@ -14,10 +14,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read;
 
-use crypto::cert::{
-    CERT_SIGN_DOMAIN, CRL_SIGN_DOMAIN, CertFlags, DalekEd25519, Ed25519Signer, Ed25519Verifier,
-    MeshCert, hash_auth_domain,
+use crypto::identity::{
+    AuthorityKey, Domain, IssuerId, KeyId, ParsedCredential, RootPin, Subject, Uid,
 };
+use crypto::key::{DalekEd25519, Ed25519Signer, Ed25519Verifier};
+use crypto::mac::hash_auth_domain;
+use r9_roads::wire::{CERT_SIGN_LABEL, CRL_SIGN_LABEL};
 use zeroize::Zeroizing;
 
 use crate::crl_publisher::{CrlPublisher, PublishedCrl, StagedCrl};
@@ -31,7 +33,7 @@ pub enum SigningError {
     Wire(RoadsWireError),
     Frost(FrostError),
     QuorumRequired,
-    UnauthorizedOperator(u32),
+    UnauthorizedOperator(Uid),
     ProposalNotFound([u8; 16]),
     DuplicateProposal([u8; 16]),
     CeremonyConsumed([u8; 16]),
@@ -80,6 +82,7 @@ pub struct SingleOperatorSigner {
     pub ca_kid: u16,
     pub roads_domain: String,
     pub roads_hash: [u8; 16],
+    pub issuer_id: IssuerId,
     pub ca_pub: [u8; 32],
 }
 
@@ -92,12 +95,19 @@ impl SingleOperatorSigner {
         if seed == [0u8; 32] {
             return Err(SigningError::ZeroSeed);
         }
+        if ca_kid == 0 || KeyId::new(ca_kid).is_err() {
+            return Err(SigningError::Wire(RoadsWireError::InvalidIdentity));
+        }
         let roads_domain = roads_domain.into();
         let ca_pub = DalekEd25519.pubkey_from_seed(&seed);
+        let roads_hash = hash_auth_domain(&roads_domain);
+        let issuer_id = r9_roads::issuer_id_for_domain_hash(&roads_hash)
+            .map_err(|_| SigningError::Wire(RoadsWireError::InvalidIdentity))?;
         Ok(Self {
             seed: Zeroizing::new(seed),
             ca_kid,
-            roads_hash: hash_auth_domain(&roads_domain),
+            roads_hash,
+            issuer_id,
             roads_domain,
             ca_pub,
         })
@@ -107,14 +117,28 @@ impl SingleOperatorSigner {
         &self.seed
     }
 
-    pub fn sign_user_cert(&self, unsigned: &UnsignedRoadsCert) -> Result<MeshCert, SigningError> {
+    pub fn root_pin(&self) -> RootPin {
+        RootPin {
+            domain: Domain(self.roads_hash),
+            key: AuthorityKey {
+                issuer_id: self.issuer_id,
+                kid: KeyId::new(self.ca_kid).expect("validated kid"),
+                ed25519_pub: self.ca_pub,
+            },
+        }
+    }
+
+    pub fn sign_user_cert(
+        &self,
+        unsigned: &UnsignedRoadsCert,
+    ) -> Result<ParsedCredential, SigningError> {
         Ok(unsigned.sign(&DalekEd25519, self.seed_ref())?)
     }
 
     pub fn sign_gateway_cert(
         &self,
         unsigned: &UnsignedRoadsCert,
-    ) -> Result<MeshCert, SigningError> {
+    ) -> Result<ParsedCredential, SigningError> {
         Ok(unsigned.sign(&DalekEd25519, self.seed_ref())?)
     }
 
@@ -131,21 +155,30 @@ impl SingleOperatorSigner {
 
     pub fn encoded_enroll_bundle(
         &self,
-        user_cert: &MeshCert,
-        edge_cert: &MeshCert,
-    ) -> [u8; crate::types::ENROLL_BUNDLE_LEN] {
-        encode_enroll_bundle(self.ca_kid, &self.ca_pub, user_cert, edge_cert)
+        epoch: u16,
+        pop_ttl_secs: u16,
+        user_cert: &ParsedCredential,
+        edge_cert: &ParsedCredential,
+    ) -> Result<Vec<u8>, SigningError> {
+        encode_enroll_bundle(&self.root_pin(), epoch, pop_ttl_secs, user_cert, edge_cert)
+            .map_err(SigningError::Wire)
     }
 
-    pub fn verify_user_cert(&self, cert: &MeshCert) -> bool {
-        cert.cert_flags & CertFlags::AUTHORITY == 0
-            && cert.domain_hash == self.roads_hash
-            && DalekEd25519.verify_strict(
-                &self.ca_pub,
-                CERT_SIGN_DOMAIN,
-                &cert.tbs_bytes(),
-                &cert.signature,
-            )
+    pub fn verify_user_cert(&self, cred: &ParsedCredential) -> bool {
+        let leaf = cred.leaf();
+        matches!(leaf.fields.subject, Subject::User(_))
+            && leaf.fields.reference.domain.0 == self.roads_hash
+            && leaf.fields.reference.issuer_id == self.issuer_id
+            && leaf.fields.issuer_kid == KeyId::new(self.ca_kid).expect("validated kid")
+            && {
+                let raw = leaf.to_bytes();
+                DalekEd25519.verify_strict(
+                    &self.ca_pub,
+                    CERT_SIGN_LABEL,
+                    &raw[..192],
+                    &leaf.signature,
+                )
+            }
     }
 
     pub fn enroll_cert(
@@ -153,23 +186,23 @@ impl SingleOperatorSigner {
         registry: &mut PopRegistry,
         unsigned: &UnsignedRoadsCert,
         pop_deadline_ms: u64,
-    ) -> Result<(MeshCert, crate::pop_registry::IssuedUserRecord), SigningError> {
-        if unsigned.principal_uid == 0 {
+    ) -> Result<(ParsedCredential, crate::pop_registry::IssuedUserRecord), SigningError> {
+        let Some(uid) = unsigned.principal_uid() else {
             return Err(SigningError::Wire(RoadsWireError::InvalidPrincipalUidForRole));
-        }
-        self.stage_cert(registry, unsigned.principal_uid, false, unsigned, pop_deadline_ms)
+        };
+        self.stage_cert(registry, uid, false, unsigned, pop_deadline_ms)
     }
 
-    /// Issues a pairwise leaf whose certificate carries `principal_uid = 0`
-    /// while the vault keeps it attached to the authenticated master UID.
+    /// Issues an unlinkable pairwise leaf (a NODE credential) while the vault
+    /// keeps it attached to the authenticated master UID.
     pub fn enroll_pairwise_cert(
         &self,
         registry: &mut PopRegistry,
-        master_roads_uid: u32,
+        master_roads_uid: Uid,
         unsigned: &UnsignedRoadsCert,
         pop_deadline_ms: u64,
-    ) -> Result<(MeshCert, crate::pop_registry::IssuedUserRecord), SigningError> {
-        if unsigned.principal_uid != 0 {
+    ) -> Result<(ParsedCredential, crate::pop_registry::IssuedUserRecord), SigningError> {
+        if !matches!(unsigned.fields.subject, Subject::Node) {
             return Err(SigningError::Wire(RoadsWireError::InvalidPrincipalUidForRole));
         }
         self.stage_cert(registry, master_roads_uid, true, unsigned, pop_deadline_ms)
@@ -178,26 +211,29 @@ impl SingleOperatorSigner {
     fn stage_cert(
         &self,
         registry: &mut PopRegistry,
-        master_roads_uid: u32,
+        master_roads_uid: Uid,
         is_pairwise: bool,
         unsigned: &UnsignedRoadsCert,
         pop_deadline_ms: u64,
-    ) -> Result<(MeshCert, crate::pop_registry::IssuedUserRecord), SigningError> {
-        let cert = self.sign_user_cert(unsigned)?;
+    ) -> Result<(ParsedCredential, crate::pop_registry::IssuedUserRecord), SigningError> {
+        let cred = self.sign_user_cert(unsigned)?;
+        let bytes = cred.to_bytes().map_err(|_| RoadsWireError::InvalidIdentity)?;
         let record = crate::pop_registry::IssuedUserRecord {
-            serial_id: unsigned.serial_id,
+            serial_id: unsigned.serial_id(),
             master_roads_uid,
             is_pairwise,
-            expected_x25519_pub: unsigned.static_x25519_pub,
-            claims_mask: unsigned.roads_claims_mask,
-            signed_cert_bytes: cert.to_bytes(),
+            expected_x25519_pub: unsigned.fields.static_x25519_pub,
+            groups: unsigned.groups.clone(),
+            domain_hash: unsigned.fields.reference.domain.0,
+            issuer_id: unsigned.fields.reference.issuer_id,
+            signed_credential_bytes: bytes,
             pop_deadline_ms,
             state: crate::pop_registry::SerialLifecycle::PendingPop,
         };
         registry
             .stage_issued(record.clone())
             .map_err(|_| RoadsWireError::InvalidPrincipalUidForRole)?;
-        Ok((cert, record))
+        Ok((cred, record))
     }
 }
 
@@ -246,7 +282,7 @@ pub struct CeremonyStatus {
 /// What a completed ceremony produces.
 #[derive(Clone)]
 enum CeremonyTarget {
-    MeshCert(UnsignedRoadsCert),
+    Certificate(UnsignedRoadsCert),
     Crl(StagedCrl),
 }
 
@@ -273,9 +309,10 @@ pub struct ThresholdSigner {
     pub ca_kid: u16,
     pub roads_domain: String,
     pub roads_hash: [u8; 16],
+    pub issuer_id: IssuerId,
     ca_pub: [u8; 32],
     public: PublicKeyPackage,
-    operators_by_uid: BTreeMap<u32, OperatorBinding>,
+    operators_by_uid: BTreeMap<Uid, OperatorBinding>,
     ceremonies: BTreeMap<[u8; 16], Ceremony>,
 }
 
@@ -284,7 +321,7 @@ impl ThresholdSigner {
         ca_kid: u16,
         roads_domain: impl Into<String>,
         public: PublicKeyPackage,
-        operators: impl IntoIterator<Item = (u32, OperatorBinding)>,
+        operators: impl IntoIterator<Item = (Uid, OperatorBinding)>,
     ) -> Result<Self, SigningError> {
         let roads_domain = roads_domain.into();
         let threshold = public.threshold();
@@ -292,11 +329,13 @@ impl ThresholdSigner {
         if threshold < 2 || threshold > max || max > frost::MAX_PARTICIPANTS {
             return Err(SigningError::Frost(FrostError::InvalidThreshold));
         }
+        if ca_kid == 0 || KeyId::new(ca_kid).is_err() {
+            return Err(SigningError::Wire(RoadsWireError::InvalidIdentity));
+        }
         let mut operators_by_uid = BTreeMap::new();
         let mut ids = BTreeSet::new();
         for (uid, binding) in operators {
-            if uid == 0
-                || uid == r9_rbac::ANON_UID
+            if binding.operator_id == 0
                 || !ids.insert(binding.operator_id)
                 || operators_by_uid.insert(uid, binding).is_some()
             {
@@ -308,9 +347,13 @@ impl ThresholdSigner {
             return Err(SigningError::Frost(FrostError::DuplicateIdentifier));
         }
         let ca_pub = public.ca_pub();
+        let roads_hash = hash_auth_domain(&roads_domain);
+        let issuer_id = r9_roads::issuer_id_for_domain_hash(&roads_hash)
+            .map_err(|_| SigningError::Wire(RoadsWireError::InvalidIdentity))?;
         Ok(Self {
             ca_kid,
-            roads_hash: hash_auth_domain(&roads_domain),
+            roads_hash,
+            issuer_id,
             roads_domain,
             ca_pub,
             public,
@@ -335,39 +378,50 @@ impl ThresholdSigner {
         &self.public
     }
 
-    pub fn operator(&self, caller_uid: u32) -> Option<&OperatorBinding> {
+    pub fn operator(&self, caller_uid: Uid) -> Option<&OperatorBinding> {
         self.operators_by_uid.get(&caller_uid)
     }
 
-    pub fn operators(&self) -> impl Iterator<Item = (u32, &OperatorBinding)> + '_ {
+    pub fn operators(&self) -> impl Iterator<Item = (Uid, &OperatorBinding)> + '_ {
         self.operators_by_uid.iter().map(|(uid, binding)| (*uid, binding))
     }
 
-    /// Stages a `MeshCert` TBS; the message signed is
-    /// `CERT_SIGN_DOMAIN || tbs` so the aggregate verifies as a plain
-    /// `MeshCert` signature.
+    pub fn root_pin(&self) -> RootPin {
+        RootPin {
+            domain: Domain(self.roads_hash),
+            key: AuthorityKey {
+                issuer_id: self.issuer_id,
+                kid: KeyId::new(self.ca_kid).expect("validated kid"),
+                ed25519_pub: self.ca_pub,
+            },
+        }
+    }
+
+    /// Stages a canonical certificate TBS; the message signed is
+    /// `r9 mesh cert\0 || tbs` so the aggregate verifies as a plain
+    /// canonical certificate signature.
     pub fn begin_mesh_cert(
         &mut self,
         req_id: [u8; 16],
         unsigned: UnsignedRoadsCert,
     ) -> Result<CeremonyStatus, SigningError> {
         let tbs = unsigned.to_tbs_bytes()?;
-        let mut message = Vec::with_capacity(CERT_SIGN_DOMAIN.len() + tbs.len());
-        message.extend_from_slice(CERT_SIGN_DOMAIN);
+        let mut message = Vec::with_capacity(CERT_SIGN_LABEL.len() + tbs.len());
+        message.extend_from_slice(CERT_SIGN_LABEL);
         message.extend_from_slice(&tbs);
-        self.begin(req_id, CeremonyTarget::MeshCert(unsigned), message)
+        self.begin(req_id, CeremonyTarget::Certificate(unsigned), message)
     }
 
     /// Stages the publisher's next CRL; the message signed is
-    /// `CRL_SIGN_DOMAIN || tbs`.
+    /// `r9 mesh crl\0 || tbs`.
     pub fn begin_crl(
         &mut self,
         req_id: [u8; 16],
         publisher: &CrlPublisher,
     ) -> Result<CeremonyStatus, SigningError> {
         let staged = publisher.stage_next();
-        let mut message = Vec::with_capacity(CRL_SIGN_DOMAIN.len() + staged.tbs.len());
-        message.extend_from_slice(CRL_SIGN_DOMAIN);
+        let mut message = Vec::with_capacity(CRL_SIGN_LABEL.len() + staged.tbs.len());
+        message.extend_from_slice(CRL_SIGN_LABEL);
         message.extend_from_slice(&staged.tbs);
         self.begin(req_id, CeremonyTarget::Crl(staged), message)
     }
@@ -423,7 +477,7 @@ impl ThresholdSigner {
     /// Round one: an authenticated operator commits a 66-byte nonce.
     pub fn submit_frost_round1(
         &mut self,
-        caller_uid: u32,
+        caller_uid: Uid,
         req_id: [u8; 16],
         commitment_bytes: &[u8],
     ) -> Result<CeremonyStatus, SigningError> {
@@ -481,7 +535,7 @@ impl ThresholdSigner {
     /// accepted share.
     pub fn submit_frost_round2(
         &mut self,
-        caller_uid: u32,
+        caller_uid: Uid,
         req_id: [u8; 16],
         share_bytes: &[u8],
     ) -> Result<Option<[u8; 64]>, SigningError> {
@@ -536,13 +590,13 @@ impl ThresholdSigner {
     }
 
     /// Finalizes a completed certificate ceremony. A second call refuses.
-    pub fn finish_mesh_cert(&mut self, req_id: [u8; 16]) -> Result<MeshCert, SigningError> {
+    pub fn finish_mesh_cert(&mut self, req_id: [u8; 16]) -> Result<ParsedCredential, SigningError> {
         let ceremony =
             self.ceremonies.get_mut(&req_id).ok_or(SigningError::ProposalNotFound(req_id))?;
         if ceremony.consumed {
             return Err(SigningError::CeremonyConsumed(req_id));
         }
-        let CeremonyTarget::MeshCert(unsigned) = ceremony.target else {
+        let CeremonyTarget::Certificate(ref unsigned) = ceremony.target else {
             return Err(SigningError::ProposalNotFound(req_id));
         };
         if ceremony.phase != FrostPhase::Completed {
@@ -551,12 +605,11 @@ impl ThresholdSigner {
         let signature =
             ceremony.signature.ok_or(SigningError::Frost(FrostError::QuorumNotReached))?;
         let tbs = unsigned.to_tbs_bytes()?;
-        if !DalekEd25519.verify_strict(&self.ca_pub, CERT_SIGN_DOMAIN, &tbs, &signature) {
+        if !DalekEd25519.verify_strict(&self.ca_pub, CERT_SIGN_LABEL, &tbs, &signature) {
             return Err(SigningError::Frost(FrostError::InvalidAggregateSignature));
         }
         ceremony.consumed = true;
-        let raw = unsigned.finalize_cert(&signature)?;
-        MeshCert::from_bytes(&raw).map_err(|_| SigningError::Wire(RoadsWireError::InvalidLength))
+        unsigned.credential_with_signature(&signature).map_err(SigningError::Wire)
     }
 
     /// Finalizes a completed CRL ceremony into the publisher.
@@ -584,7 +637,7 @@ impl ThresholdSigner {
         }
         let signature =
             ceremony.signature.ok_or(SigningError::Frost(FrostError::QuorumNotReached))?;
-        if !DalekEd25519.verify_strict(&self.ca_pub, CRL_SIGN_DOMAIN, &staged.tbs, &signature) {
+        if !DalekEd25519.verify_strict(&self.ca_pub, CRL_SIGN_LABEL, &staged.tbs, &signature) {
             return Err(SigningError::Frost(FrostError::InvalidAggregateSignature));
         }
         let staged = staged.clone();
@@ -628,6 +681,13 @@ impl AuthoritySigner {
         }
     }
 
+    pub fn root_pin(&self) -> RootPin {
+        match self {
+            Self::Single(signer) => signer.root_pin(),
+            Self::Threshold(signer) => signer.root_pin(),
+        }
+    }
+
     pub fn mode(&self) -> &'static str {
         match self {
             Self::Single(_) => "single",
@@ -664,7 +724,10 @@ impl AuthoritySigner {
 
     /// Issues a flat leaf immediately in single-operator mode; threshold
     /// mode refuses until a quorum ceremony completes.
-    pub fn sign_user_cert(&self, unsigned: &UnsignedRoadsCert) -> Result<MeshCert, SigningError> {
+    pub fn sign_user_cert(
+        &self,
+        unsigned: &UnsignedRoadsCert,
+    ) -> Result<ParsedCredential, SigningError> {
         match self {
             Self::Single(signer) => signer.sign_user_cert(unsigned),
             Self::Threshold(_) => Err(SigningError::QuorumRequired),
@@ -707,28 +770,49 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crypto::cert::CertFlags;
-    use crypto::noise_ik::Dh25519;
+    use crypto::identity::{Certificate, Domain, Subject, Uid};
+    use crypto::key::{DalekEd25519, Dh25519};
+    use ds::idset64::IdSet64;
+    use r9_roads::wire::CERT_SIGN_LABEL;
+
+    fn set(ids: &[u64]) -> IdSet64 {
+        IdSet64::from_sorted_unique(ids).unwrap()
+    }
+
+    fn uid(value: u64) -> Uid {
+        Uid::new(value).unwrap()
+    }
+
+    fn beacon() -> [u8; 32] {
+        DalekEd25519.pubkey_from_seed(&[0x77; 32])
+    }
 
     #[test]
-    fn issues_flat_leaf_user_and_gateway_certs() {
+    fn issues_flat_leaf_user_and_gateway_credentials() {
         let signer = SingleOperatorSigner::new([0x42u8; 32], 1, "litho-jv.roads").unwrap();
-        let user_pub = crypto::noise_ik::X25519.pubkey_from_secret(&[0x11u8; 32]);
+        let user_pub = crypto::key::X25519.pubkey_from_secret(&[0x11u8; 32]);
         let unsigned = UnsignedRoadsCert::new_user(
             1,
             1,
             100,
             77,
-            500,
-            false,
-            0x0003,
+            uid(500),
+            set(&[0, 1, 63]),
             signer.roads_hash,
             user_pub,
+            beacon(),
         )
         .unwrap();
-        let cert = signer.sign_user_cert(&unsigned).unwrap();
-        assert_eq!(cert.cert_flags, CertFlags::NODE | CertFlags::USER);
-        assert!(signer.verify_user_cert(&cert));
+        let cred = signer.sign_user_cert(&unsigned).unwrap();
+        assert!(matches!(cred.leaf().fields.subject, Subject::User(u) if u == uid(500)));
+        assert!(signer.verify_user_cert(&cred));
+        let raw = cred.leaf().to_bytes();
+        assert!(DalekEd25519.verify_strict(
+            &signer.ca_pub,
+            CERT_SIGN_LABEL,
+            &raw[..192],
+            &cred.leaf().signature,
+        ));
 
         let gateway = UnsignedRoadsCert::new_domain_gateway(
             1,
@@ -736,33 +820,37 @@ mod tests {
             100,
             78,
             signer.roads_hash,
-            crypto::noise_ik::X25519.pubkey_from_secret(&[0x22u8; 32]),
+            crypto::key::X25519.pubkey_from_secret(&[0x22u8; 32]),
+            beacon(),
         )
         .unwrap();
-        let cert = signer.sign_gateway_cert(&gateway).unwrap();
-        assert_eq!(cert.cert_flags, CertFlags::NODE);
-        assert_eq!(cert.principal_uid(), 0);
+        let gateway_cred = signer.sign_gateway_cert(&gateway).unwrap();
+        assert_eq!(gateway_cred.leaf().fields.subject, Subject::Node);
+        assert_eq!(gateway.principal_uid(), None);
+        assert_eq!(gateway.fields.reference.domain, Domain(signer.roads_hash));
     }
 
     #[test]
-    fn rejects_an_authority_leaf_at_the_gate() {
+    fn rejects_an_authority_leaf_and_legacy_image_at_the_gate() {
         let signer = SingleOperatorSigner::new([0x42u8; 32], 1, "litho-jv.roads").unwrap();
-        let mut unsigned = UnsignedRoadsCert::new_user(
+        let unsigned = UnsignedRoadsCert::new_user(
             1,
             1,
             100,
             77,
-            500,
-            false,
-            0,
+            uid(500),
+            set(&[]),
             signer.roads_hash,
             [0x11u8; 32],
+            beacon(),
         )
         .unwrap();
-        unsigned.cert_flags |= CertFlags::AUTHORITY;
-        assert!(matches!(
-            unsigned.to_tbs_bytes(),
-            Err(RoadsWireError::AuthorityFlagForbiddenOnRoads)
-        ));
+        // Canonical certificate payload rejects the retired 152-byte certificate image.
+        let mut bytes = unsigned.to_tbs_bytes().unwrap().to_vec();
+        bytes.resize(152, 0);
+        assert!(Certificate::from_bytes(&bytes).is_err());
+        let mut old = [0u8; 152];
+        old[0] = 1;
+        assert!(Certificate::from_bytes(&old).is_err());
     }
 }

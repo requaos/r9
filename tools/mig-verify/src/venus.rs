@@ -44,7 +44,7 @@ impl VenusMockState {
         Self {
             next_ctx: 1,
             next_handle: 1000,
-            next_res: 1,
+            next_res: 2,
             fence_last: 0,
             fence_completed: 0,
             ..Self::default()
@@ -198,7 +198,7 @@ impl GpuTransport for MockVenusTransport {
                                 .and_then(|word| word.parse().ok())
                                 .ok_or(VenusError::BlobAllocFailed)?;
                             let resource = state.next_res;
-                            state.next_res += 1;
+                            state.next_res += 2;
                             state.blobs.insert(resource, (size, slot));
                             state
                                 .blob_replies

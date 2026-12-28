@@ -19,7 +19,7 @@
 #     sizeMiB ? 1024,           # root Fossil image size (MiB)
 #     budgetMiB ? 128,          # Fossil cache budget passed to mkfossil
 #     indexMiB ? 8,             # index disk size when the configuration names one
-#     signingSeed ? <fixed>,    # 64-hex Ed25519 seed (fixed for reproducibility)
+#     signingSeed ? null,       # 64-hex Ed25519 package-index signing seed; null uses R9_PKG_SIGNING_SEED or the local dev default
 #     extraConfigs ? { },       # { "<root path>.nix" = { module = <node module>; overrides ? [ ... ]; }; }
 #     extraFiles ? { },         # { "<root path>" = <content or file path>; }
 #   } -> derivation
@@ -35,9 +35,9 @@
 { lib, pkgs, toolchain, root ? ../.., system }:
 
 let
-  # Fixed publisher seed: sha256("r9 launch image signing seed").  The same
-  # configuration and closure produce the same index and image bytes.
-  defaultSigningSeed = "19f5563d230328e64a9be99f48f335e936f2eb2a3ccd72de383d13bfb1683991";
+  # Package-index signing material is never embedded in generated Nix.  A
+  # caller may pass signingSeed explicitly or supply R9_PKG_SIGNING_SEED to
+  # the build; omitting both keeps xtask's local development fallback.
   fixedEpoch = "315532800"; # 1980-01-01, the Nix stdenv SOURCE_DATE_EPOCH
 
   fleetLib = import (root + "/nix/lib/eval-r9-fleet.nix") { inherit lib; };
@@ -399,7 +399,7 @@ let
       sizeMiB = args.sizeMiB or 1024;
       budgetMiB = args.budgetMiB or 128;
       indexMiB = args.indexMiB or 8;
-      signingSeed = args.signingSeed or defaultSigningSeed;
+      signingSeed = args.signingSeed or null;
       extraConfigs = args.extraConfigs or { };
       extraFiles = args.extraFiles or { };
       faultDeleteBlob = args._faultDeleteBlob or false;
@@ -555,6 +555,9 @@ let
         builtins.concatStringsSep "/"
           (lib.init (lib.splitString "/" path));
 
+      signingSeedArg =
+        if signingSeed == null then ""
+        else "--signing-seed ${signingSeed}";
       overrideFlags = g:
         lib.concatMapStringsSep " "
           (o: "--override ${lib.escapeShellArg "${o.name}=${o.version}:"}\"$PWD/publish/override-${o.name}.elf\"")
@@ -565,7 +568,7 @@ let
           --only ${lib.escapeShellArg (lib.concatStringsSep "," g.closure)} \
           --out "$PWD/publish/${g.indexFile}" \
           --venti-dir "$PWD/publish/pkgs-store" \
-          --signing-seed ${signingSeed} \
+          ${signingSeedArg} \
           --elf-dir "$PWD/elfs" ${overrideFlags g} \
           > publish/${g.logFile} 2>&1 || {
             ${pkgs.coreutils}/bin/tail -80 publish/${g.logFile} >&2

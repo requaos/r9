@@ -307,6 +307,12 @@ from = "xtask/fixtures/desktop/mesh/glenda.vault"
 mode = "0600"
 
 [[file]]
+path = "/usr/glenda/lib/6b70baddf63ae9a4bca00cba2ac9ef2758a7e95db2e0ab91b76a6b4162fe9b6f"
+source = "workspace"
+from = "xtask/fixtures/desktop/mesh/6b70baddf63ae9a4bca00cba2ac9ef2758a7e95db2e0ab91b76a6b4162fe9b6f"
+mode = "0400"
+
+[[file]]
 path = "/usr/glenda/lib/profile"
 source = "workspace"
 from = "xtask/fixtures/desktop/profile"

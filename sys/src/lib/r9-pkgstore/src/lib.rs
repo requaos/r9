@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use crypto::cert::{DalekEd25519, Ed25519Signer, Ed25519Verifier};
+use crypto::key::{DalekEd25519, Ed25519Signer, Ed25519Verifier};
 use crypto::mac::Blake3;
 use r9_nixcfg::pkgs::PackageRecord;
 use r9_nixcfg::schema::{Arch, NodeSpec};

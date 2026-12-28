@@ -1,0 +1,262 @@
+#!/amd64/bin/rc
+# Canonical export/rexec two-guest fixture: client half (guest B).
+# All state is /tmp (boot ramfs, remounted by newns through #s/tmp).
+# Fresh fixture material lives under /is4; no secret is printed or passed
+# on argv.
+
+path=(/amd64/bin /bin)
+. /is4/meta.rc
+tag=ce-b
+
+fn fail {
+	echo $tag: FAIL $1
+	echo $tag: FAIL $1 >[1=2]
+	exit $1
+}
+
+fn waitpath {
+	n=()
+	while(! test -e $1 && test $#n -lt $2){
+		n=($n x)
+		sleep 1
+	}
+	test -e $1 || fail missing-$1
+}
+
+fn copy_pub {
+	src=$1
+	dst=$2
+	mkdir -p $dst || fail mkdir-$dst
+	for(f in users users.sig policy current.crl node.cred){
+		cp $src/$f $dst/$f || fail cp-$f
+	}
+	if(test -e $src/user.cred)
+		cp $src/user.cred $dst/user.cred || fail cp-usercred
+}
+
+fn update_local {
+	name=$1
+	copy_pub /is4/publication/$name/ada /tmp/pub-ada
+	copy_pub /is4/publication/$name/ada_import /tmp/pub-ada-import
+	copy_pub /is4/publication/$name/parent /tmp/pub-parent
+	copy_pub /is4/publication/$name/imp /tmp/pub-imp
+	cp /is4/receipts/$name.ack /tmp/current || fail local-ack
+}
+
+fn start_profile {
+	conf=$1
+	blob=$2
+	/amd64/bin/factotum -P /is4/profiles/$conf -m /mnt < /is4/keys/$blob || fail factotum-$conf
+	waitpath /mnt/factotum/rpc 30
+}
+
+fn expect_file {
+	echo -n $2 > /tmp/expect.val || fail expect-write
+	cmp $1 /tmp/expect.val || fail content-$1
+}
+
+fn mount_export {
+	echo mount $1 $2 $3 $user $4 $5 >'#m/ctl' || fail mount-$5
+}
+
+fn wait_status {
+	# $1 status file, $2 bounded iterations
+	n=()
+	while(! test -e $1 && test $#n -lt $2){
+		n=($n x)
+		sleep 1
+	}
+	test -e $1 || fail missing-status-$1
+}
+
+if(~ $1 setup){
+	echo -n ada > /dev/hostowner || fail hostowner
+	uname=`{cat /dev/user}
+	~ $uname $user || fail user-$uname
+
+	update_local initial
+	mkdir -p /tmp/f-parent /tmp/f-ada-import /tmp/f-imp /tmp/n/exp /tmp/n/exp2 /tmp/n/exp-quota /tmp/n/exp-rebind || fail mkdir
+
+	bind -a '#l' /net || fail bind-loopback
+	bind -a '#I' /net || fail bind-ip
+	/amd64/bin/ip/ipconfig ether /net/ether0 add 169.254.9.2 255.255.0.0 || fail ipconfig
+
+	/amd64/bin/factotum -P /is4/profiles/ada.conf -m /mnt < /is4/keys/ada.keyblob || fail factotum-ada
+	waitpath /mnt/factotum/rpc 30
+	/amd64/bin/factotum -P /is4/profiles/parent.conf -m /tmp/f-parent < /is4/keys/parent.keyblob || fail factotum-parent
+	waitpath /tmp/f-parent/factotum/rpc 30
+	/amd64/bin/factotum -P /is4/profiles/ada-import.conf -m /tmp/f-ada-import < /is4/keys/ada-import.keyblob || fail factotum-ada-import
+	waitpath /tmp/f-ada-import/factotum/rpc 30
+	echo $tag: SETUP-OK
+	exit 0
+}
+
+if(~ $1 export-initial){
+	mount_export 17011 cpu /mnt/factotum/rpc 169.254.9.1 /tmp/n/exp
+	sleep 1
+	expect_file /tmp/n/exp/base.txt base-file
+	expect_file /tmp/n/exp/sub/inner.txt nested-file
+	expect_file /tmp/n/exp/sub/union/from-a union-a
+	expect_file /tmp/n/exp/sub/union/from-b union-b
+	expect_file /tmp/n/exp/sub/mem/mem.txt nested-mem
+	echo -n created > /tmp/n/exp/new.txt || fail create
+	expect_file /tmp/n/exp/new.txt created
+	mkdir /tmp/n/exp/dir1 || fail mkdir-remote
+	echo -n inside > /tmp/n/exp/dir1/inside || fail write-inside
+	mv /tmp/n/exp/dir1/inside /tmp/n/exp/dir1/renamed || fail rename
+	expect_file /tmp/n/exp/dir1/renamed inside
+	chmod 600 /tmp/n/exp/new.txt || fail chmod
+	rm /tmp/n/exp/new.txt || fail remove
+	if(test -e /tmp/n/exp/new.txt)
+		fail remove-visible
+	if(cat /tmp/n/exp/missing >/dev/null >[2]/dev/null)
+		fail missing-readable
+	echo $tag: EXPORT-OK
+	exit 0
+}
+
+if(~ $1 export-after-mutate){
+	if(test -e /tmp/n/exp/sub/union/from-late)
+		fail late-bind-expanded-export
+	expect_file /tmp/n/exp/sub/union/from-a union-a
+	expect_file /tmp/n/exp/sub/union/from-b union-b
+	echo $tag: ISOLATION-OK
+	exit 0
+}
+
+if(~ $1 clients-rebind-ok){
+	mount_export 17011 cpu /tmp/f-parent/factotum/rpc 169.254.9.1 /tmp/n/exp2
+	sleep 1
+	expect_file /tmp/n/exp2/base.txt base-file
+	echo -n two > /tmp/n/exp2/two.txt || fail client2-write
+	expect_file /tmp/n/exp/two.txt two
+	echo -n one > /tmp/n/exp/one.txt || fail client1-write
+	expect_file /tmp/n/exp2/one.txt one
+	echo rebind 1 169.254.9.1 17011 >'#m/ctl' || fail rebind
+	sleep 1
+	expect_file /tmp/n/exp2/base.txt base-file
+	echo -n rebound > /tmp/n/exp/rebound.txt || fail rebind-write
+	expect_file /tmp/n/exp2/rebound.txt rebound
+	echo $tag: CLIENTS-REBIND-OK
+	exit 0
+}
+
+if(~ $1 demote){
+	expect_file /tmp/n/exp/base.txt base-file
+	if(echo -n blocked | tee /tmp/n/exp/after-demote.txt > /dev/null)
+		fail write-allowed-after-demote
+	echo $tag: DEMOTE-OK
+	exit 0
+}
+
+if(~ $1 quota){
+	expect_file /tmp/n/exp/base.txt base-file
+	if(dd -if /dev/zero -of /tmp/n/exp/quota.bin -bs 4096 -count 1 >/tmp/quota.out >[2=1])
+		fail quota-not-enforced
+	echo $tag: QUOTA-OK
+	exit 0
+}
+
+if(~ $1 rexec-io){
+	echo -n stdin-data > /tmp/rx.in || fail rx-in
+	/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 /amd64/bin/cat < /tmp/rx.in > /tmp/rx.out >[2]/tmp/rx.err
+	if(! ~ $status '')
+		fail rx-cat-status-$status
+	expect_file /tmp/rx.out stdin-data
+	if(grep -s . /tmp/rx.err)
+		fail rx-cat-stderr
+	/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo out; /amd64/bin/echo err >[2=1]; exit 7' > /tmp/rx2.out >[2]/tmp/rx2.err
+	if(! ~ $status 7)
+		fail rx-exit-status-$status
+	expect_file /tmp/rx2.out out
+	expect_file /tmp/rx2.err err
+	echo $tag: REXEC-IO-OK
+	exit 0
+}
+
+if(~ $1 rexec-concurrent){
+	/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo -n one > /tmp/rexec-conc-one; sleep 2; /amd64/bin/cat /tmp/rexec-conc-one' > /tmp/rx-c1.out >[2]/tmp/rx-c1.err &
+	/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo -n two > /tmp/rexec-conc-two; sleep 2; /amd64/bin/cat /tmp/rexec-conc-two' > /tmp/rx-c2.out >[2]/tmp/rx-c2.err &
+	sleep 4
+	expect_file /tmp/rx-c1.out one
+	expect_file /tmp/rx-c2.out two
+	echo $tag: REXEC-CONCURRENT-OK
+	exit 0
+}
+
+if(~ $1 rexec-unauthorized){
+	start_profile ada-import.conf ada-import.keyblob
+	if(/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo -n spawned > /tmp/rexec-unauthorized-spawned' > /tmp/unauth.out >[2]/tmp/unauth.err)
+		fail unauthorized-allowed
+	echo $tag: UNAUTH-OK
+	exit 0
+}
+
+if(~ $1 start-leaf-active){
+	start_profile ada.conf ada.keyblob
+	expect_file /tmp/n/exp/base.txt base-file
+	{
+		/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo started > /tmp/rexec-leaf-active; while(true){ /amd64/bin/echo tick >> /tmp/rexec-leaf-active; sleep 1 }; /amd64/bin/echo done > /tmp/rexec-leaf-active.done' > /tmp/leaf-rx.out >[2]/tmp/leaf-rx.err
+		if(~ $status '')
+			echo ZERO > /tmp/leaf-rx.status
+		if not
+			echo $status > /tmp/leaf-rx.status
+	} &
+	sleep 1
+	echo $tag: LEAF-ACTIVE-OK
+	exit 0
+}
+
+if(~ $1 check-leaf-revoked){
+	wait_status /tmp/leaf-rx.status 40
+	st=`{cat /tmp/leaf-rx.status}
+	~ $st ZERO && fail leaf-rx-exit-zero
+	if(cat /tmp/n/exp/base.txt >/dev/null >[2]/dev/null)
+		fail mount-readable-after-leaf-revoke
+	echo $tag: REV-LEAF-OK
+	exit 0
+}
+
+if(~ $1 start-parent-active){
+	start_profile parent.conf parent.keyblob
+	{
+		/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo started > /tmp/rexec-parent-active; while(true){ /amd64/bin/echo tick >> /tmp/rexec-parent-active; sleep 1 }; /amd64/bin/echo done > /tmp/rexec-parent-active.done' > /tmp/parent-rx.out >[2]/tmp/parent-rx.err
+		if(~ $status '')
+			echo ZERO > /tmp/parent-rx.status
+		if not
+			echo $status > /tmp/parent-rx.status
+	} &
+	sleep 1
+	echo $tag: PARENT-ACTIVE-OK
+	exit 0
+}
+
+if(~ $1 check-parent-revoked){
+	wait_status /tmp/parent-rx.status 40
+	st=`{cat /tmp/parent-rx.status}
+	~ $st ZERO && fail parent-rx-exit-zero
+	echo $tag: REV-PARENT-OK
+	exit 0
+}
+
+if(~ $1 check-uid-revoked){
+	if(/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo -n spawned > /tmp/rexec-uid-spawned' > /tmp/uid.out >[2]/tmp/uid.err)
+		fail uid-revoked-allowed
+	echo $tag: REV-UID-OK
+	exit 0
+}
+
+if(~ $1 negative-legacy){
+	if(/amd64/bin/rx -e -l $user -k 'profile=cpu' net!169.254.9.1!17009 /amd64/bin/echo legacy >/dev/null >[2]/dev/null)
+		fail rx-legacy-accepted
+	if(/amd64/bin/rexexec dom=$domain service=rexec user=$user uid=$uid profile=cpu rpc=/mnt/factotum/rpc publication=/tmp/pub-server receipt=/tmp/current witness=$witness node_digest=$nodedigest epoch_floor=1 crl=/tmp/legacy </dev/null >/dev/null >[2]/dev/null)
+		fail rexexec-crl-accepted
+	if(/amd64/bin/rexexec dom=$domain service=rexec user=$user uid=$uid profile=cpu rpc=/mnt/factotum/rpc publication=/tmp/pub-server receipt=/tmp/current witness=$witness node_digest=$nodedigest epoch_floor=1 required_groups=cpu_access </dev/null >/dev/null >[2]/dev/null)
+		fail rexexec-groups-accepted
+	if(test -e /tmp/legacy-spawned)
+		fail legacy-spawned
+	echo $tag: NEGATIVE-OK
+	exit 0
+}
+
+fail usage

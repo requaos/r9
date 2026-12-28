@@ -7,6 +7,7 @@ use crypto::identity::{
     BundledCertificate, CertificateFields, CertificateRef, Domain, IssuerId, KeyId,
     ParsedCredential, Serial, Subject, Uid,
 };
+use crypto::key::{DalekEd25519, Ed25519Signer};
 use ds::idset64::IdSet64;
 use migd::engine::{BeginRequest, MigError, MigTarget};
 use migd::migration_wire::{
@@ -166,18 +167,21 @@ fn clone_begin_stage_snapshot_commit_over_the_tree() {
     let status = read_all(&mut fs, &mut status);
     assert!(status.contains("staged_pages=2"), "{status}");
 
-    let header = ProcSnapHeader {
-        arch: MigArch::X86_64,
-        proc_sec_flags: 0,
-        pid: 42,
-        thread_count: 1,
-        fd_count: 0,
-        ns_mount_count: 0,
-        ureg_blob_bytes: 0,
-        ns_blob_bytes: 0,
-    };
-    let mut snap_bytes = [0u8; ProcSnapHeader::LEN];
-    header.encode(&mut snap_bytes).expect("snap header");
+    let block = login_block();
+    let snap_bytes = port::proc_mig::encode_proc_snap(
+        &ProcSnapData {
+            arch: MigArch::X86_64,
+            pid: 42,
+            sec_flags: 0,
+            frozen: true,
+            threads: vec![ProcSnapThread { slot: 0, regs: vec![1; 8], stack: Vec::new() }],
+            fds: Vec::new(),
+            ns_mounts: Vec::new(),
+            ext: None,
+        },
+        &block,
+    )
+    .expect("canonical snapshot");
     let mut snap = open(&mut fs, &[b"sessions", b"1", b"snap"], OWRITE);
     write_all(&mut fs, &mut snap, &snap_bytes);
 
@@ -268,19 +272,21 @@ fn reclaim_then_commit_with_a_stateful_handle() {
             chan_untrusted_wire: false,
         },
     };
-    let header = ProcSnapHeader {
-        arch: MigArch::X86_64,
-        proc_sec_flags: 0,
-        pid: 9,
-        thread_count: 1,
-        fd_count: 1,
-        ns_mount_count: 0,
-        ureg_blob_bytes: 0,
-        ns_blob_bytes: 0,
-    };
-    let mut snap_bytes = vec![0u8; ProcSnapHeader::LEN + SnapFdRecord::LEN];
-    header.encode(&mut snap_bytes[..ProcSnapHeader::LEN]).unwrap();
-    record.encode(&mut snap_bytes[ProcSnapHeader::LEN..]).unwrap();
+    let block = login_block();
+    let snap_bytes = port::proc_mig::encode_proc_snap(
+        &ProcSnapData {
+            arch: MigArch::X86_64,
+            pid: 9,
+            sec_flags: 0,
+            frozen: true,
+            threads: vec![ProcSnapThread { slot: 0, regs: vec![1; 8], stack: Vec::new() }],
+            fds: vec![record],
+            ns_mounts: Vec::new(),
+            ext: None,
+        },
+        &block,
+    )
+    .expect("canonical snapshot");
     let mut snap = open(&mut fs, &[b"sessions", b"1", b"snap"], OWRITE);
     write_all(&mut fs, &mut snap, &snap_bytes);
 
@@ -398,9 +404,21 @@ fn commit_without_reclaim_ram_overflow_snap_oom_and_unopened_new_are_rejected() 
             chan_untrusted_wire: false,
         },
     };
-    let mut snap_bytes = vec![0u8; ProcSnapHeader::LEN + SnapFdRecord::LEN];
-    trunc_header.encode(&mut snap_bytes[..ProcSnapHeader::LEN]).unwrap();
-    record.encode(&mut snap_bytes[ProcSnapHeader::LEN..]).unwrap();
+    let block = login_block();
+    let snap_bytes = port::proc_mig::encode_proc_snap(
+        &ProcSnapData {
+            arch: MigArch::X86_64,
+            pid: 9,
+            sec_flags: 0,
+            frozen: true,
+            threads: vec![ProcSnapThread { slot: 0, regs: vec![1; 8], stack: Vec::new() }],
+            fds: vec![record],
+            ns_mounts: Vec::new(),
+            ext: None,
+        },
+        &block,
+    )
+    .expect("canonical snapshot");
     write_all(&mut fs, &mut snap, &snap_bytes);
 
     let mut ctl = open(&mut fs, &[b"sessions", b"1", b"ctl"], OWRITE);
@@ -426,6 +444,10 @@ fn a_snapshot_too_long_for_one_write_is_refused_naming_its_size() {
         &mut new,
         format!("begin arch=x86_64 pid=9 sec_flags=0 mm_epoch=1 key={}\n", key_hex()).as_bytes(),
     );
+    let block = login_block();
+    let thread = ProcSnapThread { slot: 0, regs: vec![1; 8], stack: Vec::new() };
+    let mut ureg = Vec::new();
+    thread.encode(&mut ureg).unwrap();
     let snapshot = |count: u32, path_len: usize| {
         let mut ns_blob = Vec::new();
         for i in 0..count {
@@ -442,12 +464,14 @@ fn a_snapshot_too_long_for_one_write_is_refused_naming_its_size() {
             thread_count: 1,
             fd_count: 0,
             ns_mount_count: count,
-            ureg_blob_bytes: 0,
+            ureg_blob_bytes: ureg.len() as u32,
             ns_blob_bytes: ns_blob.len() as u32,
         };
         let mut bytes = vec![0u8; ProcSnapHeader::LEN];
-        header.encode(&mut bytes).unwrap();
+        header.encode_identity(&mut bytes, block.len() as u32).unwrap();
+        bytes.extend_from_slice(&ureg);
         bytes.extend_from_slice(&ns_blob);
+        bytes.extend_from_slice(&block);
         bytes
     };
 
@@ -485,6 +509,7 @@ fn login_block() -> Vec<u8> {
         valid_from: 1,
         expires: 12,
         static_x25519_pub: [11; 32],
+        beacon_signing_pub: DalekEd25519.pubkey_from_seed(&[55; 32]),
     };
     let groups = IdSet64::from_sorted_unique(&[0, 63, 64, 4294967297]).unwrap();
     let leaf = BundledCertificate::sign(fields, &groups, &[33; 32]).unwrap();
@@ -580,9 +605,9 @@ impl MigTarget for RecordingTarget {
 }
 
 #[test]
-fn segments_and_full_v3_raw_snapshot_are_forwarded_verbatim() {
-    use port::migration_wire::{DirtySegmentDesc, PSNAP_WIRE_V3, SEG_FLAG_EXEC, SEG_FLAG_READ};
-    use port::proc_mig::encode_identified;
+fn segments_and_canonical_raw_snapshot_are_forwarded_verbatim() {
+    use port::migration_wire::{DirtySegmentDesc, SEG_FLAG_EXEC, SEG_FLAG_READ};
+    use port::proc_mig::encode_proc_snap;
 
     let target = RecordingTarget::new(MigArch::X86_64, 4096);
     let mut fs = MigFs::new(target);
@@ -632,8 +657,7 @@ fn segments_and_full_v3_raw_snapshot_are_forwarded_verbatim() {
         ext: None,
     };
     let block = login_block();
-    let principal = ParsedLogin::decode(&block).unwrap().login;
-    let raw = encode_identified(&snapshot_data, PSNAP_WIRE_V3, Some(principal)).unwrap();
+    let raw = encode_proc_snap(&snapshot_data, &block).unwrap();
     let mut snap = open(&mut fs, &[b"sessions", b"1", b"snap"], OWRITE);
     write_all(&mut fs, &mut snap, &raw);
     assert_eq!(fs.target().raw_snapshots, vec![(1, raw)]);

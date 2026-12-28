@@ -86,6 +86,7 @@ let
           aarch64 = supply "initrd-install-a64";
         };
         domctl = supply "domctl";
+        meshsetup = supply "meshsetup";
       };
     } {
       file = builtins.getEnv "R9_VM_FILE";

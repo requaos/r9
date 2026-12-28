@@ -26,7 +26,8 @@ pub use crate::fid::{STATELESS_CAP_LEN, StatefulHandle, StatelessCap, Volatility
 // ---------------------------------------------------------------------------
 
 pub const R9_DIRTY_MAGIC: [u8; 8] = *b"R9DIRTY1";
-pub const R9_PSNAP_MAGIC: [u8; 8] = *b"R9PSNAP1";
+/// Canonical identity-bearing process snapshot magic (`R9PSNAP\0`).
+pub const PSNAP_IDENTITY_MAGIC: [u8; 8] = *b"R9PSNAP\0";
 pub const R9_GPUST_MAGIC: [u8; 8] = *b"R9GPUST1";
 pub const R9_VENUS_MAGIC: [u8; 8] = *b"R9VENUS1";
 pub const R9_VMSNP_MAGIC: [u8; 8] = *b"R9VMSNP1";
@@ -76,9 +77,12 @@ pub const MAX_ROARING_STREAM_BYTES: u32 = 8 * 1024 * 1024;
 pub const MAX_SNAP_THREADS: u16 = 256;
 pub const MAX_SNAP_FDS: u16 = 4096;
 pub const MAX_SNAP_NS_MOUNTS: u16 = 8192;
-/// The longest `R9PSNAP1` stream: the target installs a snapshot in one
+/// The longest `R9PSNAP\0` stream: the target installs a snapshot in one
 /// Twrite, and devmnt's msize ceiling is 1 MiB less IOHDRSZ (24).
 pub const MAX_SNAP_BYTES: u32 = 1024 * 1024 - 24;
+/// Minimum and maximum canonical `R9LOGIN\0` identity block lengths.
+pub const PSNAP_MIN_IDENTITY_BYTES: u32 = crypto::identity::login::HEADER as u32;
+pub const PSNAP_MAX_IDENTITY_BYTES: u32 = crypto::identity::login::MAX_BYTES as u32;
 pub const MAX_GPU_RESOURCES: u32 = 4096;
 pub const MAX_VENUS_REPLAY_BYTES: u32 = 16 * 1024 * 1024;
 pub const MAX_VM_VCPUS: u16 = 64;
@@ -523,27 +527,10 @@ impl RoaringContainerHdr {
 // 2. Process snapshot (`/proc/<pid>/snap`)
 // ---------------------------------------------------------------------------
 
-/// `R9PSNAP1` header versions: 1 carries u16 fd and mount counts at 22 and
-/// 24; 2 carries them as u32 at 36 and 40 (22..28 zero).  The records are
-/// the same in both: their u32 mount slots keep the high half in bytes v1
-/// reserved as zero, so every v1 record is a v2 record.
-pub const PSNAP_WIRE_V1: u16 = 1;
-pub const PSNAP_WIRE_VERSION: u16 = 2;
-/// Only identity-aware consumers can account for the mandatory v3 trailer.
-pub const PSNAP_WIRE_V3: u16 = 3;
-
-fn check_login_size(version: u16, len: u32) -> Result<(), MigWireError> {
-    use crypto::identity::login::{HEADER, MAX_BYTES};
-    if version == PSNAP_WIRE_V3 {
-        if !(HEADER..=MAX_BYTES).contains(&(len as usize)) {
-            return Err(MigWireError::CountExceedsCeiling { count: len, max: MAX_BYTES as u32 });
-        }
-    } else if len != 0 {
-        return Err(MigWireError::NonZeroReserved);
-    }
-    Ok(())
-}
-
+/// The 64-byte canonical identity-bearing `R9PSNAP\0` header. Bytes 8..10,
+/// 22..28, and 48..64 are reserved zero; 44..48 carries the mandatory trailing
+/// `R9LOGIN\0` identity block length (validated by [`Self::encode_identity`] /
+/// [`Self::decode_with_identity`]).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ProcSnapHeader {
     pub arch: MigArch,
@@ -556,115 +543,100 @@ pub struct ProcSnapHeader {
     pub ns_blob_bytes: u32,
 }
 
+fn check_identity_len(len: u32) -> Result<(), MigWireError> {
+    if !(PSNAP_MIN_IDENTITY_BYTES..=PSNAP_MAX_IDENTITY_BYTES).contains(&len) {
+        return Err(MigWireError::CountExceedsCeiling {
+            count: len,
+            max: PSNAP_MAX_IDENTITY_BYTES,
+        });
+    }
+    Ok(())
+}
+
 impl ProcSnapHeader {
     pub const LEN: usize = 64;
 
+    /// Encode a standalone canonical header with the minimum identity-length
+    /// placeholder. Complete snapshots use [`Self::encode_identity`].
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, MigWireError> {
-        self.encode_as(out, PSNAP_WIRE_VERSION)
+        self.encode_identity(out, PSNAP_MIN_IDENTITY_BYTES)
     }
 
-    /// Encode as `version` (a v1 header for an older peer refuses counts
-    /// past u16).
-    pub fn encode_as(&self, out: &mut [u8], version: u16) -> Result<usize, MigWireError> {
-        if version == PSNAP_WIRE_V3 {
-            return Err(MigWireError::UnsupportedVersion(version));
-        }
-        self.encode_envelope(out, version, 0)
-    }
-
-    pub(crate) fn encode_envelope(&self, out: &mut [u8], version: u16, login_bytes: u32) -> Result<usize, MigWireError> {
-        check_login_size(version, login_bytes)?;
+    /// Write the canonical header with `identity_bytes` as the mandatory trailing
+    /// `R9LOGIN\0` block length.
+    pub fn encode_identity(&self, out: &mut [u8], identity_bytes: u32) -> Result<usize, MigWireError> {
+        check_identity_len(identity_bytes)?;
         if out.len() < Self::LEN {
             return Err(MigWireError::BufferTooSmall { needed: Self::LEN, got: out.len() });
         }
         self.validate()?;
 
         out[..Self::LEN].fill(0);
-        out[0..8].copy_from_slice(&R9_PSNAP_MAGIC);
-        out[8..10].copy_from_slice(&version.to_le_bytes());
+        out[0..8].copy_from_slice(&PSNAP_IDENTITY_MAGIC);
+        out[8..10].copy_from_slice(&0u16.to_le_bytes());
         out[10..12].copy_from_slice(&(self.arch as u16).to_le_bytes());
         out[12..16].copy_from_slice(&self.proc_sec_flags.to_le_bytes());
         out[16..20].copy_from_slice(&self.pid.to_le_bytes());
         out[20..22].copy_from_slice(&self.thread_count.to_le_bytes());
-        match version {
-            PSNAP_WIRE_V1 => {
-                let narrow = |n: u32| {
-                    u16::try_from(n).map_err(|_| MigWireError::CountExceedsCeiling { count: n, max: u16::MAX as u32 })
-                };
-                out[22..24].copy_from_slice(&narrow(self.fd_count)?.to_le_bytes());
-                out[24..26].copy_from_slice(&narrow(self.ns_mount_count)?.to_le_bytes());
-            }
-            PSNAP_WIRE_VERSION | PSNAP_WIRE_V3 => {
-                out[36..40].copy_from_slice(&self.fd_count.to_le_bytes());
-                out[40..44].copy_from_slice(&self.ns_mount_count.to_le_bytes());
-                if version == PSNAP_WIRE_V3 {
-                    out[44..48].copy_from_slice(&login_bytes.to_le_bytes());
-                }
-            }
-            v => return Err(MigWireError::UnsupportedVersion(v)),
-        }
         out[28..32].copy_from_slice(&self.ureg_blob_bytes.to_le_bytes());
         out[32..36].copy_from_slice(&self.ns_blob_bytes.to_le_bytes());
+        out[36..40].copy_from_slice(&self.fd_count.to_le_bytes());
+        out[40..44].copy_from_slice(&self.ns_mount_count.to_le_bytes());
+        out[44..48].copy_from_slice(&identity_bytes.to_le_bytes());
         Ok(Self::LEN)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, MigWireError> {
-        Self::decode_versioned(buf).map(|(hdr, _)| hdr)
+        Self::decode_with_identity(buf).map(|(hdr, _)| hdr)
     }
 
-    /// The whole stream's length as this header declares it.
+    /// Decode the canonical identity-bearing header and return its mandatory
+    /// trailing `R9LOGIN\0` identity block length.
+    pub fn decode_with_identity(buf: &[u8]) -> Result<(Self, u32), MigWireError> {
+        if buf.len() < Self::LEN {
+            return Err(MigWireError::BufferTooSmall { needed: Self::LEN, got: buf.len() });
+        }
+        if buf[0..8] != PSNAP_IDENTITY_MAGIC {
+            return Err(MigWireError::BadMagic);
+        }
+        check_all_zero(&buf[8..10])?;
+        check_all_zero(&buf[22..28])?;
+        check_all_zero(&buf[48..64])?;
+        let identity_bytes = read_u32_le(buf, 44);
+        check_identity_len(identity_bytes)?;
+        let hdr = Self {
+            arch: MigArch::from_u16(read_u16_le(buf, 10))?,
+            proc_sec_flags: read_u32_le(buf, 12),
+            pid: read_u32_le(buf, 16),
+            thread_count: read_u16_le(buf, 20),
+            fd_count: read_u32_le(buf, 36),
+            ns_mount_count: read_u32_le(buf, 40),
+            ureg_blob_bytes: read_u32_le(buf, 28),
+            ns_blob_bytes: read_u32_le(buf, 32),
+        };
+        hdr.validate()?;
+        Ok((hdr, identity_bytes))
+    }
+
+    /// Decode the canonical identity-bearing header (no legacy versions).
+    pub fn decode_identity(buf: &[u8]) -> Result<Self, MigWireError> {
+        Self::decode(buf)
+    }
+
+    /// The process-data stream length (header + threads + fds + namespace blob).
     pub fn stream_len(&self) -> u64 {
+        self.data_len()
+    }
+
+    pub fn data_len(&self) -> u64 {
         Self::LEN as u64
             + self.ureg_blob_bytes as u64
             + self.fd_count as u64 * SnapFdRecord::LEN as u64
             + self.ns_blob_bytes as u64
     }
 
-    /// The header and the version it was written as (1 or 2).
-    pub fn decode_versioned(buf: &[u8]) -> Result<(Self, u16), MigWireError> {
-        // Header-only consumers (including migd) must not discard an identity.
-        if buf.len() >= Self::LEN && buf[..8] == R9_PSNAP_MAGIC && read_u16_le(buf, 8) == PSNAP_WIRE_V3 {
-            return Err(MigWireError::UnsupportedVersion(PSNAP_WIRE_V3));
-        }
-        let (hdr, ver, _) = Self::decode_envelope(buf)?;
-        Ok((hdr, ver))
-    }
-
-    pub(crate) fn decode_envelope(buf: &[u8]) -> Result<(Self, u16, u32), MigWireError> {
-        if buf.len() < Self::LEN {
-            return Err(MigWireError::BufferTooSmall { needed: Self::LEN, got: buf.len() });
-        }
-        if buf[0..8] != R9_PSNAP_MAGIC {
-            return Err(MigWireError::BadMagic);
-        }
-        let ver = read_u16_le(buf, 8);
-        let (fd_count, ns_mount_count) = match ver {
-            PSNAP_WIRE_V1 => {
-                check_all_zero(&buf[26..28])?;
-                check_all_zero(&buf[36..64])?;
-                (read_u16_le(buf, 22) as u32, read_u16_le(buf, 24) as u32)
-            }
-            PSNAP_WIRE_VERSION | PSNAP_WIRE_V3 => {
-                check_all_zero(&buf[22..28])?;
-                check_all_zero(&buf[48..64])?;
-                check_login_size(ver, read_u32_le(buf, 44))?;
-                (read_u32_le(buf, 36), read_u32_le(buf, 40))
-            }
-            v => return Err(MigWireError::UnsupportedVersion(v)),
-        };
-
-        let hdr = Self {
-            arch: MigArch::from_u16(read_u16_le(buf, 10))?,
-            proc_sec_flags: read_u32_le(buf, 12),
-            pid: read_u32_le(buf, 16),
-            thread_count: read_u16_le(buf, 20),
-            fd_count,
-            ns_mount_count,
-            ureg_blob_bytes: read_u32_le(buf, 28),
-            ns_blob_bytes: read_u32_le(buf, 32),
-        };
-        hdr.validate()?;
-        Ok((hdr, ver, read_u32_le(buf, 44)))
+    pub fn total_len(&self, identity_bytes: u32) -> u64 {
+        self.data_len().saturating_add(identity_bytes as u64)
     }
 
     pub fn validate(&self) -> Result<(), MigWireError> {
@@ -673,6 +645,9 @@ impl ProcSnapHeader {
         }
         if (self.proc_sec_flags & (PROC_SEC_PRIVATE | PROC_SEC_NOSWAP)) != 0 {
             return Err(MigWireError::NonMigratablePrivateProcess);
+        }
+        if self.pid == 0 {
+            return Err(MigWireError::Wire("proc_mig: invalid snapshot pid"));
         }
         if self.thread_count == 0 || self.thread_count > MAX_SNAP_THREADS {
             return Err(MigWireError::CountExceedsCeiling {

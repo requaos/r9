@@ -1,7 +1,8 @@
-//! Explicit r9mesh3 terminal bootstrap. Long-lived keys stay behind the local RPC.
+//! Explicit canonical `r9mesh\0\0` terminal bootstrap. Long-lived keys stay
+//! behind the local protected Factotum profile.
 
 use super::{Exchange, Kind, Rpc};
-use r9term_proto::handshake::{BootstrapSecrets, TerminalBootstrap, TerminalIdentity};
+use r9term_proto::handshake::{TerminalBootstrap, TerminalIdentity};
 use std::io::{Read, Write};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ pub fn profile(name: &str) -> Result<String, String> {
     if !(1..=64).contains(&name.len())
         || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
     {
-        return Err("invalid v2 profile".into());
+        return Err("invalid profile".into());
     }
     Ok(format!("profile={name}"))
 }
@@ -25,22 +26,6 @@ pub struct Channel {
     pub peer: [u8; 16],
     pub msize: u32,
     identity: TerminalIdentity,
-}
-
-impl From<BootstrapSecrets> for Channel {
-    fn from(old: BootstrapSecrets) -> Self {
-        Self {
-            session_secret: old.session_secret,
-            token: Zeroizing::new(old.cap_grant.cap_token),
-            h0: old.h0,
-            peer: old.peer_node_id,
-            msize: old.negotiated_msize,
-            identity: TerminalIdentity::Legacy {
-                uid: u32::from_le_bytes(old.cap_grant.principal_uid_le),
-                groups: u64::from_le_bytes(old.cap_grant.groups_mask_le),
-            },
-        }
-    }
 }
 
 impl Channel {
@@ -67,7 +52,7 @@ pub fn dial(
         || user.is_empty()
         || user.chars().any(char::is_control)
     {
-        return Err("invalid v2 terminal request".into());
+        return Err("invalid terminal request".into());
     }
     let stop = AtomicBool::new(false);
     let exchange = Exchange::new(conn, Instant::now() + Duration::from_secs(60), &stop);
