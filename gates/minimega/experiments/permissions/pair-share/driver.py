@@ -605,10 +605,8 @@ fact_ok=0
 ident_ok=0
 if(/bin/test -e /mnt/factotum/ctl){{
     fact_ok=1
-    for(line in `{{/bin/cat /mnt/factotum/ctl}}){{
-        if(~ $line '*proto=mesh_id*')
-            ident_ok=1
-    }}
+    if(/bin/grep -s 'proto=mesh_id' /mnt/factotum/ctl >/dev/null)
+        ident_ok=1
 }}
 if(~ $ident_ok 1)
     mmpass leg.mesh-identity 'mesh-identity-present:/mnt/factotum/ctl'
@@ -999,10 +997,8 @@ fact_ok=0
 ident_ok=0
 if(/bin/test -e /mnt/factotum/ctl){{
     fact_ok=1
-    for(line in `{{/bin/cat /mnt/factotum/ctl}}){{
-        if(~ $line '*proto=mesh_id*')
-            ident_ok=1
-    }}
+    if(/bin/grep -s 'proto=mesh_id' /mnt/factotum/ctl >/dev/null)
+        ident_ok=1
 }}
 if(~ $ident_ok 1)
     mmpass leg.mesh-identity 'mesh-identity-present:/mnt/factotum/ctl'
