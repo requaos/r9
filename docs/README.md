@@ -80,7 +80,7 @@ sequenceDiagram
     M->>S: 9P request
     S-->>M: 9P reply
     M-->>P: handle, bytes, or pages
-    Note over P,S: The process sees files; transport and storage stay behind the namespace
+    Note over P,S: The process sees files, while transport and storage stay behind the namespace
 ```
 
 PAQFS supplies the early boot filesystem without requiring a writable disk. Configured systems can move onto a persistent Fossil/Venti root through `r9-bootstrap` and `r9-rebuild`.

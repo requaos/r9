@@ -193,7 +193,7 @@ sequenceDiagram
     C->>E: 80-byte claim to /claim
     E->>E: consume ticket, verify MAC, sign leaf, mark PENDING_POP
     E-->>C: R9EB1 leaf + gateway + wrapped PSK
-    C->>C: verify pin, chain, role, key, CRL; install identity
+    C->>C: verify pin, chain, role, key, CRL, then install identity
     C->>G: raw Noise_IKpsk2 to aname enroll/pop
     G->>G: verify certificate and static-key possession
     G->>E: 56-byte R9PP to /pop

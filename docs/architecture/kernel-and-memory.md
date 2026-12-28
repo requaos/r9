@@ -121,7 +121,7 @@ sequenceDiagram
     participant F as faulting process
 
     A->>A: Pass A: second chance, heavy tier first
-    A->>T: mark evicting; retire leaves, keep mapping_log
+    A->>T: mark evicting and retire leaves while keeping mapping_log
     A->>A: request_epoch()
     F->>T: first touch of evicting page?
     T-->>F: cancel Pass A and restore leaf

@@ -66,7 +66,7 @@ sequenceDiagram
   participant P as Selected joining peers
   participant C as cpu02 config agent
   participant FS as fossil01 domain records
-  Note over R,FS: Proposed setup, unexecuted; choose 13-node or optional 12-node profile
+  Note over R,FS: Proposed setup, unexecuted, choose 13-node or optional 12-node profile
   R->>DA: Install Scenario 1A and publish peer manifests
   R->>P: Issue one Scenario 2 single-use join token per selected peer
   R->>C: Establish known-good prior generation on cpu02

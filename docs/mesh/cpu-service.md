@@ -77,13 +77,13 @@ sequenceDiagram
     C-->>T: plain Rread(112-byte Msg2)
     T->>C: sealed Tattach and clone Tcompound
     C-->>T: OK R9CPU1 sid, epoch, nonce
-    Note over T,C: Derive generation-1 role-flip keys; physical directions stay pinned
+    Note over T,C: Derive generation-1 role-flip keys, physical directions stay pinned
     T->>X: start exportfs or in-process terminal VFS
     C->>R: mount /mnt/term and bind available terminal devices
     C->>T: generation-1 9P T-messages
     X-->>C: generation-1 9P R-messages
     R->>R: /bin/rc -lc command, /bin/rc -li, or rio
-    Note over C,R: Every relayed frame rechecks live revocation; the watch also covers idle sessions
+    Note over C,R: Every relayed frame rechecks live revocation, and the watch also covers idle sessions
 ```
 
 The `cpu` client runs `exportfs -m <msize>` to serve its own namespace; `r9term` serves the corresponding terminal VFS in process. The server mounts the other end at `/mnt/term`, binds `/mnt/term/dev` before `/dev`, and, when present, binds `/mnt/term/mnt/wsys` and `/mnt/term/android`. Shell standard input, output, and error use `/mnt/term/dev/cons`; terminal notes travel through `/mnt/term/dev/cpunote`.
