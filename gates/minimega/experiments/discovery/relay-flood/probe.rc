@@ -176,7 +176,7 @@ if(! ~ $cert_serial_hex $serial_le)
 
 # --- role A: authenticated Noise exporter + beacon with hop limit 3 ---------
 if(~ $role A) {
-	/bin/echo export 564 factotum factotum/rpc $dom > '#m/ctl' &
+	/bin/echo export 564 factotum /mnt/factotum/rpc $dom > '#m/ctl' &
 	export_pid=$apid
 	/bin/sleep 1
 	if(! /bin/test -e /proc/$export_pid/status)

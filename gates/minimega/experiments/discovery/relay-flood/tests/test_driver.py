@@ -633,6 +633,7 @@ class RelayFloodDriverTests(unittest.TestCase):
             self.assertNotIn(blocker, source)
         self.assertNotIn("^\\$", source)
         self.assertIn("'dom='^$dom", source)
+        self.assertIn("export 564 factotum /mnt/factotum/rpc", source)
         for token in (
             "/bin/beacon",
             "/bin/discover",
