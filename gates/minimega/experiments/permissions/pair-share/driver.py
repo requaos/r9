@@ -1433,11 +1433,12 @@ def _run(ctx: Any, expected_ids: list[str]) -> None:
                         f"credentials/{cred_node}/revoked.roar",
                         credential_bundle.revoked_crl,
                     )
-                credential_api.provision_keys(cc_obj, cred_node, feed_text)
+                credential_api.provision_keys(cc_obj, cred_node, feed_text, timeout=240)
                 check = credential_api.run_boot_acceptance(
                     cc_obj,
                     cred_node,
                     "pair-share",
+                    timeout=300,
                     forbidden_values=credential_bundle.secret_values(),
                 )
                 if not check.passed:
