@@ -1097,7 +1097,7 @@ fn spawn_reader(mut reader: Box<dyn Read + Send>) -> thread::JoinHandle<(Vec<u8>
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
-                        || e.raw_os_error() == Some(5) =>
+                        || e.to_string().contains("would block") =>
                 {
                     thread::sleep(Duration::from_millis(1));
                     continue;
