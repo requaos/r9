@@ -170,7 +170,7 @@ if(~ $cert '')
 cert_len=`{/bin/echo $cert | /bin/awk '{ print length($0) }'}
 if(! ~ $cert_len 304)
 	fail_both 'certified-mesh-id-malformed:'^$node 'certified-mesh-id-malformed:'^$node
-cert_serial_hex=`{/bin/echo $cert | /bin/awk '{ print substr($0,181,8) }'}
+cert_serial_hex=`{/bin/echo $cert | /bin/awk '{ print substr($0,17,8) }'}
 if(! ~ $cert_serial_hex $serial_le)
 	fail_both 'certified-mesh-id-serial-mismatch:'^$node 'certified-mesh-id-serial-mismatch:'^$node
 

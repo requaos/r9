@@ -45,7 +45,7 @@ def synthetic_cert(role: str) -> str:
     serial = ROLE_SERIALS[role]
     cert = bytearray(152)
     cert[0] = 1
-    cert[90:94] = serial.to_bytes(4, "little")
+    cert[8:12] = serial.to_bytes(4, "little")
     return cert.hex()
 
 
@@ -634,6 +634,7 @@ class RelayFloodDriverTests(unittest.TestCase):
         self.assertNotIn("^\\$", source)
         self.assertIn("'dom='^$dom", source)
         self.assertIn("export 564 factotum /mnt/factotum/rpc", source)
+        self.assertIn("substr($0,17,8)", source)
         for token in (
             "/bin/beacon",
             "/bin/discover",

@@ -308,7 +308,7 @@ def _cert_serial(cert_hex: str) -> int:
     raw = bytes.fromhex(cert_hex)
     if len(raw) != 152:
         raise ValueError(f"cert length {len(raw)}")
-    return int.from_bytes(raw[90:94], "little")
+    return int.from_bytes(raw[8:12], "little")
 
 
 def _validate_feed_contract(
