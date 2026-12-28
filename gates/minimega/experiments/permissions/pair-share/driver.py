@@ -1420,7 +1420,6 @@ def _run(ctx: Any, expected_ids: list[str]) -> None:
                 feed_text += (
                     f"key proto=mesh_crl dom={credential_bundle.domain} path={crl_guest}\n"
                 )
-                credential_api.provision_keys(cc_obj, cred_node, feed_text)
                 if hasattr(cc_obj, "stage_text"):
                     cc_obj.stage_text(
                         cred_node,
@@ -1434,6 +1433,7 @@ def _run(ctx: Any, expected_ids: list[str]) -> None:
                         f"credentials/{cred_node}/revoked.roar",
                         credential_bundle.revoked_crl,
                     )
+                credential_api.provision_keys(cc_obj, cred_node, feed_text)
                 check = credential_api.run_boot_acceptance(
                     cc_obj,
                     cred_node,
