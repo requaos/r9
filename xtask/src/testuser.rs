@@ -91,6 +91,10 @@ pub const USER_SHELLS: &[&str] = &[
 /// What one core's unit tests may take by the test harness's own clock,
 /// in seconds (compilation is not in it).
 pub const CORE_SECONDS_LIMIT: f64 = 1.0;
+
+/// Measured exceptions for unit-test suites, keyed by core. Discover's exhaustive
+/// canonical-frame bit-flip test performs thousands of Ed25519 verifications.
+const TEST_SECONDS_OVERRIDES: &[(&str, f64)] = &[("discover", 2.0)];
 const E2E_SECONDS_LIMIT: f64 = 30.0;
 
 /// What one command of the leg is.
@@ -267,7 +271,14 @@ pub fn check_leg_output(spec: &CommandSpec, stdout: &str) -> Result<LegReport> {
     if lines == 0 {
         return Err(format!("{leg}: ran no tests").into());
     }
-    let limit = if spec.kind == Kind::EndToEnd { E2E_SECONDS_LIMIT } else { CORE_SECONDS_LIMIT };
+    let limit = match spec.kind {
+        Kind::EndToEnd => E2E_SECONDS_LIMIT,
+        Kind::Tests => TEST_SECONDS_OVERRIDES
+            .iter()
+            .find_map(|(core, limit)| (*core == spec.core).then_some(*limit))
+            .unwrap_or(CORE_SECONDS_LIMIT),
+        Kind::Shell => CORE_SECONDS_LIMIT,
+    };
     if report.seconds > limit {
         let core = spec.core;
         let LegReport { passed, seconds } = report;
@@ -629,6 +640,19 @@ mod tests {
         let untimed = "running 1 test\n\ntest result: ok. 1 passed; 0 failed\n";
         let report = check_leg_output(spec, untimed).expect("a line without a time is not judged");
         assert_eq!((report.passed, report.seconds), (1, 0.0));
+    }
+
+    #[test]
+    fn testuser_scopes_discover_time_budget_to_its_unit_suite() {
+        let specs = command_specs(Path::new("/usr/bin/cargo"), Path::new("/w"));
+        let discover =
+            specs.iter().find(|s| s.core == "discover" && s.kind == Kind::Tests).unwrap();
+        assert_eq!(check_leg_output(discover, &report(20, "1.52")).unwrap().passed, 20);
+        assert!(check_leg_output(discover, &report(20, "2.01")).is_err());
+
+        let other = specs.iter().find(|s| s.core == "cmdlib" && s.kind == Kind::Tests).unwrap();
+        assert!(check_leg_output(other, &report(4, "1.00")).is_ok());
+        assert!(check_leg_output(other, &report(4, "1.01")).is_err());
     }
 
     #[test]

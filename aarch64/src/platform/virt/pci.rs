@@ -1060,6 +1060,8 @@ fn net_bar_at(win_base: u64, win_size: u64, unit: usize, bar_size: u64) -> Optio
 /// boot continues (the gates are what assert presence).
 #[cfg(dev_ether)]
 pub fn bind_virtio_net(dt: &DeviceTree) {
+    // SAFETY: discovery publishes this cell once in boot context before the
+    // bind and IRQ unmask; this later boot-context read cannot race a write.
     let found = unsafe { &*PCI_DISCOVERY.get() };
     let Some((nets, ecam)) = found.as_ref() else {
         println!("virtio-net: no NIC discovered — bind skipped");
@@ -1317,6 +1319,9 @@ fn bind_virtio_net_one(
         let mut guard = VIRTIO_NET.lock(&node);
         guard[unit] = Some(state);
     }
+    // SAFETY: each slot is written once during boot with IRQs masked, before
+    // this NIC's gic::enable and the later IRQ unmask; readers see it only
+    // after publication, and the slot is never written again.
     unsafe {
         (*VIRTIO_NET_INTIDS.get())[unit] = intid;
     }
