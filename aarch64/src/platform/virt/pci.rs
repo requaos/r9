@@ -231,6 +231,10 @@ pub const MAX_BLK_DEVICES: usize = port::devsd::MAX_UNITS;
 #[cfg(any(test, dev_sd))]
 pub const MAX_NVME_DEVICES: usize = port::devsd::MAX_UNITS;
 
+/// The most virtio-net NICs this kernel binds, matching `#l`'s table.
+#[cfg(any(test, dev_ether))]
+pub const MAX_NET_DEVICES: usize = port::netif::MAX_ETHERS;
+
 /// One bus's ECAM span: (bus<<20) | (dev<<15) | (fn<<12) | reg.
 const BUS_SPAN: u64 = 1 << 20;
 
@@ -314,7 +318,8 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<NetDiscovery> {
     // 0x08.  Vendor 0xFFFF marks an absent device.  ECAM offsets are
     // bounded by the mapped span (T-07-04).
     let max_dev = ((span >> 15) as u32).min(32);
-    let mut found: Option<(u32, u8)> = None;
+    #[cfg(dev_ether)]
+    let mut net_devs: [Option<u32>; MAX_NET_DEVICES] = [None; MAX_NET_DEVICES];
     #[cfg(dev_sd)]
     let mut blk: [Option<VirtioBlkDiscovery>; MAX_BLK_DEVICES] = [None; MAX_BLK_DEVICES];
     #[cfg(dev_sd)]
@@ -385,9 +390,14 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<NetDiscovery> {
                 "pci: virtio-net {:04x}:{:04x} at 00:{dev:02x}.0 rev {rev:02x}",
                 vendor, device
             );
-            // The walk goes on: the disks may sit past the NIC, and the
-            // first NIC is the one bound.
-            found = found.or(Some((dev, rev)));
+            #[cfg(dev_ether)]
+            if let Some(slot) = net_devs.iter_mut().find(|slot| slot.is_none()) {
+                *slot = Some(dev);
+            } else {
+                println!(
+                    "pci: virtio-net at 00:{dev:02x}.0 is past the {MAX_NET_DEVICES} NICs this kernel binds — skipped"
+                );
+            }
             continue;
         }
         // A virtio-gpu device: the modern 1af4:1050 only.
@@ -615,14 +625,22 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<NetDiscovery> {
         }
     }
 
-    let Some((dev, _rev)) = found else {
-        println!("pci: no virtio-net device found");
-        return None;
-    };
     #[cfg(dev_ether)]
     {
-        let (spi, _flags) = decode_inta(dt, node, dev)?;
-        let discovery = VirtioNetDiscovery { dev, spi };
+        let mut nets: [Option<VirtioNetDiscovery>; MAX_NET_DEVICES] = [None; MAX_NET_DEVICES];
+        let mut first = None;
+        for (slot, dev) in net_devs.into_iter().enumerate() {
+            let Some(dev) = dev else { continue };
+            if let Some((spi, _flags)) = decode_inta(dt, node, dev) {
+                let discovery = VirtioNetDiscovery { dev, spi };
+                nets[slot] = Some(discovery);
+                first = first.or(Some(discovery));
+            }
+        }
+        let Some(discovery) = first else {
+            println!("pci: no virtio-net device found");
+            return None;
+        };
         // Under dev_ether the bind path consumes this same probe (same ECAM
         // mapping, same facts — no second bus walk) via the publish-once cell.
         // SAFETY: publish-once — discovery runs once from print_machine_info
@@ -630,13 +648,14 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<NetDiscovery> {
         // reads it later in the same boot context; the cell is never written
         // again (the pl011 discipline).
         unsafe {
-            *PCI_DISCOVERY.get() = Some((discovery, ecam))
+            *PCI_DISCOVERY.get() = Some((nets, ecam))
         };
         Some(discovery)
     }
     #[cfg(not(dev_ether))]
     {
-        let _ = (dev, node);
+        let _ = node;
+        println!("pci: no virtio-net device found");
         None
     }
 }
@@ -651,10 +670,11 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<NetDiscovery> {
 // shares (plan 13-01, below) are compiled for dev_sd as well.
 // ---------------------------------------------------------------------------
 
-/// The 07-02 discovery result + its ECAM mapping, kept for the bind path.
+/// The 07-02 discovery results + the ECAM mapping, kept for the bind path.
 #[cfg(dev_ether)]
-static PCI_DISCOVERY: SyncUnsafeCell<Option<(VirtioNetDiscovery, VirtRange)>> =
-    SyncUnsafeCell::new(None);
+static PCI_DISCOVERY: SyncUnsafeCell<
+    Option<([Option<VirtioNetDiscovery>; MAX_NET_DEVICES], VirtRange)>,
+> = SyncUnsafeCell::new(None);
 
 /// The disks the walk found, in its order, + the same ECAM mapping — kept
 /// for the storage bind path, under the NIC cell's
@@ -691,16 +711,17 @@ static PCI_INPUT_DISCOVERY: SyncUnsafeCell<
     Option<([Option<VirtioInputDiscovery>; MAX_INPUT_DEVICES], VirtRange)>,
 > = SyncUnsafeCell::new(None);
 
-/// The bound device's GIC INTID (0 = unbound).  trap.rs's dispatch guard
+/// Each bound NIC's GIC INTID (0 = unbound).  trap.rs's dispatch guard
 /// keys on this — zero hardcoded interrupt numbers (NETDRV-01).
 #[cfg(dev_ether)]
-static VIRTIO_NET_INTID: SyncUnsafeCell<u32> = SyncUnsafeCell::new(0);
+static VIRTIO_NET_INTIDS: SyncUnsafeCell<[u32; MAX_NET_DEVICES]> =
+    SyncUnsafeCell::new([0; MAX_NET_DEVICES]);
 
 /// Publish before enabling the GIC line. Local IRQ masking prevents re-entry;
 /// `LockRank::NetIrq` (90) serializes peer CPUs.
 #[cfg(dev_ether)]
-static VIRTIO_NET: IrqSpinLock<Option<VirtioNetState>> =
-    IrqSpinLock::new("virtio_net", LockRank::NetIrq, None);
+static VIRTIO_NET: IrqSpinLock<[Option<VirtioNetState>; MAX_NET_DEVICES]> =
+    IrqSpinLock::new("virtio_net", LockRank::NetIrq, [const { None }; MAX_NET_DEVICES]);
 
 // PCI config-space offsets beyond the discovery set.
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
@@ -862,13 +883,13 @@ struct VirtioNetState {
     faults: u32,
 }
 
-/// The bound device's GIC INTID, or 0 when unbound.  trap.rs's dispatch
-/// guard reads this; the publish-once discipline makes the read lock-free.
+/// The first bound NIC's GIC INTID, or 0 when none bound.
 #[cfg(dev_ether)]
 pub fn virtio_irq_intid() -> u32 {
     // SAFETY: write-once at bind (boot context, before gic::enable and
-    // before IRQ unmask); read lock-free thereafter (pl011 discipline).
-    unsafe { *VIRTIO_NET_INTID.get() }
+    // before IRQ unmask); read lock-free thereafter.
+    let ids = unsafe { *VIRTIO_NET_INTIDS.get() };
+    ids.iter().copied().find(|&id| id != 0).unwrap_or(0)
 }
 
 /// Size a 64-bit BAR: write all-ones to both halves, read the mask back,
@@ -1010,7 +1031,28 @@ fn bring_up_queue(
     Ok((ring, notify_off))
 }
 
-/// Bind the discovered virtio-net NIC.  Called from main9's virt
+#[cfg(any(test, dev_ether))]
+const NET_BAR_STRIDE: u64 = 64 << 10;
+#[cfg(any(test, dev_ether))]
+const NET_BAR_OFFSET: u64 = 4 << 20;
+
+#[cfg(any(test, dev_ether))]
+fn net_bar_at(win_base: u64, win_size: u64, unit: usize, bar_size: u64) -> Option<u64> {
+    if bar_size == 0 || bar_size > NET_BAR_STRIDE {
+        return None;
+    }
+    let at = if unit == 0 {
+        win_base
+    } else {
+        win_base
+            .checked_add(NET_BAR_OFFSET)?
+            .checked_add(((unit - 1) as u64).checked_mul(NET_BAR_STRIDE)?)?
+    };
+    let inside = at.checked_add(bar_size)? <= win_base.checked_add(win_size)?;
+    (inside && at % bar_size == 0).then_some(at)
+}
+
+/// Bind every discovered virtio-net NIC.  Called from main9's virt
 /// IRQ-arming window under cfg(dev_ether) — after the GIC/timer/PL011
 /// are armed, strictly before the unmask paths, so the whole ring setup
 /// runs with IRQs still masked and races nothing.  Tolerant-kernel
@@ -1018,8 +1060,37 @@ fn bring_up_queue(
 /// boot continues (the gates are what assert presence).
 #[cfg(dev_ether)]
 pub fn bind_virtio_net(dt: &DeviceTree) {
-    if let Err(msg) = bind_virtio_net_inner(dt) {
-        println!("virtio-net: bind failed: {msg}");
+    let found = unsafe { &*PCI_DISCOVERY.get() };
+    let Some((nets, ecam)) = found.as_ref() else {
+        println!("virtio-net: no NIC discovered — bind skipped");
+        return;
+    };
+    if nets.iter().all(Option::is_none) {
+        println!("virtio-net: no NIC discovered — bind skipped");
+        return;
+    }
+    let node = dt
+        .find_device_type("pci")
+        .next()
+        .or_else(|| dt.find_compatible("pci-host-ecam-generic").next());
+    let Some(node) = node else {
+        println!("virtio-net: bind failed: no pci node in dtb");
+        return;
+    };
+    let Some((win_base, win_size)) = mmio64_window(dt, node) else {
+        println!("virtio-net: bind failed: no 64-bit mmio window in dtb ranges");
+        return;
+    };
+    let total = nets.iter().flatten().count();
+    for (unit, disc) in nets.iter().enumerate() {
+        let Some(disc) = disc else { continue };
+        if let Err(msg) = bind_virtio_net_one(disc, ecam, unit, win_base, win_size) {
+            if total == 1 {
+                println!("virtio-net: bind failed: {msg}");
+            } else {
+                println!("virtio-net: NIC {unit} at 00:{:02x}.0: bind failed: {msg}", disc.dev);
+            }
+        }
     }
 }
 
@@ -1093,38 +1164,28 @@ fn cap_extents_hold(
 }
 
 #[cfg(dev_ether)]
-fn bind_virtio_net_inner(dt: &DeviceTree) -> port::Result<()> {
-    // SAFETY: the discovery cell's publish-once discipline (written once
-    // by discover_and_print, earlier in this same boot context).
-    let found = unsafe { &*PCI_DISCOVERY.get() };
-    let Some((disc, ecam)) = found.as_ref() else {
-        println!("virtio-net: no NIC discovered — bind skipped");
-        return Ok(());
-    };
+fn bind_virtio_net_one(
+    disc: &VirtioNetDiscovery,
+    ecam: &VirtRange,
+    unit: usize,
+    win_base: u64,
+    win_size: u64,
+) -> port::Result<()> {
+    if unit >= MAX_NET_DEVICES {
+        return Err("interface index past the driver table");
+    }
     let cfg = (disc.dev as usize) << 15;
 
-    // BAR4: size it (all-ones mask/restore, T-07-09), assign it from the
-    // DTB's 64-bit MMIO window (read from the DTB, never a constant),
-    // then enable Memory Space + Bus Master explicitly (Pitfall N3:
-    // qemu's modern path never auto-enables bus-master).
     let (bar_size, _bar_orig) = size_bar64(ecam, cfg, PCI_OFF_BAR4);
     if bar_size == 0 || bar_size > (16 << 20) {
         return Err("bar4 size implausible (device fault)");
     }
-    let node = dt
-        .find_device_type("pci")
-        .next()
-        .or_else(|| dt.find_compatible("pci-host-ecam-generic").next())
-        .ok_or("no pci node in dtb")?;
-    let (win_base, _win_size) =
-        mmio64_window(dt, node).ok_or("no 64-bit mmio window in dtb ranges")?;
-    let bar_pa = win_base;
+    let bar_pa = net_bar_at(win_base, win_size, unit, bar_size)
+        .ok_or("no address for the NIC's bar4 in the 64-bit mmio window at its size")?;
     io::write_reg(ecam, cfg + PCI_OFF_BAR4, bar_pa as u32);
     io::write_reg(ecam, cfg + PCI_OFF_BAR4 + 4, (bar_pa >> 32) as u32);
     let cmd = io::read_reg16(ecam, cfg + PCI_OFF_COMMAND);
     io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
-    // Pitfall N3 sanity: the BAR readback — a silent mismatch here is the
-    // DMA dead zone's first symptom.
     let rb = (u64::from(read_reg(ecam, cfg + PCI_OFF_BAR4 + 4)) << 32)
         | (u64::from(read_reg(ecam, cfg + PCI_OFF_BAR4)) & !0xF);
     println!("pci: bar4 pa {bar_pa:#x} size {bar_size:#x} readback {rb:#x}");
@@ -1132,10 +1193,6 @@ fn bind_virtio_net_inner(dt: &DeviceTree) -> port::Result<()> {
         return Err("bar4 readback mismatch");
     }
 
-    // Map the assigned BAR as device memory; the capability walk then
-    // runs over the config space and each cap's (bar, offset, length) is
-    // bounds-checked against the BAR size BEFORE the region is trusted
-    // (T-07-11 — a lying cap aborts the bind loudly).
     let bar_phys = PhysRange::with_pa_len(PhysAddr::new(bar_pa), bar_size as usize);
     let bar4 = match map_device_register("virtnetbar4", bar_phys, vm::PageSize::Page4K) {
         Ok(vr) => vr,
@@ -1146,8 +1203,6 @@ fn bind_virtio_net_inner(dt: &DeviceTree) -> port::Result<()> {
     };
     let ecam_cfg = EcamCfg { range: ecam.clone(), base: cfg };
     let caps = virtio::Caps::parse(&ecam_cfg)?;
-    // Extents and minimum lengths first (x86_64's check, ported); then
-    // aarch64's own bar4-only requirement for all four caps.
     check_cap_extents(&caps, bar_size)?;
     for t in [caps.common, caps.notify, caps.isr] {
         if t.bar != 4 {
@@ -1174,14 +1229,7 @@ fn bind_virtio_net_inner(dt: &DeviceTree) -> port::Result<()> {
     let devcfg = at(device.offset, device.length);
     let notify = VolatileMem { range: at(caps.notify.offset, caps.notify.length) };
 
-    // The §3.1.1 machine (07-03): reset+read-back wait, ACKNOWLEDGE,
-    // DRIVER, two-window feature read, exactly MAC|STATUS|VERSION_1
-    // accepted (D-03), FEATURES_OK with the re-read — a rejecting device
-    // is left FAILED and the Err propagates to the loud bind-fail print.
     let negotiated = virtio::negotiate(&common)?;
-    // The audit pair (Pitfall N6): offered AND negotiated.  The
-    // device_feature registers are RO — the post-negotiation re-read
-    // returns the offered windows.
     common.write32(virtio::CFG_DEVICE_FEATURE_SELECT, 0);
     let offered_lo = common.read32(virtio::CFG_DEVICE_FEATURE);
     common.write32(virtio::CFG_DEVICE_FEATURE_SELECT, 1);
@@ -1193,16 +1241,11 @@ fn bind_virtio_net_inner(dt: &DeviceTree) -> port::Result<()> {
         return Err("virtio: MAC feature not negotiated");
     }
 
-    // The device config's MAC (§5.1.4: 6 bytes at the DEVICE cap's
-    // bar+offset+0, valid under the negotiated MAC feature).
     let mut mac = [0u8; 6];
     for (i, b) in mac.iter_mut().enumerate() {
         *b = io::read_reg8(&devcfg, i);
     }
 
-    // Queues: 0 = RX, 1 = TX (§5.1.2; queue 2 needs CTRL_VQ, never
-    // negotiated).  queue_enable is written LAST per queue; DRIVER_OK
-    // comes after both, before any notify.
     let (mut rx, rx_notify_off) = bring_up_queue(
         &common,
         virtio::VIRTIO_NET_QUEUE_RX,
@@ -1217,8 +1260,6 @@ fn bind_virtio_net_inner(dt: &DeviceTree) -> port::Result<()> {
     )?;
     virtio::set_driver_ok(&common);
 
-    // RX pre-post: every chain gets one zeroed 4 KiB buffer page, then
-    // ONE notify — the first notify, after DRIVER_OK (§3.1.1).
     let nslots = (rx.qsize() / 2) as usize;
     let mut rx_free = [0u64; MAX_RX_SLOTS];
     let mut rx_free_len = 0usize;
@@ -1247,10 +1288,6 @@ fn bind_virtio_net_inner(dt: &DeviceTree) -> port::Result<()> {
     }
     println!("virtio-net: rx pre-posted {} buffers qsize {}", outcome.offered, rx.qsize());
 
-    // TX frame pages: one zeroed page per slot, bound for the ring's
-    // lifetime (07-07's write path copies a frame into the slot's page
-    // and posts; the page is reusable when the slot's used entry
-    // retires).  Allocated here (boot context), never mid-IRQ.
     let ntx = (tx.qsize() / 2) as usize;
     let mut tx_buf_pa = [0u64; MAX_TX_SLOTS];
     for slot in tx_buf_pa.iter_mut().take(ntx) {
@@ -1275,32 +1312,32 @@ fn bind_virtio_net_inner(dt: &DeviceTree) -> port::Result<()> {
         faults: 0,
     };
     let intid = 32 + disc.spi;
-    // Publish the device state under its lock and the INTID through the
-    // write-once cell: these writes run at bind (boot context, before
-    // gic::enable and before the IRQ unmask paths), so no IRQ reader can
-    // observe a torn write; VIRTIO_NET_INTID is never written again (the
-    // pl011 PL011_RANGE discipline), and VIRTIO_NET is mutated only under
-    // its IrqSpinLock from here on.
     {
         let node = LockNode::new();
-        *VIRTIO_NET.lock(&node) = Some(state);
+        let mut guard = VIRTIO_NET.lock(&node);
+        guard[unit] = Some(state);
     }
-    // SAFETY: publish-once — this write runs at bind (boot context,
-    // before gic::enable and before the IRQ unmask paths); the cell is
-    // never written again.
     unsafe {
-        *VIRTIO_NET_INTID.get() = intid;
+        (*VIRTIO_NET_INTIDS.get())[unit] = intid;
     }
-    // Publish devether's driver seam (07-07): #l attaches resolve from
-    // here on.  Before the GIC arm so no IRQ can precede it.
-    port::devether::publish_driver(port::devether::EtherDriverOps {
-        mac,
-        tx_post: virtnet_tx_post,
-        ifstats: virtnet_ifstats,
-    });
+    let (tx_post, ifstats): (
+        fn(&[u8]) -> port::Result<bool>,
+        fn() -> [(u16, u16, u16, u32, u32); 2],
+    ) = match unit {
+        0 => (virtnet_tx_post_0, virtnet_ifstats_0),
+        1 => (virtnet_tx_post_1, virtnet_ifstats_1),
+        2 => (virtnet_tx_post_2, virtnet_ifstats_2),
+        _ => (virtnet_tx_post_3, virtnet_ifstats_3),
+    };
+    let ops = port::devether::EtherDriverOps { mac, tx_post, ifstats };
+    if unit == 0 {
+        port::devether::publish_driver(ops);
+    } else {
+        port::devether::publish_wired(unit, ops).map_err(|_| "devether publish failed")?;
+    }
     super::gic::enable(intid, 0xA0);
     println!(
-        "#l0: virtio: 1000Mbps: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        "#l{unit}: virtio: 1000Mbps: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     );
     Ok(())
@@ -1320,10 +1357,10 @@ const DRAIN_CAP: u32 = virtio::MAX_QSIZE as u32;
 /// Publish one TX descriptor (§2.7.13). A full ring returns Ok(false) so the
 /// caller can register a waiter and retry after retirement.
 #[cfg(dev_ether)]
-fn virtnet_tx_post(frame: &[u8]) -> port::Result<bool> {
+fn virtnet_tx_post_unit(unit: usize, frame: &[u8]) -> port::Result<bool> {
     let node = LockNode::new();
     let mut guard = VIRTIO_NET.lock(&node);
-    let Some(state) = guard.as_mut() else { return Err("devether: virtio-net not bound") };
+    let Some(state) = guard[unit].as_mut() else { return Err("devether: virtio-net not bound") };
     let Some(slot) = state.tx.tx_next_slot() else { return Ok(false) };
     let pa = state.tx_buf_pa[slot as usize];
     // SAFETY: the page was allocated and mapped at KZERO+PA at bind and
@@ -1351,14 +1388,12 @@ fn virtnet_tx_post(frame: &[u8]) -> port::Result<bool> {
 }
 
 /// devether's ifstats op: the per-queue accounting snapshot (avail,
-/// used, lastused, nintr, nnote) for vq0 (RX) and vq1 (TX) —
-/// ethervirtio.c's ifstat fields, the NETDRV-04 reconciliation surface.
-/// The snapshot runs under VIRTIO_NET's IrqSpinLock (NetIrq 90).
+/// used, lastused, nintr, nnote) for vq0 (RX) and vq1 (TX).
 #[cfg(dev_ether)]
-fn virtnet_ifstats() -> [(u16, u16, u16, u32, u32); 2] {
+fn virtnet_ifstats_unit(unit: usize) -> [(u16, u16, u16, u32, u32); 2] {
     let node = LockNode::new();
     let guard = VIRTIO_NET.lock(&node);
-    let Some(state) = guard.as_ref() else { return [(0, 0, 0, 0, 0); 2] };
+    let Some(state) = guard[unit].as_ref() else { return [(0, 0, 0, 0, 0); 2] };
     [
         (
             state.rx.avail_idx(),
@@ -1377,33 +1412,41 @@ fn virtnet_ifstats() -> [(u16, u16, u16, u32, u32); 2] {
     ]
 }
 
-/// The trap.rs dispatch entry for the published INTID.  IRQ-context
-/// discipline (the pl011 CONS_RX rules — the next reader should not have
-/// to re-derive Pitfalls N4/N10):
-///
-/// - ISR byte read FIRST (§4.1.4.5): the read resets the ISR to 0 and
-///   deasserts the level line at the source (qemu: qatomic_xchg(&isr,0)
-///   + pci_irq_deassert) — dispatch_irq's EOI then completes the GIC
-///   handshake, exactly the existing ack → handler → eoi flow.  Skipping
-///   the read wedges the line asserted forever (Pitfall N4).
-/// - Bounded drain with re-check: DRAIN_CAP entries per queue per
-///   invocation, with the ring's used-idx re-read each iteration
-///   (§2.7.14's re-check shape); mid-drain completions re-assert the
-///   line after EOI, so a storm spreads across invocations instead of
-///   pinning the handler (T-07-13).
-/// - Hold VIRTIO_NET for ISR acknowledgement and TX retirement, then
-/// separately for each RX copy. Drop it before ingress and wake callbacks to
-/// avoid nesting locks of equal rank.
 #[cfg(dev_ether)]
-pub fn virtio_net_irq() {
+macro_rules! virtnet_ops {
+    ($tx:ident, $stats:ident, $unit:expr) => {
+        fn $tx(frame: &[u8]) -> port::Result<bool> {
+            virtnet_tx_post_unit($unit, frame)
+        }
+        fn $stats() -> [(u16, u16, u16, u32, u32); 2] {
+            virtnet_ifstats_unit($unit)
+        }
+    };
+}
+
+#[cfg(dev_ether)]
+virtnet_ops!(virtnet_tx_post_0, virtnet_ifstats_0, 0);
+#[cfg(dev_ether)]
+virtnet_ops!(virtnet_tx_post_1, virtnet_ifstats_1, 1);
+#[cfg(dev_ether)]
+virtnet_ops!(virtnet_tx_post_2, virtnet_ifstats_2, 2);
+#[cfg(dev_ether)]
+virtnet_ops!(virtnet_tx_post_3, virtnet_ifstats_3, 3);
+
+/// The trap.rs dispatch entry for one published NIC INTID.  IRQ-context
+/// discipline: ISR read FIRST (read-to-ack), bounded queue drain with
+/// re-check, and the VIRTIO_NET guard dropped before ingress or wake
+/// callbacks (the NetIrq-90 rank pairing).
+#[cfg(dev_ether)]
+pub fn virtio_net_irq(unit: usize) {
+    if unit >= MAX_NET_DEVICES {
+        return;
+    }
     let node = LockNode::new();
 
-    // Phase 0 + TX retire (locked): ISR read-to-ack, then the bounded TX
-    // used-drain.  No port callbacks under the guard.
     let (isr, tx_retired) = {
         let mut guard = VIRTIO_NET.lock(&node);
-        let Some(state) = guard.as_mut() else { return };
-        // FIRST device touch: the ISR byte (read-to-ack).
+        let Some(state) = guard[unit].as_mut() else { return };
         let isr = io::read_reg8(&state.isr, 0);
         let mut retired_tx = 0u32;
         if isr & virtio::VIRTIO_ISR_QUEUE != 0 {
@@ -1411,8 +1454,6 @@ pub fn virtio_net_irq() {
                 match state.tx.next_used() {
                     None => break,
                     Some(Ok(_used)) => {
-                        // The slot freed itself inside next_used — its frame
-                        // page is bound to the slot and reusable from now.
                         retired_tx += 1;
                     }
                     Some(Err(msg)) => {
@@ -1430,26 +1471,12 @@ pub fn virtio_net_irq() {
         }
         (isr, retired_tx)
     };
-    // A TX retire freed slots — wake any write blocked on a full ring
-    // (07-07's block-on-full; D-08's wedge-hunt).  The wake rides the
-    // port-side entry AFTER the VIRTIO_NET guard dropped (the NetIrq-90
-    // rank pairing, D-26): the BusyCell handoff + the proc hooks do the
-    // work.
     if tx_retired > 0 {
         port::devether::tx_retired();
     }
 
-    // RX retire (per-frame locked extraction, unlocked ingress): copy each
-    // retired frame to a stack buffer and return its page to the free
-    // stack under the guard, then demux the copy AFTER the guard drops
-    // (rx_ingress takes netif's NetIrq-90 locks).
     let mut rx_retired = 0u32;
     if isr & virtio::VIRTIO_ISR_QUEUE != 0 {
-        /// The per-frame extraction step's result: `Copied(n)` ingresses
-        /// the stack buffer's n bytes after the guard drops; `Skip` = an
-        /// over-cap frame was faulted and recycled without an ingress;
-        /// `Stop` = the used ring is empty or a ring fault stopped the
-        /// drain (the original shape's `None => break` / fault `break`).
         enum RxStep {
             Copied(usize),
             Skip,
@@ -1459,24 +1486,15 @@ pub fn virtio_net_irq() {
         for _ in 0..DRAIN_CAP {
             let step = {
                 let mut guard = VIRTIO_NET.lock(&node);
-                let Some(state) = guard.as_mut() else { break };
+                let Some(state) = guard[unit].as_mut() else { break };
                 match state.rx.next_used() {
                     None => RxStep::Stop,
                     Some(Ok(used)) => {
                         rx_retired += 1;
-                        // Demux the frame (devether's etheriq, 07-07): the
-                        // 12-byte header is not "stripped" from this buffer —
-                        // it was never in it: the device wrote it into the
-                        // shared header-page descriptor (§5.1.6.3.2) and the
-                        // frame occupies the payload page from offset 0; only
-                        // used.len includes the 12 bytes.
                         let frame_len = virtio::virtio_net_frame_len(used.len) as usize;
                         let pa = state.rx_buf_pa[used.slot as usize];
                         let over_cap = frame_len > frame_buf.len();
                         if over_cap {
-                            // A frame beyond the MTU-sized buffer is a
-                            // device/protocol fault (T-07-12): count it,
-                            // recycle the page below, skip the ingress.
                             state.faults += 1;
                             if state.faults == 1 {
                                 iprintln!(
@@ -1487,10 +1505,7 @@ pub fn virtio_net_irq() {
                             // SAFETY: the page is mapped at KZERO+PA,
                             // driver-owned, and the device finished with it
                             // (the acquire fence inside next_used orders the
-                            // read); the base is the page's offset 0 and
-                            // frame_len ≤ RX_INGRESS_CAP ≤ 4096 (next_used's
-                            // used-len validation), so the slice stays within
-                            // the page by construction.
+                            // read); frame_len is bounded by the buffer.
                             let frame = unsafe {
                                 core::slice::from_raw_parts(
                                     (KZERO as usize
@@ -1502,8 +1517,6 @@ pub fn virtio_net_irq() {
                             };
                             frame_buf[..frame_len].copy_from_slice(frame);
                         }
-                        // The page returns to the free stack either way
-                        // (the ingress works from the stack copy).
                         if state.rx_free_len < MAX_RX_SLOTS {
                             state.rx_free[state.rx_free_len] = pa;
                             state.rx_free_len += 1;
@@ -1520,32 +1533,24 @@ pub fn virtio_net_irq() {
                 }
             };
             match step {
-                // The frame lands in every matching conversation's queue,
-                // blocked readers wake; the bytes come from the stack copy
-                // (the page already returned to the free stack).
-                RxStep::Copied(len) => port::devether::rx_ingress(&frame_buf[..len]),
+                RxStep::Copied(len) => port::devether::rx_ingress_if(unit, &frame_buf[..len]),
                 RxStep::Skip => {}
                 RxStep::Stop => break,
             }
         }
-        // nintr: one per queue with observed work (ethervirtio.c's shape).
         if rx_retired > 0 {
             {
                 let mut guard = VIRTIO_NET.lock(&node);
-                if let Some(state) = guard.as_mut() {
+                if let Some(state) = guard[unit].as_mut() {
                     state.counters.nintr[virtio::VIRTIO_NET_QUEUE_RX as usize] += 1;
                 }
             }
-            // Wake dev_ip waiters after dropping NetIrq. The woken process polls the
-            // stack; IRQ context only signals pending RX.
             #[cfg(dev_ip)]
             port::devip::note_rx_pending();
         }
-        // Replenish RX (reposting the retired pages), then ONE notify —
-        // locked (the closure pops the free stack).
         {
             let mut guard = VIRTIO_NET.lock(&node);
-            if let Some(state) = guard.as_mut() {
+            if let Some(state) = guard[unit].as_mut() {
                 match state.rx.rx_replenish(
                     |slot| {
                         if state.rx_free_len == 0 {
@@ -1565,7 +1570,7 @@ pub fn virtio_net_irq() {
                             state.counters.nnote[virtio::VIRTIO_NET_QUEUE_RX as usize] += 1;
                         }
                     }
-                    Err(_) => {} // the direction guard — unreachable for an RX ring
+                    Err(_) => {}
                 }
             }
         }
@@ -1576,19 +1581,15 @@ pub fn virtio_net_irq() {
     }
     let status = {
         let mut guard = VIRTIO_NET.lock(&node);
-        let Some(state) = guard.as_mut() else { return };
+        let Some(state) = guard[unit].as_mut() else { return };
         if !state.link_reported {
-            // One-time print (the plan's IRQ-context carve-out): STATUS
-            // bit 0 is LINK_UP (§5.1.4).
             state.link_reported = true;
             let status = io::read_reg16(&state.devcfg, 6);
             iprintln!("virtio-net: link {}", if status & 1 != 0 { "up" } else { "down" });
         }
         io::read_reg16(&state.devcfg, 6)
     };
-    // Every config change updates the link generation and wakes the devip
-    // poller (the port entry does the flush/drive after this guard drops).
-    port::devether::on_link_change(status & virtio::VIRTIO_NET_S_LINK_UP != 0);
+    port::devether::on_link_change_if(unit, status & virtio::VIRTIO_NET_S_LINK_UP != 0);
 }
 
 // Each virtio-blk unit uses the DTB's 64-bit MMIO window for BAR4. Bound
@@ -1670,17 +1671,25 @@ fn blk_bar_at(win_base: u64, win_size: u64, n: u64, bar_size: u64) -> Option<u64
 /// stays asserted until every device on it is acked.  Pure: pinned beside
 /// the handler.
 #[cfg(any(test, dev_ether, dev_sd))]
-fn virtio_irq_targets(net_intid: u32, blk_intids: &[u32], intid: u32) -> (bool, u32) {
+fn virtio_irq_mask(intids: &[u32], intid: u32) -> u32 {
     if intid == 0 {
-        return (false, 0);
+        return 0;
     }
-    let mut disks = 0u32;
-    for (unit, &bound) in blk_intids.iter().enumerate() {
+    let mut units = 0u32;
+    for (unit, &bound) in intids.iter().enumerate() {
         if bound != 0 && bound == intid {
-            disks |= 1 << unit;
+            units |= 1 << unit;
         }
     }
-    (net_intid != 0 && net_intid == intid, disks)
+    units
+}
+
+#[cfg(test)]
+fn virtio_irq_targets(net_intid: u32, blk_intids: &[u32], intid: u32) -> (bool, u32) {
+    (
+        virtio_irq_mask(&[net_intid], intid) != 0,
+        virtio_irq_mask(blk_intids, intid),
+    )
 }
 
 /// What a bound disk tells `#S`: its size in 512-byte sectors, whether a
@@ -1753,9 +1762,15 @@ pub fn is_virtio_irq_intid(intid: u32) -> bool {
         return false;
     }
     #[cfg(dev_ether)]
-    let net = virtio_irq_intid();
+    let net_ids = {
+        // SAFETY: write-once at bind, before the first gic::enable; read
+        // lock-free from IRQ context.
+        unsafe { *VIRTIO_NET_INTIDS.get() }
+    };
+    #[cfg(dev_ether)]
+    let nets = virtio_irq_mask(&net_ids, intid);
     #[cfg(not(dev_ether))]
-    let net = 0;
+    let nets = 0;
     #[cfg(dev_sd)]
     let intids = {
         // SAFETY: write-once at bind (boot context, in the arming window,
@@ -1766,8 +1781,8 @@ pub fn is_virtio_irq_intid(intid: u32) -> bool {
     let blk: &[u32] = &intids;
     #[cfg(not(dev_sd))]
     let blk: &[u32] = &[];
-    let (on_net, disks) = virtio_irq_targets(net, blk, intid);
-    on_net || disks != 0
+    let disks = virtio_irq_mask(blk, intid);
+    nets != 0 || disks != 0
 }
 
 /// Run every virtio handler whose device sits on `intid` — the NIC and
@@ -1777,9 +1792,15 @@ pub fn is_virtio_irq_intid(intid: u32) -> bool {
 #[cfg(any(dev_ether, dev_sd))]
 pub fn dispatch_virtio_irq(intid: u32) {
     #[cfg(dev_ether)]
-    let net = virtio_irq_intid();
+    let net_ids = {
+        // SAFETY: write-once at bind, before the first gic::enable; read
+        // lock-free from IRQ context.
+        unsafe { *VIRTIO_NET_INTIDS.get() }
+    };
+    #[cfg(dev_ether)]
+    let mut nets = virtio_irq_mask(&net_ids, intid);
     #[cfg(not(dev_ether))]
-    let net = 0;
+    let mut nets = 0u32;
     #[cfg(dev_sd)]
     let intids = {
         // SAFETY: write-once at bind, before the first gic::enable; read
@@ -1790,13 +1811,15 @@ pub fn dispatch_virtio_irq(intid: u32) {
     let blk: &[u32] = &intids;
     #[cfg(not(dev_sd))]
     let blk: &[u32] = &[];
-    let (on_net, mut disks) = virtio_irq_targets(net, blk, intid);
+    let mut disks = virtio_irq_mask(blk, intid);
     #[cfg(dev_ether)]
-    if on_net {
-        virtio_net_irq();
+    while nets != 0 {
+        let unit = nets.trailing_zeros() as usize;
+        nets &= nets - 1;
+        virtio_net_irq(unit);
     }
     #[cfg(not(dev_ether))]
-    let _ = on_net;
+    let _ = &mut nets;
     #[cfg(dev_sd)]
     while disks != 0 {
         let unit = disks.trailing_zeros() as usize;
