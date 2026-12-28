@@ -487,6 +487,10 @@ class PairShareDriverTests(unittest.TestCase):
             self.assertNotIn(OLD_PROBE_MARKER, script)
             self.assertNotIn(OLD_LEG_MARKER, script)
         self.assertIn("shared_ab/spec.txt", cc.bound["cpu01"].staged["scripts/pair_share_larry.rc"].decode())
+        for node, uid in (("cpu03", 1003), ("cpu05", 1005)):
+            outsider = cc.bound[node].staged[f"scripts/pair_share_{'moe' if uid == 1003 else 'eve'}.rc"].decode()
+            self.assertIn(f"attach native:{uid} usr/larry", outsider)
+            self.assertIn("walk shared_ab", outsider)
         # No payload or old blocker text in results or logs.
         serialized = json.dumps(result)
         self.assertNotIn(PAYLOAD, serialized)

@@ -870,8 +870,8 @@ def _real_probe_rc(role: str, uname: str, contract: _EndpointContract, digest: s
             f"{prefix}_traverse",
             [
                 "version",
-                f"attach {uname} usr",
-                "walk larry shared_ab",
+                f"attach {uname} usr/larry",
+                "walk shared_ab",
                 "open r",
                 "read 512",
                 "stat",
@@ -884,8 +884,8 @@ def _real_probe_rc(role: str, uname: str, contract: _EndpointContract, digest: s
             f"{prefix}_read",
             [
                 "version",
-                f"attach {uname} usr",
-                "walk larry shared_ab spec.txt",
+                f"attach {uname} usr/larry",
+                "walk shared_ab spec.txt",
                 "open r",
                 "readhash 512",
                 "stat",
