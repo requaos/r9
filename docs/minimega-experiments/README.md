@@ -1,6 +1,6 @@
 # Unified Minimega Experiment Harness
 
-**Status:** approved direction and planning package; implementation not started
+**Status:** M1 infrastructure integrated; M2.1 native `cc` smoke C-GREEN twice on aarch64 and blocked on x86_64 by `venue_missing:x86_64-native`; M2.2/M2.3 probes fail closed on named prerequisites; M3–M6 not started
 **Date:** 2026-12-27
 **Experiment catalog:** [EXPERIMENTS.md](EXPERIMENTS.md)
 **Concurrent execution:** [EXECUTION.md](EXECUTION.md)

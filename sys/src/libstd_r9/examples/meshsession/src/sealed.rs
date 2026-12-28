@@ -108,6 +108,46 @@ pub struct SealedStream<R, W> {
     pub writer: SealedWriter<W>,
 }
 
+/// A sealed stream as one `Read + Write` duplex, for synchronous 9P servers
+/// and clients that own both directions of a connection.
+pub struct SealedDuplex<R, W> {
+    reader: SealedReader<R>,
+    writer: SealedWriter<W>,
+}
+
+impl<R, W> SealedDuplex<R, W> {
+    pub fn new(reader: SealedReader<R>, writer: SealedWriter<W>) -> Self {
+        Self { reader, writer }
+    }
+
+    /// Run `guard` before every packet, both ways.
+    pub fn guarded(mut self, guard: Guard) -> Self {
+        self.reader.guard = Some(Arc::clone(&guard));
+        self.writer.guard = Some(guard);
+        self
+    }
+
+    pub fn into_parts(self) -> (SealedReader<R>, SealedWriter<W>) {
+        (self.reader, self.writer)
+    }
+}
+
+impl<R: Read, W: Write> Read for SealedDuplex<R, W> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.reader.read(out)
+    }
+}
+
+impl<R, W: Write> Write for SealedDuplex<R, W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.writer.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 impl<R: Read, W: Write> SealedStream<R, W> {
     /// Packets a direction sends before it re-keys.
     pub const REKEY_AFTER: u64 = 1 << 32;
@@ -172,6 +212,11 @@ impl<R: Read, W: Write> SealedStream<R, W> {
     /// The two halves, for a thread each.
     pub fn split(self) -> (SealedReader<R>, SealedWriter<W>) {
         (self.reader, self.writer)
+    }
+
+    /// One synchronous duplex over the same sealed session.
+    pub fn into_duplex(self) -> SealedDuplex<R, W> {
+        SealedDuplex::new(self.reader, self.writer)
     }
 }
 

@@ -1,0 +1,43 @@
+# The q35mm profile — the x86_64 minimega experiment kernel.
+#
+# Based on the q35churnshell/q35desktop boot-chain dev set, trimmed to the
+# devices the minimega node images need:
+#   exec, bootchain — Harvey boot chain and the launch-base r9-bootstrap root
+#   ether, ip       — #l/#I NIC and network stack for the mesh VLANs
+#   sd              — #S virtio-blk storage for the Fossil root at #S/sdF0/data
+#   cap             — #¤ capability device for factotum/capuse
+#   vport           — #P virtio-console multiport for native r9-cc (ccAgent)
+#
+# "vport" compiles dev_vport, which the native minimega backchannel reaches
+# through /dev/virtio-ports/cc.  No gpu/audio dev keys are required for the
+# base node images; GPU/venus scenarios may use a separate profile if a node
+# needs them.  The ISO is composed by the flake iso-builder with this kernel
+# ELF and the boot-fossil.paq module; no xtask [qemu] initrd key is used.
+# Keep the existing q35 profiles untouched.
+[build]
+target = "lib/x86_64-unknown-none-elf.json"
+buildflags = ["-Z", "build-std=core,alloc"]
+
+[link]
+script = 'x86_64/lib/kernel.ld'
+load-address = '0xffffffff80200000'
+
+[config]
+features = ["board-q35"]
+platform = "q35"
+# dev_vport is mandatory for the minimega native-cc backchannel; dev_sd is
+# mandatory for the Fossil root and the mesh needs dev_ether/dev_ip.
+dev = ["exec", "bootchain", "ether", "ip", "sd", "cap", "vport"]
+
+[qemu]
+machine = "q35"
+accel = "kvm"
+cpu = "host"
+smp = 2
+memory = "1024M"
+
+[dist]
+format = "elf"
+# The CHAIN bootfs, r9-assembled from xtask/manifests/amd64/chain.toml; the
+# flake's iso-builder stages boot-fossil.paq as the GRUB module2 module.
+module = "image:chain"

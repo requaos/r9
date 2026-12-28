@@ -1,0 +1,97 @@
+{
+  "schemaVersion": "minimega.fixtures.common.v1",
+  "description": "Topology fixture metadata aligned to gates/minimega/registry.nix canonicalNodes, compatibility12Profile, and topologyProfiles.",
+  "registrySource": "gates/minimega/registry.nix",
+  "canonicalNodes": [
+    "da01",
+    "fossil01",
+    "venti01",
+    "venti02",
+    "venti03",
+    "cpu01",
+    "cpu02",
+    "cpu03",
+    "cpu04",
+    "cpu05",
+    "cpu06",
+    "term01",
+    "term02"
+  ],
+  "compatibility12Profile": [
+    "da01",
+    "fossil01",
+    "venti01",
+    "venti02",
+    "venti03",
+    "cpu01",
+    "cpu02",
+    "cpu03",
+    "cpu04",
+    "cpu05",
+    "cpu06",
+    "term01"
+  ],
+  "profiles": {
+    "single": {
+      "description": "Single-node native minimega gate.",
+      "nodes": [ "cpu01" ]
+    },
+    "mesh-13": {
+      "description": "Canonical 13-node superset; launch only requiredNodes.",
+      "nodes": [
+        "da01",
+        "fossil01",
+        "venti01",
+        "venti02",
+        "venti03",
+        "cpu01",
+        "cpu02",
+        "cpu03",
+        "cpu04",
+        "cpu05",
+        "cpu06",
+        "term01",
+        "term02"
+      ],
+      "launchOnlyRequired": true
+    },
+    "mesh-12": {
+      "description": "Compatibility profile: canonical 13 nodes without term02.",
+      "nodes": [
+        "da01",
+        "fossil01",
+        "venti01",
+        "venti02",
+        "venti03",
+        "cpu01",
+        "cpu02",
+        "cpu03",
+        "cpu04",
+        "cpu05",
+        "cpu06",
+        "term01"
+      ],
+      "canonicalProfile": "mesh-13",
+      "omittedNodes": [ "term02" ]
+    },
+    "relay-4": {
+      "description": "Four-node A-B-C-D discovery relay chain.",
+      "nodes": [ "cpu01", "cpu02", "cpu03", "cpu04" ],
+      "letters": {
+        "A": "cpu01",
+        "B": "cpu02",
+        "C": "cpu03",
+        "D": "cpu04"
+      },
+      "chain": [ "cpu01", "cpu02", "cpu03", "cpu04" ],
+      "edges": [
+        [ "cpu01", "cpu02" ],
+        [ "cpu02", "cpu03" ],
+        [ "cpu03", "cpu04" ]
+      ],
+      "emitter": "cpu01",
+      "initialHopLimit": 3,
+      "duplicateDropAt": "cpu03"
+    }
+  }
+}

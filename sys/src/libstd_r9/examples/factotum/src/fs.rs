@@ -19,7 +19,7 @@ use crate::attr::AttrList;
 use crate::env::Env;
 use crate::keyring::KeyRing;
 use crate::rpc::{
-    CoreCtx, FsState, LogBuf, SegmentStart, ctl_write, read_key_list, read_proto_list,
+    CoreCtx, FsState, LogBuf, SegmentStart, ctl_write, read_ctl_listing, read_proto_list,
     rpc_read_with, rpc_write,
 };
 
@@ -310,7 +310,7 @@ impl<E: Env> Handler for FactotumFs<E> {
                 rpc_read_with(fss, &mut ctx, buf, start)
             }
             QCTL => {
-                Ok(read_key_list(&self.ring, &self.config.owner, self.config.askforkeys, fss, buf))
+                Ok(read_ctl_listing(&self.ring, &self.config.owner, self.config.askforkeys, fss, buf))
             }
             QPROTOLIST => Ok(read_proto_list(fss, buf, self.config.legacy)),
             QLOG => self.log.read_one(buf),

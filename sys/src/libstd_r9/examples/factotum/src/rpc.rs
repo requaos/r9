@@ -330,6 +330,7 @@ fn expired_partial_rpc_drops_state_and_forbids_restart() {
 pub struct FsState {
     pub sysuser: String,
     pub listoff: usize,
+    pub listbyte: usize,
     pub dirindex: usize,
     pending: bool,
     rpc_verb: RpcVerb,
@@ -351,6 +352,7 @@ impl FsState {
         Self {
             sysuser,
             listoff: 0,
+            listbyte: 0,
             dirindex: 0,
             pending: false,
             rpc_verb: RpcVerb::Unknown,
@@ -879,6 +881,42 @@ pub fn read_key_list(
         fss.listoff += 1;
     }
     written
+}
+
+/// Stream the full masked ctl listing by byte offset for the 9P `ctl` file.
+pub fn read_ctl_listing(
+    ring: &KeyRing,
+    owner: &str,
+    askforkeys: bool,
+    fss: &mut FsState,
+    out: &mut [u8],
+) -> usize {
+    let empty = AttrList::new();
+    let mut listing = Vec::new();
+    let mut skip = 0usize;
+    loop {
+        let q = KeyQuery {
+            sysuser: Some(&fss.sysuser),
+            attr0: &empty,
+            attr1: &empty,
+            noconf: false,
+            skip,
+            usedisabled: true,
+        };
+        let key = match ring.find_key(owner, askforkeys, &q) {
+            FindKeyResult::Found(k) => k,
+            _ => break,
+        };
+        listing.extend_from_slice(key.format_ctl_line().as_bytes());
+        skip += 1;
+    }
+    if fss.listbyte >= listing.len() {
+        return 0;
+    }
+    let take = (listing.len() - fss.listbyte).min(out.len());
+    out[..take].copy_from_slice(&listing[fss.listbyte..fss.listbyte + take]);
+    fss.listbyte += take;
+    take
 }
 
 /// Fill `out` with protocol names starting at `fss.listoff` (`fs.c:484-496`).

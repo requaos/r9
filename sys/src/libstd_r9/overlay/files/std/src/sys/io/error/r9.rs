@@ -20,6 +20,7 @@ pub fn decode_error_kind(code: i32) -> ErrorKind {
     let msg = crate::sys::r9err::message(code);
     match () {
         _ if msg.contains("interrupted") => ErrorKind::Interrupted,
+        _ if msg.contains("would block") => ErrorKind::WouldBlock,
         _ if msg.contains("does not exist")
             || msg.contains("not found")
             || msg.contains("not a numeric process name")

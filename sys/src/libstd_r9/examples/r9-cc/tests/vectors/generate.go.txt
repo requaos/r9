@@ -1,0 +1,248 @@
+package main
+
+import (
+	"bytes"
+	"encoding/gob"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/ron"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
+)
+
+type streamMsg struct {
+	index int
+	raw   []byte
+	first int64
+}
+
+func splitMessages(buf []byte) ([]streamMsg, error) {
+	var out []streamMsg
+	at := 0
+	idx := 0
+	for at < len(buf) {
+		n, w, err := decodeUint(buf[at:])
+		if err != nil {
+			return nil, err
+		}
+		at += w
+		if at+int(n) > len(buf) {
+			return nil, fmt.Errorf("short message")
+		}
+		payload := buf[at : at+int(n)]
+		at += int(n)
+		id, _, err := decodeInt(payload)
+		if err != nil {
+			return nil, err
+		}
+		all := buf[at-int(n)-w : at]
+		out = append(out, streamMsg{index: idx, raw: append([]byte(nil), all...), first: id})
+		idx++
+	}
+	return out, nil
+}
+
+func decodeUint(b []byte) (uint64, int, error) {
+	if len(b) == 0 {
+		return 0, 0, fmt.Errorf("empty")
+	}
+	if b[0] <= 0x7f {
+		return uint64(b[0]), 1, nil
+	}
+	w := int(-int8(b[0]))
+	if w < 1 || w > 8 || len(b) < 1+w {
+		return 0, 0, fmt.Errorf("bad uint width %d", w)
+	}
+	var x uint64
+	for i := 0; i < w; i++ {
+		x = x<<8 | uint64(b[1+i])
+	}
+	return x, 1 + w, nil
+}
+
+func decodeInt(b []byte) (int64, int, error) {
+	u, w, err := decodeUint(b)
+	if err != nil {
+		return 0, 0, err
+	}
+	i := int64(u >> 1)
+	if u&1 != 0 {
+		i = ^i
+	}
+	return i, w, nil
+}
+
+func main() {
+	dir := os.Args[1]
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		panic(err)
+	}
+	fmt.Fprintln(os.Stderr, "gob type ids will be assigned on first Encode")
+
+	// First capture the type definitions by encoding a zero Message.
+	var first bytes.Buffer
+	enc := gob.NewEncoder(&first)
+	m0 := ron.Message{}
+	if err := enc.Encode(&m0); err != nil {
+		panic(err)
+	}
+	firstData := first.Bytes()
+	msgs, err := splitMessages(firstData)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Fprintf(os.Stderr, "first encode %d bytes, %d messages\n", len(firstData), len(msgs))
+	var defs []byte
+	typeInfo := []map[string]any{}
+	for _, m := range msgs {
+		fmt.Fprintf(os.Stderr, "  msg %d len=%d first=%d\n", m.index, len(m.raw), m.first)
+		if m.first < 0 {
+			defs = append(defs, m.raw...)
+			typeInfo = append(typeInfo, map[string]any{"index": m.index, "len": len(m.raw), "id": -m.first, "hex": hex.EncodeToString(m.raw)})
+		} else {
+			typeInfo = append(typeInfo, map[string]any{"index": m.index, "len": len(m.raw), "valueTypeId": m.first, "hex": hex.EncodeToString(m.raw)})
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "type-definitions.bin"), defs, 0644); err != nil {
+		panic(err)
+	}
+	ti, _ := json.MarshalIndent(typeInfo, "", "  ")
+	_ = os.WriteFile(filepath.Join(dir, "type-definitions.json"), ti, 0644)
+
+	// Now new encoders for independent streams containing all descriptors + one value.
+	// Because gob type IDs are global per process and already assigned above, each
+	// encoder will still emit descriptors for the types it has not yet sent.
+	mk := func(name string, v any) []byte {
+		var buf bytes.Buffer
+		e := gob.NewEncoder(&buf)
+		if err := e.Encode(v); err != nil {
+			panic(err)
+		}
+		data := buf.Bytes()
+		if err := os.WriteFile(filepath.Join(dir, name+".gob"), data, 0644); err != nil {
+			panic(err)
+		}
+		return data
+	}
+
+	level := log.INFO
+
+	handshake := &ron.Message{
+		Type: ron.MESSAGE_CLIENT,
+		UUID: "11111111-2222-3333-4444-555555555555",
+		Client: &ron.Client{
+			UUID:         "11111111-2222-3333-4444-555555555555",
+			Arch:         "aarch64",
+			OS:           "plan9",
+			Version:      "r9-cc-0.1.0",
+			Hostname:     "cpu01",
+			IPs:          []string{"10.0.0.1", "fe80::1"},
+			MACs:         []string{"02:00:00:00:00:01"},
+			Capabilities: []string{"exec", "files"},
+			SHA256:       "abc0123",
+			Processes:    map[int]*ron.Process{42: {PID: 42, Command: []string{"/bin/rc", "-c", "sleep 100"}}},
+			Tags:         map[string]string{"role": "cpu"},
+			Responses:    []*ron.Response{},
+			LastCommandID: 0,
+		},
+		Version: "v1",
+	}
+	mk("01-handshake", handshake)
+
+	cmdExec := &ron.Command{
+		ID:         7,
+		Serial:     9001,
+		Background: false,
+		Command:    []string{"/bin/rc", "-c", "echo hello"},
+		FilesSend:  []string{"script.rc"},
+		FilesRecv:  []string{"/tmp/out.txt"},
+		ConnTest:   &ron.ConnTest{Endpoint: "tcp!10.0.0.2:564", Wait: 5 * time.Second, Packet: []byte{1, 2, 3}},
+		PID:        0,
+		KillAll:    "",
+		Level:      &level,
+		Filter: &ron.Filter{
+			UUID:     "",
+			Hostname: "cpu01",
+			Arch:     "",
+			OS:       "",
+			MAC:      "",
+			IP:       "10.0.0.1",
+			Tags:     map[string]string{"role": "cpu"},
+		},
+		CheckedIn: []string{"uuid-a"},
+		Issued:    2,
+		Prefix:    "p1",
+		Once:      true,
+		Stdin:     "inpipe",
+		Stdout:    "outpipe",
+		Stderr:    "errpipe",
+		Session:   ron.SessionUser,
+		Timeout:   30 * time.Second,
+	}
+	cmdKill := &ron.Command{ID: 8, Serial: 9002, PID: -1, KillAll: "sleep", Background: true, Command: []string{"sleep", "10"}}
+	cmdMsg := &ron.Message{
+		Type:     ron.MESSAGE_COMMAND,
+		UUID:     "11111111-2222-3333-4444-555555555555",
+		Commands: map[int]*ron.Command{7: cmdExec, 8: cmdKill},
+		Version:  "v1",
+	}
+	mk("02-command", cmdMsg)
+
+	fileChunk := &ron.Message{
+		Type: ron.MESSAGE_FILE,
+		UUID: "11111111-2222-3333-4444-555555555555",
+		File: &ron.File{
+			ID:     7,
+			Name:   "payload.bin",
+			Perm:   0o755,
+			Update: false,
+			Data:   []byte{0, 1, 2, 3, 0xfe, 0xff},
+			Offset: 0,
+			EOF:    false,
+			Size:   123456,
+			Hash:   "deadbeef",
+		},
+	}
+	mk("03-file-chunk", fileChunk)
+
+	fileReq := &ron.Message{
+		Type: ron.MESSAGE_FILE,
+		UUID: "11111111-2222-3333-4444-555555555555",
+		File: &ron.File{Name: "script.rc", Size: 100, Hash: "abc"},
+	}
+	mk("04-file-request", fileReq)
+
+	heartbeat := &ron.Message{
+		Type:    ron.MESSAGE_HEARTBEAT,
+		Version: "v1",
+	}
+	mk("05-heartbeat", heartbeat)
+
+	clientMsg := &ron.Message{
+		Type: ron.MESSAGE_CLIENT,
+		UUID: "11111111-2222-3333-4444-555555555555",
+		Client: &ron.Client{
+			UUID:          "11111111-2222-3333-4444-555555555555",
+			Arch:          "aarch64",
+			OS:            "plan9",
+			Version:       "r9-cc-0.1.0",
+			Hostname:      "cpu01",
+			LastCommandID: 7,
+			Processes:     map[int]*ron.Process{},
+			Tags:          map[string]string{},
+			Responses: []*ron.Response{
+				{ID: 7, Stdout: "hello\n", Stderr: "warn\n", ExitCode: 3, RecordExitCode: true},
+				{ID: 8, Stdout: "", Stderr: "", ExitCode: 0, RecordExitCode: false},
+			},
+		},
+		Version: "v1",
+	}
+	mk("06-client-heartbeat", clientMsg)
+
+	// Raw Go stream with all descriptors + each value for cross-check: decode stream helper prints json.
+	fmt.Println("dumped", dir)
+}

@@ -638,8 +638,14 @@ impl<H: Handler> Default for Server<H> {
 impl<H: Handler> Server<H> {
     /// A fresh server: lib9p's default 16 KiB plus a head's room.
     pub fn new() -> Self {
+        Self::with_msize((16 * 1024 + IO_HDR_SZ) as u32)
+    }
+
+    /// A fresh server continuing a session whose 9P2000.aead bootstrap
+    /// negotiated `msize`; no further `Tversion` is expected.
+    pub fn with_msize(msize: u32) -> Self {
         Server {
-            msize: 16 * 1024 + IO_HDR_SZ,
+            msize: (msize as usize).max(IO_HDR_SZ + 256),
             fids: BTreeMap::new(),
             extended: false,
             epoch: 0,
@@ -1792,6 +1798,18 @@ where
 }
 
 /// `serve` with an explicit advertised feature policy (host/test seam).
+pub fn serve_with_msize<S, H>(
+    conn: &mut S,
+    handler: &mut H,
+    msize: u32,
+) -> io::Result<()>
+where
+    S: Read + Write,
+    H: Handler,
+{
+    serve_with_options(conn, handler, msize, 0)
+}
+
 pub fn serve_with_features<S, H>(
     conn: &mut S,
     handler: &mut H,
@@ -1801,7 +1819,20 @@ where
     S: Read + Write,
     H: Handler,
 {
-    let mut server: Server<H> = Server::new();
+    serve_with_options(conn, handler, 16 * 1024 + IO_HDR_SZ as u32, supported_features)
+}
+
+fn serve_with_options<S, H>(
+    conn: &mut S,
+    handler: &mut H,
+    msize: u32,
+    supported_features: u32,
+) -> io::Result<()>
+where
+    S: Read + Write,
+    H: Handler,
+{
+    let mut server: Server<H> = Server::with_msize(msize);
     server.set_supported_features(supported_features);
     let mut extended = false;
     let outcome = 'serve: loop {

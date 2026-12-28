@@ -21,6 +21,24 @@
       toolchainFor = system:
         (pkgsFor system).rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
       r9FleetLib = import ./nix/lib/eval-r9-fleet.nix { lib = nixpkgs.lib; };
+      # Minimega harness kernel/initrd inputs exclude harness/evidence/docs so
+      # runner and scenario edits never invalidate the expensive native builds.
+      minimegaBuildSource = builtins.path {
+        path = ./.;
+        name = "r9-minimega-build-source";
+        filter = path: _type:
+          let
+            rootStr = toString ./.;
+            rel = nixpkgs.lib.removePrefix (rootStr + "/") (toString path);
+            parts = nixpkgs.lib.splitString "/" rel;
+            base = builtins.head parts;
+          in
+            toString path == rootStr
+            || (base != "gates" && base != "docs" && base != ".planning"
+              && base != ".github" && base != ".claude"
+              && rel != "flake.nix" && rel != "flake.lock"
+              && !(builtins.any (part: part == "target" || part == ".git") parts));
+      };
       # `-Z build-std=core,alloc` resolves the rust sysroot graph from
       # the toolchain's rust-src component; that graph has its own
       # crates.io members (rustc-literal-escaper et al., pinned by
@@ -56,6 +74,8 @@
         , pname ? null
         , elfName ? null
         , installVirtDtbs ? false
+        , src ? ./.
+        , versionOverride ? null
         }:
         let
           isAarch64 = arch == "aarch64";
@@ -90,8 +110,8 @@
         in
         pkgs.stdenv.mkDerivation {
           pname = drvPname;
-          inherit version;
-          src = ./.;
+          version = if versionOverride != null then versionOverride else version;
+          inherit src;
           nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
           inherit cargoDeps;
           buildPhase = ''
@@ -869,6 +889,25 @@ EARLY
             elfName = "kernel-virt.elf";
             installVirtDtbs = true;
           };
+          # Minimega experiment harness kernels: the base dev sets plus
+          # dev_vport (#P) for the native minimega cc backchannel.
+          kernel-virt-minimega = mkKernel {
+            arch = "aarch64";
+            config = "virtmm";
+            pname = "r9-kernel-virt-minimega";
+            elfName = "kernel-virt.elf";
+            installVirtDtbs = true;
+            src = minimegaBuildSource;
+            versionOverride = "minimega";
+          };
+          kernel-x64-minimega = mkKernel {
+            arch = "x86-64";
+            config = "q35mm";
+            pname = "r9-kernel-x64-minimega";
+            elfName = "kernel-x64.elf";
+            src = minimegaBuildSource;
+            versionOverride = "minimega";
+          };
           # LB-4 Step 7: installer medium paqfs initrds.
           initrd-install-x64 = mkInstallInitrd {
             suffix = "x64";
@@ -923,8 +962,8 @@ EARLY
           # and no cargo.  The kernels' own derivation shape.
           initrd-fossil-x64 = pkgs.stdenv.mkDerivation {
             pname = "r9-initrd-fossil-x64";
-            version = self.shortRev or "wip";
-            src = ./.;
+            version = "minimega";
+            src = minimegaBuildSource;
             nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
             inherit cargoDeps;
             buildPhase = ''
@@ -954,8 +993,8 @@ EARLY
           # Its aarch64 twin: the same three programs for arm64.
           initrd-fossil-a64 = pkgs.stdenv.mkDerivation {
             pname = "r9-initrd-fossil-a64";
-            version = self.shortRev or "wip";
-            src = ./.;
+            version = "minimega";
+            src = minimegaBuildSource;
             nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
             inherit cargoDeps;
             buildPhase = ''
@@ -1119,6 +1158,30 @@ EARLY
             inherit (rpi4Sdcard) mk-rpi4-sdcard-linux;
             mk-rpi4-sdcard = rpi4Sdcard.mk-rpi4-sdcard-linux;
           }
+        )
+        // (
+          let
+            minimegaNodes = [
+              "da01" "fossil01" "venti01" "venti02" "venti03"
+              "cpu01" "cpu02" "cpu03" "cpu04" "cpu05" "cpu06"
+              "term01" "term02"
+            ];
+            minimegaImage = arch: node: self.r9Image.${system} {
+              configuration = ./gates/minimega/images/nodes/${node}.nix;
+              inherit arch;
+              kernelProfile = if arch == "aarch64" then "virtmm" else "q35mm";
+            };
+          in
+          nixpkgs.lib.listToAttrs (
+            map (node: {
+              name = "minimega-image-aarch64-${node}";
+              value = minimegaImage "aarch64" node;
+            }) minimegaNodes
+            ++ map (node: {
+              name = "minimega-image-x86_64-${node}";
+              value = minimegaImage "x86_64" node;
+            }) minimegaNodes
+          )
         ));
 
       checks = forAllSystems (system:
@@ -1128,6 +1191,50 @@ EARLY
           oracle = venusOracleFor pkgs;
         in
         {
+          minimega-registry = pkgs.runCommand "r9-minimega-registry-check" { } ''
+            export MINIMEGA_REGISTRY_JSON=${pkgs.writeText "minimega-registry-check.json" (builtins.toJSON (import ./gates/minimega/registry.nix))}
+            export MINIMEGA_SUITES_JSON=${pkgs.writeText "minimega-suites-check.json" (builtins.toJSON (import ./gates/minimega/suites.nix))}
+            export MINIMEGA_RETIRED_JSON=${pkgs.writeText "minimega-retired-check.json" (builtins.toJSON (import ./gates/minimega/retired.nix))}
+            export MINIMEGA_APPS_JSON=${pkgs.writeText "minimega-apps-check.json" (builtins.toJSON (builtins.attrNames (import ./gates/minimega/apps.nix {
+              inherit self system;
+              pkgs = pkgsFor system;
+              lib = nixpkgs.lib;
+            })))}
+            ${pkgs.python3}/bin/python3 ${./gates/minimega/tests/checks/check_registry.py}
+            touch $out
+          '';
+          minimega-host = pkgs.runCommand "r9-minimega-host-check" {
+            nativeBuildInputs = [ pkgs.python3 pkgs.bash pkgs.coreutils ];
+          } ''
+            mkdir -p work/gates
+            cp -r ${./gates/minimega} work/gates/minimega
+            chmod -R u+w work
+            cd work
+            export R9_MM_REPO=$PWD
+            python3 gates/minimega/tests/runner/test_runner_m1.py
+            python3 gates/minimega/tests/guest/test_guest_api.py
+            python3 gates/minimega/tests/guest/test_fixtures.py
+            touch $out
+          '';
+          minimega-protocol = pkgs.stdenv.mkDerivation {
+            pname = "r9-cc-protocol-tests";
+            version = "0";
+            src = ./sys/src/libstd_r9/examples/r9-cc;
+            nativeBuildInputs = [ toolchain ];
+            dontConfigure = true;
+            buildPhase = ''
+              runHook preBuild
+              export HOME="$TMPDIR"
+              export CARGO_HOME="$TMPDIR/cargo-home"
+              cargo test --offline
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              touch "$out"
+              runHook postInstall
+            '';
+          };
           # T7: the host's own Venus decoders and reply encoders exercise
           # r9-venus's whole stream and GFX-05's batches (19 and 4 tests).
           venus-oracle = pkgs.stdenv.mkDerivation {
@@ -1427,7 +1534,7 @@ EARLY
               '';
             };
         in
-        {
+        ({
           build = { type = "app"; program = "${r9-build}/bin/r9-build"; };
           boot-virt = { type = "app"; program = "${r9-boot-virt}/bin/r9-boot-virt"; };
           default = { type = "app"; program = "${r9-build}/bin/r9-build"; };
@@ -2530,6 +2637,11 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-auth-x64";
           };
-        });
+        })
+        // (import ./gates/minimega/apps.nix {
+          inherit self system;
+          pkgs = pkgsFor system;
+          lib = nixpkgs.lib;
+        }));
     };
 }

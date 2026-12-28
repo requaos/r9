@@ -572,11 +572,27 @@ if [ "$has_domain" = true ]; then
 		else
 			cp "$keys_dir/$dn.id.client" "$keys_dir/$dn.id"
 		fi
+		printf '%s\n' "$iout" | sed -n 's/^cert=//p' >"$keys_dir/$dn.cert"
+		[ -s "$keys_dir/$dn.cert" ] || err "issue-cert $dn emitted no cert hex"
 		if [ "$dcert" = true ]; then
-			printf '%s\n' "$iout" | sed -n 's/^cert=//p' >"$keys_dir/$dn.cert.hex"
-			[ -s "$keys_dir/$dn.cert.hex" ] || err "issue-cert $dn emitted no cert hex"
+			cp "$keys_dir/$dn.cert" "$keys_dir/$dn.cert.hex"
 		fi
 	done < <(jq -c '.domain.nodes[]' <<<"$plan_json")
+
+	# A feed that asks for peer signing must have a signing public key on
+	# every named peer; fail generation instead of silently dropping sign=.
+	while IFS= read -r fentry; do
+		fn=$(jq -r '.key' <<<"$fentry")
+		fcfg=$(jq -c '.value' <<<"$fentry")
+		if [ "$(jq -r '.peerSign // false' <<<"$fcfg")" = true ]; then
+			while IFS= read -r p; do
+				[ -n "$p" ] || continue
+				if [ ! -s "$keys_dir/$p.sign" ]; then
+					err "peerSign=true in feed $fn requires signPub=true for peer $p"
+				fi
+			done < <(jq -r '(.peers // [])[]' <<<"$fcfg")
+		fi
+	done < <(jq -c '.domain.feeds | to_entries[]' <<<"$plan_json")
 
 	while IFS= read -r fentry; do
 		fn=$(jq -r '.key' <<<"$fentry")
@@ -600,7 +616,12 @@ if [ "$has_domain" = true ]; then
 				ppub=$(cat "$keys_dir/$p.pub")
 				if [ "$peer_sign" = true ] && [ -f "$keys_dir/$p.sign" ]; then
 					psign=$(cat "$keys_dir/$p.sign")
-					echo "key proto=mesh_peer dom=$dom node=$pnode rs=$ppub sign=$psign !psk=$psk"
+					if [ -s "$keys_dir/$p.cert" ]; then
+						pcert=$(cat "$keys_dir/$p.cert")
+						echo "key proto=mesh_peer dom=$dom node=$pnode rs=$ppub sign=$psign cert=$pcert !psk=$psk"
+					else
+						echo "key proto=mesh_peer dom=$dom node=$pnode rs=$ppub sign=$psign !psk=$psk"
+					fi
 				else
 					echo "key proto=mesh_peer dom=$dom node=$pnode rs=$ppub !psk=$psk"
 				fi

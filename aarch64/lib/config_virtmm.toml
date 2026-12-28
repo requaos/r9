@@ -1,0 +1,53 @@
+# The virtmm profile — the aarch64 minimega experiment kernel.
+#
+# Based on config_virtcpu.toml (virtshell's boot-chain dev set plus cap and
+# sd) and adding "vport": dev_vport compiles the #P VirtIO-console multiport
+# device, which the native minimega backchannel presents at
+# /dev/virtio-ports/cc.  The device set is deliberately complete for the
+# M1.5/M1.6 node images:
+#   exec, bootchain — Harvey boot chain and the launch-base r9-bootstrap root
+#   cap             — #¤ capability device for factotum/capuse
+#   ether, ip       — #l/#I NIC and network stack for the mesh VLANs
+#   sd              — #S virtio-blk storage for the Fossil root at #S/sdF0/data
+#   vport           — #P virtio-console multiport for native r9-cc (ccAgent)
+#
+# The image (boot-fossil.paq) and the boot string (/chosen/bootargs) are
+# delivered minimega-side by the renderer materialization contract: the ELF
+# is loaded with -kernel, the initrd with qemu's generic loader at
+# 0x48000000, and a copy of virt-gicv3.dtb patched with fdtput bootargs,
+# linux,initrd-start and linux,initrd-end.  No xtask [qemu] initrd key is
+# used; keep the existing profiles untouched.
+[build]
+target = "lib/aarch64-unknown-none-elf.json"
+buildflags = ["-Z", "build-std=core,alloc"]
+
+[link]
+# linker script to use
+script = 'aarch64/lib/kernel.ld'
+
+# kernel load address to insert into kernel.ld (KZERO + 0x40080000; AT()
+# emits p_paddr 0x40080000, qemu virt's -kernel load address)
+load-address = '0xffff800040080000'
+
+[config]
+features = ["board-virt"]
+platform = "virt"
+# dev_vport is mandatory for the minimega native-cc backchannel; dev_sd is
+# mandatory for the Fossil root and the mesh needs dev_ether/dev_ip.
+dev = ["exec", "bootchain", "cap", "ether", "ip", "sd", "vport"]
+
+[qemu]
+# Reference venue shape for the minimega aarch64 runner (KVM, GICv3).
+machine = "virt,gic-version=3"
+accel = "kvm"
+cpu = "host"
+smp = 2
+memory = "1024M"
+dtb = "aarch64/lib/virt-gicv3.dtb"
+# NO initrd key: the minimega renderer's qemu-append carries the generic
+# loader and -dtb; the runner materializes kernel.elf, virt-patched.dtb and
+# boot-fossil.paq under the run venue root.
+
+[dist]
+# ELF is the boot image on virt; skip the objcopy+gzip flat-image pipeline
+format = "elf"

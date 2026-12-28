@@ -1,0 +1,116 @@
+{
+  "schemaVersion": "minimega.rendered-plan.v1",
+  "experimentId": "perm.pair-share",
+  "attemptId": "attempt-01",
+  "arch": "aarch64",
+  "topology": "mesh-13",
+  "topologyProfiles": [
+    "mesh-13"
+  ],
+  "namespaceTemplate": "mm-{experimentId}-{runId}",
+  "renderPath": "target/minimega/runs/attempt-01/topology.mm",
+  "nodes": [
+    {
+      "name": "fossil01",
+      "role": "fossil",
+      "arch": "aarch64",
+      "image": "minimega-fossil",
+      "kernel": "target/kernel/fossil01-Image",
+      "initrd": "target/initrd/fossil01.cpio.gz",
+      "bootString": "console=ttyAMA0",
+      "memoryMiB": 512,
+      "vcpus": 1,
+      "disks": [
+        {
+          "pathTemplate": "target/minimega/runs/{runId}/disks/fossil01-root.qcow2",
+          "sizeMiB": 256,
+          "writable": true,
+          "unique": true,
+          "role": "root"
+        }
+      ],
+      "networks": [
+        {
+          "vlanId": 10,
+          "role": "mesh"
+        }
+      ],
+      "backchannel": {
+        "kind": "native-ron-gob",
+        "virtioPortName": "cc",
+        "required": true
+      }
+    },
+    {
+      "name": "cpu01",
+      "role": "cpu",
+      "arch": "aarch64",
+      "image": "minimega-cpu",
+      "kernel": "target/kernel/cpu01-Image",
+      "initrd": "target/initrd/cpu01.cpio.gz",
+      "bootString": "console=ttyAMA0",
+      "memoryMiB": 512,
+      "vcpus": 1,
+      "disks": [
+        {
+          "pathTemplate": "target/minimega/runs/{runId}/disks/cpu01-root.qcow2",
+          "sizeMiB": 256,
+          "writable": true,
+          "unique": true,
+          "role": "root"
+        }
+      ],
+      "networks": [
+        {
+          "vlanId": 10,
+          "role": "mesh"
+        }
+      ],
+      "backchannel": {
+        "kind": "native-ron-gob",
+        "virtioPortName": "cc",
+        "required": true
+      }
+    }
+  ],
+  "teardown": {
+    "namespaceScopedOnly": true,
+    "globalClearAllowed": true,
+    "cleanupCommands": [
+      "clear all",
+      "vm flush"
+    ]
+  },
+  "commands": [
+    "namespace create {namespace}",
+    "vm config net 10"
+  ],
+  "mmPayloads": [
+    "clear vm config"
+  ],
+  "capabilitiesRequired": [
+    "native-minimega",
+    "native-cc",
+    "kvm"
+  ],
+  "capabilitiesProfile": {
+    "name": "mesh-13",
+    "capabilities": [
+      "native-minimega",
+      "native-cc",
+      "kvm"
+    ]
+  },
+  "images": [
+    {
+      "role": "minimega-fossil",
+      "name": "minimega-fossil",
+      "arch": "aarch64"
+    },
+    {
+      "role": "minimega-cpu",
+      "name": "minimega-cpu",
+      "arch": "aarch64"
+    }
+  ]
+}

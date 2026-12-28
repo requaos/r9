@@ -63,6 +63,12 @@ pub const UNREGISTERED_LOCAL_UID: u32 = 9999;
 /// The stand-alone host filesystem budget and cache.
 pub const FS_OPTIONS: FsOptions = FsOptions::new(64 * 1024 * 1024, 4 * 1024 * 1024);
 const FS_BYTES: usize = 64 * 1024 * 1024;
+/// The canonical pair-share payload seeded into `/usr/larry/shared_ab/spec.txt`.
+pub const PAIR_SHARE_PAYLOAD: &[u8] = b"Confidential_AB_Payload_9481";
+/// The smallest Venti device geometry, for a compact staged fixture image.
+pub const COMPACT_FS_BYTES: usize = 2 * venti::format::MIN_DEVICE_SIZE as usize;
+/// A small heap/cache budget for the compact fixture image.
+pub const COMPACT_FS_OPTIONS: FsOptions = FsOptions::new(64 * 1024 * 1024, 256 * 1024);
 
 /// A message a 9P client can send.
 pub type WireResult<T> = Result<T, String>;
@@ -709,6 +715,20 @@ impl FossilImage {
         Self::from_fs(fs)
     }
 
+    /// A freshly formatted image with the fixture tree on the smallest Venti
+    /// geometry, small enough to stage through a guest backchannel per run.
+    pub fn seeded_compact() -> Self {
+        let mut fs = MemFs::format(MemDevice::new(COMPACT_FS_BYTES), COMPACT_FS_OPTIONS)
+            .expect("format compact fossil image");
+        seed_tree(&mut fs);
+        Self::from_fs(fs)
+    }
+
+    /// The serialized image bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub fn from_fs(fs: MemFs) -> Self {
         let device = fs.into_store().into_device();
         Self { bytes: device.bytes().to_vec() }
@@ -760,7 +780,7 @@ fn seed_tree(fs: &mut MemFs) {
     ] {
         fs.mkdir(dir).expect("fixture directory");
     }
-    write_file(fs, b"usr/larry/shared_ab/spec.txt", b"Confidential_AB_Payload_9481");
+    write_file(fs, b"usr/larry/shared_ab/spec.txt", PAIR_SHARE_PAYLOAD);
     write_file(fs, b"usr/larry/private/notes.txt", b"larry private notes");
     write_file(fs, b"usr/moe/collab/plan.txt", b"Plan_Alpha");
     write_file(fs, b"pub/readme.txt", b"lab public readme");
@@ -1099,3 +1119,43 @@ Date: Sat, 12 Dec 2026 00:00:00 +0000\n\
 Message-ID: <suite5-private@lab.r9>\n\
 \n\
 Larry private mailbox body.\n";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use r9_9p::OREAD;
+
+    #[test]
+    fn compact_seeded_image_carries_the_canonical_pair_share_tree() {
+        let image = FossilImage::seeded_compact();
+        assert_eq!(image.bytes().len(), COMPACT_FS_BYTES);
+        assert_eq!(&image.bytes()[..8], b"R9VENTI1");
+        let authority = DomainAuthority::lab();
+        let policy = compile_lab_policy(&authority, 1, true);
+
+        let mut larry = image.open(&policy);
+        let root = larry.attach("native:1001", "/").expect("larry attach");
+        let spec = larry
+            .walk_path(root, &["usr", "larry", "shared_ab", "spec.txt"])
+            .expect("canonical spec.txt");
+        larry.open(spec, OREAD).expect("spec open");
+        assert_eq!(larry.read_all(spec).expect("spec read"), PAIR_SHARE_PAYLOAD);
+        let private = larry
+            .walk_path(root, &["usr", "larry", "private", "notes.txt"])
+            .expect("canonical private/notes.txt");
+        larry.open(private, OREAD).expect("notes open");
+        assert_eq!(larry.read_all(private).expect("notes read"), b"larry private notes");
+
+        let mut curly = image.open(&policy);
+        let root = curly.attach("native:1002", "/").expect("curly attach");
+        let spec = curly
+            .walk_path(root, &["usr", "larry", "shared_ab", "spec.txt"])
+            .expect("curly pair read");
+        curly.open(spec, OREAD).expect("curly spec open");
+        assert_eq!(curly.read_all(spec).expect("curly read"), PAIR_SHARE_PAYLOAD);
+
+        let mut moe = image.open(&policy);
+        let root = moe.attach("native:1003", "/").expect("moe attach");
+        assert!(moe.walk(root, &["usr", "larry", "shared_ab"]).is_err());
+    }
+}

@@ -3461,6 +3461,37 @@ fn safe_rc_value(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'/' | b'%'))
 }
 
+fn ipv4_dotted_mask(prefix: u8) -> String {
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix)) };
+    let bytes = mask.to_be_bytes();
+    format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3])
+}
+
+fn rc_script_quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for ch in text.chars() {
+        if ch == '\'' {
+            out.push('\'');
+        }
+        out.push(ch);
+    }
+    out.push('\'');
+    out
+}
+
+fn parse_ipv4_cidr(entry: &str) -> Option<(String, String)> {
+    let (addr, prefix) = entry.split_once('/')?;
+    if !safe_rc_value(addr) || prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let bits: u8 = prefix.parse().ok()?;
+    if bits > 32 {
+        return None;
+    }
+    Some((addr.to_owned(), ipv4_dotted_mask(bits)))
+}
+
 fn network_hook(spec: &NodeSpec) -> Option<String> {
     if spec.interfaces.is_empty() {
         return None;
@@ -3518,13 +3549,62 @@ fn network_hook(spec: &NodeSpec) -> Option<String> {
                 ));
             }
             Ipv4Config::Cidr { address, gateway } => {
+                let entries: Vec<&str> = address
+                    .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                    .filter(|part| !part.is_empty())
+                    .collect();
+                if gateway.as_deref().is_some_and(|g| !safe_rc_value(g)) {
+                    lines.push(format!(
+                        "echo 'r9-network: invalid ipv4 config for {name}'; exit 1"
+                    ));
+                    continue;
+                }
+                if entries.len() > 1 {
+                    let parsed: Option<Vec<(String, String)>> =
+                        entries.iter().map(|entry| parse_ipv4_cidr(entry)).collect();
+                    let Some(parsed) = parsed else {
+                        lines.push(format!(
+                            "echo 'r9-network: invalid ipv4 config for {name}'; exit 1"
+                        ));
+                        continue;
+                    };
+                    lines.push("r9ifc=`{/bin/cat /net/ipifc/clone}".to_owned());
+                    lines.push(format!(
+                        "if(~ $r9ifc ''){{
+    echo 'r9-network: {name} configure failed'
+}}"
+                    ));
+                    lines.push("if not {".to_owned());
+                    lines.push(format!(
+                        "    /bin/echo bind ether {dev} > /net/ipifc/$r9ifc/ctl || echo 'r9-network: {name} configure failed'"
+                    ));
+                    for (addr, mask) in &parsed {
+                        lines.push(format!(
+                            "    /bin/echo add {} {} > /net/ipifc/$r9ifc/ctl || echo 'r9-network: {name} configure failed'",
+                            rc_script_quote(addr),
+                            rc_script_quote(mask)
+                        ));
+                    }
+                    if ipv6 {
+                        lines.push(format!(
+                            "    /bin/echo ra6 recvra 1 > /net/ipifc/$r9ifc/ctl || echo 'r9-network: {name} ipv6 failed'"
+                        ));
+                    }
+                    if let Some(gateway) = gateway {
+                        lines.push(format!(
+                            "    /bin/echo add 0.0.0.0 0.0.0.0 {} > /net/iproute || echo 'r9-network: {name} route failed'",
+                            rc_script_quote(gateway)
+                        ));
+                    }
+                    lines.push("}".to_owned());
+                    continue;
+                }
                 let (addr, prefix) = match address.split_once('/') {
                     Some((addr, prefix)) => (addr, Some(prefix)),
                     None => (address.as_str(), None),
                 };
                 if !safe_rc_value(addr)
                     || prefix.is_some_and(|p| !p.is_empty() && !p.bytes().all(|b| b.is_ascii_digit()))
-                    || gateway.as_deref().is_some_and(|g| !safe_rc_value(g))
                 {
                     lines.push(format!(
                         "echo 'r9-network: invalid ipv4 config for {name}'; exit 1"
@@ -3536,12 +3616,12 @@ fn network_hook(spec: &NodeSpec) -> Option<String> {
                     command.push_str(" -6");
                 }
                 if let Some(gateway) = gateway {
-                    command.push_str(&format!(" -g {}", rc_quote(gateway)));
+                    command.push_str(&format!(" -g {}", rc_script_quote(gateway)));
                 }
-                command.push_str(&format!(" -h {host} ether {dev} add {}", rc_quote(addr)));
+                command.push_str(&format!(" -h {host} ether {dev} add {}", rc_script_quote(addr)));
                 if let Some(prefix) = prefix {
                     if !prefix.is_empty() {
-                        command.push_str(&format!(" {}", rc_quote(prefix)));
+                        command.push_str(&format!(" {}", rc_script_quote(prefix)));
                     }
                 }
                 command.push_str(&format!(" || echo 'r9-network: {name} configure failed'"));

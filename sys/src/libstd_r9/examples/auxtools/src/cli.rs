@@ -115,7 +115,7 @@ fn usage(tool: &str) {
         "newns" => "newns [-ad] [-n namespace] [cmd [args...]]",
         "secstore" => "secstore -s host -u user -P pass -n name (-w|-g|-l|-d)",
         "secstored" => "secstored [-r root] [-b port]",
-        "9pcon" => "9pcon -a host:port [-c command]",
+        "9pcon" => "9pcon -a host:port -d domain -n aname -N nodeid [-k keyspec] [-u uname] [-c command]",
         "clog" => "clog console logfile",
         "consolefs" => "consolefs [console ...]",
         "data2s" => "data2s name",
@@ -400,11 +400,60 @@ fn secstored(_flags: &Flags) -> i32 {
 }
 
 fn ninep_con(args: &[String]) -> i32 {
-    let Ok(flags) = parse_flags("9pcon", args, "ac", "h") else { return 2 };
+    let Ok(flags) = parse_flags("9pcon", args, "acdnukN", "h") else { return 2 };
     let Some(address) = flags.value('a') else {
         eprintln!("9pcon: -a host:port required");
         return 2;
     };
+    let Some(domain) = flags.value('d') else {
+        eprintln!("9pcon: -d auth domain required (9P2000.aead over meshsession)");
+        return 2;
+    };
+    let Some(aname) = flags.value('n') else {
+        eprintln!("9pcon: -n service aname required");
+        return 2;
+    };
+    let uname = flags.value('u').unwrap_or("");
+    let mut keyspec = flags.value('k').unwrap_or("").to_string();
+    if keyspec.bytes().any(|b| b.is_ascii_control()) {
+        eprintln!("9pcon: keyspec contains control characters");
+        return 2;
+    }
+    let expected_text = match flags.value('N') {
+        Some(value) => value.to_string(),
+        None => keyspec
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("node="))
+            .map(str::to_string)
+            .unwrap_or_default(),
+    };
+    let expected = match meshsession::parse_node_id_hex(&expected_text) {
+        Ok(node) => node,
+        Err(error) => {
+            eprintln!("9pcon: -N expected peer node id required ({error})");
+            return 2;
+        }
+    };
+    let expected_hex = meshsession::node_id_hex(&expected);
+    if !keyspec.split_whitespace().any(|word| word.starts_with("node=")) {
+        if keyspec.is_empty() {
+            keyspec = format!("node={expected_hex}");
+        } else {
+            keyspec = format!("{keyspec} node={expected_hex}");
+        }
+    }
+    let ctl = meshsession::FACTOTUM_RPC.replace("/rpc", "/ctl");
+    let crl = match meshsession::LiveCrl::for_domain(domain, &ctl) {
+        Ok(crl) => std::sync::Arc::new(crl),
+        Err(error) => {
+            eprintln!("9pcon: current CRL unavailable: {error}");
+            return 1;
+        }
+    };
+    if let Err(error) = crl.admit_new() {
+        eprintln!("9pcon: current CRL refused: {error}");
+        return 1;
+    }
     let stream = match TcpStream::connect(address) {
         Ok(stream) => stream,
         Err(error) => {
@@ -412,7 +461,52 @@ fn ninep_con(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let mut console = NinepCon::new(stream);
+    let rpc = match meshsession::FileRpc::open(meshsession::FACTOTUM_RPC) {
+        Ok(rpc) => rpc,
+        Err(error) => {
+            eprintln!("9pcon: factotum: {error}");
+            return 1;
+        }
+    };
+    let mut params = meshsession::Params::new(domain, aname);
+    params.framing = meshsession::Framing::Ninep;
+    params.uname = uname;
+    params.keyspec = &keyspec;
+    params.expected_peer_node = Some(expected);
+    params.crl = Some(&crl);
+    let mut stream = stream;
+    let session = match meshsession::handshake_with(
+        &mut stream,
+        rpc,
+        meshsession::Role::Client,
+        &params,
+    ) {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!("9pcon: authenticated 9P2000.aead handshake failed: {error}");
+            return 1;
+        }
+    };
+    let reader = match stream.try_clone() {
+        Ok(reader) => reader,
+        Err(error) => {
+            eprintln!("9pcon: stream clone: {error}");
+            return 1;
+        }
+    };
+    let msize = session.msize;
+    let duplex = session.sealed_duplex(reader, stream);
+    let mut console = NinepCon::new_authenticated(duplex, msize);
+    let run_lines = |console: &mut NinepCon<_>, lines: &mut dyn Iterator<Item = String>| {
+        for line in lines {
+            for reply in console.execute(&line) {
+                println!("{reply}");
+            }
+            if line.trim() == "quit" || line.trim() == "q" {
+                break;
+            }
+        }
+    };
     if let Some(path) = flags.value('c') {
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
@@ -421,27 +515,13 @@ fn ninep_con(args: &[String]) -> i32 {
                 return 1;
             }
         };
-        for line in text.lines() {
-            for reply in console.execute(line) {
-                println!("{reply}");
-            }
-            if line.trim() == "quit" {
-                break;
-            }
-        }
-        return 0;
+        let mut lines = text.lines().map(str::to_string);
+        run_lines(&mut console, &mut lines);
+    } else {
+        let mut lines = io::stdin().lock().lines().map_while(Result::ok);
+        run_lines(&mut console, &mut lines);
     }
-    let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        for reply in console.execute(&line) {
-            println!("{reply}");
-        }
-        if line.trim() == "quit" {
-            break;
-        }
-    }
-    0
+    if console.had_error() { 1 } else { 0 }
 }
 
 fn clog_cli(args: &[String]) -> i32 {
@@ -1299,5 +1379,44 @@ mod secstored_tests {
         assert_eq!(dispatch("secstore", &flag_args), 1);
         let port: u16 = port.parse().unwrap();
         assert!(std::net::TcpListener::bind(("0.0.0.0", port)).is_ok(), "nothing may be listening");
+    }
+}
+
+#[cfg(test)]
+mod ninep_cli_tests {
+    use super::dispatch;
+
+    fn args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    #[test]
+    fn ninep_con_requires_the_authenticated_aead_contract() {
+        assert_eq!(dispatch("9pcon", &args(&["-a", "127.0.0.1:5640"])), 2);
+        assert_eq!(dispatch("9pcon", &args(&["-a", "127.0.0.1:5640", "-d", "lab.r9"])), 2);
+        assert_eq!(
+            dispatch("9pcon", &args(&["-a", "127.0.0.1:5640", "-d", "lab.r9", "-n", "fossil"])),
+            2
+        );
+        assert_eq!(
+            dispatch(
+                "9pcon",
+                &args(&[
+                    "-a", "127.0.0.1:5640", "-d", "lab.r9", "-n", "fossil", "-N", "nothex",
+                ]),
+            ),
+            2
+        );
+        assert_eq!(
+            dispatch(
+                "9pcon",
+                &args(&[
+                    "-a", "127.0.0.1:5640", "-d", "lab.r9", "-n", "fossil", "-N",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ]),
+            ),
+            1,
+            "no current CRL/factotum refuses before dialing"
+        );
     }
 }

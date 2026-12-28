@@ -1,0 +1,336 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "minimega.result.v1",
+  "version": "minimega.result.v1",
+  "title": "Minimega experiment attempt result",
+  "description": "Versioned result contract for one fresh attempt of a registered minimega experiment. Functional verdicts are separate from benchmark measurements, and skip/not-run statuses are forbidden.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "experimentId",
+    "attemptId",
+    "arch",
+    "venue",
+    "startedAt",
+    "finishedAt",
+    "status",
+    "functional",
+    "requiredLegs",
+    "benchmarks",
+    "artifacts",
+    "limitations",
+    "commit",
+    "namespace",
+    "disks"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "minimega.result.v1"
+    },
+    "experimentId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9]+(\\.[a-z0-9][a-z0-9-]*)+$"
+    },
+    "attemptId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "arch": {
+      "enum": [ "aarch64", "x86_64" ]
+    },
+    "venue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [ "name", "kind", "nativeArch", "capabilities" ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [ "lima", "ssh", "local" ]
+        },
+        "nativeArch": {
+          "enum": [ "aarch64", "x86_64" ]
+        },
+        "capabilities": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "startedAt": {
+      "type": "string",
+      "minLength": 1
+    },
+    "finishedAt": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "enum": [ "green", "red", "blocked", "error" ]
+    },
+    "functional": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [ "evidenceClass", "passed", "assertions" ],
+      "properties": {
+        "evidenceClass": {
+          "enum": [ "H", "C", "M", "B" ]
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "assertions": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [ "id", "status", "detail" ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "status": {
+                "enum": [ "pass", "fail", "blocked" ]
+              },
+              "detail": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "requiredLegs": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [ "name", "status", "detail" ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "enum": [ "pass", "fail", "blocked" ]
+          },
+          "detail": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "benchmarks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [ "metric", "unit", "target", "measured", "venueBudgetApproved", "status" ],
+        "properties": {
+          "metric": {
+            "type": "string",
+            "minLength": 1
+          },
+          "unit": {
+            "type": "string",
+            "minLength": 1
+          },
+          "target": {
+            "type": "string",
+            "minLength": 1
+          },
+          "measured": {
+            "type": [ "number", "string", "null" ]
+          },
+          "venueBudgetApproved": {
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [ "pass", "fail", "not-run", "blocked" ]
+          }
+        }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9._+@-]+(?:/[A-Za-z0-9._+@-]+)*/?$"
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "blocker": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [ "name" ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "reason": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "commit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [ "r9Commit", "minimegaCommit" ],
+      "properties": {
+        "r9Commit": {
+          "type": "string",
+          "minLength": 1
+        },
+        "minimegaCommit": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dirty": {
+          "type": "boolean"
+        }
+      }
+    },
+    "namespace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [ "name", "isolated", "globalClearUsed" ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "isolated": {
+          "const": true
+        },
+        "globalClearUsed": {
+          "const": false
+        }
+      }
+    },
+    "disks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [ "node", "path", "writable", "owned" ],
+        "properties": {
+          "node": {
+            "type": "string",
+            "minLength": 1
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "writable": {
+            "const": true
+          },
+          "owned": {
+            "const": true
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [ "status" ],
+        "properties": {
+          "status": {
+            "const": "green"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "functional": {
+            "properties": {
+              "passed": {
+                "const": true
+              },
+              "evidenceClass": {
+                "enum": [ "C", "M" ]
+              },
+              "assertions": {
+                "items": {
+                  "properties": {
+                    "status": {
+                      "const": "pass"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "requiredLegs": {
+            "items": {
+              "properties": {
+                "status": {
+                  "const": "pass"
+                }
+              }
+            }
+          },
+          "blocker": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [ "status" ],
+        "properties": {
+          "status": {
+            "const": "blocked"
+          }
+        }
+      },
+      "then": {
+        "required": [ "blocker" ],
+        "properties": {
+          "blocker": {
+            "type": "object",
+            "required": [ "name" ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

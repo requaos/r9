@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "minimega.guest-result.v1",
+  "version": "minimega.guest-result.v1",
+  "title": "Minimega guest assertion/result record (JSON Lines)",
+  "description": "One JSON object per line in the optional guest result file /tmp/minimega-guest-results/<experiment>.jsonl. Assertion records precede exactly one final result record. Guest statuses are pass or fail only; skip/not-run/blocked statuses are forbidden.",
+  "oneOf": [
+    { "$ref": "#/$defs/assertion" },
+    { "$ref": "#/$defs/result" }
+  ],
+  "$defs": {
+    "assertion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [ "schemaVersion", "kind", "id", "status", "detail" ],
+      "properties": {
+        "schemaVersion": { "const": "minimega.guest-result.v1" },
+        "kind": { "const": "assertion" },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z][A-Za-z0-9._-]*$"
+        },
+        "status": { "enum": [ "pass", "fail" ] },
+        "detail": { "type": "string" }
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [ "schemaVersion", "kind", "status" ],
+      "properties": {
+        "schemaVersion": { "const": "minimega.guest-result.v1" },
+        "kind": { "const": "result" },
+        "status": { "enum": [ "pass", "fail" ] }
+      }
+    }
+  }
+}

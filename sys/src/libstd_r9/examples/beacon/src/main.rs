@@ -94,8 +94,14 @@ fn run() -> Result<(), String> {
     let dom = args.dom.clone();
     let meshscale = parse_meshscale(fs::read_to_string("/env/meshscale").ok().as_deref());
     let ctl = read_ctl("/mnt/factotum/ctl");
-    let node_id = beacon::node_id_from_ctl(&dom, &ctl)
-        .ok_or_else(|| format!("no mesh_id cert for dom {dom} in /mnt/factotum/ctl"))?;
+    let (node_id, cert_serial) = beacon::certified_identity_from_ctl(&dom, &ctl)
+        .ok_or_else(|| format!("no certified mesh_id for dom {dom} in /mnt/factotum/ctl"))?;
+    if args.cert_serial != cert_serial {
+        return Err(format!(
+            "-s {} does not match certified mesh_id serial {cert_serial}",
+            args.cert_serial
+        ));
+    }
     let config = BeaconConfig::new(
         node_id,
         &dom,
@@ -110,13 +116,15 @@ fn run() -> Result<(), String> {
     let seed = now_ms();
     let mut machine = BeaconMachine::new(config.clone(), meshscale, seed);
     println!(
-        "beacon: node={} dom={} class={} instance={} port={} req_group=0x{:x} meshscale={}",
+        "beacon: node={} dom={} class={} instance={} port={} req_group=0x{:x} serial={} hop_limit={} meshscale={}",
         beacon::hex16(&node_id),
         dom,
         args.class,
         args.instance,
         args.port,
         args.req_group,
+        args.cert_serial,
+        args.hop_limit,
         meshscale
     );
     println!(
@@ -151,10 +159,12 @@ fn run() -> Result<(), String> {
             let b = MeshBeaconV1::decode_wire(&cycle.wire)
                 .map_err(|e| format!("beacon: own frame: {e}"))?;
             println!(
-                "beacon: emitted nonce={} epoch={} endpoint={}",
+                "beacon: emitted nonce={} epoch={} endpoint={} serial={} hop_limit={}",
                 cycle.nonce,
                 cycle.epoch,
-                b.dial_text()
+                b.dial_text(),
+                b.cert_serial,
+                b.hop_limit
             );
         }
         std::thread::sleep(Duration::from_millis(50));

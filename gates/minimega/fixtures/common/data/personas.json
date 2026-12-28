@@ -1,0 +1,130 @@
+{
+  "schemaVersion": "minimega.fixtures.common.v1",
+  "description": "Canonical minimega mesh personas, UIDs, certificate group masks, and node mapping from docs/r9-mesh-permissions-and-test-plan.md and tools/perm-suites/src/fixture.rs.",
+  "domain": "lab.r9",
+  "partnerDomain": "partner.r9",
+  "anonymousUid": 4294967295,
+  "unregisteredLocalUid": 9999,
+  "personas": {
+    "glenda": {
+      "uid": 1000,
+      "domain": "lab.r9",
+      "role": "root-authority",
+      "flags": [ "AUTHORITY" ],
+      "groups": [ "dev", "stooges", "pair_ab", "audit", "archive", "secops", "pair_lm" ],
+      "groupsMask": "0xffffffffffffffff",
+      "primaryNode": "da01",
+      "additionalNodes": [],
+      "home": "/usr/glenda",
+      "certSerial": null
+    },
+    "larry": {
+      "uid": 1001,
+      "domain": "lab.r9",
+      "role": "user",
+      "flags": [ "NODE", "USER" ],
+      "groups": [ "dev", "pair_ab" ],
+      "groupsMask": "0x0000000000000005",
+      "primaryNode": "cpu01",
+      "additionalNodes": [ "term01" ],
+      "home": "/usr/larry",
+      "certSerial": 101
+    },
+    "curly": {
+      "uid": 1002,
+      "domain": "lab.r9",
+      "role": "user",
+      "flags": [ "NODE", "USER" ],
+      "groups": [ "dev", "pair_ab" ],
+      "groupsMask": "0x0000000000000005",
+      "primaryNode": "cpu02",
+      "additionalNodes": [],
+      "home": "/usr/curly",
+      "certSerial": 102
+    },
+    "moe": {
+      "uid": 1003,
+      "domain": "lab.r9",
+      "role": "user",
+      "flags": [ "NODE", "USER" ],
+      "groups": [ "dev", "stooges" ],
+      "groupsMask": "0x0000000000000003",
+      "primaryNode": "cpu03",
+      "additionalNodes": [ "term02" ],
+      "home": "/usr/moe",
+      "certSerial": 103
+    },
+    "bob": {
+      "uid": 1004,
+      "domain": "lab.r9",
+      "role": "user",
+      "flags": [ "NODE", "USER" ],
+      "groups": [ "audit" ],
+      "groupsMask": "0x0000000000000008",
+      "primaryNode": "cpu04",
+      "additionalNodes": [],
+      "home": "/usr/bob",
+      "certSerial": 104
+    },
+    "eve": {
+      "uid": 1005,
+      "domain": "lab.r9",
+      "role": "user",
+      "flags": [ "NODE", "USER" ],
+      "groups": [],
+      "groupsMask": "0x0000000000000000",
+      "primaryNode": "cpu05",
+      "additionalNodes": [],
+      "home": "/usr/eve",
+      "certSerial": 105
+    },
+    "dan": {
+      "uid": 1006,
+      "domain": "lab.r9",
+      "role": "authority",
+      "flags": [ "NODE", "USER", "AUTHORITY" ],
+      "groups": [ "dev", "stooges", "pair_ab", "audit", "secops" ],
+      "groupsMask": "0x000000000000002f",
+      "primaryNode": "da01",
+      "additionalNodes": [ "cpu01" ],
+      "home": "/usr/dan",
+      "certSerial": 106
+    },
+    "alice": {
+      "uid": 2001,
+      "domain": "partner.r9",
+      "role": "federated-partner",
+      "flags": [ "USER" ],
+      "groups": [ "archive" ],
+      "groupsMask": "0x0000000000000010",
+      "primaryNode": "cpu06",
+      "additionalNodes": [],
+      "home": "/federated/alice",
+      "certSerial": 2101,
+      "providerSlot": 1,
+      "claims": "0x10"
+    }
+  },
+  "personaNodes": {
+    "larry": "cpu01",
+    "curly": "cpu02",
+    "moe": "cpu03",
+    "bob": "cpu04",
+    "eve": "cpu05",
+    "alice": "cpu06",
+    "dan": "da01",
+    "glenda": "da01"
+  },
+  "terminalPersonas": {
+    "term01": "larry",
+    "term02": "moe"
+  },
+  "policyMembershipNotes": {
+    "pair_ab": [ "larry", "curly" ],
+    "stooges": [ "larry", "curly", "moe" ],
+    "owner_larry": [ "larry" ],
+    "owner_moe": [ "moe" ],
+    "guest_public": [ "eve" ],
+    "rbac_admin": [ "larry" ]
+  }
+}

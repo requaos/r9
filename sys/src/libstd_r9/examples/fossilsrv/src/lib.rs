@@ -11,6 +11,7 @@ use ds::tpht::store::BoxedStore;
 use fossil::fs::Fs;
 use venti::index::WORDS;
 
+pub mod aead;
 pub mod filedev;
 pub mod handler;
 pub mod policy;

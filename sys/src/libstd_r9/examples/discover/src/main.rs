@@ -15,10 +15,10 @@ use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use beacon::{hex16, node_id_from_ctl};
+use beacon::{certified_identity_from_ctl, hex16};
 use discover::{
-    parse_linkgen, parse_selftab, status_path, Action, Auth, Discovery, Endpoint, PeerKey, Policy,
-    Verifier, DISCOVERY_PORT,
+    encode_relay_datagram, parse_linkgen, parse_selftab, parse_selftab_all, status_path, Action,
+    Auth, Discovery, Endpoint, PeerKey, Policy, Verifier, DISCOVERY_PORT,
 };
 use r9_9p::{read_message, write_message, Msg, NOTAG};
 
@@ -87,14 +87,16 @@ fn run() -> Result<(), String> {
     let args = parse_args(&raw)?;
     let meshscale = beacon::parse_meshscale(fs::read_to_string("/env/meshscale").ok().as_deref());
     let ctl = read_ctl(CTL);
-    let local_node = node_id_from_ctl(&args.dom, &ctl).unwrap_or([0u8; 16]);
+    let (local_node, local_serial) = certified_identity_from_ctl(&args.dom, &ctl)
+        .ok_or_else(|| format!("no certified mesh_id for dom {} in {CTL}", args.dom))?;
     let policy = Policy::new(&args.dom, local_node, args.groups, meshscale);
     let mut discovery = Discovery::new(policy);
     discovery.set_mount_id(args.mount_id);
     println!(
-        "discover: node={} dom={} groups=0x{:x} meshscale={} unhealthy={}ms dead={}ms",
+        "discover: node={} dom={} serial={} groups=0x{:x} meshscale={} unhealthy={}ms dead={}ms",
         hex16(&local_node),
         args.dom,
+        local_serial,
         args.groups,
         meshscale,
         discovery.policy().unhealthy_ms,
@@ -114,10 +116,48 @@ fn run() -> Result<(), String> {
     loop {
         while let Ok(frame) = rx.try_recv() {
             let now = now_ms();
+            let before = shell.discovery.relay_counters();
             let actions = {
                 let Shell { discovery, verifier, .. } = &mut shell;
                 discovery.on_datagram(&frame, now, verifier)
             };
+            let after = shell.discovery.relay_counters();
+            let drop_peer = shell.discovery.last_drop_peer();
+            let peer_text = drop_peer
+                .map(|(node, nonce)| format!(" peer={} nonce={nonce}", hex16(&node)))
+                .unwrap_or_default();
+            if after.duplicate > before.duplicate {
+                println!(
+                    "discover: drop reason=duplicate node={}{} count={}",
+                    hex16(&local_node),
+                    peer_text,
+                    after.duplicate
+                );
+            }
+            if after.hop_limit > before.hop_limit {
+                println!(
+                    "discover: drop reason=hop_limit node={}{} count={}",
+                    hex16(&local_node),
+                    peer_text,
+                    after.hop_limit
+                );
+            }
+            if after.malformed_shim > before.malformed_shim {
+                println!(
+                    "discover: drop reason=malformed_shim node={}{} count={}",
+                    hex16(&local_node),
+                    peer_text,
+                    after.malformed_shim
+                );
+            }
+            if after.replay > before.replay {
+                println!(
+                    "discover: drop reason=replay node={}{} count={}",
+                    hex16(&local_node),
+                    peer_text,
+                    after.replay
+                );
+            }
             shell.apply(actions, now);
         }
         let now = now_ms();
@@ -352,9 +392,38 @@ impl Shell {
                         endpoint.dial_text().unwrap_or_default()
                     );
                 }
-                Action::Relay { wire, hop_left } => {
-                    println!("discover: relay hop_left={hop_left}");
-                    relay(&wire);
+                Action::Relay {
+                    wire,
+                    src_node,
+                    dst_node,
+                    path_epoch,
+                    lane,
+                    hop_left,
+                } => {
+                    let datagram = encode_relay_datagram(
+                        src_node,
+                        dst_node,
+                        path_epoch,
+                        lane,
+                        hop_left,
+                        &wire,
+                    );
+                    let (origin, nonce) = match beacon::MeshBeaconV1::decode_wire(&wire) {
+                        Ok(b) => (hex16(&b.node_id), b.nonce),
+                        Err(_) => ("bad".to_string(), 0),
+                    };
+                    println!(
+                        "discover: relay node={} nonce={} src={} dst={} lane={} hop_left={} bytes={} body_hop={}",
+                        origin,
+                        nonce,
+                        hex16(&src_node),
+                        hex16(&dst_node),
+                        lane,
+                        hop_left,
+                        datagram.len(),
+                        wire[94]
+                    );
+                    relay(&datagram);
                 }
                 Action::CloseChannel { node_id } => {
                     let before = self.channels.len();
@@ -555,19 +624,25 @@ fn write_mnt_ctl(text: &str) -> Result<(), String> {
 
 fn open_listeners(port: u16, tx: &Sender<Vec<u8>>) -> Result<(), String> {
     let selftab = fs::read_to_string(SELFTAB).unwrap_or_default();
-    let (v4, v6) = parse_selftab(&selftab);
+    let ips = parse_selftab_all(&selftab);
     let mut opened = 0usize;
-    if let Some(ip) = v4
-        && let Ok(listener) = open_listener(Some(ip), port, "239.9.9.9", Some(ip))
-    {
-        spawn_reader(listener, tx.clone());
-        opened += 1;
+    for ip in ips {
+        let group = if ip.is_ipv6() { "ff02::9:9" } else { "239.9.9.9" };
+        if let Ok(listener) = open_listener(Some(ip), port, group, Some(ip)) {
+            spawn_reader(listener, tx.clone());
+            opened += 1;
+        }
     }
-    if let Some(ip) = v6
-        && let Ok(listener) = open_listener(Some(ip), port, "ff02::9:9", Some(ip))
-    {
-        spawn_reader(listener, tx.clone());
-        opened += 1;
+    if opened == 0 {
+        let (v4, v6) = parse_selftab(&selftab);
+        for (ip, group) in [(v4, "239.9.9.9"), (v6, "ff02::9:9")] {
+            if let Some(ip) = ip
+                && let Ok(listener) = open_listener(Some(ip), port, group, Some(ip))
+            {
+                spawn_reader(listener, tx.clone());
+                opened += 1;
+            }
+        }
     }
     if opened == 0
         && let Ok(listener) = open_listener(None, port, "239.9.9.9", None)
@@ -578,6 +653,59 @@ fn open_listeners(port: u16, tx: &Sender<Vec<u8>>) -> Result<(), String> {
     if opened == 0 {
         return Err("no discovery listener opened".to_string());
     }
+    Ok(())
+}
+
+fn iface_index_from_status(ip: IpAddr, status: &str) -> Option<usize> {
+    let mut lines = status.lines();
+    let device = lines
+        .next()
+        .and_then(|line| line.strip_prefix("device "))
+        .and_then(|line| line.split_whitespace().next())?;
+    let device_index = device.strip_prefix("ether")?.parse::<usize>().ok()?;
+    let want = ip.to_string();
+    lines
+        .any(|line| line.split_whitespace().next() == Some(want.as_str()))
+        .then_some(device_index)
+}
+
+fn local_iface_index(ip: IpAddr) -> Option<usize> {
+    for index in 0..8 {
+        let Ok(status) = fs::read_to_string(format!("/net/ipifc/{index}/status")) else {
+            continue;
+        };
+        if let Some(device_index) = iface_index_from_status(ip, &status) {
+            return Some(device_index);
+        }
+    }
+    None
+}
+
+fn write_iproute(line: &str) {
+    if let Ok(mut route) = OpenOptions::new().write(true).open("/net/iproute") {
+        let _ = route.write_all(line.as_bytes());
+    }
+}
+
+fn join_multicast(ctl: &mut File, ifc: IpAddr, group: &str) -> Result<(), String> {
+    // devip's addmulti joins the multicast group on the route-selected
+    // interface.  Scope a temporary group route/priority to the listener's
+    // own NIC so multi-interface guests join every VLAN, not just ether0.
+    let scoped = group
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .and_then(|_| local_iface_index(ifc).map(|index| (group, index)));
+    if let Some((group_ip, index)) = scoped {
+        write_iproute(&format!("add {group_ip} 255.255.255.255 {group_ip} ether{index}\n"));
+        write_iproute(&format!("prefer ether{index}\n"));
+    }
+    let line = format!("addmulti {ifc} {group}\n");
+    let result = ctl.write_all(line.as_bytes()).map_err(|e| format!("addmulti {group}: {e}"));
+    if scoped.is_some() {
+        write_iproute("prefer\n");
+    }
+    result?;
+    println!("discover: joined {group} on {ifc}");
     Ok(())
 }
 
@@ -597,19 +725,17 @@ fn open_listener(
     let id = id.trim();
     let ctl_path = format!("/net/udp/{id}/ctl");
     let mut ctl = OpenOptions::new().write(true).open(&ctl_path).map_err(|e| format!("{ctl_path}: {e}"))?;
+    ctl.write_all(b"headers\n").map_err(|e| format!("headers: {e}"))?;
     let announce = match local {
         Some(IpAddr::V6(ip)) => format!("announce [{ip}]!{port}\n"),
         Some(ip) => format!("announce {ip}!{port}\n"),
         None => format!("announce {port}\n"),
     };
     ctl.write_all(announce.as_bytes()).map_err(|e| format!("announce: {e}"))?;
-    ctl.write_all(b"headers\n").map_err(|e| format!("headers: {e}"))?;
-    if let Some(ifc) = ifc {
-        let line = format!("addmulti {ifc} {group}\n");
-        match ctl.write_all(line.as_bytes()) {
-            Ok(()) => println!("discover: joined {group} on {ifc}"),
-            Err(e) => eprintln!("discover: addmulti {group}: {e}"),
-        }
+    if let Some(ifc) = ifc
+        && let Err(e) = join_multicast(&mut ctl, ifc, group)
+    {
+        eprintln!("discover: addmulti {group}: {e}");
     }
     drop(ctl);
     OpenOptions::new()
@@ -618,18 +744,32 @@ fn open_listener(
         .map_err(|e| format!("/net/udp/{id}/data: {e}"))
 }
 
+const UDP_HEADER_LEN: usize = 52;
+const RAW_BEACON_LEN: usize = 208;
+const SHIMMED_BEACON_LEN: usize = 248;
+
+/// Strip the 40-byte UDP pseudo-header plus the 12-byte protocol header read
+/// in `headers` mode. Accept both the raw 208-byte beacon and the 248-byte
+/// `RouteShim || MeshBeaconV1` relayed datagram.
+fn extract_udp_frame(packet: &[u8]) -> Option<&[u8]> {
+    let payload = packet.get(UDP_HEADER_LEN..)?;
+    matches!(payload.len(), RAW_BEACON_LEN | SHIMMED_BEACON_LEN).then_some(payload)
+}
+
+const UDP_READ_BUF_LEN: usize = 2048;
+
 fn spawn_reader(mut data: File, tx: Sender<Vec<u8>>) {
     std::thread::spawn(move || {
-        let mut buf = [0u8; 52 + 512];
+        let mut buf = [0u8; UDP_READ_BUF_LEN];
         loop {
             match data.read(&mut buf) {
-                Ok(n) if n >= 52 + 208 => {
-                    let frame = buf[52..52 + 208].to_vec();
-                    if tx.send(frame).is_err() {
+                Ok(n) => {
+                    if let Some(frame) = extract_udp_frame(&buf[..n])
+                        && tx.send(frame.to_vec()).is_err()
+                    {
                         break;
                     }
                 }
-                Ok(_) => {}
                 Err(_) => break,
             }
         }
@@ -637,7 +777,7 @@ fn spawn_reader(mut data: File, tx: Sender<Vec<u8>>) {
 }
 
 
-fn open_udp_sender(target: &str) -> Result<File, String> {
+fn open_udp_sender(target: &str, local: Option<IpAddr>) -> Result<File, String> {
     let mut clone = OpenOptions::new()
         .read(true)
         .write(true)
@@ -649,7 +789,11 @@ fn open_udp_sender(target: &str) -> Result<File, String> {
     let ctl_path = format!("/net/udp/{id}/ctl");
     let mut ctl =
         OpenOptions::new().write(true).open(&ctl_path).map_err(|e| format!("{ctl_path}: {e}"))?;
-    ctl.write_all(format!("connect {target}\n").as_bytes())
+    let connect = match local {
+        Some(ip) => format!("connect {target} {ip}!0\n"),
+        None => format!("connect {target}\n"),
+    };
+    ctl.write_all(connect.as_bytes())
         .map_err(|e| format!("connect {target}: {e}"))?;
     let _ = ctl.write_all(b"ttl 2\n");
     drop(ctl);
@@ -659,10 +803,19 @@ fn open_udp_sender(target: &str) -> Result<File, String> {
         .map_err(|e| format!("/net/udp/{id}/data: {e}"))
 }
 
-fn relay(wire: &[u8; 208]) {
-    for target in ["ff02::9:9!9999", "239.9.9.9!9999", "ff05::9:9!9999"] {
-        if let Ok(mut sender) = open_udp_sender(target) {
-            let _ = sender.write_all(wire);
+fn relay(datagram: &[u8]) {
+    let selftab = fs::read_to_string(SELFTAB).unwrap_or_default();
+    let locals = parse_selftab_all(&selftab);
+    let locals: Vec<Option<IpAddr>> = if locals.is_empty() {
+        vec![None]
+    } else {
+        locals.into_iter().map(Some).collect()
+    };
+    for local in locals {
+        for target in ["239.9.9.9!9999", "ff02::9:9!9999", "ff05::9:9!9999"] {
+            if let Ok(mut sender) = open_udp_sender(target, local) {
+                let _ = sender.write_all(datagram);
+            }
         }
     }
 }
@@ -753,6 +906,25 @@ mod tests {
     }
 
     #[test]
+    fn udp_reader_preserves_raw_and_shimmed_datagrams() {
+        let mut raw = vec![0u8; 52];
+        raw.extend_from_slice(&[0xAA; 208]);
+        assert_eq!(extract_udp_frame(&raw), Some(&raw[52..]));
+
+        let mut shimmed = vec![0u8; 52];
+        shimmed.extend_from_slice(&[0xBB; 40]);
+        shimmed.extend_from_slice(&[0xCC; 208]);
+        assert_eq!(extract_udp_frame(&shimmed), Some(&shimmed[52..]));
+
+        let mut short = vec![0u8; 52];
+        short.extend_from_slice(&[0u8; 207]);
+        assert_eq!(extract_udp_frame(&short), None);
+        let mut long = vec![0u8; 52];
+        long.extend_from_slice(&[0u8; 249]);
+        assert_eq!(extract_udp_frame(&long), None);
+    }
+
+    #[test]
     fn decode_reply_requires_exact_rread_data() {
         let reply = Msg::Rread { tag: 3, data: vec![0; 112] };
         let mut frame = reply.to_vec().unwrap();
@@ -775,5 +947,26 @@ mod tests {
         assert!(parse_args(&s(&["-d", "../evil"])).is_err());
         assert!(parse_args(&s(&["-d", "lab role=admin"])).is_err());
         assert!(parse_args(&s(&["-p", "70000"])).is_err());
+    }
+
+    #[test]
+    fn ipifc_status_maps_each_local_address_to_its_ether_device() {
+        let status0 = "device ether0 maxtu 1514 sendra 0 recvra 0\n\
+\t10.121.0.2                          255.255.255.0   10.121.0.2\n";
+        let status1 = "device ether1 maxtu 1514 sendra 0 recvra 0\n\
+\t10.122.0.2                          255.255.255.0   10.122.0.2\n\
+\tfe80::5054:ff:fe09:2                64              fe80::1\n";
+        let ip0: IpAddr = "10.121.0.2".parse().unwrap();
+        let ip1: IpAddr = "10.122.0.2".parse().unwrap();
+        let ip6: IpAddr = "fe80::5054:ff:fe09:2".parse().unwrap();
+        assert_eq!(iface_index_from_status(ip0, status0), Some(0));
+        assert_eq!(iface_index_from_status(ip1, status0), None);
+        assert_eq!(iface_index_from_status(ip1, status1), Some(1));
+        assert_eq!(iface_index_from_status(ip6, status1), Some(1));
+        assert_eq!(iface_index_from_status(ip0, ""), None);
+        assert_eq!(
+            iface_index_from_status(ip0, "device  maxtu 0 sendra 0\n\n"),
+            None
+        );
     }
 }

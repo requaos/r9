@@ -1209,8 +1209,8 @@ pub fn cc_port() -> Option<u32> {
 /// loops are bounded so a host-less boot still reaches the idle loop.
 pub fn cc_boot_check(arch: &str, wanted: usize) -> Result<()> {
     const WAIT_PORT_SPINS: usize = 50_000_000;
-    const WAIT_DATA_SPINS: usize = 50_000_000;
-    const AFTER_WANTED_SPINS: usize = 4_000_000;
+    const WAIT_DATA_SPINS: usize = 1_000_000;
+    const AFTER_WANTED_SPINS: usize = 250_000;
     const MAX_REQUESTS: usize = 8;
 
     let port_id = live_device(|device| {

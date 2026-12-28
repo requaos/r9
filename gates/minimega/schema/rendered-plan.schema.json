@@ -1,0 +1,383 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "minimega.rendered-plan.v1",
+  "version": "minimega.rendered-plan.v1",
+  "title": "Rendered minimega topology plan",
+  "description": "Versioned plan emitted before rendering the per-run .mm topology. Namespaces and disks are per-run and per-node, native cc backchannels are mandatory, and global minimega clears are forbidden.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "experimentId",
+    "arch",
+    "topology",
+    "namespaceTemplate",
+    "nodes",
+    "teardown",
+    "capabilitiesRequired",
+    "capabilitiesProfile",
+    "images"
+  ],
+  "x-constraints": {
+    "uniqueNodeNames": true,
+    "distinctDiskPathTemplatesPerNode": true
+  },
+  "properties": {
+    "schemaVersion": {
+      "const": "minimega.rendered-plan.v1"
+    },
+    "experimentId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9]+(\\.[a-z0-9][a-z0-9-]*)+$"
+    },
+    "attemptId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "arch": {
+      "enum": [
+        "aarch64",
+        "x86_64"
+      ]
+    },
+    "topology": {
+      "enum": [
+        "single",
+        "mesh-13",
+        "mesh-12",
+        "relay-4"
+      ]
+    },
+    "topologyProfiles": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "single",
+          "mesh-13",
+          "mesh-12",
+          "relay-4"
+        ]
+      }
+    },
+    "namespaceTemplate": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._/{}-]*\\{runId\\}[A-Za-z0-9._/{}-]*$",
+      "description": "Per-run namespace template; must contain the {runId} token and may never be the literal default or global namespace."
+    },
+    "renderPath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9._+@-]+(?:/[A-Za-z0-9._+@-]+)*\\.mm$"
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "role",
+          "arch",
+          "image",
+          "kernel",
+          "initrd",
+          "memoryMiB",
+          "vcpus",
+          "disks",
+          "networks",
+          "backchannel"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "role": {
+            "type": "string",
+            "minLength": 1
+          },
+          "arch": {
+            "enum": [
+              "aarch64",
+              "x86_64"
+            ]
+          },
+          "image": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kernel": {
+            "type": "string",
+            "minLength": 1
+          },
+          "initrd": {
+            "type": "string",
+            "minLength": 1
+          },
+          "bootString": {
+            "type": "string",
+            "minLength": 1,
+            "not": {
+              "pattern": "(^|[\\s;])([Cc][Ll][Ee][Aa][Rr]\\s+([Aa][Ll][Ll]|[Vv][Mm]\\s+[Cc][Oo][Nn][Ff][Ii][Gg]))([\\s;]|$)"
+            }
+          },
+          "memoryMiB": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "vcpus": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "disks": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "pathTemplate",
+                "sizeMiB",
+                "writable",
+                "unique",
+                "role"
+              ],
+              "properties": {
+                "pathTemplate": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))(?=.*\\{runId\\})(?=.*(?:^|/)(\\{node\\}|(?:da01|fossil01|venti0[1-3]|cpu0[1-6]|term0[1-2]))(?:[-._/]|$))[A-Za-z0-9._/{}+@-]+$",
+                  "description": "Must contain the {runId} token and identify the node via {node} or a literal canonical node name so disk path templates can be distinct per node."
+                },
+                "sizeMiB": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "writable": {
+                  "const": true
+                },
+                "unique": {
+                  "const": true
+                },
+                "role": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          },
+          "networks": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "vlanId",
+                "role"
+              ],
+              "properties": {
+                "vlanId": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 4094
+                },
+                "role": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          },
+          "backchannel": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "virtioPortName",
+              "required"
+            ],
+            "properties": {
+              "kind": {
+                "const": "native-ron-gob"
+              },
+              "virtioPortName": {
+                "const": "cc"
+              },
+              "required": {
+                "const": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "teardown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "namespaceScopedOnly",
+        "globalClearAllowed",
+        "cleanupCommands"
+      ],
+      "properties": {
+        "namespaceScopedOnly": {
+          "const": true
+        },
+        "globalClearAllowed": {
+          "const": false
+        },
+        "cleanupCommands": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "not": {
+              "pattern": "(^|[\\s;])([Cc][Ll][Ee][Aa][Rr]\\s+([Aa][Ll][Ll]|[Vv][Mm]\\s+[Cc][Oo][Nn][Ff][Ii][Gg]))([\\s;]|$)"
+            }
+          }
+        }
+      }
+    },
+    "commands": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "not": {
+          "pattern": "(^|[\\s;])([Cc][Ll][Ee][Aa][Rr]\\s+([Aa][Ll][Ll]|[Vv][Mm]\\s+[Cc][Oo][Nn][Ff][Ii][Gg]))([\\s;]|$)"
+        }
+      }
+    },
+    "mmPayloads": {
+      "type": "array",
+      "description": "Optional rendered .mm command payload strings; global clear commands are forbidden.",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "not": {
+          "pattern": "(^|[\\s;])([Cc][Ll][Ee][Aa][Rr]\\s+([Aa][Ll][Ll]|[Vv][Mm]\\s+[Cc][Oo][Nn][Ff][Ii][Gg]))([\\s;]|$)"
+        }
+      }
+    },
+    "capabilitiesRequired": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "capabilitiesProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "capabilities"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "capabilities": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "images": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "role",
+          "name",
+          "arch"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "arch": {
+            "enum": [
+              "aarch64",
+              "x86_64"
+            ]
+          },
+          "kernel": {
+            "type": "string",
+            "minLength": 1
+          },
+          "initrd": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "pairShare": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "endpoint",
+        "bind",
+        "domain",
+        "aname"
+      ],
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "minLength": 3
+        },
+        "bind": {
+          "type": "string",
+          "minLength": 3
+        },
+        "domain": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "aname": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._/-]+$"
+        },
+        "expectedNodeId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "expectedPeers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "uniqueItems": true
+        },
+        "keyspec": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

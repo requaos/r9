@@ -1,0 +1,160 @@
+#!/bin/rc
+# setup.rc — per-run mesh credentials for the disc.relay-flood four-node probe.
+# Runs on cpu01 through native cc; the driver copies the generated feeds to
+# cpu01..cpu04.  Never prints private key material.
+
+. /tmp/miniccc/files/lib/minimega-guest-api.rc
+mm_init disc.relay-flood-setup
+
+if(! ~ $#* 1) {
+	mmfail setup 'setup-failed:domain-argument'
+	mmfinish
+	if(~ $mm_result FAIL)
+		exit 1
+	exit 0
+}
+dom=$1
+work=/tmp/relay-flood-keys
+/bin/rm -rf $work
+if(! /bin/mkdir -p $work/peers) {
+	mmfail setup 'setup-failed:mkdir-keys'
+	mmfinish
+	if(~ $mm_result FAIL)
+		exit 1
+	exit 0
+}
+
+if(! /bin/domctl init-ca 'dom='^$dom 'kid=1' 'epoch=1' 'out='^$work 'ca_key='^$work/ca.key > $work/ca.out >[2=1]) {
+	mmfail setup 'setup-failed:domctl-init-ca'
+	mmfinish
+	if(~ $mm_result FAIL)
+		exit 1
+	exit 0
+}
+/bin/grep '^key proto=mesh_ca ' $work/ca.out > $work/ca.line
+psk=`{/bin/cat $work/dom.psk}
+if(! /bin/test -s $work/ca.line) {
+	mmfail setup 'setup-failed:ca-line'
+	mmfinish
+	if(~ $mm_result FAIL)
+		exit 1
+	exit 0
+}
+if(! /bin/test -s $work/dom.psk) {
+	mmfail setup 'setup-failed:psk-file'
+	mmfinish
+	if(~ $mm_result FAIL)
+		exit 1
+	exit 0
+}
+if(~ $psk '') {
+	mmfail setup 'setup-failed:psk-empty'
+	mmfinish
+	if(~ $mm_result FAIL)
+		exit 1
+	exit 0
+}
+
+fn make_node {
+	r=$1
+	s=$2
+	/bin/domctl gen-node 'out='^$work/$r.key > $work/$r.gen >[2=1]
+	pub=`{/bin/sed -n 's/^pub=//p' $work/$r.gen}
+	node=`{/bin/sed -n 's/^node=//p' $work/$r.gen}
+	/bin/domctl sign-pub 'priv_file='^$work/$r.key > $work/$r.sign.out >[2=1]
+	sign=`{/bin/sed -n 's/^sign=//p' $work/$r.sign.out}
+	/bin/domctl issue-cert 'dom='^$dom 'ca_key='^$work/ca.key 'kid=1' 'pub='^$pub 'serial='^$s 'groups=0x4' 'out_dir='^$work/peers 'priv_file='^$work/$r.key > $work/$r.issue >[2=1]
+	/bin/grep '^cert=' $work/$r.issue | /bin/sed 's/^cert=//' > $work/$r.cert
+	/bin/grep '^key proto=mesh_id ' $work/$r.issue > $work/$r.id
+	/bin/sed 's/ role=client / role=server /' $work/$r.id > $work/$r.id.server
+	echo $pub > $work/$r.pub
+	echo $node > $work/$r.node
+	echo $sign > $work/$r.sign
+}
+
+make_node A 1
+make_node B 2
+make_node C 3
+make_node D 4
+
+for(r in A B C D) {
+	if(! /bin/test -s $work/$r.cert) {
+		mmfail setup 'setup-failed:cert-'^$r
+		mmfinish
+		if(~ $mm_result FAIL)
+			exit 1
+		exit 0
+	}
+	if(! /bin/test -s $work/$r.id) {
+		mmfail setup 'setup-failed:id-'^$r
+		mmfinish
+		if(~ $mm_result FAIL)
+			exit 1
+		exit 0
+	}
+	if(! /bin/test -s $work/$r.node) {
+		mmfail setup 'setup-failed:node-'^$r
+		mmfinish
+		if(~ $mm_result FAIL)
+			exit 1
+		exit 0
+	}
+	if(! /bin/test -s $work/$r.sign) {
+		mmfail setup 'setup-failed:sign-'^$r
+		mmfinish
+		if(~ $mm_result FAIL)
+			exit 1
+		exit 0
+	}
+}
+
+fn add_peer {
+	p=$1
+	f=$2
+	pnode=`{/bin/cat $work/$p.node}
+	ppub=`{/bin/cat $work/$p.pub}
+	psign=`{/bin/cat $work/$p.sign}
+	pcert=`{/bin/cat $work/$p.cert}
+	/bin/echo 'key proto=mesh_peer dom='^$dom^' node='^$pnode^' rs='^$ppub^' sign='^$psign^' cert='^$pcert^' !psk='^$psk >> $f
+}
+
+# A is the authenticated Noise server; B/C/D are clients.
+/bin/cat $work/ca.line > $work/a.feed
+/bin/cat $work/A.id.server >> $work/a.feed
+add_peer B $work/a.feed
+add_peer C $work/a.feed
+add_peer D $work/a.feed
+/bin/echo 'key proto=mesh_peer dom='^$dom^' !psk='^$psk >> $work/a.feed
+
+/bin/cat $work/ca.line > $work/b.feed
+/bin/cat $work/B.id >> $work/b.feed
+add_peer A $work/b.feed
+add_peer C $work/b.feed
+add_peer D $work/b.feed
+/bin/echo 'key proto=mesh_peer dom='^$dom^' !psk='^$psk >> $work/b.feed
+
+/bin/cat $work/ca.line > $work/c.feed
+/bin/cat $work/C.id >> $work/c.feed
+add_peer A $work/c.feed
+add_peer B $work/c.feed
+add_peer D $work/c.feed
+/bin/echo 'key proto=mesh_peer dom='^$dom^' !psk='^$psk >> $work/c.feed
+
+/bin/cat $work/ca.line > $work/d.feed
+/bin/cat $work/D.id >> $work/d.feed
+add_peer A $work/d.feed
+add_peer B $work/d.feed
+add_peer C $work/d.feed
+/bin/echo 'key proto=mesh_peer dom='^$dom^' !psk='^$psk >> $work/d.feed
+
+anode=`{/bin/cat $work/A.node}
+bnode=`{/bin/cat $work/B.node}
+cnode=`{/bin/cat $work/C.node}
+dnode=`{/bin/cat $work/D.node}
+/bin/echo 'RELAYFLOOD_META A='^$anode^' B='^$bnode^' C='^$cnode^' D='^$dnode
+/bin/echo 'RELAYFLOOD_SERIALS A=1 B=2 C=3 D=4'
+mmpass setup 'keys-generated:ca=mesh_ca:peers=4:feeds=4:cert-bound-peers=true'
+mmfinish
+if(~ $mm_result FAIL)
+	exit 1
+exit 0

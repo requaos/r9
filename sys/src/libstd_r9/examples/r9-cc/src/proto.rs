@@ -140,6 +140,18 @@ pub fn tlv_value<'a>(fields: &[TlvField<'a>], tag: u16) -> Option<&'a [u8]> {
     fields.iter().find(|field| field.tag == tag).map(|field| field.value)
 }
 
+/// Classify the first non-whitespace byte of a private connection probe.
+/// `{` selects NDJSON, `M` selects binary `MMCC`; anything else (including
+/// an empty prefix) is not a private frame.
+pub fn classify_initial(bytes: &[u8]) -> Option<WireFormat> {
+    let first = bytes.iter().find(|b| !matches!(**b, b'\n' | b'\r' | b' ' | b'\t'))?;
+    match first {
+        b'{' => Some(WireFormat::Ndjson),
+        b'M' => Some(WireFormat::BinaryMmcc),
+        _ => None,
+    }
+}
+
 /// Read either a binary `MMCC` packet or one NDJSON line.
 pub fn read_next_request<R: BufRead>(reader: &mut R) -> io::Result<(WireFormat, CcRequest)> {
     loop {
