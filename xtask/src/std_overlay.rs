@@ -4,6 +4,7 @@
 //! rather than silently omitting an edit.
 
 use std::{
+    collections::BTreeMap,
     fmt,
     fs,
     path::{Path, PathBuf},
@@ -388,14 +389,35 @@ fn relax(_path: &Path) -> std::io::Result<()> {
 }
 
 /// The whole overlay over a fresh copy: `src` (the toolchain's `library/`)
-/// is copied to `dst`, the edits applied, the files placed.
+/// is copied to `dst`, the edits applied, the files placed. An unchanged edited file
+/// keeps its previous mtime, allowing Cargo to reuse artifacts across overlay copies.
 pub fn apply(src: &Path, dst: &Path, overlay_files: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut previous = BTreeMap::new();
+    for edit in EDITS.iter().chain(TEST_EDITS) {
+        if previous.contains_key(edit.file) {
+            continue;
+        }
+        let path = dst.join("std").join(edit.file);
+        if let (Ok(contents), Ok(modified)) =
+            (fs::read(&path), fs::metadata(&path).and_then(|meta| meta.modified()))
+        {
+            previous.insert(edit.file, (contents, modified));
+        }
+    }
+
     remove_tree(dst)?;
     copy_tree(src, dst)?;
     apply_edits(dst)?;
     // Build upstream tests against the same copy.
     apply_test_edits(dst)?;
     place_files(dst, overlay_files)?;
+
+    for (file, (contents, modified)) in previous {
+        let path = dst.join("std").join(file);
+        if fs::read(&path).ok().as_deref() == Some(contents.as_slice()) {
+            fs::OpenOptions::new().write(true).open(path)?.set_modified(modified)?;
+        }
+    }
     Ok(())
 }
 
@@ -660,6 +682,44 @@ mod tests {
             let again = fs::read_to_string(dir.join("std").join(file)).unwrap();
             assert_eq!(again, text, "{file} changed on the second pass");
         }
+        remove_tree(&dir).unwrap();
+    }
+
+    #[test]
+    fn reapplying_an_unchanged_overlay_preserves_edited_file_mtimes() {
+        let dir = temp_tree("stable-mtimes");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        let files = dir.join("files");
+        fs::create_dir_all(&files).unwrap();
+        for edit in EDITS.iter().chain(TEST_EDITS) {
+            let path = src.join("std").join(edit.file);
+            if path.exists() {
+                continue;
+            }
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let anchors = EDITS
+                .iter()
+                .chain(TEST_EDITS)
+                .filter(|candidate| candidate.file == edit.file)
+                .map(|candidate| candidate.anchor)
+                .collect::<Vec<_>>();
+            fs::write(&path, anchors.join("between\n")).unwrap();
+        }
+
+        apply(&src, &dst, &files).unwrap();
+        let edited = dst.join("std/Cargo.toml");
+        let stable = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(42);
+        fs::OpenOptions::new().write(true).open(&edited).unwrap().set_modified(stable).unwrap();
+        apply(&src, &dst, &files).unwrap();
+        assert_eq!(fs::metadata(&edited).unwrap().modified().unwrap(), stable);
+
+        let changed = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(84);
+        fs::write(&edited, "different previous contents").unwrap();
+        fs::OpenOptions::new().write(true).open(&edited).unwrap().set_modified(changed).unwrap();
+        apply(&src, &dst, &files).unwrap();
+        assert_ne!(fs::metadata(&edited).unwrap().modified().unwrap(), changed);
+        assert!(fs::read_to_string(&edited).unwrap().contains("target_os = \"r9\""));
         remove_tree(&dir).unwrap();
     }
 

@@ -121,6 +121,28 @@ pub fn build(
     program: &str,
     verbose: bool,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let (example, raw) = program_source(workspace, program)?;
+    let overlay = prepare_overlay(workspace, arch)?;
+    build_program(workspace, arch, program, &example, raw, &overlay, verbose)
+}
+
+/// Build an example against an overlay already prepared by `prepare_overlay`.
+/// Image assembly uses this to share one overlay across all of its programs.
+pub fn build_with_overlay(
+    workspace: &Path,
+    arch: Arch,
+    program: &str,
+    overlay: &Path,
+    verbose: bool,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let (example, raw) = program_source(workspace, program)?;
+    build_program(workspace, arch, program, &example, raw, overlay, verbose)
+}
+
+fn program_source(
+    workspace: &Path,
+    program: &str,
+) -> Result<(PathBuf, bool), Box<dyn std::error::Error>> {
     let example = example_dir(workspace, program);
     if !example.join("Cargo.toml").is_file() {
         return Err(format!(
@@ -130,14 +152,46 @@ pub fn build(
         .into());
     }
     let raw = is_raw(&std::fs::read_to_string(example.join("src").join("main.rs"))?);
+    Ok((example, raw))
+}
 
-    // 1. The overlay over a fresh copy of the toolchain's library/.
-    let overlay = apply_overlay(workspace, arch)?;
+fn build_program(
+    workspace: &Path,
+    arch: Arch,
+    program: &str,
+    example: &Path,
+    raw: bool,
+    overlay: &Path,
+    verbose: bool,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let (mut cmd, elf) = program_command(workspace, arch, program, example, raw, overlay)?;
+    if verbose {
+        println!("Executing {cmd:?}");
+    }
+    let status = cmd.status()?;
+    if !status.success() {
+        return Err(format!("cargo build failed: {status}").into());
+    }
+    if !elf.is_file() {
+        return Err(format!("the program was not built where expected: {}", elf.display()).into());
+    }
 
-    // 2. std (or core alone, for a raw program) and the program, by
-    //    build-std against that copy.
+    // The ELF where the manifests name it.
+    stage(workspace, arch, program, &elf)
+}
+
+fn program_command(
+    workspace: &Path,
+    arch: Arch,
+    program: &str,
+    example: &Path,
+    raw: bool,
+    overlay: &Path,
+) -> Result<(Command, PathBuf), Box<dyn std::error::Error>> {
+    // std (or core alone, for a raw program) and the program, by build-std
+    // against the shared copy.
     let build_std = if raw { "core" } else { "std,panic_abort" };
-    let mut cmd = cargo(workspace, arch, &example, &overlay)?;
+    let mut cmd = cargo(workspace, arch, example, overlay)?;
     // The one target the arguments after `--` reach.  A program with a pure
     // core (`lib.rs`) and a shell (`main.rs`) is a library and a binary, and
     // cargo refuses extra rustc arguments for a command that builds more
@@ -153,24 +207,12 @@ pub fn build(
     .arg("--target")
     .arg(target_spec(workspace, arch))
     .args(final_rustc_args(workspace, arch, false));
-    if verbose {
-        println!("Executing {cmd:?}");
-    }
-    let status = cmd.status()?;
-    if !status.success() {
-        return Err(format!("cargo build failed: {status}").into());
-    }
     // cargo files a custom target's artifacts under the spec's file stem.
     let stem = target_spec(workspace, arch);
     let stem = stem.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown-r9");
     let elf =
         workspace.join("target/std").join(arch_dir(arch)).join(stem).join("debug").join(program);
-    if !elf.is_file() {
-        return Err(format!("the program was not built where expected: {}", elf.display()).into());
-    }
-
-    // 3. The ELF where the manifests name it.
-    stage(workspace, arch, program, &elf)
+    Ok((cmd, elf))
 }
 
 /// Directory containing the package's `[[test]]` targets.
@@ -186,8 +228,19 @@ pub fn build_test(
     target: &str,
     verbose: bool,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    // 1. The overlay over a fresh copy of the toolchain's library/.
-    let overlay = apply_overlay(workspace, arch)?;
+    let overlay = prepare_overlay(workspace, arch)?;
+    build_test_with_overlay(workspace, arch, package, target, &overlay, verbose)
+}
+
+/// Build a guest libtest executable against an already prepared overlay.
+pub fn build_test_with_overlay(
+    workspace: &Path,
+    arch: Arch,
+    package: &str,
+    target: &str,
+    overlay: &Path,
+    verbose: bool,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     // Upstream targets share a generated package rooted in the patched library copy.
     let dir = if package == std_upstream::PACKAGE {
         std_upstream::write_package(workspace, &overlay.join("std"))?
@@ -208,7 +261,7 @@ pub fn build_test(
     } else {
         Vec::new()
     };
-    build_test_target(workspace, arch, &dir, &overlay, target, &gates, verbose)
+    build_test_target(workspace, arch, &dir, overlay, target, &gates, verbose)
 }
 
 /// Steps 2 and 3 of a test target's build (`build_test`), for a package
@@ -236,22 +289,7 @@ fn build_test_target(
     //    the harness waits for a result that never comes.  What cargo built
     //    is asked of cargo: the JSON puts every artifact's path on the
     //    standard output.
-    let mut cmd = cargo(workspace, arch, dir, overlay)?;
-    cmd.args([
-        "rustc",
-        "-Zbuild-std=std,test,panic_abort",
-        "-Zbuild-std-features=compiler-builtins-mem",
-    ])
-    .arg("--test")
-    .arg(target)
-    .arg("--message-format=json")
-    .arg("--target")
-    .arg(target_spec(workspace, arch));
-    cmd.args(final_rustc_args(workspace, arch, true));
-    // The gates the file lacks, as crate attributes (`std_upstream::CRATE_ATTRS`).
-    for gate in gates {
-        cmd.arg(format!("-Zcrate-attr={gate}"));
-    }
+    let mut cmd = test_command(workspace, arch, dir, overlay, target, gates)?;
     if verbose {
         println!("Executing {cmd:?}");
     }
@@ -275,6 +313,33 @@ fn build_test_target(
     stage(workspace, arch, target, &elf)
 }
 
+fn test_command(
+    workspace: &Path,
+    arch: Arch,
+    dir: &Path,
+    overlay: &Path,
+    target: &str,
+    gates: &[&str],
+) -> Result<Command, Box<dyn std::error::Error>> {
+    let mut cmd = cargo(workspace, arch, dir, overlay)?;
+    cmd.args([
+        "rustc",
+        "-Zbuild-std=std,test,panic_abort",
+        "-Zbuild-std-features=compiler-builtins-mem",
+    ])
+    .arg("--test")
+    .arg(target)
+    .arg("--message-format=json")
+    .arg("--target")
+    .arg(target_spec(workspace, arch));
+    cmd.args(final_rustc_args(workspace, arch, true));
+    // The gates the file lacks, as crate attributes (`std_upstream::CRATE_ATTRS`).
+    for gate in gates {
+        cmd.arg(format!("-Zcrate-attr={gate}"));
+    }
+    Ok(cmd)
+}
+
 /// Prepare the overlay and upstream package once. Each target needs its own `cargo rustc`
 /// invocation for the final linker arguments, but can reuse the same std build.
 pub fn build_upstream_tests(
@@ -286,6 +351,27 @@ pub fn build_upstream_tests(
     if targets.is_empty() {
         return Ok(());
     }
+    validate_upstream_targets(targets)?;
+    let overlay = prepare_overlay(workspace, arch)?;
+    build_upstream_targets(workspace, arch, targets, &overlay, verbose)
+}
+
+/// Build upstream test targets against an already prepared overlay.
+pub fn build_upstream_tests_with_overlay(
+    workspace: &Path,
+    arch: Arch,
+    targets: &[String],
+    overlay: &Path,
+    verbose: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    validate_upstream_targets(targets)?;
+    build_upstream_targets(workspace, arch, targets, overlay, verbose)
+}
+
+fn validate_upstream_targets(targets: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     for target in targets {
         if std_upstream::target(target).is_none() {
             return Err(format!(
@@ -294,25 +380,31 @@ pub fn build_upstream_tests(
             .into());
         }
     }
+    Ok(())
+}
 
-    // 1. The overlay, and the package of the targets over it, once.
-    let overlay = apply_overlay(workspace, arch)?;
+fn build_upstream_targets(
+    workspace: &Path,
+    arch: Arch,
+    targets: &[String],
+    overlay: &Path,
+    verbose: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let dir = std_upstream::write_package(workspace, &overlay.join("std"))?;
-
-    // 2 and 3. Each target, as `build_test` has them, with the gates its
-    //    file lacks.
     for target in targets {
         let gates: Vec<&str> = std_upstream::crate_attrs(target).collect();
-        build_test_target(workspace, arch, &dir, &overlay, target, &gates, verbose)?;
+        build_test_target(workspace, arch, &dir, overlay, target, &gates, verbose)?;
     }
     Ok(())
 }
 
-/// The overlay over a fresh copy of the toolchain's `library/`, what every
-/// build stands on: the target spec and the linker script are there to
-/// check, the copy is `target/std-overlay/library`, and the answer is it —
-/// the library a build's cargo takes the std's sources from.
-fn apply_overlay(workspace: &Path, arch: Arch) -> Result<PathBuf, Box<dyn std::error::Error>> {
+/// Prepare the overlay over a fresh copy of the toolchain's `library/`.
+/// Image assembly calls this once and passes the result to every program build.
+/// The copied files retain their source mtimes so Cargo can reuse unchanged artifacts.
+pub fn prepare_overlay(
+    workspace: &Path,
+    arch: Arch,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let spec = target_spec(workspace, arch);
     let ld = link_script(workspace, arch);
     for (what, path) in [("the target spec", &spec), ("the linker script", &ld)] {
@@ -593,6 +685,87 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../sys/src/libstd_r9/overlay/files");
         assert!(files.join("std/src/sys").is_dir());
         assert!(!files.join("std/Cargo.toml").exists(), "Cargo.toml is an edit, not a file");
+    }
+
+    fn env_value<'a>(command: &'a Command, key: &str) -> Option<&'a std::ffi::OsStr> {
+        command.get_envs().find(|(name, _)| *name == key).and_then(|(_, value)| value)
+    }
+
+    fn args(command: &Command) -> Vec<OsString> {
+        command.get_args().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn image_program_and_test_commands_reuse_one_overlay() {
+        let ws = std::env::temp_dir().join(format!("r9-std-build-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let overlay = ws.join("target/std-overlay/library");
+        let arch = Arch::Aarch64;
+        let mut commands = Vec::new();
+        for (program, main) in [
+            ("with_std", "fn main() {}\n"),
+            ("raw", "#![no_std]\n#![no_main]\n"),
+        ] {
+            let example = example_dir(&ws, program);
+            std::fs::create_dir_all(example.join("src")).unwrap();
+            std::fs::write(example.join("Cargo.toml"), "[package]\n").unwrap();
+            std::fs::write(example.join("src/main.rs"), main).unwrap();
+            let (example, raw) = program_source(&ws, program).unwrap();
+            let (command, elf) =
+                program_command(&ws, arch, program, &example, raw, &overlay).unwrap();
+            assert_eq!(command.get_current_dir(), Some(example.as_path()));
+            assert_eq!(
+                elf,
+                ws.join(format!(
+                    "target/std/aarch64/aarch64-unknown-r9/debug/{program}"
+                ))
+            );
+            let arguments = args(&command);
+            let build_std = if raw { "-Zbuild-std=core" } else { "-Zbuild-std=std,panic_abort" };
+            assert!(arguments.contains(&OsString::from(build_std)));
+            assert!(arguments.windows(2).any(|pair| pair == ["--bin", program]));
+            commands.push(command);
+        }
+
+        let package = test_package_dir(&ws, "tests");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("Cargo.toml"), "[package]\n").unwrap();
+        let test = test_command(
+            &ws,
+            arch,
+            &package,
+            &overlay,
+            "stdsuite",
+            &["feature(sync_poison_mod)"],
+        )
+        .unwrap();
+        let test_args = args(&test);
+        assert!(test_args.contains(&OsString::from("-Zbuild-std=std,test,panic_abort")));
+        assert!(test_args.windows(2).any(|pair| pair == ["--test", "stdsuite"]));
+        assert!(test_args.contains(&OsString::from("-Zpanic-abort-tests")));
+        assert!(test_args.contains(&OsString::from("-Zcrate-attr=feature(sync_poison_mod)")));
+        commands.push(test);
+
+        assert_eq!(commands.len(), 3);
+        for command in &commands {
+            assert_eq!(
+                env_value(command, "__CARGO_TESTS_ONLY_SRC_ROOT"),
+                Some(overlay.as_os_str())
+            );
+            assert_eq!(
+                env_value(command, "CARGO_TARGET_DIR"),
+                Some(ws.join("target/std/aarch64").as_os_str())
+            );
+        }
+        std::fs::remove_dir_all(&ws).unwrap();
+    }
+
+    #[test]
+    fn standalone_upstream_builds_validate_targets_before_preparing_an_overlay() {
+        let ws = std::env::temp_dir().join("r9-std-build-invalid-upstream");
+        let error = build_upstream_tests(&ws, Arch::Aarch64, &["not-a-target".into()], false)
+            .unwrap_err();
+        assert!(error.to_string().contains("not one of upstream's test targets"));
     }
 
     /// A test target's package is under the std's directory, as an

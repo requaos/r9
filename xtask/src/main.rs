@@ -3965,24 +3965,33 @@ fn assemble_named_image_with(
         )
         .into());
     }
-    // Build the manifest's Rust programs before checking provenance. Group upstream tests
-    // first so they share one overlay copy.
-    let upstream: Vec<String> = image::std_programs(&manifest)
-        .into_iter()
-        .filter(|program| {
-            image::std_test_package(&manifest, program).as_deref()
-                == Some(xtask::std_upstream::PACKAGE)
-        })
-        .collect();
-    xtask::std_build::build_upstream_tests(&ws, arch, &upstream, verbose)?;
-    for program in image::std_programs(&manifest) {
-        match image::std_test_package(&manifest, &program) {
-            Some(package) if package == xtask::std_upstream::PACKAGE => {}
-            Some(package) => {
-                xtask::std_build::build_test(&ws, arch, &package, &program, verbose)?;
-            }
-            None => {
-                xtask::std_build::build(&ws, arch, &program, verbose)?;
+    // Build every manifest program against one overlay. Cargo still checks each program's
+    // complete dependency graph and reuses fresh artifacts from earlier programs and assemblies.
+    let programs = image::std_programs(&manifest);
+    if !programs.is_empty() {
+        let overlay = xtask::std_build::prepare_overlay(&ws, arch)?;
+        let upstream: Vec<String> = programs
+            .iter()
+            .filter(|program| {
+                image::std_test_package(&manifest, program).as_deref()
+                    == Some(xtask::std_upstream::PACKAGE)
+            })
+            .cloned()
+            .collect();
+        xtask::std_build::build_upstream_tests_with_overlay(
+            &ws, arch, &upstream, &overlay, verbose,
+        )?;
+        for program in programs {
+            match image::std_test_package(&manifest, &program) {
+                Some(package) if package == xtask::std_upstream::PACKAGE => {}
+                Some(package) => {
+                    xtask::std_build::build_test_with_overlay(
+                        &ws, arch, &package, &program, &overlay, verbose,
+                    )?;
+                }
+                None => {
+                    xtask::std_build::build_with_overlay(&ws, arch, &program, &overlay, verbose)?;
+                }
             }
         }
     }
