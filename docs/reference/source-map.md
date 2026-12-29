@@ -81,6 +81,7 @@ Current topic pages describe the final canonical implementation directly. Planni
 | `legacy/` | Frozen Harvey-rooted history. Use for early timeline events, never as live state. |
 | `milestones/superseded/` | Superseded design history only; never implementation evidence. |
 | `desktop-milestone/` | Parallel desktop, identity, installer, and migration design/evidence sources. |
+| `media-mobility/` | Retained proposed, unscheduled planning state: [`OUTLINE.md`](../../.planning/media-mobility/OUTLINE.md) is the current program proposal, [`DEPENDENCIES.md`](../../.planning/media-mobility/DEPENDENCIES.md) is its dependency and ownership register, and `OUTLINE-V1-SEMANTIC-WORKER.md` is superseded background. Current topic pages and execution event pages require later implementation and evidence. |
 | `debug/`, `WINDOWS.md`, `SCALE-AUDIT.md` | Defect chronology, known limitations, and verification boundaries. |
 | `codebase/`, `intel/` | Secondary architecture/context indexes; verify against current code. |
 | `INGEST-CONFLICTS.md`, `ingest-manifest.yaml` | Historical precedence and conflict-resolution record; later dated decisions still win. |

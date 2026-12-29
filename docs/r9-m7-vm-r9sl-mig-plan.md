@@ -1,5 +1,9 @@
 # Phase M.7: `#V` (`r9SL`) Hardware EPT/Stage-2 Dirty Tracking, vCPU Quiescence & Seamless Linux Wayland MicroVM Live Migration
 
+> **Media-mobility alignment (2026-12-29):** The NixOS/r9sl vertical playback program is coordinated by `.planning/media-mobility/OUTLINE.md` and `DEPENDENCIES.md`. Its first path uses software Wayland SHM and a read-only Linux `.L` store, so M.6/Venus and full v9fs/network continuity are not prerequisites. This M.7 document remains the broader VM-migration design, not current implementation evidence. Real `FsVmBackend`, device backends, P9/session reconstruction, authenticated transport, and independent destination recovery must pass the media program's explicit gates. Only the registered VM-migration owner edits shared migration code.
+>
+> **Dispatch status for the media program: NON-DISPATCHABLE.** Do not execute this M.7 plan directly. The dependency, mechanism, gate, and file-ownership replacements are enumerated in `.planning/media-mobility/DEPENDENCIES.md` §3 (“M.7 section-level supersession for this program”). Only V-prefixed assignments derived from the current outline/register are authorized.
+
 * **Series:** ADR-008 (Rev 2) Live Migration & Mesh Cluster Verification — Phase M.7 of M.8
 * **Date:** 2026-12-08
 * **Status:** Ready for Implementation (`RED` $\to$ Implement $\to$ `2x GREEN` on `x86_64` & `aarch64`)

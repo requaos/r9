@@ -1,5 +1,7 @@
 # Phase M.8: `xtask` & 12-Node `minimega` Mesh Cluster Verification Harness (`RED` $\to$ `2x GREEN` on `x86_64` & `aarch64`)
 
+> **Media-mobility alignment (2026-12-29):** The NixOS/r9sl media program uses the small, independently runnable gates defined in `.planning/media-mobility/DEPENDENCIES.md`. Its gates are additive and must not be used to mark this M.8 harness or M.7 complete. The full 12-node topology is later evidence, not a prerequisite. Shared `flake.nix`, `xtask`, and CI changes have one integration owner, especially while those files carry unrelated active work.
+
 * **Series:** ADR-008 (Rev 2) Live Migration & Mesh Cluster Verification — Final Phase (M.8 of M.8)
 * **Date:** 2026-12-08
 * **Status:** Ready for Implementation (`RED` $\to$ Implement $\to$ `2x GREEN` on `x86_64` & `aarch64`)

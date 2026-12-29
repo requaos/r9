@@ -1,5 +1,7 @@
 # Complete Nix Module Options Audit, Modular Split & `r9-rebuild` Realization Plan
 
+> **Media-mobility alignment (2026-12-29):** NixOS guest configuration is a separate upstream-Nix/`nixosSystem` artifact, not another r9 host-schema domain or an expansion of the Rust evaluator. Media launch/store emission integrates through `.planning/media-mobility/DEPENDENCIES.md`; current canonical RBAC/schema edits have priority and must land before any media changes to shared schema, realizer, `flake.nix`, or gate files.
+
 * **Scope:**
   1. **Modularize** monolithic `nix/modules/r9-node-options.nix` and `sys/src/lib/r9-nixcfg/src/schema.rs` into clean, mirrored per-domain submodules (enabling conflict-free parallel development and maintainable long-term growth).
   2. **Expand** Nix options so **every landed `r9` feature, daemon, and `r9pkgs` application** is named, typed, validated, auto-wired, and parity-tested (`boot.root.*`, `STOR-10`/`STOR-13` disk-index options, `security.{factotum,rbac}`, `services.{roads,enrollsrv,crlsync,webfs,upas}`, `services.cpu.migration.*`, `services.desktop.{bar,plumber,fbcons}`, `services.audio.mux`, `programs.{git,toolchain}`, `users.users.<name>`, `time.*`, `environment.{variables,namespace}`, `networking.*`, `boot.debug.*`).

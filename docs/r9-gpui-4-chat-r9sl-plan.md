@@ -1,4 +1,6 @@
 # Phase GPUI.4: Unified Userland Migration (`chat-rs` on `gpui-kit` & End-to-End `r9SL` Wayland Host Bridge)
+
+> **Media-mobility alignment (2026-12-29):** The current implementation baseline is `tools/r9-waybridge` with hand-encoded Wayland wire and software SHM. The NixOS/r9sl program in `.planning/media-mobility/` will not concurrently implement this older Smithay/vsock bridge architecture or the GPUI `ExternalVenusSurface` prerequisite. Treat this document as design history unless an explicit superseding ADR is approved.
 ## Encrypted Mesh Messaging (`sys/src/cmd/chat/`) & Seamless Per-Window Linux Wayland Compositing (`user/r9sl` + `r9-waybridge`) (Part 5 of 5 in the `r9-gpui` Series)
 
 ---

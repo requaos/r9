@@ -1,5 +1,7 @@
 # Persistent Fossil Root Boot (`STOR-13`) & Disk-Backed Venti Index (`STOR-10`) Plan
 
+> **Media-mobility alignment (2026-12-29):** The NixOS guest `/nix/store` in `.planning/media-mobility/` is a new read-only export profile over committed Fossil snapshots, not a restart of this landed persistent-root work or a second writable Fossil owner. Store packaging starts with a sidecar manifest rather than changing the Fossil format in parallel. Current canonical RBAC/export work lands before store-export edits; handoff/rollback snapshots require explicit retention roots.
+
 * **Scope:**
   1. **`STOR-10` / D-11 (Disk-Backed Venti Score Index):** Remove the RAM-only `IndexFull` ceiling on multi-terabyte stores via a bounded-RAM hot cache over an on-disk `R9VIDX01` 4 KiB-bucketed hash index (`isect` partition/file) with fast tail-only crash replay (`indexed_next_block`).
   2. **`STOR-13` (Disk-Backed `fossilsrv` Root Boot & UEFI/BIOS Gates):** Keep `paqfs` frozen as a tiny read-only early-boot initrd (`/boot/boot`, `/boot/fossilsrv`, `/boot/paqfs`) and boot real systems onto a writable, persistent `#S` Fossil root (`/`) across BIOS, OVMF UEFI (`x86_64`), and `virt` (`aarch64`).

@@ -1,5 +1,7 @@
 # General-Purpose Live Process Migration Plan (`r9`)
 
+> **Media-mobility alignment (2026-12-29):** Native process migration and NixOS/r9sl VM migration are separate tracks. The media program in `.planning/media-mobility/` must not edit this wave's native process/`migd` files from NixOS, storage, Waybridge, or window assignments. Current live transport and descriptor limitations follow `docs/architecture/live-process-migration.md`, not the older “ready” language alone. Any future native media-process research is scheduled independently.
+
 * **Scope:** End-to-end live migration of general-purpose `libstd_r9` single- and multi-threaded (`RFMEM | RFSTACK`) user processes across two `r9` guests (`Node A -> Node B`) with zero new syscalls, symmetric `aarch64` + `x86_64` parity, full `PSNAP_WIRE_V2` & `PSNAP_WIRE_V3` (`port::principal`) compatibility, fail-safe rollback, and `2x GREEN` live two-VM QEMU verification.
 * **Pillars Covered:** Memory restoration, stacks & thread execution state, descriptors (growable `FdGroup` + `shared_off`), namespace reconstruction (`Pgrp` `ChunkedSlab` + `MountLabel` + `noattach` / `EnvGroup` / `slash` / `dot` / `RFNOLEGACY`), rollback & atomicity, and live two-guest verification.
 * **Execution Model:** Wave-based subagent series optimized for 256k-context models with maximum parallelism and zero file overlap within every parallel wave.

@@ -1,5 +1,7 @@
 # Plan r9 Virtual Machine Subsystem & Linux Guest Integration Architecture
 
+> **Media-mobility alignment (2026-12-29):** This is architectural background, not current completion evidence. In particular, current `r9-9p` code does not implement Linux `.L` operations or preserve Nix-store symlinks, and the CLI uses `NullForwarder`. The NixOS/r9sl program in `.planning/media-mobility/` introduces a real read-only Linux `.L` backend and software SHM rather than assuming those capabilities. Current `tools/r9-waybridge` is the implementation baseline; do not concurrently recreate the older Smithay/vsock stack.
+
 ## 1. Executive Summary & Architectural Overview
 
 The R9 operating system is a memory-safe, pure-Rust reimplementation of Bell Labs' Plan 9 and Harvey operating systems, founded upon the core architectural premise that the network file protocol is the operating system fabric. In modern computing environments, developers and operators require access to Linux toolchains, containerized runtimes, and graphical X11/Wayland applications. In conventional Unix and Windows systems, Linux integration relies either on complex system call emulation layers (such as early WSL1 or lxrun) or monolithic hypervisor managers executing complete secondary desktop environments (such as standard QEMU/KVM virtual machines).

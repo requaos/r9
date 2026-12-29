@@ -1,5 +1,7 @@
 # Phase M.6: `#G` VirtIO-GPU Venus Freeze, `r9-venus` `R9VENUS1` Shadow Replay, Venti Weight CAS Skip & `rio` GPUI `ExternalVenusSurface` Mobility
 
+> **Media-mobility alignment (2026-12-29):** The NixOS/r9sl vertical playback program is coordinated by `.planning/media-mobility/OUTLINE.md` and `DEPENDENCIES.md`. It deliberately uses software Wayland SHM and does **not** depend on this M.6 phase. This document's `ExternalVenusSurface`/remote-damage work remains broader future GPU/remote-presentation work and is not evidence of per-window mobility. Agents implementing the media window lease must not create a competing protocol here; continuous remote presentation is a later shared integration.
+
 * **Series:** ADR-008 (Rev 2) Live Migration & Mesh Cluster Verification — Phase M.6 of M.8
 * **Date:** 2026-12-08
 * **Status:** Ready for Implementation (`RED` $\to$ Implement $\to$ `2x GREEN` on `x86_64` & `aarch64`)

@@ -64,6 +64,10 @@ These efforts must be rebased or merged independently. The wiki should be update
 8. Keep the generated Nix option reference synchronized with the schema and regenerate it when parity checks identify drift.
 9. Hold final owner review of the full-parity implementation and evidence now that the canonical export/rexec host loopback gate passes, before commit, push, or wiki publication.
 
+## Proposed, unscheduled programs
+
+- **NixOS/r9sl media and rio window mobility — Planning only.** The [program outline](../../.planning/media-mobility/OUTLINE.md) is proposed and unscheduled; it claims no media-program implementation or execution evidence and has no GSD phase or requirement allocation. The [dependency and ownership register](../../.planning/media-mobility/DEPENDENCIES.md) is authoritative for plan overlaps and component ownership. This is neither active work outside the baseline nor a next integration priority until separately scheduled.
+
 ## Reading the requirements ledger
 
 The [requirements ledger](../../.planning/REQUIREMENTS.md) is the best compact requirement-level status source in this baseline, but its prose can still be time-specific. The roadmap contains older milestone summaries, and the state file is append-only execution history. Use current code and event-specific verification records to resolve disagreements. For canonical mesh/RBAC cutover commands and venue boundaries, see the [cutover execution record](../../.planning/CANONICAL-MESH-RBAC-EXECUTION.md). The later full-parity owner direction and frozen interface rules are in the [full-parity plan](../../.planning/CANONICAL-EXPORT-REXEC-FULL-PARITY-PLAN.md) and [contract addendum §9](../../.planning/CANONICAL-MESH-RBAC-CONTRACT.md).

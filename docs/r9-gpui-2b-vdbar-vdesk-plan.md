@@ -1,5 +1,7 @@
 # Phase GPUI.2b: `vdbar` Virtual & Remote Desktop Switcher and `rio` `/dev/wsys/vdesk` Multiplexer
 
+> **Media-mobility alignment (2026-12-29):** This plan concerns whole-desktop viewports, not migration of an individual logical window. The NixOS/r9sl media program owns a separate per-window lease/surrogate protocol under `.planning/media-mobility/`; agents must not use remote vdesk records as evidence of that feature or edit `vdesk.rs`/`remote_rio.rs`/`vdbar` to create a competing implementation. Integration into local vdesk slots may follow after the per-window contract works.
+
 * **Document ID:** `r9-gpui-2b-vdbar-vdesk-plan.md`
 * **Series:** Plan r9 Graphical Architecture (`r9-gpui` + `gpui-kit` + `#G` VirtIO-GPU Venus)
 * **Sequel To:** `r9-gpui-2-rio-plan.md` (Phase GPUI.2 — `sys/src/cmd/rio/`)

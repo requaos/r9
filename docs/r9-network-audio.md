@@ -1,5 +1,7 @@
 # Plan r9 Network-Unified Synchronized Audio Specification
 
+> **Media-mobility alignment (2026-12-29):** The NixOS/r9sl playback program starts with an explicitly custom, sequence-numbered guest PCM forwarder and a presentation fence, not transparent ALSA or a completed authenticated multi-room implementation. Reuse audiomux timing/queue algorithms where useful, but do not infer real sinks, acoustic synchronization, or migration continuity from this specification. New `#A`/port changes follow `.planning/media-mobility/DEPENDENCIES.md` and owner review.
+
 ## 1. Architectural Principles and Synchronization Model
 
 Plan 9 and **Plan r9** project hardware resources through synthetic file namespaces without requiring specialized transport protocols, daemon IPC buses, or out-of-band streaming servers. Under this paradigm, sound cards are exposed by the kernel audio driver (`#A`) as stream-oriented file descriptors (`/dev/audio` and `/dev/audioctl`). In distributed environments, these devices are remoted across machines using the **`9P2000.aead`** protocol, which provides zero-copy DMA streaming, forward-secret encryption, and anti-splicing packet validation.

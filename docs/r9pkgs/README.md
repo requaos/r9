@@ -1,5 +1,7 @@
 # `r9pkgs` Declarative Package Management, Venti CAS Binary Store & Missing Desktop Apps Plan
 
+> **Media-mobility alignment (2026-12-29):** The NixOS guest store is a compatibility projection beside this plan's generation-local `sw/` trees, not a replacement or another realization mechanism. Media handoff and rollback snapshots have their own explicit retention/lease roots; package GC roots alone do not guarantee a live handoff's content remains available. Coordinate store/realizer changes through `.planning/media-mobility/DEPENDENCIES.md`.
+
 * **Scope:**
   1. **NixOS-style `r9pkgs` catalog & layer assignment** (`boot.initrd.packages`, `environment.systemPackages`, `environment.sourceTrees`) in both `nix/modules/r9-node-options.nix` and `sys/src/lib/r9-nixcfg/`, with 1:1 `tools/nixcfg-parity/` enforcement and role auto-wiring (including `migd` + `migctl` from merged `d31363be`).
   2. **Immutable Venti CAS package store (`R9PKG01`) & atomic `r9-rebuild` generations** — every binary/package version resolves to a signed 64-hex BLAKE3 `venti://<score>`, realized zero-copy into `/cfg/r9/generations/gen-NNNN/sw/` on Fossil for instant updates, instant bit-exact rollbacks, GC root retention, and zero-wire `.text` migration via `migd`.

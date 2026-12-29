@@ -1,5 +1,7 @@
 # ADR-008 (Rev 2): Mesh-Native Live Process, `#G` Venus & `#V` MicroVM Migration + Pure-Rust `r9-cc` Cluster Harness
 
+> **Media-mobility alignment (2026-12-29):** This ADR remains a broad proposed architecture, not proof that process/VM migration is “free” or that sealed staging, GPU/VM continuity, or remote rio is live. The NixOS/r9sl media program in `.planning/media-mobility/` reuses relevant contracts only after real-backend gates. It does not inherit M.6, M.8, plaintext general-purpose `migd`, or the full v9fs/network dependency chain as initial prerequisites.
+
 * **Date:** 2026-12-08
 * **Status:** Aligned & Proposed (Supersedes ADR-008 Draft v1; scheduled post-Phase 7 & Mesh/9P2000.aead consolidation)
 * **Milestone Target:** Post-Phase 7 (`#G` Venus + `r9-gpui`/`rio`), Mesh Discovery (`cmd/beacon` + `cmd/discover`), and `#V` (`devvm.rs` / `user/r9sl`)

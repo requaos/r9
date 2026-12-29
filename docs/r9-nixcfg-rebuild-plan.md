@@ -1,5 +1,7 @@
 # Plan r9 Declarative Nix Configuration (`r9-nixcfg`), Installer (`inst`), and `r9-rebuild` Activation Specification
 
+> **Media-mobility alignment (2026-12-29):** NixOS guest systems for the media program are built by upstream Nix/`nixosSystem`; `r9-nixcfg` consumes a bounded guest/device/storage manifest and is not to be expanded into a second full Nix evaluator as a side effect. The NixOS `/nix/store` is an additive projection beside the existing generation-local `sw/` layout. `flake.nix`, schema, realizer, and shared gate edits follow `.planning/media-mobility/DEPENDENCIES.md` and wait for unrelated active RBAC work to land.
+
 * **Document ID:** `PLAN-NIXCFG-01`
 * **Date:** 2026-12-09
 * **Status:** Proposed Architecture & Implementation Plan
