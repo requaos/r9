@@ -5,6 +5,8 @@
 source [file join [file dirname [info script]] l2-common.tcl]
 fail_on {panic}
 fail_on {uart16550: WARNING: RX byte loss}
+fail_on {rc: .*syntax error}
+fail_on {mesh: certified export refused}
 
 proc beacon_start {} {
     # Canonical CLI: repeatable decimal GIDs (full-width set) and no serial mask.
@@ -25,13 +27,15 @@ proc tail_main {boot} {
 
     fresh_prompt prompt
     puts stderr "A: ok prompt"
+    send "echo -n $env(R9_MESH_USER) > /dev/hostowner\r"
+    mesh_stage A hostowner-prompt {\n% }
     send "$env(R9_RAMFS) && echo RAMFS-STARTED\r"
     mesh_stage A ramfs-start {\nRAMFS-STARTED\r}
     mesh_stage A ramfs-prompt {\n% }
     send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
     mesh_stage A ramfs-mounted {\nramfs-ok\r}
     mesh_stage A probe-prompt {\n% }
-    send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
+    send "$env(R9_FACTOTUM) -P /mesh/profiles/server.conf -m /mnt < /mesh/keys/server.keyblob\r"
     mesh_stage A factotum-prompt {\n% }
     send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
     mesh_stage A factotum {\nF-OK\r}
@@ -42,13 +46,7 @@ proc tail_main {boot} {
     send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $aip 255.255.0.0; cat /net/ipselftab; echo NET-OK\r"
     mesh_stage A net {\nNET-OK\r}
 
-    set profile [expr {[info exists env(R9_EXPORT_PROFILE)] ? $env(R9_EXPORT_PROFILE) : "export"}]
-    set user [expr {[info exists env(R9_MESH_USER)] ? $env(R9_MESH_USER) : "glenda"}]
-    set uid [expr {[info exists env(R9_MESH_UID)] ? $env(R9_MESH_UID) : "2000"}]
-    set pubdir [expr {[info exists env(R9_PUBLICATION_DIR)] ? $env(R9_PUBLICATION_DIR) : "/tmp/public"}]
-    set receipt [expr {[info exists env(R9_RECEIPT)] ? $env(R9_RECEIPT) : "/tmp/current"}]
-    set witness [expr {[info exists env(R9_WITNESS_PUB)] ? $env(R9_WITNESS_PUB) : "/is4/witness.pub"}]
-    send "echo export 564 $profile /mnt/factotum/rpc $user $uid 1 $pubdir $receipt $witness >'#m/ctl' &\r"
+    send "rc /mesh/export.rc 564 &\r"
     mesh_stage A announce {mesh: announce ok}
     exec touch $env(R9_A_READY)
 

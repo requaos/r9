@@ -34,8 +34,9 @@ pub const DEFAULT_SERVICE_PROFILE: &str = "cpu";
 
 pub const CPU_ACCESS_GID: u64 = 0;
 pub const COMPUTE_GID: u64 = 1;
-pub const GROUP_LABELS: [(u64, &str); 2] =
-    [(CPU_ACCESS_GID, "cpu_access"), (COMPUTE_GID, "compute")];
+pub const IMPORT_GID: u64 = 4;
+pub const GROUP_LABELS: [(u64, &str); 3] =
+    [(CPU_ACCESS_GID, "cpu_access"), (COMPUTE_GID, "compute"), (IMPORT_GID, "import")];
 
 pub fn group_label(gid: u64) -> String {
     GROUP_LABELS
@@ -179,6 +180,7 @@ pub fn parse_groups(text: &str) -> Result<Groups, String> {
         let gid = match token {
             "cpu_access" => CPU_ACCESS_GID,
             "compute" => COMPUTE_GID,
+            "import" => IMPORT_GID,
             other => {
                 if other.is_empty()
                     || (other.len() > 1 && other.starts_with('0'))

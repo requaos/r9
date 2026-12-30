@@ -7,8 +7,14 @@ proc tail_main {boot} {
     global env
     set target [expr {[info exists env(R9_MOUNT)] ? $env(R9_MOUNT) : "/mnt"}]
     fresh_prompt prompt
+    send "echo -n glenda > /dev/hostowner\r"
+    mesh_stage B hostowner-prompt {\n% }
+    send "$env(R9_RAMFS)\r"
+    mesh_stage B ramfs-prompt {\n% }
+    send "$env(R9_FACTOTUM) -P /mesh/profiles/b.conf -m /mnt < /mesh/keys/b.keyblob\r"
+    mesh_stage B factotum-prompt {\n% }
     send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add 10.0.2.15 255.255.255.0\r"
     mesh_stage B net-prompt {\n% }
-    send "echo mount 10.0.2.2 $env(R9_MESH_PORT) $target>'#m/ctl';$env(R9_BIN)\r"
+    send "echo mount $env(R9_MESH_PORT) mesh /mnt/factotum/rpc glenda 10.0.2.2 $target>'#m/ctl';$env(R9_BIN)\r"
     mesh_stage B hello {hello from std on r9: 1 argument\(s\), pid [0-9]+}
 }

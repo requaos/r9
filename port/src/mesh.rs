@@ -22,9 +22,8 @@ use crypto::key::Key;
 use ds::gcra::CachedFeedbackCell;
 use ds::rate_ring::{RateAccumulatorRing, RateRingSnapshot};
 use ds::roaring::RoaringBitmap;
-use r9_rbac::{
-    DecodedPolicy, PermMask, RBAC_HEADER_LEN, ResolvedPrincipalCtx, decode_and_verify,
-};
+use r9_identity_transport::{Body, Kind, Pending, Rpc};
+use r9_rbac::{DecodedPolicy, PermMask, RBAC_HEADER_LEN, ResolvedPrincipalCtx, decode_and_verify};
 
 use crate::chan::transport::Role;
 use crate::dat::{Chan, DEV_MESH, OMASK, OREAD, ORDWR, OWRITE, QTDIR, QTFILE, Qid};
@@ -2144,6 +2143,103 @@ impl FactotumRpc {
         let mut buf = alloc::vec![0u8; 4096];
         let n = crate::namec::pread(&mut self.chan, &mut buf, u64::MAX)? as usize;
         Ok(buf[..n].to_vec())
+    }
+}
+
+/// Caller-namespace RPC path retained before mapped-worker dispatch. Each
+/// connection clones and opens a fresh fid because Factotum negotiation state
+/// is per fid.
+struct FactotumRpcFactory {
+    walked: Chan,
+}
+
+impl FactotumRpcFactory {
+    fn resolve(path: &[u8]) -> Result<FactotumRpcFactory> {
+        let hooks = ns_hooks()?;
+        let pg = (hooks.pgrp)().ok_or("mesh: caller namespace unavailable")?;
+        let slash = (hooks.slash)().ok_or("mesh: caller slash unavailable")?;
+        let dot = (hooks.dot)().ok_or("mesh: caller dot unavailable")?;
+        let walked = crate::namec::namec(path, &slash, &dot, &pg, NamecMode::Open)
+            .map_err(|_| "mesh: factotum rpc path not found")?;
+        Ok(FactotumRpcFactory { walked })
+    }
+
+    fn open(&self) -> Result<FactotumRpc> {
+        let walked = crate::namec::redirect_clone(&self.walked)?;
+        let opened = crate::namec::open_chan(&walked, ORDWR);
+        crate::namec::close_chan(&walked);
+        FactotumRpc::from_chan(opened?, Vec::new(), Vec::new())
+    }
+}
+
+impl Drop for FactotumRpcFactory {
+    fn drop(&mut self) {
+        crate::namec::close_chan(&self.walked);
+    }
+}
+
+type ProtectedRekeyCall = Box<dyn FnMut(&[u8]) -> core::result::Result<Vec<u8>, String>>;
+
+/// One protected client negotiation per rekey, using a fresh RPC fid each time.
+struct ProtectedRekey {
+    factory: FactotumRpcFactory,
+    profile: String,
+    pending: Option<Pending<ProtectedRekeyCall>>,
+    done: Option<Body>,
+}
+
+impl ProtectedRekey {
+    fn new(path: &[u8], profile: String) -> Result<ProtectedRekey> {
+        Ok(ProtectedRekey {
+            factory: FactotumRpcFactory::resolve(path)?,
+            profile,
+            pending: None,
+            done: None,
+        })
+    }
+}
+
+impl FactotumRpcChan for ProtectedRekey {
+    fn rpc(&mut self, _request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+        Err(MntAuthError::Protocol)
+    }
+
+    fn begin(&mut self, role: Role) -> core::result::Result<Vec<u8>, MntAuthError> {
+        if role != Role::Client || self.pending.is_some() {
+            return Err(MntAuthError::Protocol);
+        }
+        let mut rpc = self.factory.open().map_err(|_| MntAuthError::Protocol)?;
+        let call: ProtectedRekeyCall = Box::new(move |line| rpc.req(line).map_err(Into::into));
+        let agent = Rpc::new(call, 4096).map_err(|_| MntAuthError::Protocol)?;
+        let (pending, first) = agent.client(&self.profile).map_err(|_| MntAuthError::Protocol)?;
+        self.pending = Some(pending);
+        self.done = None;
+        Ok(first.to_vec())
+    }
+
+    fn exchange(&mut self, inbound: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+        let second = Body::new(Kind::Msg2, inbound.to_vec()).map_err(|_| MntAuthError::Protocol)?;
+        let pending = self.pending.take().ok_or(MntAuthError::Protocol)?;
+        let done = pending.finish(&second).map_err(|_| MntAuthError::Protocol)?;
+        done.expect(Kind::ClientDone).map_err(|_| MntAuthError::Protocol)?;
+        self.done = Some(done);
+        Ok(Vec::new())
+    }
+
+    fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
+        let done = self.done.as_ref().ok_or(MntAuthError::Protocol)?;
+        if done.len() < 80 || done[..32] == [0; 32] {
+            return Err(MntAuthError::NoSecret);
+        }
+        Ok(Key::from_bytes(done[..32].try_into().unwrap()))
+    }
+
+    fn peer_node(&mut self) -> Option<[u8; 16]> {
+        self.done.as_ref()?.get(64..80)?.try_into().ok()
+    }
+
+    fn cap_token(&mut self) -> Option<[u8; 32]> {
+        self.done.as_ref()?.get(32..64)?.try_into().ok()
     }
 }
 

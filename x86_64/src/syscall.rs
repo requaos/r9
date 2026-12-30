@@ -1082,6 +1082,7 @@ fn finish_mount(
         }
     };
     mnt_chan.path = tgt.path.clone();
+    let replay_source = port::devsrv::replay_source(&mnt_chan, source, aname);
     let pg = proc.pgrp.clone();
     let node = LockNode::new();
     let mut guard = pg.lock(&node);
@@ -1089,7 +1090,7 @@ fn finish_mount(
     let result = guard.bind_reclaim(mnt_chan, &tgt, flag);
     if result.is_ok() {
         // What #p/N/ns names this mount by: the service file and the spec.
-        guard.label_mount(root.0, root.1, source, aname);
+        guard.label_mount(root.0, root.1, &replay_source, aname);
     }
     drop(guard);
     port::namec::close_chan(&tgt);

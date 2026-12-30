@@ -562,9 +562,12 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
 
     let rbac_nonempty = |value: &NixValue| match value {
         NixValue::Attrs(map) => !map.is_empty(),
+        NixValue::List(items) => !items.is_empty(),
         _ => true,
     };
     if spec.rbac.policy_seq != "0"
+        || rbac_nonempty(&spec.rbac.group_ceiling)
+        || rbac_nonempty(&spec.rbac.group_claims)
         || rbac_nonempty(&spec.rbac.quota_profiles)
         || rbac_nonempty(&spec.rbac.roles)
         || rbac_nonempty(&spec.rbac.scopes)
@@ -579,6 +582,8 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
             ));
         }
         for (key, value) in [
+            ("groupCeiling", &spec.rbac.group_ceiling),
+            ("groupClaims", &spec.rbac.group_claims),
             ("quotaProfiles", &spec.rbac.quota_profiles),
             ("roles", &spec.rbac.roles),
             ("scopes", &spec.rbac.scopes),

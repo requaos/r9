@@ -6,7 +6,15 @@ fail_on {panic}
 proc tail_main {boot} {
     global env
     fresh_prompt prompt
-    send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add 10.0.2.15 255.255.255.0;echo export 564>'#m/ctl'\r"
+    send "echo -n glenda > /dev/hostowner\r"
+    mesh_stage A hostowner-prompt {\n% }
+    send "$env(R9_RAMFS)\r"
+    mesh_stage A ramfs-prompt {\n% }
+    send "$env(R9_FACTOTUM) -P /mesh/profiles/server.conf -m /mnt < /mesh/keys/server.keyblob\r"
+    mesh_stage A factotum-prompt {\n% }
+    send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add 10.0.2.15 255.255.255.0\r"
+    mesh_stage A net-prompt {\n% }
+    send "rc /mesh/export.rc 564 &\r"
     mesh_stage A announce {mesh: announce ok}
     after 1500
     exec touch $env(R9_READY)

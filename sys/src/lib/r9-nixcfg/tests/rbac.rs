@@ -38,6 +38,10 @@ fn canonical_rbac_fixture_uses_directory_group_tokens_and_string_identifiers() {
         let json = evaluated.spec.to_canonical_json();
         assert!(json.contains("\"policySeq\":\"18446744073709551615\""));
         assert!(json.contains("\"groups\":[\"dev\",\"import\",\"4294967297\"]"));
+        assert!(json.contains("\"groupCeiling\":[\"dev\",\"import\",\"4294967297\"]"));
+        assert!(json.contains(
+            "\"groupClaims\":{\"4294967297\":{\"required\":[\"import\"],\"role\":\"dev\"}}"
+        ));
         assert!(json.contains("\"groupCeiling\":[\"dev\",\"import\"]"));
         assert!(json.contains(
             "\"groupClaims\":{\"import\":{\"required\":[\"dev\"],\"role\":\"dev\"}}"
@@ -70,6 +74,8 @@ fn canonical_rbac_schema_rejects_retired_keys_and_narrow_identifiers() {
         r#"mesh.rbac.federation.providers."x.roads".allowedGroups64Ceiling = [ "dev" ];"#,
         r#"mesh.rbac.federation.providers."x.roads".claimRoleMap = { "16" = [ "dev" ]; };"#,
         r#"mesh.rbac.policySeq = 42;"#,
+        r#"mesh.rbac.groupCeiling = [ "01" ];"#,
+        r#"mesh.rbac.groupClaims.dev = { role = "dev"; required = [ "01" ]; };"#,
         r#"mesh.rbac.principalOverrides."local:0" = "unlimited";"#,
         r#"mesh.rbac.principalOverrides."local:01" = "unlimited";"#,
     ] {

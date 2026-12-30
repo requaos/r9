@@ -78,6 +78,7 @@ pub struct DetailedMountRecord {
     pub flags: u16,
     pub kind: MountRecordKind,
     pub spec: Vec<u8>,
+    pub aname: Vec<u8>,
     pub mount_point: Vec<u8>,
 }
 
@@ -847,11 +848,14 @@ impl Pgrp {
                 } else {
                     (MountRecordKind::LocalBind, entry.to.path.clone())
                 };
+                let aname =
+                    entry.label.as_deref().map(|label| label.spec.clone()).unwrap_or_default();
                 out.push(DetailedMountRecord {
                     mount_id: entry.mountid,
                     flags,
                     kind,
                     spec,
+                    aname,
                     mount_point: point.to_vec(),
                 });
             }

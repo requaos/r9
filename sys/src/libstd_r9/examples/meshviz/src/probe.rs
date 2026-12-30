@@ -15,14 +15,13 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crypto::lane::{Direction, MeshLane};
-use r9_9p::tlv::{Exts, QidVolatility};
-use r9_9p::{
-    FID_CURRENT, Msg, NOFID, OREAD, VolatilityClass, write_message,
-};
 use crypto::identity::Uid;
+use crypto::lane::{Direction, MeshLane};
+use crypto::mac::Blake3;
+use r9_9p::tlv::{Exts, QidVolatility};
+use r9_9p::{FID_CURRENT, Msg, NOFID, NOTAG, OREAD, VolatilityClass, read_message, write_message};
 use r9_rbac::PermMask;
 use r9term_proto::handshake::BootstrapSecrets;
 use r9term_proto::mux::{FrameFlags, MuxError, SealedAeadMux};
@@ -201,6 +200,7 @@ pub struct SealedProbeClient<S: Read + Write> {
     attached: bool,
     uname: String,
     aname: String,
+    cap_token: Option<[u8; 32]>,
     wire: Arc<ProbeWireCounters>,
     closed: bool,
 }
@@ -220,6 +220,16 @@ impl<S: Read + Write> SealedProbeClient<S> {
         session_secret: &[u8; 32],
         h0: &[u8; 32],
         msize: u32,
+    ) -> Result<Self, ProbeError> {
+        Self::from_secrets_with_cap(stream, session_secret, h0, msize, None)
+    }
+
+    fn from_secrets_with_cap(
+        stream: S,
+        session_secret: &[u8; 32],
+        h0: &[u8; 32],
+        msize: u32,
+        cap_token: Option<[u8; 32]>,
     ) -> Result<Self, ProbeError> {
         if msize < 256 {
             return Err(ProbeError::Protocol("msize too small"));
@@ -241,6 +251,7 @@ impl<S: Read + Write> SealedProbeClient<S> {
             attached: false,
             uname: String::from("none"),
             aname: String::new(),
+            cap_token,
             wire: Arc::new(ProbeWireCounters::new()),
             closed: false,
         })
@@ -367,10 +378,9 @@ impl<S: Read + Write> SealedProbeClient<S> {
             uname: uname.as_bytes().to_vec(),
             aname: aname.as_bytes().to_vec(),
         };
-        let body = message
-            .encode_body_vec()
-            .ok_or(ProbeError::Protocol("Tattach encode"))?;
-        self.send_frame(104, tag, [0u8; 8], &Exts::default(), false, &body)?;
+        let body = message.encode_body_vec().ok_or(ProbeError::Protocol("Tattach encode"))?;
+        let exts = Exts { cap_token: self.cap_token, ..Exts::default() };
+        self.send_frame(104, tag, [0u8; 8], &exts, false, &body)?;
         let reply = self.receive_frame()?;
         if reply.tag != tag {
             return Err(ProbeError::Protocol("Tattach tag mismatch"));
@@ -614,8 +624,31 @@ fn map_refusal(ename: Vec<u8>) -> ProbeError {
     }
 }
 
+fn bootstrap_call<S: Read + Write>(
+    stream: &mut S,
+    transcript: &mut Blake3,
+    request: Msg,
+) -> Result<Msg, ProbeError> {
+    let bytes = request.to_vec().ok_or(ProbeError::Protocol("bootstrap request encode"))?;
+    write_message(stream, &bytes).map_err(|e| ProbeError::Sealed(e.to_string()))?;
+    transcript.update(&bytes);
+    let reply = read_message(stream, PROBE_MSIZE as usize)
+        .map_err(|e| ProbeError::Sealed(e.to_string()))?
+        .ok_or(ProbeError::Closed)?;
+    transcript.update(&reply);
+    let (message, used) =
+        Msg::decode(&reply).ok_or(ProbeError::Protocol("bootstrap reply decode"))?;
+    if used != reply.len() || message.tag() != request.tag() {
+        return Err(ProbeError::Protocol("bootstrap reply mismatch"));
+    }
+    if let Msg::Rerror { ename, .. } = &message {
+        return Err(map_refusal(ename.clone()));
+    }
+    Ok(message)
+}
+
 /// Establish a sealed 9P session with factotum over `stream` using the
-/// canonical protected profile, then build the probe client.
+/// canonical protected profile and the kernel exporter's 9P bootstrap.
 pub fn connect_sealed<S: Read + Write, R: meshsession::RpcLine>(
     mut stream: S,
     rpc: R,
@@ -623,17 +656,61 @@ pub fn connect_sealed<S: Read + Write, R: meshsession::RpcLine>(
     service: &str,
     user: &str,
 ) -> Result<SealedProbeClient<S>, ProbeError> {
+    if service != "/mnt/export" {
+        return Err(ProbeError::Protocol("kernel export service required"));
+    }
+    meshsession::segmented::validate_user(user).map_err(ProbeError::Sealed)?;
+    const AFID: u32 = 7;
+    const VERSION_AEAD: &[u8] = b"9P2000.aead";
+
+    let mut transcript = Blake3::new();
+    let rversion = bootstrap_call(
+        &mut stream,
+        &mut transcript,
+        Msg::Tversion { tag: NOTAG, msize: PROBE_MSIZE, version: VERSION_AEAD.to_vec() },
+    )?;
+    let (msize, version) = match rversion {
+        Msg::Rversion { msize, version, .. }
+        | Msg::RversionEpoch { msize, version, .. }
+        | Msg::RversionFeature { msize, version, .. } => (msize, version),
+        _ => return Err(ProbeError::Protocol("expected Rversion")),
+    };
+    if version != VERSION_AEAD || msize < 256 {
+        return Err(ProbeError::Protocol("certified export version refused"));
+    }
     let rpc = meshsession::line_rpc(rpc, 4096).map_err(|e| ProbeError::Sealed(e.to_string()))?;
-    let channel = meshsession::segmented::terminal::dial(
-        &mut stream, rpc, profile, service, user,
+    let params = meshsession::segmented::terminal::profile(profile).map_err(ProbeError::Sealed)?;
+    let (pending, msg1) = rpc.client(&params).map_err(ProbeError::Sealed)?;
+    let rauth = bootstrap_call(
+        &mut stream,
+        &mut transcript,
+        Msg::Tauth { tag: 1, afid: AFID, uname: user.as_bytes().to_vec(), aname: Vec::new() },
+    )?;
+    if !matches!(rauth, Msg::Rauth { .. }) {
+        return Err(ProbeError::Protocol("expected Rauth"));
+    }
+    let stop = AtomicBool::new(false);
+    let msg2 = meshsession::segmented::Exchange::new(
+        &mut stream,
+        Instant::now() + Duration::from_secs(60),
+        &stop,
     )
+    .auth_client(AFID, msize, &mut transcript, &msg1)
     .map_err(ProbeError::Sealed)?;
-    SealedProbeClient::from_secrets(
-        stream,
-        &channel.session_secret,
-        &channel.h0,
-        channel.msize,
-    )
+    let done = pending.finish(&msg2).map_err(ProbeError::Sealed)?;
+    done.expect(meshsession::segmented::Kind::ClientDone)
+        .map_err(|e| ProbeError::Sealed(e.to_string()))?;
+    if done.len() != 80
+        || done[..32] == [0; 32]
+        || done[32..64] == [0; 32]
+        || done[64..80] == [0; 16]
+    {
+        return Err(ProbeError::Protocol("invalid protected client result"));
+    }
+    let session_secret: &[u8; 32] = done[..32].try_into().unwrap();
+    let cap_token: [u8; 32] = done[32..64].try_into().unwrap();
+    let h0 = transcript.finalize();
+    SealedProbeClient::from_secrets_with_cap(stream, session_secret, &h0, msize, Some(cap_token))
 }
 
 // ---------------------------------------------------------------------------

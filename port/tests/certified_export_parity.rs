@@ -48,7 +48,7 @@ use port::mesh::certified::{
 };
 use port::mesh::chan_vfs::{
     ChanVfs, MAX_CHAN_VFS_READ, MeshNamespaceVfs, reconstruct_chan_vfs,
-    reconstruct_mapped_export_vfs_with, reconstruct_namespace, validate_blueprint,
+    reconstruct_mapped_export_vfs_with, validate_blueprint,
 };
 use port::mesh::{MeshStatsCaller, MeshStatsRegistration};
 use port::mesh_stats::{OwnerKind, R9MS_LEN, decode_r9ms};
@@ -344,6 +344,7 @@ fn blueprint_from(pg: &Lock<Pgrp>, slash: &[u8], dot: &[u8]) -> NamespaceBluepri
                 flags: record.flags,
                 kind: record.kind,
                 spec: record.spec,
+                aname: record.aname,
             })
             .collect(),
     }
@@ -2239,11 +2240,12 @@ fn namespace_blueprint_rejects_unproven_devmnt_and_never_reuses_fids() {
         flags,
         kind,
         spec: spec.to_vec(),
+        aname: Vec::new(),
     };
     let remote = NamespaceBlueprint {
         slash: b"/".to_vec(),
         dot: b"/".to_vec(),
-        mounts: vec![m(1, b"/srv", MREPL as u16, MountRecordKind::Remote9p, b"/srv/x")],
+        mounts: vec![m(1, b"/srv", MREPL as u16, MountRecordKind::Remote9p, b"#I/tcp/0/data")],
     };
     assert_eq!(validate_blueprint(&remote).err(), Some("mesh: unproven devmnt mount"));
     assert!(
@@ -2252,6 +2254,20 @@ fn namespace_blueprint_rejects_unproven_devmnt_and_never_reuses_fids() {
             &remote
         )
         .is_err()
+    );
+    let unposted = NamespaceBlueprint {
+        slash: b"/".to_vec(),
+        dot: b"/".to_vec(),
+        mounts: vec![m(1, b"/mnt", MREPL as u16, MountRecordKind::Remote9p, b"/srv/x")],
+    };
+    validate_blueprint(&unposted).expect("service path syntax");
+    assert!(
+        reconstruct_chan_vfs(
+            &export_config("alice", "/mnt", ExportMode::ReadOnly, TelemetryMode::None),
+            &unposted
+        )
+        .is_err(),
+        "an unposted service cannot be reattached"
     );
     let user_before = devcons::current_user().expect("mapped user");
     for spec in [
@@ -3095,6 +3111,7 @@ fn tstat_requires_stat_exec_open_requires_exec_only() {
         ("/", PermMask::WALK),
         ("/statonly", PermMask::WALK.union(PermMask::STAT)),
         ("/exec", PermMask::WALK.union(PermMask::EXEC)),
+        ("/execread", PermMask::WALK.union(PermMask::EXEC).union(PermMask::READ)),
         ("/readonly", PermMask::WALK.union(PermMask::READ)),
     ];
     let (mut srv, mut cli) = new_session();
@@ -3103,6 +3120,7 @@ fn tstat_requires_stat_exec_open_requires_exec_only() {
     let mut svfs = SimpleVfs::new();
     svfs.add_file(b"statonly", b"stat");
     svfs.add_file(b"exec", b"exec");
+    svfs.add_file(b"execread", b"page");
     svfs.add_file(b"readonly", b"read");
     let mut vfs = RecordingVfs::new(svfs);
     let (_, root_h) = attach_vfs(&mut cli, &mut srv, &mut vfs, b"glenda", &Exts::default(), 1000);
@@ -3225,6 +3243,32 @@ fn tstat_requires_stat_exec_open_requires_exec_only() {
     );
     assert!(matches!(ro_read.msg, Msg::Ropen { .. }));
     assert_eq!(vfs.opens, 2);
+
+    let w4 = walk_vfs(&mut cli, &mut srv, &mut vfs, 14, 1, root_h, 5, &[b"execread"], 1000);
+    let execread = rpc(
+        &mut cli,
+        &mut srv,
+        &mut vfs,
+        wire::TOPEN,
+        15,
+        w4.handle,
+        &Exts::default(),
+        &Msg::Topen { fid: 5, mode: OEXEC as u8 },
+        1000,
+    );
+    assert!(matches!(execread.msg, Msg::Ropen { .. }));
+    let pagein = rpc(
+        &mut cli,
+        &mut srv,
+        &mut vfs,
+        wire::TREAD,
+        16,
+        execread.handle,
+        &Exts::default(),
+        &Msg::Tread { fid: 5, offset: 0, count: 4 },
+        1000,
+    );
+    assert!(matches!(pagein.msg, Msg::Rread { .. }), "EXEC+READ permits exec page-in: {pagein:?}");
 }
 
 #[test]
@@ -4994,6 +5038,7 @@ fn namespace_blueprint_blocks_synthetic_mesh_ctl_and_control_device_mutations() 
                 flags: MREPL as u16,
                 kind: MountRecordKind::DevAttach,
                 spec: spec.to_vec(),
+                aname: Vec::new(),
             }],
         };
         assert!(validate_blueprint(&denied).is_err(), "accepted device {spec:?}");
@@ -5020,6 +5065,7 @@ fn denied_runtime_unknown_and_reconstructed_chains_fail_closed_without_effects()
             flags: MREPL as u16,
             kind: MountRecordKind::DevAttach,
             spec: b"#c".to_vec(),
+            aname: Vec::new(),
         }],
     };
     assert_eq!(validate_blueprint(&c_bp).err(), Some("mesh: certified export refused"));
@@ -5047,6 +5093,7 @@ fn denied_runtime_unknown_and_reconstructed_chains_fail_closed_without_effects()
                 flags: MREPL as u16,
                 kind: MountRecordKind::DevAttach,
                 spec: spec.to_vec(),
+                aname: Vec::new(),
             }],
         };
         validate_blueprint(&bp).expect("valid #S spec");

@@ -102,11 +102,12 @@ const _: () = assert!(port::MAX_WAITERS == MAX_PROCS);
 /// The fd table's hard limit (fds 0..MAX_FDS). The table itself starts at
 /// DELTAFD slots and grows in DELTAFD steps (port/src/fdgrp.rs).
 pub const MAX_FDS: usize = port::fdgrp::FD_LIMIT;
-/// A 48 KiB slot includes a low guard page and 44 KiB of usable stack. The
+/// A 64 KiB slot includes a low guard page and 60 KiB of usable stack. The
 /// in-kernel `#M` loopback nests the 9P server and sealed transport inside a
-/// live client syscall. The mesh bootstrap also decodes a full message on
-/// this stack. Size for those paths, not just trap entry.
-pub(crate) const KSTACK_PAGES: usize = 12;
+/// live client syscall. The mesh bootstrap also decodes a full message and
+/// performs its Noise exchange on this stack. Size for those paths, not just
+/// trap entry.
+pub(crate) const KSTACK_PAGES: usize = 16;
 /// Only the pages above the guard get leaves in the stack window.
 pub(crate) const KSTACK_MAPPED_PAGES: usize = KSTACK_PAGES - 1;
 /// Queued-notes capacity (the note delivery path fills it).

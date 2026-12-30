@@ -24,6 +24,8 @@ case "$R9_ACCEL" in
     *) err "R9_ACCEL=$R9_ACCEL: want kvm|tcg" ;;
 esac
 R9_QEMU="${R9_QEMU:-qemu-system-x86_64}"
+if [ "$R9_ACCEL" = tcg ]; then READY_DEFAULT=300; else READY_DEFAULT=60; fi
+R9_READY_TIMEOUT="${R9_READY_TIMEOUT:-$READY_DEFAULT}"
 
 mkdir -p "$R9_GATE_OUT"
 echo "== step 1/5: assembling image chain and both daemons"
@@ -36,17 +38,12 @@ KERNEL="$R9_KERNEL_X64_PKG/kernel-x64.elf"
 [ -f "$KERNEL" ] || KERNEL=$(find "$R9_KERNEL_X64_PKG" -name 'kernel-x64.elf' -type f | head -1)
 [ -n "$KERNEL" ] && [ -f "$KERNEL" ] || err "kernel-x64.elf not found"
 TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
-"$R9_ISO_BUILDER" "$KERNEL" "$TMPD" --append=meshscale=10 "$PAQ" bootfs.paq \
-    || err "iso-builder failed"
-R9_ISO="$TMPD/boot.iso"
-[ -s "$R9_ISO" ] || err "$R9_ISO missing/empty"
 
 echo "== step 2/5: generating canonical domain fixtures"
 # Canonical provisioning artifacts only: canonical CA pin line, canonical
 # R9CRL\0\0\0 files, canonical leaf credentials, full-width descriptors and
-# golden MeshBeacon frames. The live gate still requires Factotum's
-# protected-profile/pending mesh_id install and guest-side CRL staging
-# (owned outside this fixture script) before it can pass.
+# golden MeshBeacon frames. A second fixture pass packages matching
+# protected profiles, policy, witness receipt, and guest-side CRL update.
 KEYS="$R9_GATE_OUT/keys"
 rm -rf "$KEYS"
 mkdir -p "$KEYS"
@@ -60,6 +57,28 @@ BNODE=$(tr -d '\n' < "$KEYS/b.node")
     || err "canonical fixture output did not parse"
 printf '%s\n' "$ANODE" > "$KEYS/a.node"
 printf '%s\n' "$BNODE" > "$KEYS/b.node"
+R9_DRIVER_FIXTURES="$R9_ROOT/gates/mesh/driver-fixtures.sh"
+"$R9_DRIVER_FIXTURES" stage "$KEYS" - "$KEYS/driver" \
+    || err "protected-profile/publication fixture packaging failed"
+for role in a b; do
+    i=0
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        # Explicit-seed ctl install is server-role; the protected RPC stays client.
+        if [ "$role" = b ]; then line=${line/role=client/role=server}; fi
+        printf '%s\n' "$line" > "$KEYS/driver/keys/$role.feed.$i"
+        i=$((i + 1))
+    done < "$KEYS/$role.feed"
+done
+printf 'key proto=mesh_peer dom=mesh node=%s issuer=%s serial=1 cred=%s\n' \
+    "$ANODE" "$(tr -d '\n' < "$KEYS/issuer")" "$(tr -d '\n' < "$KEYS/a.cred.hex")" \
+    > "$KEYS/driver/keys/a.peer"
+"$R9_DRIVER_FIXTURES" image "$R9_ROOT/target/images/x86_64/chain.stage" \
+    "$KEYS/driver" "$TMPD/guest.paq" || err "fixture image assembly failed"
+"$R9_ISO_BUILDER" "$KERNEL" "$TMPD" --append=meshscale=10 "$TMPD/guest.paq" bootfs.paq \
+    || err "iso-builder failed"
+R9_ISO="$TMPD/boot.iso"
+[ -s "$R9_ISO" ] || err "$R9_ISO missing/empty"
 
 echo "== step 3/5: phase and capture files"
 A_LOG="$R9_GATE_OUT/node-a.log"
@@ -88,6 +107,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
+failure_logs() {
+    local role
+    for role in a b; do
+        cat "$R9_GATE_OUT/node-$role.log.stages" 2>/dev/null >&2 || true
+        sed -nE '/^[AB]: (ok |TIMEOUT |EOF |panic|unexpected prompt|feed |rawon |rawoff )/p' \
+            "$R9_GATE_OUT/node-$role.out" 2>/dev/null >&2 || true
+    done
+}
+
 R9_MESH_SOCK="$R9_GATE_OUT/mesh.sock"
 rm -f "$R9_MESH_SOCK"
 echo "== step 4/5: Node A exporter + beacon and Node B mount + discover ($R9_ACCEL)"
@@ -100,7 +128,7 @@ export R9_RAMFS="/amd64/bin/ramfs"
 export R9_FACTOTUM="/amd64/bin/factotum"
 export R9_A_FEED="$KEYS/a.feed" R9_B_FEED="$KEYS/b.feed"
 export R9_A_NODE="$ANODE" R9_B_NODE="$BNODE"
-export R9_DISCOVER_PROFILE=discover R9_MOUNT_PROFILE=import R9_EXPORT_PROFILE=export
+export R9_DISCOVER_PROFILE=mesh R9_MOUNT_PROFILE=mesh R9_EXPORT_PROFILE=mesh R9_IMAGE_ARCH=amd64
 export R9_MESH_USER=glenda R9_MESH_UID=2000
 export R9_CRL_PATH="/n/dom/mesh/revoked.roar"
 export R9_A_IP="169.254.9.1" R9_B_IP="169.254.9.2" R9_ROAM_IP="169.254.9.11"
@@ -116,11 +144,12 @@ waited=0
 while ! grep -q "mesh: announce ok" "$A_LOG" 2>/dev/null; do
     if ! kill -0 "$A_PID" 2>/dev/null; then
         wait "$A_PID" 2>/dev/null || true
+        failure_logs
         err "Node A exited before it announced (capture: $A_LOG, driver: $R9_GATE_OUT/node-a.out)"
     fi
     sleep 1
     waited=$((waited + 1))
-    [ "$waited" -lt 600 ] || err "Node A never announced (capture: $A_LOG)"
+    [ "$waited" -lt "$R9_READY_TIMEOUT" ] || { failure_logs; err "Node A never announced (capture: $A_LOG)"; }
 done
 : > "$B_LOG.stages"
 R9_ROLE=b expect "$R9_ROOT/gates/mesh/two-vm-discovery.expect" \
@@ -130,11 +159,10 @@ touch "$R9_STOP"
 wait "$A_PID" || RC_A=$?
 RC_A=${RC_A:-0}
 if [ "$RC_A" -ne 0 ] || [ "$RC_B" -ne 0 ]; then
-    cat "$A_LOG.stages" >&2
+    failure_logs
 fi
 [ "$RC_A" -eq 0 ] || err "mesh-discovery-x64: Node A failed (capture: $A_LOG)"
 if [ "$RC_B" -ne 0 ]; then
-    cat "$B_LOG.stages" >&2
     err "mesh-discovery-x64: Node B failed (capture: $B_LOG, driver: $R9_GATE_OUT/node-b.out)"
 fi
 echo "== mesh-discovery-x64 PASS ($R9_ACCEL) — captures: $A_LOG / $B_LOG"

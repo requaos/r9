@@ -32,6 +32,34 @@ KERNEL="$R9_KERNEL_PKG/kernel-virt.elf"
 [ -f "$KERNEL" ] || KERNEL=$(find "$R9_KERNEL_PKG" -name 'kernel-virt.elf' -type f | head -1)
 [ -n "$KERNEL" ] && [ -f "$KERNEL" ] || err "kernel-virt.elf not found"
 
+MESHSETUP_DIR="$R9_ROOT/sys/src/libstd_r9/examples/meshsetup"
+( cd "$MESHSETUP_DIR" && cargo build --quiet ) || err "host meshsetup build failed"
+MESHSETUP="$MESHSETUP_DIR/target/debug/meshsetup"
+[ -x "$MESHSETUP" ] || err "$MESHSETUP missing"
+KEYS="$R9_GATE_OUT/keys"
+rm -rf "$KEYS"
+mkdir -p "$KEYS"
+chmod 700 "$KEYS"
+(od -An -N 32 -tx1 /dev/urandom | tr -d ' \n'; printf '\n') > "$KEYS/meshsetup.pw"
+chmod 600 "$KEYS/meshsetup.pw"
+"$MESHSETUP" create --root "$KEYS/mesh" --domain mesh --user glenda --uid 1001 \
+    --groups 0 --address 127.0.0.1 --port 17010 \
+    --password-file "$KEYS/meshsetup.pw" --stage-only --no-start-cpusrv \
+    > "$KEYS/create.out" || err "meshsetup create failed"
+MESH_STATE="$KEYS/mesh/adm/mesh/mesh"
+[ -f "$MESH_STATE/state" ] || err "canonical mesh state missing"
+R9_DRIVER_FIXTURES="$R9_ROOT/gates/mesh/driver-fixtures.sh"
+# shellcheck source=gates/mesh/driver-shell.sh
+# shellcheck disable=SC1091
+source "$R9_ROOT/gates/mesh/driver-shell.sh"
+r9_driver_client b glenda glenda 1001 0 || err "meshsetup invite B failed"
+"$R9_DRIVER_FIXTURES" stage "$MESH_STATE" - "$KEYS/driver" \
+    || err "protected-profile/publication fixture packaging failed"
+TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
+"$R9_DRIVER_FIXTURES" image "$R9_ROOT/target/images/aarch64/bootfs.stage" \
+    "$KEYS/driver" "$TMPD/bootfs.paq" || err "fixture image assembly failed"
+INITRD="$TMPD/bootfs.paq"
+
 DTB_SRC=$(find "$R9_KERNEL_PKG" -name 'virt-gicv3.dtb' -type f | head -1)
 [ -n "$DTB_SRC" ] || err "virt-gicv3.dtb not found"
 DTB="$R9_GATE_OUT/virt-patched.dtb"
@@ -50,6 +78,7 @@ export R9_RUN_TAG
 cleanup() {
     status=$?
     pkill -f "[q]emu-system-aarch64.*${R9_RUN_TAG}" 2>/dev/null || true
+    rm -rf "$TMPD" "$KEYS"
     exit "$status"
 }
 trap cleanup EXIT
@@ -63,6 +92,7 @@ export R9_KERNEL="$KERNEL" R9_DTB="$DTB" R9_INITRD="$INITRD"
 export R9_ISO=""
 export R9_QEMU R9_MACHINE="virt,gic-version=3" R9_CPU R9_ACCEL
 export R9_IPCONFIG="/arm64/bin/hipconfig"
+export R9_RAMFS="/arm64/bin/ramfs" R9_FACTOTUM="/arm64/bin/factotum" R9_IMAGE_ARCH=arm64
 export R9_BIN="/mnt/arm64/bin/rhello"
 export R9_MOUNT="/mnt"
 export R9_NIC="virtio-net-pci-non-transitional"

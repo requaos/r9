@@ -8,10 +8,9 @@
 # venue the existing net gates prove on macOS; the RFC's direct
 # `-netdev socket,udp` pair did not forward frames on this host.
 #
-# Flow: A binds #l/#I, configures 10.0.2.15/24, and runs the kernel
-# exporter (`echo export 564 > '#m/ctl'`, which blocks in the serve
-# loop).  B configures the same address and runs `mount 10.0.2.2 19564
-# <target>` then executes the remote ELF64.
+# Flow: A starts its protected server profile, binds #l/#I, configures
+# 10.0.2.15/24, and runs the canonical kernel exporter. B configures the
+# same address, mounts 10.0.2.2:19564, and executes the remote ELF64.
 #
 # Env:
 #   R9_KERNEL / R9_DTB / R9_INITRD   aarch64 boot (kernel mode)
@@ -23,7 +22,7 @@
 #   R9_MESH_PORT  hostfwd host port (default 19564)
 #   R9_A_LOG / R9_B_LOG
 set timeout 300
-foreach v {R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_IPCONFIG R9_BIN R9_A_LOG R9_B_LOG} {
+foreach v {R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_IPCONFIG R9_RAMFS R9_FACTOTUM R9_IMAGE_ARCH R9_BIN R9_A_LOG R9_B_LOG} {
     if {![info exists env($v)]} {
         puts stderr "two-vm: \$$v unset"
         exit 2
@@ -35,8 +34,13 @@ set target [expr {[info exists env(R9_MOUNT)] ? $env(R9_MOUNT) : "/mnt"}]
 
 proc cleanup {} {
     global sidA sidB
-    foreach sid [list $sidA $sidB] {
-        if {[info exists sid]} {
+    foreach name {sidA sidB} {
+        if {[info exists $name]} {
+            set sid [set $name]
+        } else {
+            continue
+        }
+        if {$sid ne ""} {
             catch { exec kill -KILL -- -$sid 2>/dev/null }
             catch { exec kill -KILL $sid 2>/dev/null }
         }
@@ -76,9 +80,18 @@ expect_before -re {panic|Unhandled interrupt} { puts stderr "A: panic"; cleanup;
 stage A banner {r9 from the Internet}
 stage A bulkpage {mesh: bulkpage pager selftest ok faults=1 drained=1}
 stage A prompt {\n% }
-# A: one 127-byte line (the console line buffer is 128): binds, address,
-# then the exporter.  The export write blocks in the serve loop.
-send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add 10.0.2.15 255.255.255.0;echo export 564>'#m/ctl'\r"
+send "echo -n glenda > /dev/hostowner\r"
+stage A hostowner-prompt {\n% }
+send "$env(R9_RAMFS)\r"
+stage A ramfs-prompt {\n% }
+send "$env(R9_FACTOTUM) -P /mesh/profiles/server.conf -m /mnt < /mesh/keys/server.keyblob\r"
+stage A factotum-prompt {\n% }
+send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
+stage A factotum {\nF-OK\r}
+stage A rpc-prompt {\n% }
+send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add 10.0.2.15 255.255.255.0\r"
+stage A net-prompt {\n% }
+send "rc /mesh/export.rc 564 &\r"
 stage A announce {mesh: announce ok}
 after 1500
 
@@ -88,9 +101,15 @@ expect_before -re {panic|Unhandled interrupt} { puts stderr "B: panic"; cleanup;
 stage B banner {r9 from the Internet}
 stage B bulkpage {mesh: bulkpage pager selftest ok faults=1 drained=1}
 stage B prompt {\n% }
+send "echo -n glenda > /dev/hostowner\r"
+stage B hostowner-prompt {\n% }
+send "$env(R9_RAMFS)\r"
+stage B ramfs-prompt {\n% }
+send "$env(R9_FACTOTUM) -P /mesh/profiles/b.conf -m /mnt < /mesh/keys/b.keyblob\r"
+stage B factotum-prompt {\n% }
 send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add 10.0.2.15 255.255.255.0\r"
 stage B net-prompt {\n% }
-send "echo mount 10.0.2.2 $port $target>'#m/ctl';$env(R9_BIN)\r"
+send "echo mount $port mesh /mnt/factotum/rpc glenda 10.0.2.2 $target>'#m/ctl';$env(R9_BIN)\r"
 stage B hello {hello from std on r9: 1 argument\(s\), pid [0-9]+}
 
 cleanup

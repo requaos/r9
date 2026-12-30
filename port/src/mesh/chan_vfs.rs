@@ -19,8 +19,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use crate::dat::{
-    Chan, DEV_MNT, DEV_ROOT, MCACHE, MCREATE, MNT_MESH_SOFT, MORDER, MREPL, MBEFORE, MAFTER,
-    OMASK, OREAD, ORDWR, ORCLOSE, OTRUNC, OWRITE, QTDIR, QTFILE, Qid,
+    Chan, DEV_MNT, DEV_PIPE, DEV_ROOT, MAFTER, MBEFORE, MCACHE, MCREATE, MNT_MESH_SOFT, MORDER,
+    MREPL, OMASK, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, QTDIR, QTFILE, Qid,
 };
 use crate::exportfs::{ExportObjectId, ExportVfs, RbacPolicyHandle};
 use crate::fid::VolatilityClass;
@@ -113,10 +113,20 @@ fn denied_device_error(dev: usize) -> &'static str {
     }
 }
 
+/// A plain local service mount with reopenable `#s`/`/srv` provenance.
+pub(crate) fn canonical_service_mount(spec: &[u8]) -> bool {
+    spec.strip_prefix(b"#s/")
+        .or_else(|| spec.strip_prefix(b"/srv/"))
+        .is_some_and(|name| is_valid_component(name))
+}
+
 /// Reject every synthetic/control/runtime/unknown backend, including `#e`
 /// and `#s`, even when reached through a local bind, mount chain, pending
 /// open result, or pre-existing descriptor.
 fn ensure_exportable_chan(chan: &Chan) -> Result<()> {
+    if chan.dev == DEV_MNT && chan.export_reattached {
+        return Ok(());
+    }
     if is_mesh_ctl_chan(chan) {
         return Err("mesh: synthetic control device is not exported");
     }
@@ -143,6 +153,9 @@ fn ensure_exportable_mutation(chan: &Chan) -> Result<()> {
         _ => {}
     }
     ensure_exportable_chan(chan)?;
+    if chan.dev == DEV_MNT && chan.export_reattached {
+        return Ok(());
+    }
     match classify_export_backend(chan.dev) {
         ExportBackendClass::StorageLike => Ok(()),
         ExportBackendClass::Denied => Err(denied_device_error(chan.dev)),
@@ -264,15 +277,25 @@ pub fn enter_mapped_user(user: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn canonical_root_mount(mount: &NamespaceMount) -> bool {
+    mount.kind == MountRecordKind::Remote9p
+        && mount.aname.is_empty()
+        && canonical_service_mount(&mount.spec)
+        && mount.flags & (MORDER as u16) == MREPL as u16
+}
+
 /// Validate the immutable blueprint before any attach or mount side effect.
 pub fn validate_blueprint(blueprint: &NamespaceBlueprint) -> Result<()> {
     let slash = parse_path_components(&blueprint.slash, true)?;
+    let dot = parse_path_components(&blueprint.dot, true)?;
     if !slash.is_empty() {
-        // A chroot-style slash path is not reproducible without its original
-        // root attachment; whole-root `/` is the supported canonical form.
-        return Err(DENIED);
+        let root_mount = blueprint.mounts.first().is_some_and(|mount| {
+            mount.mount_point == blueprint.slash && canonical_root_mount(mount)
+        });
+        if !root_mount || dot.len() < slash.len() || dot[..slash.len()] != slash[..] {
+            return Err(DENIED);
+        }
     }
-    let _ = parse_path_components(&blueprint.dot, true)?;
     let mut last_id = 0u64;
     for mount in &blueprint.mounts {
         if mount.mount_id == 0 || mount.mount_id <= last_id {
@@ -308,11 +331,11 @@ fn validate_mount(mount: &NamespaceMount) -> Result<(u32, u32)> {
             validate_dev_attach_spec(&mount.spec)?;
         }
         MountRecordKind::Remote9p => {
-            // Canonical DEV_MNT provenance requires source/profile/aname (and
-            // an authenticated reattachment path).  A captured label or bare
-            // channel path is not sufficient; fail closed instead of copying
-            // or reusing a backend Mnt/FID.
-            return Err("mesh: unproven devmnt mount");
+            // Only a posted plain local service is replayable without copying
+            // the caller's Mnt/FID. Authenticated and unproven mounts fail here.
+            if !mount.aname.is_empty() || !canonical_service_mount(&mount.spec) {
+                return Err("mesh: unproven devmnt mount");
+            }
         }
     }
     Ok((order, mflag))
@@ -492,8 +515,45 @@ pub fn reconstruct_namespace(
         pgrp: Some(Arc::clone(&pgrp)),
     };
 
-    for mount in &blueprint.mounts {
-        if let Err(err) = replay_mount(&ns, mount) {
+    let root_mount = if blueprint.slash.is_empty() || blueprint.slash == b"/" {
+        blueprint
+            .mounts
+            .first()
+            .filter(|mount| mount.mount_point == b"/root" && canonical_root_mount(mount))
+    } else {
+        blueprint.mounts.first()
+    };
+    if let Some(mount) = root_mount {
+        let mut resolved = match replay_mount(&ns, mount, true) {
+            Ok(Some(chan)) => chan,
+            Ok(None) => {
+                ns.close();
+                return Err(DENIED);
+            }
+            Err(err) => {
+                ns.close();
+                return Err(err);
+            }
+        };
+        resolved.path = blueprint.slash.clone();
+        if resolved.qid.typ & QTDIR == 0 {
+            crate::namec::close_chan(&resolved);
+            ns.close();
+            return Err(DENIED);
+        }
+        if let Err(err) = ensure_exportable_chan(&resolved)
+            .and_then(|_| ensure_exportable_chain(ns.pgrp(), &resolved))
+        {
+            crate::namec::close_chan(&resolved);
+            ns.close();
+            return Err(err);
+        }
+        if let Some(old) = ns.slash.replace(resolved) {
+            crate::namec::close_chan(&old);
+        }
+    }
+    for mount in blueprint.mounts.iter().skip(usize::from(root_mount.is_some())) {
+        if let Err(err) = replay_mount(&ns, mount, false) {
             ns.close();
             return Err(err);
         }
@@ -540,28 +600,79 @@ pub fn reconstruct_namespace(
 }
 
 fn blueprint_dot(blueprint: &NamespaceBlueprint) -> Vec<u8> {
-    if blueprint.dot.is_empty() {
+    if blueprint.dot.is_empty() || blueprint.slash.is_empty() || blueprint.slash == b"/" {
+        return if blueprint.dot.is_empty() { b"/".to_vec() } else { blueprint.dot.clone() };
+    }
+    let Ok(slash) = parse_path_components(&blueprint.slash, true) else {
+        return b"/".to_vec();
+    };
+    let Ok(dot) = parse_path_components(&blueprint.dot, true) else {
+        return b"/".to_vec();
+    };
+    if dot.len() < slash.len() {
         return b"/".to_vec();
     }
-    blueprint.dot.clone()
+    path_bytes(&dot[slash.len()..])
 }
 
-fn replay_mount(ns: &ReconstructedNamespace, mount: &NamespaceMount) -> Result<()> {
+fn replay_service_mount(ns: &ReconstructedNamespace, spec: &[u8]) -> Result<Chan> {
+    if !canonical_service_mount(spec) {
+        return Err("mesh: unproven devmnt mount");
+    }
+    let slash = ns.slash();
+    let pg = ns.pgrp();
+    let source =
+        crate::namec::namec(spec, slash, slash, pg, NamecMode::BindSource).map_err(|_| DENIED)?;
+    let mut session = match crate::namec::open_chan(&source, ORDWR) {
+        Ok(chan) => chan,
+        Err(_) => {
+            crate::namec::close_chan(&source);
+            return Err(DENIED);
+        }
+    };
+    crate::namec::close_chan(&source);
+    if session.dev != DEV_PIPE {
+        crate::namec::close_chan(&session);
+        return Err(DENIED);
+    }
+    if session.mnt_session().is_none() && crate::devmnt::fversion(&mut session, 0, &mut []).is_err()
+    {
+        crate::namec::close_chan(&session);
+        return Err(DENIED);
+    }
+    let Some(mnt) = session.mnt_session() else {
+        crate::namec::close_chan(&session);
+        return Err(DENIED);
+    };
+    if mnt.sealed_transport().is_some() || mnt.session_user().is_some() {
+        crate::namec::close_chan(&session);
+        return Err(DENIED);
+    }
+    let mut root = match crate::devmnt::attach(&mnt, b"") {
+        Ok(chan) => chan,
+        Err(_) => {
+            crate::namec::close_chan(&session);
+            return Err(DENIED);
+        }
+    };
+    crate::namec::close_chan(&session);
+    root.export_reattached = true;
+    Ok(root)
+}
+
+fn replay_mount(
+    ns: &ReconstructedNamespace,
+    mount: &NamespaceMount,
+    want_head: bool,
+) -> Result<Option<Chan>> {
     let (order, mflag) = validate_mount(mount)?;
     let slash = ns.slash();
     let pg = ns.pgrp();
 
     let mount_point = parse_path_components(&mount.mount_point, false)?;
     let target_path = path_bytes(&mount_point);
-    let target = crate::namec::namec(
-        &target_path,
-        slash,
-        slash,
-        pg,
-        NamecMode::MountTarget,
-    )
-    .map_err(|_| DENIED)?;
-
+    let target = crate::namec::namec(&target_path, slash, slash, pg, NamecMode::MountTarget)
+        .map_err(|_| DENIED)?;
     if let Err(err) = ensure_exportable_chan(&target) {
         crate::namec::close_chan(&target);
         return Err(err);
@@ -591,10 +702,13 @@ fn replay_mount(ns: &ReconstructedNamespace, mount: &NamespaceMount) -> Result<(
                 }
             }
         }
-        MountRecordKind::Remote9p => {
-            crate::namec::close_chan(&target);
-            return Err("mesh: unproven devmnt mount");
-        }
+        MountRecordKind::Remote9p => match replay_service_mount(ns, &mount.spec) {
+            Ok(c) => c,
+            Err(err) => {
+                crate::namec::close_chan(&target);
+                return Err(err);
+            }
+        },
     };
     if let Err(err) = ensure_exportable_chan(&source) {
         crate::namec::close_chan(&source);
@@ -602,6 +716,18 @@ fn replay_mount(ns: &ReconstructedNamespace, mount: &NamespaceMount) -> Result<(
         return Err(err);
     }
 
+    let head = if want_head {
+        match crate::namec::redirect_clone(&source) {
+            Ok(head) => Some(head),
+            Err(_) => {
+                crate::namec::close_chan(&source);
+                crate::namec::close_chan(&target);
+                return Err(DENIED);
+            }
+        }
+    } else {
+        None
+    };
     let flag = order | mflag;
     let result = {
         let node = LockNode::new();
@@ -614,9 +740,12 @@ fn replay_mount(ns: &ReconstructedNamespace, mount: &NamespaceMount) -> Result<(
             for c in evicted {
                 crate::namec::close_chan(&c);
             }
-            Ok(())
+            Ok(head)
         }
         Err((err, failed)) => {
+            if let Some(head) = head {
+                crate::namec::close_chan(&head);
+            }
             crate::namec::close_chan(&failed);
             Err(err)
         }
@@ -680,8 +809,8 @@ pub fn reconstruct_chan_vfs(
     // stays unopened for per-FID opens; the probe only exercises the
     // mapped-user backend permission check.
     let probe_base = root_anchor.as_ref().unwrap_or(&root_chan);
-    let probe = match crate::namec::open_chan_mount_aware(probe_base, OREAD, ns.pgrp()) {
-        Ok(probe) => probe,
+    let probe_source = match crate::namec::redirect_clone(probe_base) {
+        Ok(source) => source,
         Err(_) => {
             crate::namec::close_chan(&root_chan);
             if let Some(anchor) = root_anchor {
@@ -690,6 +819,18 @@ pub fn reconstruct_chan_vfs(
             return Err(DENIED);
         }
     };
+    let probe = match crate::namec::open_chan_mount_aware(&probe_source, OREAD, ns.pgrp()) {
+        Ok(probe) => probe,
+        Err(_) => {
+            crate::namec::close_chan(&probe_source);
+            crate::namec::close_chan(&root_chan);
+            if let Some(anchor) = root_anchor {
+                crate::namec::close_chan(&anchor);
+            }
+            return Err(DENIED);
+        }
+    };
+    crate::namec::close_chan(&probe_source);
     if ensure_exportable_chan(&probe).is_err()
         || ensure_exportable_chain(ns.pgrp(), &probe).is_err()
     {
@@ -2492,7 +2633,9 @@ impl MeshNamespaceVfs {
         if !is_valid_component(name) {
             return Err("mesh: bad name");
         }
-        self.reserve_legend(new_fid)?;
+        if new_fid != from_fid {
+            self.reserve_legend(new_fid)?;
+        }
         let parent = self.synthetic.get(&from_fid).ok_or("mesh: bad fid")?;
         if parent.kind.qid().typ & QTDIR == 0 {
             return Err("mesh: not a directory");
@@ -2524,10 +2667,15 @@ impl MeshNamespaceVfs {
         Ok(qid)
     }
 
-    fn synth_from_abs(&mut self, new_fid: u32, abs: &[Vec<u8>]) -> Result<Qid> {
-        self.reserve_legend(new_fid)?;
+    fn synth_from_abs(&mut self, from_fid: u32, new_fid: u32, abs: &[Vec<u8>]) -> Result<Qid> {
+        if new_fid != from_fid {
+            self.reserve_legend(new_fid)?;
+        }
         let kind = synth_kind_for_abs(abs)?;
         self.synth_walk_auth(kind)?;
+        if new_fid == from_fid {
+            let _ = self.inner.discard_fid(from_fid);
+        }
         let qid = kind.qid();
         self.synthetic.insert(
             new_fid,
@@ -2615,9 +2763,6 @@ impl MeshNamespaceVfs {
             return Err("mesh: fid already in use");
         }
         if self.synthetic.contains_key(&from_fid) {
-            if new_fid == from_fid {
-                return Err("mesh: fid already in use");
-            }
             return self.synth_walk(from_fid, new_fid, name);
         }
         if !self.inner.contains_fid(from_fid) {
@@ -2634,7 +2779,7 @@ impl MeshNamespaceVfs {
         let mut abs = self.fid_abs_components(from_fid, &from_components);
         abs.push(name.to_vec());
         if mesh_prefix_abs(&abs) {
-            return self.synth_from_abs(new_fid, &abs);
+            return self.synth_from_abs(from_fid, new_fid, &abs);
         }
         if abs.len() == 1 && abs[0] == b"net" {
             match self.inner.walk_fid_state(from_fid, new_fid, name) {
@@ -3802,6 +3947,7 @@ mod tests {
             flags: record.flags,
             kind: record.kind,
             spec: record.spec.clone(),
+            aname: record.aname.clone(),
         }
     }
 
@@ -3887,6 +4033,7 @@ mod tests {
             flags,
             kind,
             spec: spec.to_vec(),
+            aname: Vec::new(),
         };
         let valid_local = NamespaceBlueprint {
             slash: b"/".to_vec(),
@@ -3901,6 +4048,14 @@ mod tests {
                 mounts: vec![m(1, b"/dev", MREPL as u16, MountRecordKind::DevAttach, spec)],
             };
             validate_blueprint(&bp).expect("storage device allowed");
+        }
+        for spec in [&b"#s/boot"[..], b"/srv/boot"] {
+            let bp = NamespaceBlueprint {
+                slash: b"/".to_vec(),
+                dot: b"/".to_vec(),
+                mounts: vec![m(1, b"/mnt", MREPL as u16, MountRecordKind::Remote9p, spec)],
+            };
+            validate_blueprint(&bp).expect("posted service syntax allowed");
         }
         for spec in [
             &b"#e"[..], b"#s", b"#c", b"#p", b"#|", b"#I", b"#m", b"#M", b"#d", b"#r",
@@ -3919,7 +4074,7 @@ mod tests {
             m(1, b"/dev", MREPL as u16, MountRecordKind::LocalBind, b"relative"),
             m(1, b"/dev", MREPL as u16, MountRecordKind::LocalBind, b"/dev/../x"),
             m(1, b"/dev", MREPL as u16, MountRecordKind::LocalBind, b"#s"),
-            m(1, b"/dev", MREPL as u16, MountRecordKind::Remote9p, b"/srv/x"),
+            m(1, b"/dev", MREPL as u16, MountRecordKind::Remote9p, b"#I/tcp/0/data"),
             m(1, b"/a//b", MREPL as u16, MountRecordKind::DevAttach, b"#S"),
             m(1, b"relative", MREPL as u16, MountRecordKind::DevAttach, b"#S"),
         ];
@@ -4375,6 +4530,7 @@ mod tests {
             flags: MREPL as u16,
             kind,
             spec: spec.to_vec(),
+            aname: Vec::new(),
         };
         for spec in [
             &b"#e"[..], b"#s", b"#c", b"#p", b"#|", b"#I", b"#m", b"#M", b"#d", b"#r",
@@ -5031,6 +5187,36 @@ mod tests {
         vfs.clunk_fid(2, &net);
         vfs.clunk_fid(1, &root);
     }
+
+    #[test]
+    fn telemetry_walk_replaces_one_current_fid_without_leaking_or_losing_it() {
+        let (mnt, _) = mock_mnt();
+        let mut root_chan =
+            crate::devmnt::attach_as(&mnt, b"alice", b"").expect("attach mock root");
+        root_chan.dev = crate::dat::DEV_SD;
+        root_chan.path = b"#S/test-export".to_vec();
+        let inner = ChanVfs::standalone(root_chan, true).expect("inner");
+        let caller = MeshStatsCaller::verified(VerifiedIdentity::domain_member(
+            0,
+            Uid::new(1001).unwrap(),
+            Uid::new(1001).unwrap(),
+            9,
+        ));
+        let mut vfs = MeshNamespaceVfs::new(inner, caller, Some(mesh_policy(9)));
+        let root = vfs.attach_fid(1, b"").expect("root");
+        let net = vfs.walk_fid(1, &root, 2, b"net").expect("net");
+        let mesh = vfs.walk_fid(2, &net, 2, b"mesh").expect("same-fid mesh");
+        assert_eq!(mesh.path, VNET_MESH);
+        assert!(vfs.is_synthetic_fid(2));
+        let stats = vfs.walk_fid(2, &mesh, 2, b"stats").expect("same-fid stats");
+        assert_eq!(stats.path, VNET_STATS);
+        vfs.open_fid(2, &stats, OREAD as u8, OpenFormat::BINARY_V1).expect("open stats");
+        let data = vfs.read_fid(2, &stats, 0, 104, OpenFormat::BINARY_V1).expect("read stats");
+        assert_eq!(data.len() % 104, 0);
+        vfs.clunk_fid(2, &stats);
+        vfs.clunk_fid(1, &root);
+    }
+
     #[test]
     fn export_backend_allowlist_is_exact_and_default_deny() {
         use crate::dat::*;
@@ -5165,6 +5351,7 @@ mod tests {
                 flags: MREPL as u16,
                 kind: MountRecordKind::DevAttach,
                 spec: test_export_device::SPEC.to_vec(),
+                aname: Vec::new(),
             }],
         };
         validate_blueprint(&bp).expect("blueprint valid before replay");

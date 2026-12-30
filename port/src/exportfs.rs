@@ -3808,9 +3808,11 @@ impl ExportSession {
                 if self.rbac.is_some()
                     && base.opened
                     && !base.open_req_perms.contains(PermMask::READ)
+                    && !base.open_req_perms.contains(PermMask::EXEC)
                 {
                     return Err("permission denied");
                 }
+                // Exec page-in reads use the OEXEC fid; policy must grant both.
                 let required = base.open_req_perms.union(PermMask::READ);
                 let (seq, validated, quota_id) = self.check_fid_perm(&base, required)?;
                 Ok(FidAction::Touch { fid: *fid, seq, validated, quota_id })

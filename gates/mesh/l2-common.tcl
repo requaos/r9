@@ -68,10 +68,10 @@ proc load_feed {who feed tag} {
         while {$i < $len} {
             set chunk [string range $line $i [expr {$i + 90}]]
             if {$first} {
-                send "echo -n '$chunk' > /tmp/k\n"
+                send "echo -n '$chunk' > /tmp/k\r"
                 set first 0
             } else {
-                send "echo -n '$chunk' >> /tmp/k\n"
+                send "echo -n '$chunk' >> /tmp/k\r"
             }
             startup_progress "waiting for feed $n chunk [expr {$i / 91}] prompt"
             expect {
@@ -91,7 +91,7 @@ proc load_feed {who feed tag} {
             }
             incr i 91
         }
-        send "cat /tmp/k > /mnt/factotum/ctl && echo $tag-$n\n"
+        send "cat /tmp/k > /mnt/factotum/ctl && echo $tag-$n\r"
         startup_progress "waiting for feed $n acknowledgement"
         expect {
             -re "\n$tag-$n\r" {}
@@ -126,7 +126,7 @@ proc load_feed {who feed tag} {
         }
         incr n
     }
-    send "echo rawoff > /dev/consctl\n"
+    send "echo rawoff > /dev/consctl\r"
     expect {
         -re {\n% } {}
         timeout { puts stderr "$who: rawoff prompt timeout"; exit 1 }
@@ -241,7 +241,11 @@ proc wait_marker {path re who what} {
 proc wait_file {path} {
     global env
     startup_progress "waiting for [file tail $path]"
-    set deadline [expr {[clock seconds] + 1200}]
+    set wait_seconds [expr {[info exists env(R9_ACCEL)] && $env(R9_ACCEL) eq "tcg" ? 300 : 60}]
+    if {[info exists env(R9_FILE_WAIT_TIMEOUT)]} {
+        set wait_seconds $env(R9_FILE_WAIT_TIMEOUT)
+    }
+    set deadline [expr {[clock seconds] + $wait_seconds}]
     while {![file exists $path]} {
         if {[info exists env(R9_STOP)] && [file exists $env(R9_STOP)]} {
             return 0

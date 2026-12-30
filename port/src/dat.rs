@@ -144,6 +144,8 @@ pub struct Chan {
     /// and clone.  A process that took `RFNOLEGACY` may not walk, open,
     /// bind or mount it.
     pub untrusted_wire: bool,
+    /// Freshly reattached for canonical export, rather than copied from a caller.
+    pub(crate) export_reattached: bool,
     /// Open mode (the O* constants above; OEXEC marks exec-opens per donor
     /// convention).
     pub mode: u32,
@@ -231,6 +233,7 @@ impl Chan {
         Chan {
             qid,
             untrusted_wire: false,
+            export_reattached: false,
             mode,
             offset: 0,
             shared_off: Arc::new(AtomicU64::new(0)),
@@ -374,6 +377,7 @@ impl Chan {
         Chan {
             qid: self.qid,
             untrusted_wire: self.untrusted_wire,
+            export_reattached: self.export_reattached,
             mode: self.mode,
             offset,
             shared_off,
@@ -408,6 +412,7 @@ impl Chan {
         Chan {
             qid: self.qid,
             untrusted_wire: self.untrusted_wire,
+            export_reattached: self.export_reattached,
             mode: self.mode,
             offset: self.offset,
             shared_off: self.shared_off.clone(),

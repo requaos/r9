@@ -34,8 +34,9 @@ pub use crate::runtime::{
 };
 pub use crate::state::{
     COMPUTE_GID, CPU_ACCESS_GID, DEFAULT_DOMAIN, DEFAULT_EPOCH, DEFAULT_KID, DEFAULT_PORT,
-    DEFAULT_UID, DEFAULT_USER, Groups, StateKind, default_user_groups, format_groups, parse_groups,
-    read_public_key, validate_domain, validate_endpoint_address, validate_name, validate_port,
+    DEFAULT_UID, DEFAULT_USER, Groups, IMPORT_GID, StateKind, default_user_groups, format_groups,
+    parse_groups, read_public_key, validate_domain, validate_endpoint_address, validate_name,
+    validate_port,
 };
 
 /// Atomically publish canonical offline enrollment file bytes.

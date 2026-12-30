@@ -124,12 +124,13 @@ pub(crate) fn finish_certified(
     agent: Rpc<impl FnMut(&[u8]) -> core::result::Result<Vec<u8>, alloc::string::String>>,
     profile: &str,
     user: &[u8],
+    exchange: Option<Box<dyn FactotumRpcChan>>,
 ) -> Result<Arc<Mnt>> {
     let done = complete_certified(io_r, io_w, agent, profile, user, 0)?;
     let cap = zeroize::Zeroizing::new(done.cap_token);
     let mnt = wrap_sealed_with_features(
         done.session,
-        None,
+        exchange,
         Some(cap),
         done.raw_r,
         done.raw_w,

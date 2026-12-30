@@ -1060,12 +1060,13 @@ fn finish_mount(
     };
     let pg = proc.pgrp.clone();
     let root = (mnt_chan.devno, mnt_chan.qid.path);
+    let replay_source = port::devsrv::replay_source(&mnt_chan, source, aname);
     let res = finish_bind_or_mount(&pg, slash, dot, mnt_chan, old, flag, true);
     match res {
         Ok(()) => {
             // What #p/N/ns names this mount by: the service file and the spec.
             let node = LockNode::new();
-            pg.lock(&node).label_mount(root.0, root.1, source, aname);
+            pg.lock(&node).label_mount(root.0, root.1, &replay_source, aname);
             0
         }
         Err(msg) => err(proc, msg),

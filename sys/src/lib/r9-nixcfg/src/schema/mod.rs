@@ -200,6 +200,8 @@ const SYSTEM: OptionNode = group(&[
 
 const MESH_RBAC: OptionNode = group(&[
     ("policySeq", leaf(LeafType::Str, DefaultRule::Str("0"))),
+    ("groupCeiling", leaf(LeafType::ListOfStr, DefaultRule::List(&[]))),
+    ("groupClaims", leaf(LeafType::Attrs, DefaultRule::EmptyAttrs)),
     ("quotaProfiles", leaf(LeafType::Attrs, DefaultRule::EmptyAttrs)),
     ("roles", leaf(LeafType::Attrs, DefaultRule::EmptyAttrs)),
     ("scopes", leaf(LeafType::Attrs, DefaultRule::EmptyAttrs)),
@@ -2156,6 +2158,8 @@ impl NodeSpec {
         ]);
         let rbac_json = json_object(vec![
             ("federation", json_value(&self.rbac.federation)),
+            ("groupCeiling", json_value(&self.rbac.group_ceiling)),
+            ("groupClaims", json_value(&self.rbac.group_claims)),
             ("policySeq", json_str(&self.rbac.policy_seq)),
             ("principalOverrides", json_value(&self.rbac.principal_overrides)),
             ("quotaProfiles", json_value(&self.rbac.quota_profiles)),

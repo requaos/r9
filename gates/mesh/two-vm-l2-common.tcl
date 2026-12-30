@@ -73,7 +73,7 @@ proc stage {who name re} {
         eof { puts stderr "$who: EOF $name"; exit 1 }
 }
 
-proc load_feed {who feed tag} {
+proc load_feed {who feed tag guest} {
     set fh [open $feed r]
     set data [read $fh]
     close $fh
@@ -84,55 +84,18 @@ proc load_feed {who feed tag} {
             incr expected
         }
     }
-    # Disable console echo while private feed lines cross the UART so the
-    # generated seeds never appear in capture logs or transcripts.
-    send "echo rawon > /dev/consctl\r"
-    expect {
-        -re {\n% } {}
-        timeout { puts stderr "$who: rawon prompt timeout"; exit 1 }
-        eof { puts stderr "$who: rawon EOF"; exit 1 }
-    }
     set n 0
     foreach line $lines {
         if {[string trim $line] eq ""} {
             continue
         }
-        set len [string length $line]
-        set i 0
-        set first 1
-        while {$i < $len} {
-            set chunk [string range $line $i [expr {$i + 90}]]
-            if {$first} {
-                send "echo -n '$chunk' > /tmp/k\n"
-                set first 0
-            } else {
-                send "echo -n '$chunk' >> /tmp/k\n"
-            }
-            # TCG stretches every guest command; wait for the prompt
-            # after each chunk instead of firing an unpaced 120 ms burst
-            # that overruns the console RX ring while a prior command is
-            # still running (the review §5 12/12 pacing proof).
-            startup_progress "waiting for feed $n chunk [expr {$i / 91}] prompt"
-            expect -re {\n% } { } \
-                timeout { puts stderr "$who: feed chunk $tag-$n timeout"; exit 1 }
-            incr i 91
-        }
-        # `&&` makes the key load's exit status part of the gate: a local
-        # factotum refusal must never be mistaken for a clean load.
-        send "cat /tmp/k > /mnt/factotum/ctl && echo $tag-$n\n"
-        startup_progress "waiting for feed $n acknowledgement"
+        send "cat $guest.$n > /mnt/factotum/ctl && echo $tag-$n\r"
+        startup_progress "waiting for feed $n image acknowledgement"
         expect -re "\n$tag-$n\r" { } \
-            timeout { puts stderr "$who: feed $tag-$n write refused"; exit 1 }
-        startup_progress "waiting for feed $n prompt"
+            timeout { puts stderr "$who: feed $tag-$n image write refused"; exit 1 }
         expect -re {\n% } { } \
-            timeout { puts stderr "$who: feed prompt $tag-$n timeout"; exit 1 }
+            timeout { puts stderr "$who: feed $tag-$n image prompt timeout"; exit 1 }
         incr n
-    }
-    send "echo rawoff > /dev/consctl\n"
-    expect {
-        -re {\n% } {}
-        timeout { puts stderr "$who: rawoff prompt timeout"; exit 1 }
-        eof { puts stderr "$who: rawoff EOF"; exit 1 }
     }
     # Read back the keyring: every feed line must have become one key.
     # This is the assertion that closes the hollow-CRL hole — a failed
@@ -186,8 +149,9 @@ proc wait_log {path re who what} {
 # previous match.  The PTY is still drained, which is what keeps qemu's
 # console from blocking.
 proc wait_marker {path re who what} {
-    global log_pos
+    global log_pos timeout
     startup_progress "waiting for marker $what"
+    set deadline [expr {[clock seconds] + $timeout}]
     if {![info exists log_pos]} {
         set log_pos 0
     }
@@ -207,7 +171,7 @@ proc wait_marker {path re who what} {
         }
         after 200
         incr waited
-        if {$waited > 6000} {
+        if {[clock seconds] > $deadline} {
             puts stderr "$who: TIMEOUT $what"
             exit 1
         }

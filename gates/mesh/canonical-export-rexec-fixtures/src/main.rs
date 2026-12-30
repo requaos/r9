@@ -30,6 +30,8 @@ use r9_rbac::{
     SigningParams, encode_signed_policy,
 };
 
+mod driver;
+
 const DOMAIN_DEFAULT: &str = "canonical.r9";
 const UID: u64 = 9_007_199_254_740_993;
 const IMP_UID: u64 = 9_007_199_254_740_995;
@@ -827,8 +829,15 @@ fn main() {
             .parse::<usize>()
             .map_err(|_| "mesh-keys: bad count".to_string())
             .and_then(emit_mesh_keys),
+        [verb, out] if verb == "driver-key" => driver::key(Path::new(out)),
+        [verb, input, policy, out] if verb == "driver" => {
+            driver::provision(Path::new(input), Path::new(policy), Path::new(out))
+        }
+        [verb, input, policy, out] if verb == "successor" => {
+            driver::successor(Path::new(input), Path::new(policy), Path::new(out))
+        }
         _ => Err(
-            "usage: canonical-export-rexec-fixtures init <out-dir> [domain] | mesh-keys <count>"
+            "usage: canonical-export-rexec-fixtures init <out-dir> [domain] | mesh-keys <count> | driver-key <out-dir> | driver <input-dir> <policy|-> <out-dir> | successor <input-dir> <policy> <out-dir>"
                 .to_string(),
         ),
     };

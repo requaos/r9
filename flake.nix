@@ -1704,8 +1704,16 @@ EARLY
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
             '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-stream-a64";
           };
-          # LB-4 Step 5: revoked-client CRL refusal gate on the launch base.
-          boot-r9-mesh-two-vm-stream-crl-a64 = mkVmApp "boot-r9-mesh-two-vm-stream-crl-a64" "mesh-two-vm-stream-crl-a64.nix";
+          # Revoked-client CRL refusal over the same canonical paqfs driver as
+          # the positive stream gate.
+          boot-r9-mesh-two-vm-stream-crl-a64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-mesh-two-vm-stream-crl-a64" ./nix/gates/mesh-two-vm-l2-a64.sh ''
+              export R9_MESH_VENUE=stream
+              export R9_MESH_EXPECT=refused
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+            '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-stream-crl-a64";
+          };
           # The live in-band re-key leg: B's send threshold is lowered to 8,
           # the mount/exec crosses it, and the gate asserts both ends' new
           # generation while the session keeps serving.
@@ -1757,6 +1765,13 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-mesh-telemetry-a64" ./nix/gates/mesh-telemetry-a64.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
             '' bootR9RuntimeInputs}/bin/boot-r9-mesh-telemetry-a64";
+          };
+          # Positive certified export of a real Fossil DEV_MNT root.
+          boot-r9-mesh-fossil-export-a64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-mesh-fossil-export-a64" ./nix/gates/mesh-fossil-export-a64.sh ''
+              export R9_VM="${self.packages.${system}.r9-vm}/bin/r9-vm"
+            '' bootR9RuntimeInputs}/bin/boot-r9-mesh-fossil-export-a64";
           };
           # S-C: the desktop launcher alias for both architectures — r9-vm over
           # desktop-a64.nix on aarch64 and desktop-x64.nix on x86_64-linux.

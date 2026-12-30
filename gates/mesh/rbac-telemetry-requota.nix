@@ -3,7 +3,7 @@
   networking.domain = "mesh";
   mesh.rbac = {
     policySeq = "2";
-    groupCeiling = [ "0" "3" ];
+    groupCeiling = [ "0" "3" "4" ];
     groupClaims = {
       "3" = {
         role = "auditor";
@@ -45,6 +45,11 @@
       telemetry = [ "local:1001" ];
       auditor = [ "local:1002" ];
       denied = [ "local:1003" ];
+    };
+    principalOverrides = {
+      "local:1001".projectedGroups = [ "import" ];
+      "local:1002".projectedGroups = [ "import" ];
+      "local:1003".projectedGroups = [ "import" ];
     };
   };
 }

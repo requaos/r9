@@ -31,10 +31,11 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::Result;
-use crate::dat::{Chan, DEV_SRV, ORDWR, OREAD, OTRUNC, OWRITE, Qid};
+use crate::dat::{Chan, DEV_MNT, DEV_PIPE, DEV_SRV, ORDWR, OREAD, OTRUNC, OWRITE, Qid};
 use crate::mcslock::{Lock, LockNode};
 
 /// The device-registry rune (namec.rs's '#s' arm — how `#s/boot`
@@ -148,6 +149,44 @@ pub fn attach() -> Chan {
     let mut c = Chan::new(DEV_SRV, Qid { path: 0, vers: 0, typ: QTDIR }, 0);
     c.path = b"#s".to_vec();
     c
+}
+
+fn posted_mnt(chan: &Chan) -> Option<Arc<crate::devmnt::Mnt>> {
+    if let Some(mnt) = chan.mnt_session() {
+        return Some(mnt);
+    }
+    if chan.dev == DEV_PIPE {
+        return crate::devpipe::shared_mnt_session(chan.pipe.as_ref()?, chan.qid.path);
+    }
+    None
+}
+
+/// Find the posted local service that shares a mounted plain 9P session.
+pub fn service_path_for_mnt(mnt: &Arc<crate::devmnt::Mnt>) -> Option<Vec<u8>> {
+    let node = LockNode::new();
+    let guard = SRV.lock(&node);
+    guard.0.iter().find_map(|entry| {
+        let posted = entry.chan.as_ref().and_then(posted_mnt)?;
+        if !Arc::ptr_eq(&posted, mnt) {
+            return None;
+        }
+        let mut path = b"#s/".to_vec();
+        path.extend_from_slice(&entry.name);
+        Some(path)
+    })
+}
+
+/// Record reopenable service provenance for a plain mount, never for MAEAD.
+pub fn replay_source(mnt_chan: &Chan, source: &[u8], spec: &[u8]) -> Vec<u8> {
+    if spec.is_empty() && mnt_chan.dev == DEV_MNT {
+        if let Some(mnt) = mnt_chan.mnt_session()
+            && mnt.sealed_transport().is_none()
+            && let Some(path) = service_path_for_mnt(&mnt)
+        {
+            return path;
+        }
+    }
+    source.to_vec()
 }
 
 /// Walk a single name component from the `#s` root to a registered

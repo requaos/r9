@@ -1,0 +1,103 @@
+# Node B: authenticated owner/auditor/denied probes, soak, and live requota.
+source [file join [file dirname [info script]] l2-common.tcl]
+fail_on {panic}
+fail_on {uart16550: WARNING: RX byte loss}
+fail_on {rc: .*syntax error}
+fail_on {ramfs: *}
+fail_on {bind: *}
+fail_on {mkdir: *}
+
+proc tail_main {boot} {
+    global env probe_user probe_port persona_started timeout
+    set anode $env(R9_A_NODE)
+    set aip $env(R9_A_IP)
+    set bip $env(R9_B_IP)
+    start_progress B "$env(R9_B_LOG).stages"
+
+    fresh_prompt prompt
+    puts stderr "B: ok prompt"
+    send "echo -n glenda > /dev/hostowner\r"
+    mesh_stage B hostowner-prompt {\n% }
+    send "$env(R9_RAMFS)\r"
+    mesh_stage B ramfs-prompt {\n% }
+    send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
+    mesh_stage B ramfs-mounted {\nramfs-ok\r}
+    mesh_stage B probe-prompt {\n% }
+    send "mkdir -p /tmp/fb1\r"
+    mesh_stage B persona-dir-initial {\n% }
+    send "$env(R9_FACTOTUM) -P /mesh/profiles/b1.conf -m /mnt < /mesh/keys/b1.keyblob\r"
+    mesh_stage B factotum-prompt {\n% }
+    send "mkdir /tmp/fb1/factotum && bind /mnt/factotum /tmp/fb1/factotum && ls /tmp/fb1/factotum/rpc >/dev/null && echo F-OK\r"
+    mesh_stage B factotum {\nF-OK\r}
+    mesh_stage B rpc-prompt {\n% }
+    send "cd /mnt; echo -n 10 > /env/meshscale; echo CD-OK\r"
+    mesh_stage B cd {\nCD-OK\r}
+    send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $bip 255.255.0.0; cat /net/ipselftab; echo NET-OK\r"
+    mesh_stage B net {\nNET-OK\r}
+    send "meshviz --summary >/tmp/meshviz-summary && echo M-OK\r"
+    mesh_stage B meshviz {\nM-OK\r}
+    if {![wait_file $env(R9_A_READY)]} { return }
+
+    set probe_user glenda
+    set probe_port 564
+    set persona_started(b1) 1
+    proc use_persona {profile user} {
+        global env probe_user probe_port persona_started
+        send "echo -n $user > /dev/hostowner\r"
+        mesh_stage B persona-user {\n% }
+        if {![info exists persona_started($profile)]} {
+            send "mkdir -p /tmp/f$profile\r"
+            mesh_stage B persona-dir {\n% }
+            send "$env(R9_FACTOTUM) -P /mesh/profiles/$profile.conf -m /tmp/f$profile < /mesh/keys/$profile.keyblob\r"
+            mesh_stage B persona-agent {\n% }
+            set persona_started($profile) 1
+        }
+        send "bind /tmp/f$profile/factotum /mnt/factotum && echo PERSONA-OK\r"
+        mesh_stage B persona-bind {\nPERSONA-OK\r}
+        mesh_stage B persona-prompt {\n% }
+        set probe_user $user
+        set probe_port [expr {$profile eq "b2" ? 565 : $profile eq "b3" ? 566 : 564}]
+    }
+
+    send "rc /mesh/probe-once.rc '${aip}!${probe_port}' $anode $probe_user\r"
+    mesh_stage B probe-owner {meshviz: probe-once endpoint=[^\r\n]*records=1 bytes=104 [^\r\n]*policy_seq=1 iteration=1}
+    mesh_stage B probe-owner-close {meshviz: probe-close bytes=}
+    mesh_stage B probe-owner-prompt {\n% }
+
+    use_persona b2 bob
+    send "rc /mesh/probe-once.rc '${aip}!${probe_port}' $anode $probe_user\r"
+    mesh_stage B probe-auditor {meshviz: probe-once endpoint=[^\r\n]*records=[1-9][0-9]* bytes=[^\r\n]* policy_seq=1 iteration=1}
+    mesh_stage B probe-auditor-close {meshviz: probe-close bytes=}
+    mesh_stage B probe-auditor-prompt {\n% }
+
+    use_persona b3 eve
+    send "rc /mesh/probe-once.rc '${aip}!${probe_port}' $anode $probe_user --expect-denied\r"
+    mesh_stage B probe-denied {meshviz: probe-once endpoint=[^\r\n]*denied=1}
+    mesh_stage B probe-denied-prompt {\n% }
+
+    use_persona b1 glenda
+    send "rc /mesh/probe-soak.rc '${aip}!${probe_port}' $anode $probe_user\r"
+    if {![info exists timeout]} {
+        set timeout [expr {$env(R9_ACCEL) eq "tcg" ? 300 : 60}]
+    }
+    set saved_timeout $timeout
+    if {[info exists env(R9_SOAK_TIMEOUT)]} {
+        set timeout $env(R9_SOAK_TIMEOUT)
+    } elseif {$timeout < 180} {
+        set timeout 180
+    }
+    mesh_stage B probe-soak {meshviz: probe-soak endpoint=[^\r\n]*probes=1000 ok=1000 [^\r\n]*p50_us=[0-9]+ p95_us=[0-9]+ p99_us=[0-9]+}
+    mesh_stage B probe-soak-close {meshviz: probe-close bytes=}
+    set timeout $saved_timeout
+
+    send "rc /mesh/probe-once.rc '${aip}!${probe_port}' $anode $probe_user --repeat 2 --wait-file /tmp/requota &\r"
+    mesh_stage B probe-live1 {meshviz: probe-once endpoint=[^\r\n]*records=[1-9][0-9]* bytes=[^\r\n]* policy_seq=1 iteration=1}
+    exec touch $env(R9_B_FIRST)
+    if {![wait_file $env(R9_A_REQUOTED)]} { return }
+    send "echo rel > /tmp/requota\r"
+    mesh_stage B probe-live2 {meshviz: probe-once endpoint=[^\r\n]*policy_seq=2 iteration=2}
+    mesh_stage B probe-live-close {meshviz: probe-close bytes=}
+    send "echo ALL-OK\r"
+    mesh_stage B all {\nALL-OK\r}
+    puts stderr "FOSSIL-EXPORT-PASS"
+}

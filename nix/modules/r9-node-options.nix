@@ -457,6 +457,8 @@ in
                 };
                 rbac = {
                   policySeq = config.mesh.rbac.policySeq;
+                  groupCeiling = config.mesh.rbac.groupCeiling;
+                  groupClaims = config.mesh.rbac.groupClaims;
                   quotaProfiles = config.mesh.rbac.quotaProfiles;
                   roles = config.mesh.rbac.roles;
                   scopes = config.mesh.rbac.scopes;

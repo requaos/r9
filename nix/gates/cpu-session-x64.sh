@@ -71,7 +71,7 @@ chmod 600 "$KEYS/meshsetup.pw"
 # cpurc serves dom=$meshdom, default mesh.
 DOM=mesh
 "$MESHSETUP" create --root "$KEYS/mesh" --domain "$DOM" --user glenda --uid 1001 \
-	--groups cpu_access,compute --address 127.0.0.1 --port 17010 \
+	--groups cpu_access,compute,import --address 127.0.0.1 --port 17010 \
 	--password-file "$KEYS/meshsetup.pw" --stage-only --no-start-cpusrv \
 	> "$KEYS/create.out" || err "domain — meshsetup create failed"
 MESH_STATE="$KEYS/mesh/adm/mesh/$DOM"

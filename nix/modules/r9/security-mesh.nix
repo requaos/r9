@@ -121,19 +121,21 @@ let
         && (!(role ? quota) || builtins.isString role.quota))
       (builtins.attrNames roles);
 
+  rbacGroupClaimsValid = groupClaims:
+    builtins.isAttrs groupClaims
+    && builtins.all
+      (token:
+        let claim = groupClaims.${token}; in
+        validGroupToken token
+        && builtins.isAttrs claim
+        && (!(claim ? required) || validGroupList claim.required)
+        && claim ? role && builtins.isString claim.role)
+      (builtins.attrNames groupClaims);
+
   rbacProviderValid = provider:
     builtins.isAttrs provider
     && (!(provider ? groupCeiling) || validGroupList provider.groupCeiling)
-    && (!(provider ? groupClaims)
-      || (builtins.isAttrs provider.groupClaims
-        && builtins.all
-          (token:
-            let claim = provider.groupClaims.${token}; in
-            validGroupToken token
-            && builtins.isAttrs claim
-            && (!(claim ? required) || validGroupList claim.required)
-            && claim ? role && builtins.isString claim.role)
-          (builtins.attrNames provider.groupClaims)))
+    && (!(provider ? groupClaims) || rbacGroupClaimsValid provider.groupClaims)
     && (!(provider ? projections)
       || (
         if builtins.isAttrs provider.projections then
@@ -306,6 +308,16 @@ in
           type = types.str;
           default = "0";
           description = "Canonical policy sequence as an unsigned decimal string (0..18446744073709551615).";
+        };
+        groupCeiling = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = "Local provider serving-group ceiling; empty derives it from role and claim groups.";
+        };
+        groupClaims = mkOption {
+          type = types.attrs;
+          default = { };
+          description = "Local group-to-role claims with required serving groups.";
         };
         quotaProfiles = mkOption {
           type = types.attrs;
@@ -661,6 +673,8 @@ in
       code = "E_RBAC_QUOTA";
       assertion =
         rbacRetiredKeyAbsent config.mesh.rbac
+        && validGroupList config.mesh.rbac.groupCeiling
+        && rbacGroupClaimsValid config.mesh.rbac.groupClaims
         && rbacRolesValid config.mesh.rbac.roles
         && rbacFederationValid config.mesh.rbac.federation
         && rbacPrincipalOverridesValid config.mesh.rbac.principalOverrides;

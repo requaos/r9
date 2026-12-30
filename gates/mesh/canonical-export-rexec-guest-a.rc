@@ -92,7 +92,7 @@ if(~ $1 setup){
 	bind -a '#I' /net || fail bind-ip
 	/amd64/bin/ip/ipconfig ether /net/ether0 add 169.254.9.1 255.255.0.0 || fail ipconfig
 
-	echo export 17011 cpu /mnt/factotum/rpc $user $uid 1 /tmp/pub-server /tmp/current /is4/witness.pub root=/tmp/export-root mode=rw >'#m/ctl' &
+	echo export 17011 cpu /mnt/factotum/rpc $user $uid 1 /tmp/pub-server /tmp/current /is4/witness.pub 'root=/tmp/export-root' 'mode=rw' >'#m/ctl' &
 	sleep 1
 	waitport 17011 60
 

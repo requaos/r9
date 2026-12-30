@@ -7,7 +7,10 @@
 #    exported /net/mesh/stats and asserts one authorized R9MS row.
 
 source [file join [file dirname [info script]] two-vm-l2-common.tcl]
-set timeout 600
+set timeout [expr {[info exists env(R9_ACCEL)] && $env(R9_ACCEL) eq "tcg" ? 300 : 60}]
+if {[info exists env(R9_STAGE_TIMEOUT)]} {
+    set timeout $env(R9_STAGE_TIMEOUT)
+}
 set role [expr {[info exists env(R9_ROLE)] ? $env(R9_ROLE) : "b"}]
 set anode [expr {[info exists env(R9_A_NODE)] ? $env(R9_A_NODE) : "00"}]
 set aip [expr {[info exists env(R9_A_IP)] ? $env(R9_A_IP) : "169.254.9.1"}]
@@ -26,7 +29,7 @@ if {$role eq "a" && ($users_hex eq "" || $users_sig_hex eq "")} {
 }
 set extra_personas [expr {[info exists env(R9_A_POLICY2_HEX)] && $env(R9_A_POLICY2_HEX) ne ""}]
 if {$extra_personas} {
-    foreach name {R9_B1_ID R9_B2_ID R9_B3_ID R9_B_FIRST R9_A_REQUOTED} {
+    foreach name {R9_B_FIRST R9_A_REQUOTED} {
         if {![info exists env($name)] || $env($name) eq ""} {
             puts stderr "two-vm-telemetry: $name unset"
             exit 2
@@ -54,11 +57,21 @@ expect_before -re {panic|Unhandled interrupt|uart16550: WARNING: RX byte loss} {
     cleanup
     exit 1
 }
+expect_before -re {rc: [^\r\n]*syntax error|mesh: certified export refused|ramfs: (option|usage)|bind: [^\r\n]*\r|mkdir: [^\r\n]*\r|cp: [^\r\n]*\r|cmp: [^\r\n]*\r} {
+    global role
+    puts stderr "$role: export command failed"
+    cleanup
+    exit 1
+}
 
 proc wait_file {path} {
     global env role
     startup_progress "waiting for [file tail $path]"
-    set deadline [expr {[clock seconds] + 1200}]
+    set wait_seconds [expr {[info exists env(R9_ACCEL)] && $env(R9_ACCEL) eq "tcg" ? 300 : 60}]
+    if {[info exists env(R9_FILE_WAIT_TIMEOUT)]} {
+        set wait_seconds $env(R9_FILE_WAIT_TIMEOUT)
+    }
+    set deadline [expr {[clock seconds] + $wait_seconds}]
     while {![file exists $path]} {
         if {[file exists $env(R9_STOP)]} { cleanup; exit 0 }
         expect -timeout 1 {
@@ -75,17 +88,18 @@ proc wait_file {path} {
 if {$role eq "a"} {
     stage A banner {r9 from the Internet}
     stage A prompt {\n% }
-    send "$env(R9_RAMFS)\r"
+    send "echo -n glenda > /dev/hostowner\r"
+    stage A hostowner-prompt {\n% }
+    send "$env(R9_RAMFS) -S ramfs\r"
     stage A ramfs-prompt {\n% }
     send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
     stage A ramfs-mounted {\nramfs-ok\r}
     stage A probe-prompt {\n% }
-    send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
+    send "$env(R9_FACTOTUM) -P /mesh/profiles/server.conf -m /mnt < /mesh/keys/server.keyblob\r"
     stage A factotum-prompt {\n% }
     send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
     stage A factotum {\nF-OK\r}
     stage A rpc-prompt {\n% }
-    load_feed A $env(R9_A_FEED) A
     send "cd /mnt; echo -n 10 > /env/meshscale; echo CD-OK\r"
     stage A cd {\nCD-OK\r}
     send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $aip 255.255.0.0; cat /net/ipselftab; echo NET-OK\r"
@@ -97,12 +111,22 @@ if {$role eq "a"} {
     stage A policy {\nRBAC-OK\r}
     send "meshviz --summary >/tmp/meshviz-summary && echo M-OK\r"
     stage A meshviz {\nM-OK\r}
-    send "echo export 564 factotum factotum/rpc mesh>'#m/ctl' &\r"
-    stage A announce {mesh: announce ok}
+    send "mkdir -p /tmp/publication/server && cp /mesh/publication/server/* /tmp/publication/server/ && cp /mesh/receipt /tmp/receipt && echo PUB-OK\r"
+    stage A publication {\nPUB-OK\r}
+    send "rc /mesh/export-b1.rc 564 'telemetry=mesh' &\r"
+    stage A announce-owner {mesh: announce ok}
+    send "rc /mesh/export-b2.rc 565 'telemetry=mesh' &\r"
+    stage A announce-auditor {mesh: announce ok}
+    send "rc /mesh/export-b3.rc 566 'telemetry=mesh' &\r"
+    stage A announce-denied {mesh: announce ok}
     exec touch $env(R9_A_READY)
     if {$extra_personas} {
         wait_file $env(R9_B_FIRST)
         load_file A $env(R9_A_POLICY2_HEX) /tmp/policy2.hex
+        send "cp /mesh/policy-next /tmp/publication/server/policy && cp /mesh/receipt-next /tmp/receipt && hsha1sum /tmp/receipt /mesh/receipt-next\r"
+        stage A receipt-overlay {([0-9a-f]{40})[ \t]+/tmp/receipt\r*\n\1[ \t]+/mesh/receipt-next}
+        send "hsha1sum /tmp/publication/server/policy /mesh/policy-next\r"
+        stage A policy-overlay {([0-9a-f]{40})[ \t]+/tmp/publication/server/policy\r*\n\1[ \t]+/mesh/policy-next}
         send "echo 'rbac-hex /tmp/policy2.hex $policy_key /tmp/users.hex /tmp/users.sig.hex' >'#m/ctl'; echo REQUOTA-OK\r"
         stage A requota {\nREQUOTA-OK\r}
         exec touch $env(R9_A_REQUOTED)
@@ -115,17 +139,20 @@ if {$role eq "a"} {
 # --- B: live meshviz probe ---------------------------------------------------
 stage B banner {r9 from the Internet}
 stage B prompt {\n% }
+send "echo -n glenda > /dev/hostowner\r"
+stage B hostowner-prompt {\n% }
 send "$env(R9_RAMFS)\r"
 stage B ramfs-prompt {\n% }
 send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
 stage B ramfs-mounted {\nramfs-ok\r}
 stage B probe-prompt {\n% }
-send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
+send "mkdir -p /tmp/fb1\r"
+stage B persona-dir-initial {\n% }
+send "$env(R9_FACTOTUM) -P /mesh/profiles/b1.conf -m /mnt < /mesh/keys/b1.keyblob\r"
 stage B factotum-prompt {\n% }
-send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
+send "mkdir /tmp/fb1/factotum && bind /mnt/factotum /tmp/fb1/factotum && ls /tmp/fb1/factotum/rpc >/dev/null && echo F-OK\r"
 stage B factotum {\nF-OK\r}
 stage B rpc-prompt {\n% }
-load_feed B $env(R9_B_FEED) B
 send "cd /mnt; echo -n 10 > /env/meshscale; echo CD-OK\r"
 stage B cd {\nCD-OK\r}
 send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $bip 255.255.0.0; cat /net/ipselftab; echo NET-OK\r"
@@ -133,42 +160,56 @@ stage B net {\nNET-OK\r}
 send "meshviz --summary >/tmp/meshviz-summary && echo M-OK\r"
 stage B meshviz {\nM-OK\r}
 wait_file $env(R9_A_READY)
+set probe_user glenda
+set probe_port 564
+set persona_started(b1) 1
+proc use_persona {profile user} {
+    global env probe_user probe_port persona_started
+    send "echo -n $user > /dev/hostowner\r"
+    stage B persona-user {\n% }
+    if {![info exists persona_started($profile)]} {
+        send "mkdir -p /tmp/f$profile\r"
+        stage B persona-dir {\n% }
+        send "$env(R9_FACTOTUM) -P /mesh/profiles/$profile.conf -m /tmp/f$profile < /mesh/keys/$profile.keyblob\r"
+        stage B persona-agent {\n% }
+        set persona_started($profile) 1
+    }
+    send "bind /tmp/f$profile/factotum /mnt/factotum && echo PERSONA-OK\r"
+    stage B persona-bind {\nPERSONA-OK\r}
+    stage B persona-prompt {\n% }
+    set probe_user $user
+    set probe_port [expr {$profile eq "b2" ? 565 : $profile eq "b3" ? 566 : 564}]
+}
 if {$extra_personas} {
 
     # Owner persona (local:1001): authorized aggregate R9MS read.
-    send "meshviz --probe-once --live '${aip}!564' --domain mesh --node ${anode}\r"
+    send "rc /mesh/probe-once.rc '${aip}!${probe_port}' $anode $probe_user\r"
     stage B probe-owner {meshviz: probe-once endpoint=[^\r\n]*records=1 bytes=104 [^\r\n]*policy_seq=1 iteration=1}
     stage B probe-owner-close {meshviz: probe-close bytes=}
     stage B probe-owner-prompt {\n% }
 
     # Auditor persona (local:1002, DELEGATE): authorized aggregate R9MS read.
-    send "echo 'delkey proto=mesh_id role=client dom=mesh' > /mnt/factotum/ctl && echo DEL-OK\r"
-    stage B del-b1 {\nDEL-OK\r}
-    load_file B $env(R9_B2_ID) /tmp/id2
-    send "cat /tmp/id2 > /mnt/factotum/ctl && echo B2-OK\r"
-    stage B b2-key {\nB2-OK\r}
-    send "meshviz --probe-once --live '${aip}!564' --domain mesh --node ${anode}\r"
+    use_persona b2 bob
+    send "rc /mesh/probe-once.rc '${aip}!${probe_port}' $anode $probe_user\r"
     stage B probe-auditor {meshviz: probe-once endpoint=[^\r\n]*records=[1-9][0-9]* bytes=[^\r\n]* policy_seq=1 iteration=1}
     stage B probe-auditor-close {meshviz: probe-close bytes=}
     stage B probe-auditor-prompt {\n% }
 
     # Denied persona (local:1003): RBAC refusal, no topology disclosure.
-    send "echo 'delkey proto=mesh_id role=client dom=mesh' > /mnt/factotum/ctl && echo DEL-OK\r"
-    stage B del-b2 {\nDEL-OK\r}
-    load_file B $env(R9_B3_ID) /tmp/id3
-    send "cat /tmp/id3 > /mnt/factotum/ctl && echo B3-OK\r"
-    stage B b3-key {\nB3-OK\r}
-    send "meshviz --probe-once --live '${aip}!564' --domain mesh --node ${anode} --expect-denied\r"
+    use_persona b3 eve
+    send "rc /mesh/probe-once.rc '${aip}!${probe_port}' $anode $probe_user --expect-denied\r"
     stage B probe-denied {meshviz: probe-once endpoint=[^\r\n]*denied=1}
     stage B probe-denied-prompt {\n% }
 
+    # A second owner connection and the full soak run before the successor;
+    # the client fixture intentionally remains at policy_seq 1.
+    use_persona b1 glenda
+    send "rc /mesh/probe-soak.rc '${aip}!${probe_port}' $anode $probe_user\r"
+    stage B probe-soak {meshviz: probe-soak endpoint=[^\r\n]*probes=1000 ok=1000 [^\r\n]*p50_us=[0-9]+ p95_us=[0-9]+ p99_us=[0-9]+}
+    stage B probe-soak-close {meshviz: probe-close bytes=}
+
     # Live policy re-quota (policy_seq 1 -> 2) on one held sealed session.
-    send "echo 'delkey proto=mesh_id role=client dom=mesh' > /mnt/factotum/ctl && echo DEL-OK\r"
-    stage B del-b3 {\nDEL-OK\r}
-    load_file B $env(R9_B1_ID) /tmp/id1
-    send "cat /tmp/id1 > /mnt/factotum/ctl && echo B1-OK\r"
-    stage B b1-key {\nB1-OK\r}
-    send "meshviz --probe-once --live '${aip}!564' --domain mesh --node ${anode} --repeat 2 --wait-file /tmp/requota &\r"
+    send "rc /mesh/probe-once.rc '${aip}!${probe_port}' $anode $probe_user --repeat 2 --wait-file /tmp/requota &\r"
     stage B probe-live1 {meshviz: probe-once endpoint=[^\r\n]*records=[1-9][0-9]* bytes=[^\r\n]* policy_seq=1 iteration=1}
     exec touch $env(R9_B_FIRST)
     wait_file $env(R9_A_REQUOTED)
@@ -176,13 +217,13 @@ if {$extra_personas} {
     stage B probe-live2 {meshviz: probe-once endpoint=[^\r\n]*policy_seq=2 iteration=2}
     stage B probe-live-close {meshviz: probe-close bytes=}
 } else {
-    send "meshviz --probe-once --live '${aip}!564' --domain mesh --node ${anode}\r"
+    send "rc /mesh/probe-once.rc '${aip}!${probe_port}' $anode $probe_user\r"
     stage B probe {meshviz: probe-once endpoint=}
     stage B probe-row {records=1 bytes=104}
+    send "rc /mesh/probe-soak.rc '${aip}!${probe_port}' $anode $probe_user\r"
+    stage B probe-soak {meshviz: probe-soak endpoint=[^\r\n]*probes=1000 ok=1000 [^\r\n]*p50_us=[0-9]+ p95_us=[0-9]+ p99_us=[0-9]+}
+    stage B probe-soak-close {meshviz: probe-close bytes=}
 }
-send "meshviz --probe-soak --live '${aip}!564' --domain mesh --node ${anode} --probes 1000\r"
-stage B probe-soak {meshviz: probe-soak endpoint=[^\r\n]*probes=1000 ok=1000 [^\r\n]*p50_us=[0-9]+ p95_us=[0-9]+ p99_us=[0-9]+}
-stage B probe-soak-close {meshviz: probe-close bytes=}
 send "echo ALL-OK\r"
 stage B all {\nALL-OK\r}
 startup_progress complete

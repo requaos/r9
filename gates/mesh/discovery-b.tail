@@ -15,13 +15,15 @@ proc tail_main {boot} {
 
     fresh_prompt prompt
     puts stderr "B: ok prompt"
+    send "echo -n $env(R9_MESH_USER) > /dev/hostowner\r"
+    mesh_stage B hostowner-prompt {\n% }
     send "$env(R9_RAMFS) && echo RAMFS-STARTED\r"
     mesh_stage B ramfs-start {\nRAMFS-STARTED\r}
     mesh_stage B ramfs-prompt {\n% }
     send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
     mesh_stage B ramfs-mounted {\nramfs-ok\r}
     mesh_stage B probe-prompt {\n% }
-    send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
+    send "$env(R9_FACTOTUM) -P /mesh/profiles/b.conf -m /mnt < /mesh/keys/b.keyblob\r"
     mesh_stage B factotum-prompt {\n% }
     send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
     mesh_stage B factotum {\nF-OK\r}
@@ -39,7 +41,7 @@ proc tail_main {boot} {
     mesh_stage B ifstats {link: 1}
     mesh_stage B ifstats-prompt {\n% }
     wait_file $env(R9_A_READY)
-    set mount_profile [expr {[info exists env(R9_MOUNT_PROFILE)] ? $env(R9_MOUNT_PROFILE) : "import"}]
+    set mount_profile [expr {[info exists env(R9_MOUNT_PROFILE)] ? $env(R9_MOUNT_PROFILE) : "mesh"}]
     set mount_user [expr {[info exists env(R9_MESH_USER)] ? $env(R9_MESH_USER) : "glenda"}]
     send "echo mount 564 $mount_profile /mnt/factotum/rpc $mount_user $aip /n/remote >'#m/ctl' && echo MOUNT-OK\r"
     mesh_stage B mount {\nMOUNT-OK\r}
@@ -47,7 +49,7 @@ proc tail_main {boot} {
     send "cat /n/remote/lib/namespace >/dev/null && echo M-OK\r"
     mesh_stage B mok {\nM-OK\r}
 
-    set profile [expr {[info exists env(R9_DISCOVER_PROFILE)] ? $env(R9_DISCOVER_PROFILE) : "discover"}]
+    set profile [expr {[info exists env(R9_DISCOVER_PROFILE)] ? $env(R9_DISCOVER_PROFILE) : "mesh"}]
     send "discover -d mesh -m 1 -P $profile & echo D-OK\r"
     mesh_stage B dok {\nD-OK\r}
     wait_marker $env(R9_B_LOG) {discover: joined 239\.9\.9\.9 on } B joined
@@ -85,7 +87,7 @@ proc tail_main {boot} {
     # the pinned root and prunes revoked leaf/parent references.
     set crl_path [expr {[info exists env(R9_CRL_PATH)] ? $env(R9_CRL_PATH) : "/n/dom/mesh/revoked.roar"}]
     set crl_pos $log_pos
-    send "cat /tmp/revoked.roar > $crl_path && echo CRL-OK\r"
+    send "cat /mesh/revoked-update.roar > $crl_path && echo CRL-OK\r"
     wait_marker $env(R9_B_LOG) {\nCRL-OK} B crl
     set log_pos $crl_pos
     wait_marker $env(R9_B_LOG) "discover: pruned srv ${anode}_gpu_compute" B revoked

@@ -32,6 +32,10 @@ fn rbac_fixture_is_canonical_on_both_architectures() {
         assert_eq!(evaluated.spec.rbac.policy_seq, "18446744073709551615");
         let json = evaluated.spec.to_canonical_json();
         assert!(json.contains("\"policySeq\":\"18446744073709551615\""));
+        assert!(json.contains("\"groupCeiling\":[\"dev\",\"import\",\"4294967297\"]"));
+        assert!(json.contains(
+            "\"groupClaims\":{\"4294967297\":{\"required\":[\"import\"],\"role\":\"dev\"}}"
+        ));
         assert!(json.contains("\"groupCeiling\":[\"dev\",\"import\"]"));
         assert!(json.contains(
             "\"groupClaims\":{\"import\":{\"required\":[\"dev\"],\"role\":\"dev\"}}"
@@ -62,6 +66,8 @@ fn rbac_schema_rejects_retired_nix_selectors() {
         r#"mesh.rbac.federation.providers."x.roads".allowedGroups64Ceiling = [ "dev" ];"#,
         r#"mesh.rbac.federation.providers."x.roads".claimRoleMap = { "16" = [ "dev" ]; };"#,
         r#"mesh.rbac.policySeq = 42;"#,
+        r#"mesh.rbac.groupCeiling = [ "01" ];"#,
+        r#"mesh.rbac.groupClaims.dev = { role = "dev"; required = [ "01" ]; };"#,
         r#"mesh.rbac.principalOverrides."local:4294967296" = { mappedUid = "01"; };"#,
     ] {
         let err = eval_inline(extra).expect_err("retired RBAC config must be rejected");

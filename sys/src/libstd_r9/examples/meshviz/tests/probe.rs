@@ -2,10 +2,13 @@
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crypto::lane::{Direction, MeshLane};
+use crypto::mac::Blake3;
 use meshviz::collector::{
     CancelReason, Collector, CollectorOutcome, PeerTarget, ProbeRequest, ProbeSubmitError,
     ProbeTransport, TelemetryBudget, TransportOutcome, WireBytes,
@@ -15,13 +18,14 @@ use meshviz::probe::{
     AuthTier, BridgeError, CallbackCloser, CompoundProbeResult, FnProbeFactory, InferenceScope,
     LiveProbeTransport, MAX_LIVE_OPS, ProbeCloser, ProbeConnection, ProbeConnectionFactory,
     ProbeError, ProbeJob, ProbeWireCounters, SealedPrincipalClaims, SealedProbeClient,
-    SealedProbeConnection, SealedSessionIdentity, SealedTransportBridge, relative_deadline_ns,
+    SealedProbeConnection, SealedSessionIdentity, SealedTransportBridge, connect_sealed,
+    relative_deadline_ns,
 };
 use meshviz::wire::{
     EdgeFlags, MeshEdgeStatWire, OwnerKind, RecordFormat, SnapshotToken,
 };
 use r9_9p::tlv::{Exts, QidVolatility};
-use r9_9p::{FID_CURRENT, Msg, Qid, VolatilityClass};
+use r9_9p::{FID_CURRENT, Msg, NOTAG, Qid, VolatilityClass, read_message, write_message};
 use r9_rbac::PermMask;
 use r9term_proto::mux::{FrameFlags, SealedAeadMux};
 
@@ -33,6 +37,7 @@ const MSIZE: u32 = 8192;
 struct ServerCapture {
     attach_request_len: usize,
     attach_response_len: usize,
+    attach_aname: Vec<u8>,
     request_packet_len: usize,
     response_packet_len: usize,
     soft_mount: bool,
@@ -60,6 +65,7 @@ fn serve_sealed(
     let mut capture = ServerCapture {
         attach_request_len: 0,
         attach_response_len: 0,
+        attach_aname: Vec::new(),
         request_packet_len: 0,
         response_packet_len: 0,
         soft_mount: false,
@@ -95,6 +101,10 @@ fn serve_sealed(
         drop(frame);
         if typ == 104 {
             capture.attach_request_len = size;
+            let Msg::Tattach { aname, .. } = Msg::decode_body(typ, tag, &body).unwrap() else {
+                panic!("malformed Tattach");
+            };
+            capture.attach_aname = aname;
             let reply = Msg::Rattach { tag, qid: Qid::new(Qid::QTDIR, 0, 1) };
             let reply_body = reply.encode_body_vec().unwrap();
             let mut out = vec![0u8; MSIZE as usize];
@@ -289,6 +299,7 @@ fn sealed_compound_probe_carries_soft_deadline_obin_volatile_and_exact_wire_byte
     assert_eq!(capture.offset, 104);
     assert_eq!(capture.count, 960);
     assert!(capture.client_seen_fid_current);
+    assert!(capture.attach_aname.is_empty(), "certified export requires empty Tattach aname");
     assert_eq!(result.request_wire_bytes as usize, capture.request_packet_len);
     assert_eq!(result.response_wire_bytes as usize, capture.response_packet_len);
 }
@@ -971,4 +982,138 @@ fn probe_wire_counter_and_snapshot_token_fixture_api() {
     let token = SnapshotToken::new(4_294_967_296, 3);
     assert_eq!(token.policy_generation, 4_294_967_296);
 
+}
+
+#[derive(Clone, Copy)]
+enum FakeRead {
+    Msg1,
+    ClientDone,
+}
+
+struct FakeRpc {
+    next: FakeRead,
+}
+
+impl meshsession::RpcLine for FakeRpc {
+    fn rpc(&mut self, line: &[u8]) -> Result<Vec<u8>, String> {
+        if line.starts_with(b"start proto=noise_ik role=client profile=mesh") {
+            self.next = FakeRead::Msg1;
+            return Ok(b"ok".to_vec());
+        }
+        if line.starts_with(b"part ") {
+            self.next = FakeRead::ClientDone;
+            return Ok(b"ok".to_vec());
+        }
+        if line != b"read" {
+            return Err("unexpected fake RPC".into());
+        }
+        let body = match self.next {
+            FakeRead::Msg1 => vec![0x11; 448],
+            FakeRead::ClientDone => {
+                let mut done = vec![0u8; 80];
+                done[..32].fill(0x44);
+                done[32..64].fill(0x66);
+                done[64..80].fill(0x77);
+                done
+            }
+        };
+        let mut reply = b"ok part ".to_vec();
+        reply.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        reply.extend_from_slice(&0u32.to_le_bytes());
+        reply.extend_from_slice(&body);
+        Ok(reply)
+    }
+}
+
+fn recv_bootstrap(stream: &mut UnixStream, transcript: &mut Blake3) -> Msg {
+    let bytes = read_message(stream, MSIZE as usize).unwrap().unwrap();
+    transcript.update(&bytes);
+    let (message, used) = Msg::decode(&bytes).unwrap();
+    assert_eq!(used, bytes.len());
+    message
+}
+
+fn send_bootstrap(stream: &mut UnixStream, transcript: &mut Blake3, message: Msg) {
+    let bytes = message.to_vec().unwrap();
+    write_message(stream, &bytes).unwrap();
+    transcript.update(&bytes);
+}
+
+#[test]
+fn connect_sealed_uses_kernel_bootstrap_transcript_and_capability() {
+    const AFID: u32 = 7;
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let server_thread = thread::spawn(move || {
+        let mut transcript = Blake3::new();
+        let version = recv_bootstrap(&mut server, &mut transcript);
+        assert!(matches!(version, Msg::Tversion { tag: NOTAG, .. }));
+        send_bootstrap(
+            &mut server,
+            &mut transcript,
+            Msg::RversionEpoch {
+                tag: NOTAG,
+                msize: MSIZE,
+                version: b"9P2000.aead".to_vec(),
+                epoch: 1,
+            },
+        );
+        let auth = recv_bootstrap(&mut server, &mut transcript);
+        assert!(matches!(
+            auth,
+            Msg::Tauth { tag: 1, afid: AFID, ref uname, ref aname }
+                if uname == b"glenda" && aname.is_empty()
+        ));
+        send_bootstrap(
+            &mut server,
+            &mut transcript,
+            Msg::Rauth { tag: 1, aqid: Qid::new(0, 0, 1) },
+        );
+        let stop = AtomicBool::new(false);
+        meshsession::segmented::Exchange::new(
+            &mut server,
+            Instant::now() + Duration::from_secs(5),
+            &stop,
+        )
+        .auth_server(AFID, MSIZE, &mut transcript, |msg1| {
+            assert_eq!(msg1.len(), 448);
+            Ok((
+                meshsession::segmented::Body::new(
+                    meshsession::segmented::Kind::Msg2,
+                    vec![0x22; 240],
+                )?,
+                (),
+            ))
+        })
+        .unwrap();
+        let h0 = transcript.finalize();
+        let mut mux = SealedAeadMux::bootstrap(
+            &SECRET,
+            &h0,
+            Direction::ServerToClient,
+            Direction::ClientToServer,
+            MSIZE,
+            false,
+        );
+        let mut prefix = [0u8; 4];
+        server.read_exact(&mut prefix).unwrap();
+        let size = u32::from_le_bytes(prefix) as usize;
+        let mut packet = vec![0u8; size];
+        packet[..4].copy_from_slice(&prefix);
+        server.read_exact(&mut packet[4..]).unwrap();
+        let frame = mux.open(MeshLane::Control, &mut packet).unwrap();
+        assert_eq!(frame.header.typ, 104);
+        assert_eq!(frame.extensions.cap_token.copied(), Some([0x66; 32]));
+        let reply = Msg::Rattach { tag: frame.header.tag, qid: Qid::new(Qid::QTDIR, 0, 1) };
+        let body = reply.encode_body_vec().unwrap();
+        let mut out = vec![0u8; MSIZE as usize];
+        let n = mux
+            .seal(MeshLane::Control, 105, frame.header.tag, [0u8; 8], 0, &[], &body, &mut out)
+            .unwrap();
+        server.write_all(&out[..n]).unwrap();
+    });
+    let mut client =
+        connect_sealed(client, FakeRpc { next: FakeRead::Msg1 }, "mesh", "/mnt/export", "glenda")
+            .expect("canonical kernel bootstrap");
+    client.attach("glenda", "").expect("capability-bearing attach");
+    server_thread.join().unwrap();
 }

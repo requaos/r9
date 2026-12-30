@@ -303,6 +303,7 @@ pub struct NamespaceMount {
     pub flags: u16,
     pub kind: crate::pgrp::MountRecordKind,
     pub spec: Vec<u8>,
+    pub aname: Vec<u8>,
 }
 
 /// Immutable snapshot of the caller-visible mount topology and each mount's
@@ -338,12 +339,22 @@ impl NamespaceBlueprint {
             guard
                 .detailed_mount_snapshot()
                 .into_iter()
+                // Replay only export storage, not caller control devices or
+                // services. The reconstructed root supplies the boot slash.
+                .filter(|record| match record.kind {
+                    crate::pgrp::MountRecordKind::LocalBind => true,
+                    crate::pgrp::MountRecordKind::DevAttach => record.spec.starts_with(b"#S"),
+                    crate::pgrp::MountRecordKind::Remote9p => {
+                        record.aname.is_empty() && chan_vfs::canonical_service_mount(&record.spec)
+                    }
+                })
                 .map(|record| NamespaceMount {
                     mount_id: record.mount_id,
                     mount_point: record.mount_point,
                     flags: record.flags,
                     kind: record.kind,
                     spec: record.spec,
+                    aname: record.aname,
                 })
                 .collect()
         };
@@ -351,16 +362,14 @@ impl NamespaceBlueprint {
     }
 }
 
-fn file(path: &str, limit: usize) -> Result<Vec<u8>> {
-    let mut chan = ChanGuard::new(open_ns(path.as_bytes(), OREAD)?);
+fn read_bounded(chan: &mut Chan, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     loop {
         let offset = bytes.len();
         let n = (limit + 1 - offset).min(4096);
         bytes.try_reserve(n).map_err(|_| DENIED)?;
         bytes.resize(offset + n, 0);
-        let got =
-            crate::namec::pread(chan.get_mut(), &mut bytes[offset..], offset as u64)? as usize;
+        let got = crate::namec::pread(chan, &mut bytes[offset..], offset as u64)? as usize;
         if got > n || offset + got > limit {
             return Err(DENIED);
         }
@@ -369,6 +378,36 @@ fn file(path: &str, limit: usize) -> Result<Vec<u8>> {
             return Ok(bytes);
         }
     }
+}
+
+fn file(path: &str, limit: usize) -> Result<Vec<u8>> {
+    let mut chan = ChanGuard::new(open_ns(path.as_bytes(), OREAD)?);
+    read_bounded(chan.get_mut(), limit)
+}
+
+fn file_in_namespace(
+    namespace: &chan_vfs::ReconstructedNamespace,
+    path: &str,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let resolved = crate::namec::namec(
+        path.as_bytes(),
+        namespace.slash(),
+        namespace.dot(),
+        namespace.pgrp(),
+        NamecMode::Open,
+    )
+    .map_err(|_| DENIED)?;
+    let opened = match crate::namec::open_chan_mount_aware(&resolved, OREAD, namespace.pgrp()) {
+        Ok(chan) => chan,
+        Err(_) => {
+            crate::namec::close_chan(&resolved);
+            return Err(DENIED);
+        }
+    };
+    crate::namec::close_chan(&resolved);
+    let mut chan = ChanGuard::new(opened);
+    read_bounded(chan.get_mut(), limit)
 }
 
 fn component(name: &[u8]) -> bool {
@@ -1367,6 +1406,7 @@ pub struct PublicationState {
     inner: Lock<PublicationInner>,
     policy: RbacPolicyHandle,
     last_now: AtomicU64,
+    namespace: Option<chan_vfs::ReconstructedNamespace>,
 }
 
 pub struct StagedPublication {
@@ -1497,24 +1537,47 @@ fn with_snapshot_view<T>(
 
 impl PublicationState {
     /// Production load: read bounded receipt/witness/artifacts and verify the
-    /// initial snapshot before returning.
-    pub fn load(config: &ExportConfig) -> Result<Arc<PublicationState>> {
-        let witness_key: [u8; 32] =
-            file(&config.witness_pubkey_file, 32)?.try_into().map_err(|_| DENIED)?;
-        let receipt = file(&config.receipt, RECEIPT_LEN)?;
+    /// initial snapshot through the export's reconstructed namespace.
+    pub fn load(
+        config: &ExportConfig,
+        blueprint: &NamespaceBlueprint,
+    ) -> Result<Arc<PublicationState>> {
+        let namespace = chan_vfs::reconstruct_namespace(config.user_bytes(), blueprint)?;
+        let witness_key: [u8; 32] = file_in_namespace(&namespace, &config.witness_pubkey_file, 32)?
+            .try_into()
+            .map_err(|_| DENIED)?;
+        let receipt = file_in_namespace(&namespace, &config.receipt, RECEIPT_LEN)?;
         let now = unix_seconds()?;
-        PublicationState::from_artifacts(
+        let mut state = PublicationState::from_artifacts(
             config.publication_dir.clone(),
             config.receipt.clone(),
             config.epoch_floor,
             witness_key,
             &receipt,
-            &file(&format!("{}/users", config.publication_dir), directory::MAX_BODY)?,
-            &file(&format!("{}/users.sig", config.publication_dir), directory::HEADER_LEN)?,
-            &file(&format!("{}/policy", config.publication_dir), LIMITS.image_bytes)?,
-            &file(&format!("{}/current.crl", config.publication_dir), 1 << 20)?,
+            &file_in_namespace(
+                &namespace,
+                &format!("{}/users", config.publication_dir),
+                directory::MAX_BODY,
+            )?,
+            &file_in_namespace(
+                &namespace,
+                &format!("{}/users.sig", config.publication_dir),
+                directory::HEADER_LEN,
+            )?,
+            &file_in_namespace(
+                &namespace,
+                &format!("{}/policy", config.publication_dir),
+                LIMITS.image_bytes,
+            )?,
+            &file_in_namespace(
+                &namespace,
+                &format!("{}/current.crl", config.publication_dir),
+                1 << 20,
+            )?,
             now,
-        )
+        )?;
+        Arc::get_mut(&mut state).ok_or(DENIED)?.namespace = Some(namespace);
+        Ok(state)
     }
 
     /// Host/test construction from already-loaded (but not yet trusted)
@@ -1570,11 +1633,19 @@ impl PublicationState {
             ),
             policy,
             last_now: AtomicU64::new(now),
+            namespace: None,
         }))
     }
 
     pub fn policy_handle(&self) -> RbacPolicyHandle {
         Arc::clone(&self.policy)
+    }
+
+    fn read_file(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
+        match &self.namespace {
+            Some(namespace) => file_in_namespace(namespace, path, limit),
+            None => file(path, limit),
+        }
     }
 
     pub fn current_snapshot(&self) -> Option<Arc<PublicationSnapshot>> {
@@ -1678,7 +1749,7 @@ impl PublicationState {
                 return Err(DENIED);
             }
         };
-        let receipt_now = match file(&self.paths.receipt, RECEIPT_LEN) {
+        let receipt_now = match self.read_file(&self.paths.receipt, RECEIPT_LEN) {
             Ok(bytes) => bytes,
             Err(_) => {
                 self.fail(DENIED);
@@ -1694,11 +1765,13 @@ impl PublicationState {
         }
         let result = (|| -> core::result::Result<StagedPublication, &'static str> {
             self.check_clock(now)?;
-            let users = file(&format!("{}/users", self.paths.dir), directory::MAX_BODY)?;
+            let users =
+                self.read_file(&format!("{}/users", self.paths.dir), directory::MAX_BODY)?;
             let signature =
-                file(&format!("{}/users.sig", self.paths.dir), directory::HEADER_LEN)?;
-            let policy_bytes = file(&format!("{}/policy", self.paths.dir), LIMITS.image_bytes)?;
-            let crl_bytes = file(&format!("{}/current.crl", self.paths.dir), 1 << 20)?;
+                self.read_file(&format!("{}/users.sig", self.paths.dir), directory::HEADER_LEN)?;
+            let policy_bytes =
+                self.read_file(&format!("{}/policy", self.paths.dir), LIMITS.image_bytes)?;
+            let crl_bytes = self.read_file(&format!("{}/current.crl", self.paths.dir), 1 << 20)?;
             let staged = verify_successor_artifacts(
                 &prev,
                 &receipt_now,
@@ -1711,7 +1784,7 @@ impl PublicationState {
                 self.generation(),
             )?;
             // Recheck that the receipt did not advance while artifacts loaded.
-            if file(&self.paths.receipt, RECEIPT_LEN)? != staged.snapshot.receipt {
+            if self.read_file(&self.paths.receipt, RECEIPT_LEN)? != staged.snapshot.receipt {
                 return Err(DENIED);
             }
             Ok(staged)
@@ -2299,6 +2372,8 @@ fn policy_widens_for_identity(
 
 struct Agent<F: FactotumRpcChan> {
     rpc: F,
+    rekey_factory: Option<Arc<FactotumRpcFactory>>,
+    rekey_rpc: Option<DynFactotum>,
     profile: String,
     owner: Arc<Authority>,
     floor: u16,
@@ -2308,13 +2383,27 @@ struct Agent<F: FactotumRpcChan> {
     quota_table: Arc<PrincipalMeterTable>,
 }
 
+impl<F: FactotumRpcChan> Agent<F> {
+    fn transport(&mut self) -> &mut dyn FactotumRpcChan {
+        if let Some(rpc) = &mut self.rekey_rpc { rpc } else { &mut self.rpc }
+    }
+}
+
 impl<F: FactotumRpcChan> FactotumRpcChan for Agent<F> {
     fn rpc(&mut self, line: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
-        self.rpc.rpc(line)
+        self.transport().rpc(line)
     }
 
-    fn begin(&mut self, _: Role) -> core::result::Result<Vec<u8>, MntAuthError> {
-        Err(MntAuthError::Protocol)
+    fn begin(&mut self, role: Role) -> core::result::Result<Vec<u8>, MntAuthError> {
+        if role != Role::Server {
+            return Err(MntAuthError::Protocol);
+        }
+        let factory = self.rekey_factory.clone().ok_or(MntAuthError::Protocol)?;
+        let rpc = factory.open().map_err(|_| MntAuthError::Protocol)?;
+        self.rekey_rpc = Some(DynFactotum(Box::new(rpc)));
+        self.done = None;
+        self.secret = None;
+        Ok(Vec::new())
     }
 
     fn exchange(&mut self, inbound: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
@@ -2323,16 +2412,17 @@ impl<F: FactotumRpcChan> FactotumRpcChan for Agent<F> {
             return Err(Protocol);
         }
         let first = Body::new(Kind::Msg1, inbound.to_vec()).map_err(|_| Protocol)?;
+        let profile = self.profile.clone();
         let rpc = Rpc::new(
             |line: &[u8]| {
-                self.rpc
+                self.transport()
                     .rpc(line)
                     .map_err(|_| alloc::string::String::from("factotum rpc refused"))
             },
             4096,
         )
         .map_err(|_| Protocol)?;
-        let (reply, done) = rpc.server(&self.profile, &first).map_err(|_| Protocol)?;
+        let (reply, done) = rpc.server(&profile, &first).map_err(|_| Protocol)?;
         let shared = server_done(&done).map_err(|_| Protocol)?.shared;
         if shared[..32] == [0; 32] || shared[32..64] == [0; 32] || shared[64..] == [0; 16] {
             return Err(Protocol);
@@ -2731,6 +2821,7 @@ pub struct ExportInstance {
     id: u64,
     config: ExportConfig,
     blueprint: NamespaceBlueprint,
+    factotum: Lock<Option<Arc<FactotumRpcFactory>>>,
     publication: Arc<PublicationState>,
     quota_table: Arc<PrincipalMeterTable>,
     lease: Option<Arc<dyn LeaseBroker>>,
@@ -2766,6 +2857,7 @@ impl ExportInstance {
             id: NEXT_INSTANCE_ID.fetch_add(1, AtomicOrdering::AcqRel),
             config,
             blueprint,
+            factotum: Lock::new("mesh-cert-factotum-rpc", None),
             publication,
             quota_table,
             lease,
@@ -2797,7 +2889,7 @@ impl ExportInstance {
         validate_export_root(&config.root)?;
         let probe = chan_vfs::reconstruct_chan_vfs(&config, &blueprint)?;
         drop(probe);
-        let publication = PublicationState::load(&config)?;
+        let publication = PublicationState::load(&config, &blueprint)?;
         let key = publication.serving_authority_key()?;
         let quota_table = crate::quota_enforcer::try_registry_table_for_key(key)
             .ok_or(DENIED)?;
@@ -2816,6 +2908,17 @@ impl ExportInstance {
 
     pub fn blueprint(&self) -> &NamespaceBlueprint {
         &self.blueprint
+    }
+
+    fn set_factotum(&self, factotum: Arc<FactotumRpcFactory>) {
+        let node = LockNode::new();
+        let mut guard = self.factotum.lock(&node);
+        *guard = Some(factotum);
+    }
+
+    fn factotum(&self) -> Option<Arc<FactotumRpcFactory>> {
+        let node = LockNode::new();
+        self.factotum.lock(&node).clone()
     }
 
     pub fn publication(&self) -> &Arc<PublicationState> {
@@ -3358,6 +3461,8 @@ impl ExportInstance {
         let profile = format!("profile={}", self.config.profile);
         let mut agent = Agent {
             rpc: DynFactotum(factotum),
+            rekey_factory: self.factotum(),
+            rekey_rpc: None,
             profile,
             owner: Arc::clone(&authority),
             floor: self.config.epoch_floor,
@@ -3386,7 +3491,7 @@ impl ExportInstance {
                     self.poll_publication(now, clock::now_ms())?;
                     continue;
                 }
-                Err(_) => return Err(DENIED),
+                Err(e) => return Err(e),
             };
             let (response, session, _) =
                 driver.on_plain_frame(&request, &mut agent).map_err(|_| DENIED)?;
@@ -3463,21 +3568,14 @@ impl ExportInstance {
         }
         self.register_selector(selector)?;
         let cap_token = session.cap_token();
-        let has_detached = {
-            let node = LockNode::new();
-            self.detached.lock(&node).detached_len() > 0
-        };
-        let mut lease_client = None;
+        // Assign the client id before attach creates any owner metadata.
         if session.lease.is_none()
-            && !has_detached
             && let Some(lease) = &self.lease
         {
             session.set_lease(Arc::clone(lease), client_id, export_now);
         }
         let control_broker = session.lease.clone().or_else(|| self.lease.clone());
-        if !has_detached && session.lease.is_some() {
-            lease_client = Some(client_id);
-        }
+        let lease_client = session.lease.is_some().then_some(client_id);
         session.set_resume_selector(Some(*selector.as_bytes()));
         session.set_resume_adopter(Arc::new(InstanceResumeAdopter {
             instance: Arc::downgrade(self),
@@ -5125,10 +5223,18 @@ pub(super) fn control<'a>(verb: &str, mut words: impl Iterator<Item = &'a str>) 
     {
         return Err(DENIED);
     }
+    let rekey = ProtectedRekey::new(path.as_bytes(), profile.clone())?;
     let mut rpc = FactotumRpc::open(path.as_bytes(), b"", b"")?;
     let agent = Rpc::new(|line: &[u8]| rpc.req(line).map_err(Into::into), 4096)?;
     let (r, w) = dial(ip, port)?;
-    let mnt = crate::aead_loop::finish_certified(r, w, agent, &profile, user.as_bytes())?;
+    let mnt = crate::aead_loop::finish_certified(
+        r,
+        w,
+        agent,
+        &profile,
+        user.as_bytes(),
+        Some(Box::new(rekey)),
+    )?;
     mnt.set_read_timeout(MESH_READ_TIMEOUT_MS);
     let root = crate::devmnt::attach_as(&mnt, user.as_bytes(), b"")?;
     let root_fid = root.mnt_fid.as_ref().map(|fid| **fid).unwrap_or(0);
@@ -5152,16 +5258,21 @@ fn export_control(config: ExportConfig) -> Result<()> {
     if !crate::devcons::iseve()? {
         return Err(DENIED);
     }
+    let factotum = Arc::new(FactotumRpcFactory::resolve(config.rpc_path.as_bytes())?);
     let blueprint = NamespaceBlueprint::capture()?;
-    dispatch_mapped_user_worker(config, blueprint)
+    dispatch_mapped_user_worker(config, blueprint, factotum)
 }
 
-fn dispatch_mapped_user_worker(config: ExportConfig, blueprint: NamespaceBlueprint) -> Result<()> {
+fn dispatch_mapped_user_worker(
+    config: ExportConfig,
+    blueprint: NamespaceBlueprint,
+    factotum: Arc<FactotumRpcFactory>,
+) -> Result<()> {
     if crate::kproc::hooks().is_none() {
         return Err(DENIED);
     }
     ensure_export_worker()?;
-    let token = enqueue_listener_job(config, blueprint)?;
+    let token = enqueue_listener_job(config, blueprint, factotum)?;
     wait_export_job(token)
 }
 
@@ -5198,6 +5309,7 @@ enum ExportJob {
         token: u64,
         config: ExportConfig,
         blueprint: NamespaceBlueprint,
+        factotum: Arc<FactotumRpcFactory>,
     },
     Connection {
         instance: Arc<ExportInstance>,
@@ -5227,7 +5339,11 @@ static EXPORT_JOBS: Lock<ExportJobQueue> = Lock::new(
 
 const MAX_PENDING_EXPORT_JOBS: usize = 64;
 
-fn enqueue_listener_job(config: ExportConfig, blueprint: NamespaceBlueprint) -> Result<u64> {
+fn enqueue_listener_job(
+    config: ExportConfig,
+    blueprint: NamespaceBlueprint,
+    factotum: Arc<FactotumRpcFactory>,
+) -> Result<u64> {
     let node = LockNode::new();
     let mut queue = EXPORT_JOBS.lock(&node);
     if queue.jobs.len() >= MAX_PENDING_EXPORT_JOBS {
@@ -5235,7 +5351,7 @@ fn enqueue_listener_job(config: ExportConfig, blueprint: NamespaceBlueprint) -> 
     }
     let token = queue.next_token;
     queue.next_token = queue.next_token.wrapping_add(1).max(1);
-    queue.jobs.push_back(ExportJob::Listener { token, config, blueprint });
+    queue.jobs.push_back(ExportJob::Listener { token, config, blueprint, factotum });
     Ok(token)
 }
 
@@ -5260,8 +5376,8 @@ pub(crate) fn export_job_entry() -> ! {
             queue.jobs.pop_front()
         };
         match job {
-            Some(ExportJob::Listener { token, config, blueprint }) => {
-                let result = run_listener_worker(config, blueprint);
+            Some(ExportJob::Listener { token, config, blueprint, factotum }) => {
+                let result = run_listener_worker(config, blueprint, factotum);
                 let node = LockNode::new();
                 let mut queue = EXPORT_JOBS.lock(&node);
                 queue.results.insert(token, result);
@@ -5282,9 +5398,11 @@ pub(crate) fn export_job_entry() -> ! {
 fn run_listener_worker(
     config: ExportConfig,
     blueprint: NamespaceBlueprint,
+    factotum: Arc<FactotumRpcFactory>,
 ) -> core::result::Result<(), &'static str> {
     chan_vfs::enter_mapped_user(config.user_bytes())?;
     let instance = ExportInstance::load(config.clone(), blueprint)?;
+    instance.set_factotum(factotum);
     super::note("exporting", "listening");
     instance.listening.store(true, AtomicOrdering::Release);
     let listener = match MeshListener::announce(config.port) {
@@ -5399,9 +5517,9 @@ fn run_connection_job(
         instance.abort_accept(connection_id);
         return;
     }
-    let factotum = match FactotumRpc::open(instance.config.rpc_path.as_bytes(), b"", b"") {
-        Ok(rpc) => Box::new(rpc) as Box<dyn FactotumRpcChan>,
-        Err(_) => {
+    let factotum = match instance.factotum().and_then(|factory| factory.open().ok()) {
+        Some(rpc) => Box::new(rpc) as Box<dyn FactotumRpcChan>,
+        None => {
             instance.abort_accept(connection_id);
             return;
         }
@@ -5511,6 +5629,12 @@ fn run_connection_loop(instance: &Arc<ExportInstance>, connection_id: u32) {
                 return;
             }
         };
+        // Recheck after the blocking read so every request uses the latest publication.
+        let now_ms = clock::now_ms();
+        let now_unix = unix_seconds().unwrap_or(0);
+        if instance.poll_publication(now_unix, now_ms).is_err() {
+            return;
+        }
         let mut replies = match instance.step_packet(connection_id, &mut frame, now_ms) {
             Ok(replies) => replies,
             Err(_) => {
@@ -6015,6 +6139,7 @@ mod tests {
             ),
             policy: Arc::new(Lock::new("mesh-certified-test-policy", test_decoded_policy())),
             last_now: AtomicU64::new(now),
+            namespace: None,
         })
     }
 

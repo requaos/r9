@@ -1581,7 +1581,11 @@ impl ClientSealed {
                 );
                 if let Some(result) = result {
                     match claimed {
-                        None => return Err(result.err().unwrap_or("aeadloop: incomplete page ingress")),
+                        None => {
+                            return Err(result
+                                .err()
+                                .unwrap_or("aeadloop: incomplete page ingress"));
+                        }
                         Some(false) => return Ok(Reply::Cancelled),
                         Some(true) => read.done.complete(result),
                     }
@@ -2613,7 +2617,7 @@ pub(crate) fn finish_mount_protected(
         4096,
     )
     .map_err(|_| "aead: factotum rpc refused")?;
-    finish_certified(io_r, io_w, agent, profile, user)
+    finish_certified(io_r, io_w, agent, profile, user, None)
 }
 
 mod certified;

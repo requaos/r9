@@ -163,11 +163,11 @@ const _: () = assert!(port::MAX_WAITERS == MAX_PROCS);
 /// The fd table's hard limit (fds 0..MAX_FDS). The table itself starts at
 /// DELTAFD slots and grows in DELTAFD steps (port/src/fdgrp.rs).
 pub const MAX_FDS: usize = port::fdgrp::FD_LIMIT;
-/// A 48 KiB slot includes a low guard page and 44 KiB of usable stack. The
-/// in-kernel 9P loopback nests the sealed server path inside a live client
-/// syscall. The shared KZERO mapping also lets remote CPUs reach
-/// stack-resident MCS nodes regardless of the active process CR3.
-pub(crate) const KSTACK_PAGES: usize = 12;
+/// A 64 KiB slot includes a low guard page and 60 KiB of usable stack. The
+/// in-kernel 9P loopback nests the sealed server path and its Noise exchange
+/// inside a live client syscall. The shared KZERO mapping also lets remote
+/// CPUs reach stack-resident MCS nodes regardless of the active process CR3.
+pub(crate) const KSTACK_PAGES: usize = 16;
 /// Keep the PML4 and stack slot live across the final `swtch`. The exiting
 /// CPU's scheduler releases them and uses the pid to verify ownership before
 /// returning the process-table slot.
@@ -6684,7 +6684,7 @@ mod tests {
         // guard on metal (kstack.rs); the records name every page.
         assert!(guard.kstack_pas.iter().all(|&pa| pa != 0));
         let base = guard.kstack_pas[0];
-        assert_eq!(guard.kstack_pas.len(), KSTACK_PAGES, "48 KiB slot (1 guard + 11 usable pages)");
+        assert_eq!(guard.kstack_pas.len(), KSTACK_PAGES, "64 KiB slot (1 guard + 15 usable pages)");
         assert!(base.is_multiple_of(PAGE_SIZE_4K as u64), "the slot is page-aligned");
         for (i, &pa) in guard.kstack_pas.iter().enumerate() {
             assert_eq!(pa, base + (i * PAGE_SIZE_4K) as u64, "the slot's pages are contiguous");

@@ -33,9 +33,22 @@ expect_before -re {panic|Unhandled interrupt|uart16550: WARNING: RX byte loss} {
     cleanup
     exit 1
 }
+set export_failure {rc: [^\r\n]*syntax error}
+if {$expect_mode ne "refused"} {
+    set export_failure "$export_failure|mesh: certified export refused"
+}
+expect_before -re $export_failure {
+    startup_progress "export command failed"
+    puts stderr "A: export command failed"
+    cleanup
+    exit 1
+}
 stage A banner {r9 from the Internet}
 stage A bulkpage {mesh: bulkpage pager selftest ok faults=1 drained=1}
 stage A prompt {\n% }
+set mesh_user [expr {[info exists env(R9_MESH_USER)] ? $env(R9_MESH_USER) : "glenda"}]
+send "echo -n $mesh_user > /dev/hostowner\r"
+stage A hostowner-prompt {\n% }
 # An unexpected prompt means the command finished without its required marker.
 expect_after -re {\n% } {
     startup_progress "unexpected prompt"
@@ -48,12 +61,11 @@ stage A ramfs-prompt {\n% }
 send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
 stage A ramfs-mounted {\nramfs-ok\r}
 stage A probe-prompt {\n% }
-send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
+send "$env(R9_FACTOTUM) -P /mesh/profiles/server.conf -m /mnt < /mesh/keys/server.keyblob\r"
 stage A factotum-prompt {\n% }
 send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
 stage A factotum {\nF-OK\r}
 stage A rpc-prompt {\n% }
-load_feed A $env(R9_A_FEED) A
 send "cd /mnt && echo CD-OK\r"
 stage A cd {\nCD-OK\r}
 stage A cd-prompt {\n% }
@@ -63,9 +75,9 @@ stage A net-prompt {\n% }
 send "cat /net/ipselftab\r"
 stage A address "\n[string map {. \\.} $aip] "
 stage A address-prompt {\n% }
-send "echo export 564 factotum factotum/rpc mesh>'#m/ctl'\r"
-stage A announce {mesh: announce ok}
 expect_after
+send "rc /mesh/export.rc 564 &\r"
+stage A announce {mesh: announce ok}
 startup_progress announced
 exec touch $env(R9_READY)
 puts stderr "A: noise exporter serving"

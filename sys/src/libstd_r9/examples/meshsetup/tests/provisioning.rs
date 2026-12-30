@@ -1040,7 +1040,11 @@ fn parse_groups_supports_canonical_names_and_ids() {
     let set = parse_groups("cpu_access,compute").unwrap();
     assert_eq!(set, default_user_groups());
     assert_eq!(format_groups(&set), "0,1");
-    assert_eq!(parse_groups("0,64,4294967297").unwrap().iter().collect::<Vec<_>>(), vec![0, 64, 4294967297]);
+    assert_eq!(format_groups(&parse_groups("import").unwrap()), "4");
+    assert_eq!(
+        parse_groups("0,64,4294967297").unwrap().iter().collect::<Vec<_>>(),
+        vec![0, 64, 4294967297]
+    );
     assert!(parse_groups("0x1").is_err());
     assert!(parse_groups("01").is_err());
 }

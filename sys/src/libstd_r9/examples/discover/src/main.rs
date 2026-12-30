@@ -901,9 +901,11 @@ fn canonical_noise_dial(
     if version != VERSION_AEAD {
         return Err(format!("noise: the server answered {}", String::from_utf8_lossy(&version)));
     }
+    let user = meshsession::local_user();
+    meshsession::segmented::validate_user(&user).map_err(|e| format!("noise: local user: {e}"))?;
     let rauth = nine_rpc(
         data,
-        Msg::Tauth { tag: 1, afid: AFID, uname: b"none".to_vec(), aname: Vec::new() },
+        Msg::Tauth { tag: 1, afid: AFID, uname: user.into_bytes(), aname: Vec::new() },
         "auth",
     )?;
     if !matches!(rauth, Msg::Rauth { .. }) {

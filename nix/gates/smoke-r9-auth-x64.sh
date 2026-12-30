@@ -71,9 +71,6 @@ chmod 700 "$KEYS"
 (od -An -N 32 -tx1 /dev/urandom | tr -d ' \n'; printf '\n') > "$KEYS/meshsetup.pw"
 chmod 600 "$KEYS/meshsetup.pw"
 DOM=mesh
-if [ "$R9_MESH_EXPECT" = refused ]; then
-	err "domain — canonical revocation fixture unavailable: meshsetup does not sign a revoked R9CRL; supply a canonical revocation fixture generator (WP6 dependency)"
-fi
 "$MESHSETUP" create --root "$KEYS/mesh" --domain "$DOM" --user glenda --uid 1001 \
 	--groups 0 --address 127.0.0.1 --port 17010 \
 	--password-file "$KEYS/meshsetup.pw" --stage-only --no-start-cpusrv \
@@ -83,39 +80,32 @@ MESH_STATE="$KEYS/mesh/adm/mesh/$DOM"
 CA_PUB=$(tr -d ' \n' < "$MESH_STATE/ca.pub")
 MESH_ISSUER=$(sed -n 's/^issuer=//p' "$MESH_STATE/state")
 MESH_KID=$(sed -n 's/^kid=//p' "$MESH_STATE/state")
-MESH_EPOCH=$(sed -n 's/^epoch=//p' "$MESH_STATE/state")
 ANODE=$(sed -n 's/^server_node=//p' "$MESH_STATE/state")
 BNODE=$(sed -n 's/^first_node=//p' "$MESH_STATE/state")
 [ -n "$CA_PUB" ] && [ -n "$MESH_ISSUER" ] && [ -n "$ANODE" ] && [ -n "$BNODE" ] \
 	|| err "domain — meshsetup create output did not parse"
-CA_LINE="key proto=mesh_ca dom=$DOM issuer=$MESH_ISSUER kid=$MESH_KID epoch=$MESH_EPOCH pub=$CA_PUB"
-CRL_LINE="key proto=mesh_crl dom=$DOM path=/n/dom/$DOM/revoked.roar"
-cred_hex() { od -An -v -tx1 "$1" | tr -d ' \n'; }
 cred_serial() { od -An -v -tu8 -j 64 -N 8 "$1" | tr -d ' \n'; }
+R9_DRIVER_FIXTURES="$R9_ROOT/gates/mesh/driver-fixtures.sh"
+# shellcheck source=gates/mesh/driver-shell.sh
+# shellcheck disable=SC1091
+source "$R9_ROOT/gates/mesh/driver-shell.sh"
+r9_driver_client b glenda glenda 1001 0 || err "domain — meshsetup invite B failed"
+BNODE=$R9_DRIVER_CLIENT_NODE
+if [ "$R9_MESH_EXPECT" = refused ]; then
+	printf 'b\n' > "$MESH_STATE/driver-revoke"
+fi
 A_CRED="$MESH_STATE/peers/$ANODE.cred"
-B_CRED="$MESH_STATE/peers/$BNODE.cred"
+B_CRED=$R9_DRIVER_CLIENT_CRED
 [ -s "$A_CRED" ] && [ -s "$B_CRED" ] || err "domain — canonical credentials missing"
 A_SERIAL=$(cred_serial "$A_CRED")
 B_SERIAL=$(cred_serial "$B_CRED")
-A_CRED_HEX=$(cred_hex "$A_CRED")
-B_CRED_HEX=$(cred_hex "$B_CRED")
-AID="key proto=mesh_id role=server dom=$DOM issuer=$MESH_ISSUER serial=$A_SERIAL cred=$A_CRED_HEX !priv=$(tr -d ' \n' < "$MESH_STATE/server.x25519") !sign=$(tr -d ' \n' < "$MESH_STATE/server.ed25519")"
-BID="key proto=mesh_id role=client dom=$DOM issuer=$MESH_ISSUER serial=$B_SERIAL cred=$B_CRED_HEX"
-{
-	echo "$CA_LINE"
-	echo "$CRL_LINE"
-	echo "$AID"
-} > "$KEYS/a.feed"
-{
-	echo "$CA_LINE"
-	echo "$CRL_LINE"
-	echo "$BID"
-	echo "key proto=mesh_peer dom=$DOM node=$ANODE issuer=$MESH_ISSUER serial=$A_SERIAL cred=$A_CRED_HEX"
-} > "$KEYS/b.feed"
-chmod 600 "$KEYS"/*.feed
 echo "$TAG: stage ok — domain (CA kid=$MESH_KID, A serial=$A_SERIAL, B serial=$B_SERIAL, mode $R9_MESH_EXPECT)"
 
 TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
+"$R9_DRIVER_FIXTURES" stage "$MESH_STATE" - "$KEYS/driver" \
+	|| err "domain — protected-profile/publication fixture packaging failed"
+"$R9_DRIVER_FIXTURES" image "$R9_ROOT/target/images/x86_64/chain.stage" \
+	"$KEYS/driver" "$TMPD/guest.paq" || err "image — fixture image assembly failed"
 R9_RUN_TAG="r9x64auth-$$-$(date +%s)"
 export R9_RUN_TAG
 R9_MESH_SOCK="$TMPD/mesh.sock"
@@ -131,7 +121,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$R9_ISO_BUILDER" "$KERNEL" "$TMPD" "$PAQ" bootfs.paq || err "iso — iso-builder failed"
+"$R9_ISO_BUILDER" "$KERNEL" "$TMPD" "$TMPD/guest.paq" bootfs.paq || err "iso — iso-builder failed"
 R9_ISO="$TMPD/boot.iso"
 [ -s "$R9_ISO" ] || err "iso — $R9_ISO missing/empty"
 
@@ -150,11 +140,10 @@ export R9_FACTOTUM="/amd64/bin/factotum"
 export R9_BIN="/mnt/amd64/bin/rhello"
 export R9_RINGTEST=""
 export R9_MOUNT="/mnt"
-export R9_A_FEED="$KEYS/a.feed" R9_B_FEED="$KEYS/b.feed" R9_A_NODE="$ANODE"
+export R9_A_NODE="$ANODE" R9_IMAGE_ARCH=amd64 R9_MESH_USER=glenda
 export R9_A_IP="169.254.9.1" R9_B_IP="169.254.9.2"
 export R9_A_MAC="52:54:00:09:00:01" R9_B_MAC="52:54:00:09:00:02"
 export R9_A_LOG="$A_LOG" R9_B_LOG="$B_LOG"
-export R9_CA_PUB="$CA_PUB" R9_CERT_SERIAL=$B_SERIAL
 
 # Relay the drivers' stage lines in the shared smoke vocabulary
 # (`<tag>: stage ok — …') so the H16 comparator reads this gate's logs.
@@ -168,24 +157,27 @@ relay() {
 }
 
 echo "== step 3/4: Node A exporter (stream, $R9_ACCEL)"
-expect "$R9_ROOT/gates/mesh/two-vm-l2-a.expect" > "$R9_GATE_OUT/node-a.out" 2>&1 &
+A_PROGRESS="$R9_GATE_OUT/node-a.stages"
+: > "$A_PROGRESS"
+R9_A_PROGRESS="$A_PROGRESS" expect "$R9_ROOT/gates/mesh/two-vm-l2-a.expect" > "$R9_GATE_OUT/node-a.out" 2>&1 &
 A_PID=$!
 waited=0
 while [ ! -f "$R9_READY" ]; do
 	if ! kill -0 "$A_PID" 2>/dev/null; then
 		wait "$A_PID" 2>/dev/null || true
 		relay "$R9_GATE_OUT/node-a.out"
+		cat "$A_PROGRESS" >&2
 		err "node-a — exited before it announced (capture: $A_LOG)"
 	fi
 	sleep 1
 	waited=$((waited + 1))
-	[ "$waited" -lt 600 ] || { relay "$R9_GATE_OUT/node-a.out"; err "node-a — never announced (capture: $A_LOG)"; }
+	[ "$waited" -lt 600 ] || { relay "$R9_GATE_OUT/node-a.out"; cat "$A_PROGRESS" >&2; err "node-a — never announced (capture: $A_LOG)"; }
 done
 
 echo "== step 4/4: Node B client ($R9_MESH_EXPECT)"
 set +e
 R9_CLIENT_ID=B R9_CLIENT_IP="$R9_B_IP" R9_CLIENT_MAC="$R9_B_MAC" \
-	R9_CLIENT_FEED="$R9_B_FEED" R9_CLIENT_LOG="$B_LOG" R9_CLIENT_PORT=564 \
+	R9_CLIENT_LOG="$B_LOG" R9_CLIENT_PORT=564 \
 	expect "$R9_ROOT/gates/mesh/two-vm-l2-b.expect" > "$R9_GATE_OUT/node-b.out" 2>&1
 RC_B=$?
 touch "$R9_STOP"
@@ -194,11 +186,14 @@ RC_A=$?
 set -e
 relay "$R9_GATE_OUT/node-a.out"
 relay "$R9_GATE_OUT/node-b.out"
+if [ "$RC_A" -ne 0 ] || [ "$RC_B" -ne 0 ]; then
+	cat "$A_PROGRESS" >&2
+fi
 [ "$RC_A" -eq 0 ] || err "node-a — driver failed (capture: $A_LOG, driver: $R9_GATE_OUT/node-a.out)"
 [ "$RC_B" -eq 0 ] || err "node-b — driver failed (capture: $B_LOG, driver: $R9_GATE_OUT/node-b.out)"
 if [ "$R9_MESH_EXPECT" = refused ]; then
-	echo "$TAG: ALL STAGES PASS — canonical meshsetup R9CRED credential, factotum keyring readback, B's credential verified in-guest, B revoked by A's R9CRL and refused before the mount"
+	echo "$TAG: ALL STAGES PASS — canonical meshsetup R9CRED credentials, protected profiles verified in-guest, B revoked by A's R9CRL and refused before the mount"
 else
-	echo "$TAG: ALL STAGES PASS — canonical meshsetup R9CRED credential, factotum keyring readback, B's credential verified in-guest, sealed 9P2000.aead mount of A and remote ELF64 exec"
+	echo "$TAG: ALL STAGES PASS — canonical meshsetup R9CRED credentials, protected profiles verified in-guest, sealed 9P2000.aead mount of A and remote ELF64 exec"
 fi
 exit 0

@@ -13,6 +13,11 @@
 
   mesh.rbac = {
     policySeq = "18446744073709551615";
+    groupCeiling = [ "dev" "import" "4294967297" ];
+    groupClaims."4294967297" = {
+      role = "dev";
+      required = [ "import" ];
+    };
     quotaProfiles = {
       memberInteractive = {
         sustainedBps = "250M";

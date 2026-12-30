@@ -313,6 +313,8 @@ meshviz --live '169.254.9.1!564' --domain mesh --node <responder-node-id>
 
 `--live` requires `--domain`. Defaults include `/net/mesh/stats`, `/mnt/factotum/rpc`, one probe for `--probe-once`, and 200 for `--probe-soak`. `--expect-denied`, `--repeat 1..64`, and `--wait-file` support gate scenarios. Attach names are not a substitute for the factotum-authenticated principal/capability context.
 
+Kernel `#m` probes use the segmented `9P2000.aead` version/auth bootstrap, not the raw `r9mesh` terminal protocol used by `cpusrv`. `--profile`, `--service /mnt/export`, and the later empty `--aname` are independent settings. The protected exchange must complete with a nonzero session secret, peer node, and capability token; that exact token is carried on the sealed `Tattach`.
+
 ## Evidence and open gates
 
 | Evidence class | What is established | What it does not establish |

@@ -12,11 +12,15 @@
 #
 # Env (the wrapper exports): R9_ROLE, R9_KERNEL, R9_DTB, R9_INITRD,
 # R9_QEMU, R9_MACHINE, R9_CPU, R9_ACCEL, R9_MESH_SOCK, R9_NIC,
-# R9_A_FEED/R9_B_FEED, R9_A_NODE/R9_B_NODE, R9_A_LOG/R9_B_LOG,
+# R9_A_FEED/R9_B_FEED (beacon signing keyring), R9_A_NODE/R9_B_NODE,
+# R9_A_LOG/R9_B_LOG,
 # R9_A_READY, R9_STOP.
 
 source [file join [file dirname [info script]] two-vm-l2-common.tcl]
-set timeout 600
+set timeout [expr {[info exists env(R9_ACCEL)] && $env(R9_ACCEL) eq "tcg" ? 300 : 60}]
+if {[info exists env(R9_STAGE_TIMEOUT)]} {
+    set timeout $env(R9_STAGE_TIMEOUT)
+}
 set role [expr {[info exists env(R9_ROLE)] ? $env(R9_ROLE) : "b"}]
 set anode [expr {[info exists env(R9_A_NODE)] ? $env(R9_A_NODE) : "00"}]
 set bnode [expr {[info exists env(R9_B_NODE)] ? $env(R9_B_NODE) : "00"}]
@@ -41,11 +45,16 @@ proc cleanup {} {
     catch { exec kill -KILL $spawn_pid 2>/dev/null }
 }
 expect_before -re {panic|Unhandled interrupt|uart16550: WARNING: RX byte loss} { puts stderr "$role: panic or UART RX loss"; cleanup; exit 1 }
+expect_before -re {rc: [^\r\n]*syntax error|mesh: certified export refused} {
+    puts stderr "$role: export command failed"
+    cleanup
+    exit 1
+}
 
 proc wait_file {path} {
-    global env
+    global env timeout
     startup_progress "waiting for [file tail $path]"
-    set deadline [expr {[clock seconds] + 1200}]
+    set deadline [expr {[clock seconds] + $timeout}]
     while {![file exists $path]} {
         if {[file exists $env(R9_STOP)]} { cleanup; exit 0 }
         expect -timeout 1 {
@@ -73,29 +82,31 @@ proc beacon_stop {} {
 if {$role eq "a"} {
     stage A banner {r9 from the Internet}
     stage A prompt {\n% }
+    send "echo -n $env(R9_MESH_USER) > /dev/hostowner\r"
+    stage A hostowner-prompt {\n% }
     send "$env(R9_RAMFS)\r"
     stage A ramfs-prompt {\n% }
     send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
     stage A ramfs-mounted {\nramfs-ok\r}
     stage A probe-prompt {\n% }
-    send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
+    send "mkdir /tmp/n && mkdir /tmp/n/dom && mkdir /tmp/n/dom/mesh && bind -c /tmp/n /n && echo N-OK\r"
+    stage A n {\nN-OK\r}
+    stage A n-prompt {\n% }
+    send "cat /mesh/publication/server/current.crl > /n/dom/mesh/revoked.roar && echo CRL-OK\r"
+    stage A crl {\nCRL-OK\r}
+    stage A crl-prompt {\n% }
+    send "$env(R9_FACTOTUM) -P /mesh/profiles/server.conf -m /mnt < /mesh/keys/server.keyblob\r"
     stage A factotum-prompt {\n% }
     send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
     stage A factotum {\nF-OK\r}
     stage A rpc-prompt {\n% }
-    load_feed A $env(R9_A_FEED) A
+    load_feed A $env(R9_A_FEED) A /mesh/keys/a.feed
     send "cd /mnt; echo -n 10 > /env/meshscale; echo CD-OK\r"
     stage A cd {\nCD-OK\r}
     send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $aip 255.255.0.0; cat /net/ipselftab; echo NET-OK\r"
     stage A net {\nNET-OK\r}
 
-    set profile [expr {[info exists env(R9_EXPORT_PROFILE)] ? $env(R9_EXPORT_PROFILE) : "export"}]
-    set user [expr {[info exists env(R9_MESH_USER)] ? $env(R9_MESH_USER) : "glenda"}]
-    set uid [expr {[info exists env(R9_MESH_UID)] ? $env(R9_MESH_UID) : "2000"}]
-    set pubdir [expr {[info exists env(R9_PUBLICATION_DIR)] ? $env(R9_PUBLICATION_DIR) : "/tmp/public"}]
-    set receipt [expr {[info exists env(R9_RECEIPT)] ? $env(R9_RECEIPT) : "/tmp/current"}]
-    set witness [expr {[info exists env(R9_WITNESS_PUB)] ? $env(R9_WITNESS_PUB) : "/is4/witness.pub"}]
-    send "echo export 564 $profile /mnt/factotum/rpc $user $uid 1 $pubdir $receipt $witness >'#m/ctl' &\r"
+    send "rc /mesh/export.rc 564 &\r"
     stage A announce {mesh: announce ok}
     exec touch $env(R9_A_READY)
     wait_file $env(R9_PHASE_MOUNTED)
@@ -123,30 +134,42 @@ if {$role eq "a"} {
 # --- B: the discovery client -------------------------------------------------
 stage B banner {r9 from the Internet}
 stage B prompt {\n% }
+send "echo -n $env(R9_MESH_USER) > /dev/hostowner\r"
+stage B hostowner-prompt {\n% }
 send "$env(R9_RAMFS)\r"
 stage B ramfs-prompt {\n% }
 send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
 stage B ramfs-mounted {\nramfs-ok\r}
 stage B probe-prompt {\n% }
-send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
+send "mkdir /tmp/n && mkdir /tmp/n/dom && mkdir /tmp/n/dom/mesh && bind -c /tmp/n /n && echo N-OK\r"
+stage B n {\nN-OK\r}
+stage B n-prompt {\n% }
+send "mkdir /n/remote && echo REMOTE-OK\r"
+stage B remote {\nREMOTE-OK\r}
+stage B remote-prompt {\n% }
+send "cat /mesh/publication/b/current.crl > /n/dom/mesh/revoked.roar && echo CRL-OK\r"
+stage B crl {\nCRL-OK\r}
+stage B crl-prompt {\n% }
+send "$env(R9_FACTOTUM) -P /mesh/profiles/b.conf -m /mnt < /mesh/keys/b.keyblob\r"
 stage B factotum-prompt {\n% }
 send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
 stage B factotum {\nF-OK\r}
 stage B rpc-prompt {\n% }
-load_feed B $env(R9_B_FEED) B
+load_feed B $env(R9_B_FEED) B /mesh/keys/b.feed
+send "cat /mesh/keys/a.peer > /mnt/factotum/ctl && echo PEER-KEY-OK\r"
+stage B peer-key {\nPEER-KEY-OK\r}
+stage B peer-key-prompt {\n% }
 send "cd /mnt; echo -n 10 > /env/meshscale; echo CD-OK\r"
 stage B cd {\nCD-OK\r}
 send "mkdir /tmp/srv && bind -c /tmp/srv /srv && bind -a '#s' /srv && echo SRV-OK\r"
 stage B srv {\nSRV-OK\r}
-send "mkdir /tmp/n && mkdir /tmp/n/dom && bind -c /tmp/n /n && mkdir /n/remote && echo N-OK\r"
-stage B n {\nN-OK\r}
 send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $bip 255.255.0.0; cat /net/ipselftab; echo NET-OK\r"
 stage B net {\nNET-OK\r}
 send "cat /net/ether0/ifstats\r"
 stage B ifstats {link: 1}
 stage B ifstats-prompt {\n% }
 wait_file $env(R9_A_READY)
-set mount_profile [expr {[info exists env(R9_MOUNT_PROFILE)] ? $env(R9_MOUNT_PROFILE) : "import"}]
+set mount_profile [expr {[info exists env(R9_MOUNT_PROFILE)] ? $env(R9_MOUNT_PROFILE) : "mesh"}]
 set mount_user [expr {[info exists env(R9_MESH_USER)] ? $env(R9_MESH_USER) : "glenda"}]
 send "echo mount 564 $mount_profile /mnt/factotum/rpc $mount_user $aip /n/remote >'#m/ctl' && echo MOUNT-OK\r"
 stage B mount {\nMOUNT-OK\r}
@@ -154,7 +177,7 @@ stage B mounted {\n% }
 send "cat /n/remote/lib/namespace >/dev/null && echo M-OK\r"
 stage B mok {\nM-OK\r}
 
-set profile [expr {[info exists env(R9_DISCOVER_PROFILE)] ? $env(R9_DISCOVER_PROFILE) : "discover"}]
+set profile [expr {[info exists env(R9_DISCOVER_PROFILE)] ? $env(R9_DISCOVER_PROFILE) : "mesh"}]
 send "discover -d mesh -m 1 -P $profile & echo D-OK\r"
 stage B dok {\nD-OK\r}
 wait_marker $env(R9_B_LOG) {discover: joined 239\.9\.9\.9 on } B joined
@@ -195,7 +218,7 @@ wait_marker $env(R9_B_LOG) {\nPRESENT-REV} B present
 # root and prunes revoked leaf/parent references.
 set crl_path [expr {[info exists env(R9_CRL_PATH)] ? $env(R9_CRL_PATH) : "/n/dom/mesh/revoked.roar"}]
 set crl_pos $log_pos
-send "cat /tmp/revoked.roar > $crl_path && echo CRL-OK\r"
+send "cat /mesh/revoked-update.roar > $crl_path && echo CRL-OK\r"
 wait_marker $env(R9_B_LOG) {\nCRL-OK} B crl
 # The revoked prune may precede the shell's CRL-OK echo, so search from
 # the position before the write for the next prune.

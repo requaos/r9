@@ -24,6 +24,8 @@ pub const QUOTA_PROFILE_KEYS: &[&str] = &[
 #[derive(Clone, Debug)]
 pub struct RbacQuotaSpec {
     pub policy_seq: String,
+    pub group_ceiling: NixValue,
+    pub group_claims: NixValue,
     pub quota_profiles: NixValue,
     pub roles: NixValue,
     pub scopes: NixValue,
@@ -55,6 +57,8 @@ fn nix_eq(a: &NixValue, b: &NixValue) -> bool {
 impl PartialEq for RbacQuotaSpec {
     fn eq(&self, other: &Self) -> bool {
         self.policy_seq == other.policy_seq
+            && nix_eq(&self.group_ceiling, &other.group_ceiling)
+            && nix_eq(&self.group_claims, &other.group_claims)
             && nix_eq(&self.quota_profiles, &other.quota_profiles)
             && nix_eq(&self.roles, &other.roles)
             && nix_eq(&self.scopes, &other.scopes)
@@ -69,6 +73,8 @@ impl Default for RbacQuotaSpec {
     fn default() -> Self {
         Self {
             policy_seq: "0".to_owned(),
+            group_ceiling: NixValue::List(Vec::new()),
+            group_claims: NixValue::Attrs(BTreeMap::new()),
             quota_profiles: NixValue::Attrs(BTreeMap::new()),
             roles: NixValue::Attrs(BTreeMap::new()),
             scopes: NixValue::Attrs(BTreeMap::new()),
@@ -459,6 +465,44 @@ fn validate_scopes(
     Ok(())
 }
 
+fn validate_group_claims(value: &NixValue, base: &str) -> Result<(), NixCfgError> {
+    let Some(claims) = attrs_to_map(value) else {
+        return Err(invariant("E_RBAC_QUOTA", format!("{base}.groupClaims must be an attrset")));
+    };
+    for (token, annotated) in &claims {
+        let claim_path = format!("{base}.groupClaims.{token}");
+        validate_group_token_text(&claim_path, token)?;
+        let Some(claim_fields) = attrs_to_map(&annotated.value) else {
+            return Err(invariant(
+                "E_RBAC_QUOTA",
+                format!("{claim_path} must be an attrset `{{ role = ...; required = [...]; }}`"),
+            ));
+        };
+        for key in claim_fields.keys() {
+            if key != "role" && key != "required" {
+                return Err(invariant(
+                    "E_RBAC_QUOTA",
+                    format!("{claim_path}.{key} is not a group claim field"),
+                ));
+            }
+        }
+        match claim_fields.get("role") {
+            Some(AnnotatedValue { value: NixValue::Str(role_name), .. })
+                if !role_name.is_empty() => {}
+            _ => {
+                return Err(invariant(
+                    "E_RBAC_QUOTA",
+                    format!("{claim_path}.role must be a non-empty role name string"),
+                ));
+            }
+        }
+        if let Some(required) = claim_fields.get("required") {
+            validate_group_token_list(&format!("{claim_path}.required"), &required.value)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_federation(
     federation: &NixValue,
     profiles: &BTreeMap<String, AnnotatedValue>,
@@ -498,46 +542,7 @@ fn validate_federation(
                 validate_group_token_list(&format!("{base}.groupCeiling"), &value.value)?;
             }
             if let Some(value) = fields.get("groupClaims") {
-                let Some(claims) = attrs_to_map(&value.value) else {
-                    return Err(invariant(
-                        "E_RBAC_QUOTA",
-                        format!("{base}.groupClaims must be an attrset"),
-                    ));
-                };
-                for (token, annotated) in &claims {
-                    let claim_path = format!("{base}.groupClaims.{token}");
-                    validate_group_token_text(&claim_path, token)?;
-                    let Some(claim_fields) = attrs_to_map(&annotated.value) else {
-                        return Err(invariant(
-                            "E_RBAC_QUOTA",
-                            format!("{claim_path} must be an attrset `{{ role = ...; required = [...]; }}`"),
-                        ));
-                    };
-                    for key in claim_fields.keys() {
-                        if key != "role" && key != "required" {
-                            return Err(invariant(
-                                "E_RBAC_QUOTA",
-                                format!("{claim_path}.{key} is not a group claim field"),
-                            ));
-                        }
-                    }
-                    match claim_fields.get("role") {
-                        Some(AnnotatedValue { value: NixValue::Str(role_name), .. })
-                            if !role_name.is_empty() => {}
-                        _ => {
-                            return Err(invariant(
-                                "E_RBAC_QUOTA",
-                                format!("{claim_path}.role must be a non-empty role name string"),
-                            ));
-                        }
-                    }
-                    if let Some(required) = claim_fields.get("required") {
-                        validate_group_token_list(
-                            &format!("{claim_path}.required"),
-                            &required.value,
-                        )?;
-                    }
-                }
+                validate_group_claims(&value.value, &base)?;
             }
             if let Some(value) = fields.get("projections") {
                 match &value.value {
@@ -717,6 +722,12 @@ pub fn extract_mesh_rbac(
             }
         },
     };
+    let group_ceiling = match rbac.get("groupCeiling") {
+        None | Some(AnnotatedValue { value: NixValue::Null, .. }) => NixValue::List(Vec::new()),
+        Some(annotated) => annotated.value.clone(),
+    };
+    validate_group_token_list("mesh.rbac.groupCeiling", &group_ceiling)?;
+    let group_claims = extract_attr_map(&rbac, "groupClaims")?;
     let quota_profiles = extract_attr_map(&rbac, "quotaProfiles")?;
     let roles = extract_attr_map(&rbac, "roles")?;
     let scopes = extract_attr_map(&rbac, "scopes")?;
@@ -726,10 +737,12 @@ pub fn extract_mesh_rbac(
     for (name, annotated) in &quota_profiles {
         validate_profile(name, &annotated.value)?;
     }
+    let group_claims_value = clone_attrs_raw(&group_claims);
     let roles_value = clone_attrs_raw(&roles);
     let scopes_value = clone_attrs_raw(&scopes);
     let federation_value = clone_attrs_raw(&federation);
     let overrides_value = clone_attrs_raw(&principal_overrides);
+    validate_group_claims(&group_claims_value, "mesh.rbac")?;
     validate_roles(&roles_value, &quota_profiles)?;
     validate_scopes(&scopes_value, &quota_profiles)?;
     validate_federation(&federation_value, &quota_profiles)?;
@@ -737,6 +750,8 @@ pub fn extract_mesh_rbac(
 
     Ok(RbacQuotaSpec {
         policy_seq,
+        group_ceiling,
+        group_claims: group_claims_value,
         quota_profiles: clone_attrs_raw(&quota_profiles),
         roles: roles_value,
         scopes: scopes_value,

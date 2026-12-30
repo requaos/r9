@@ -90,10 +90,12 @@ struct LiveOptions {
     node: Option<String>,
     mount: String,
     uname: String,
+    service: String,
     aname: String,
     rpc: String,
     repeat: u32,
     probes: u32,
+    probe_delay_ms: u64,
     wait_file: Option<String>,
     expect_denied: bool,
 }
@@ -107,10 +109,12 @@ impl LiveOptions {
             node: None,
             mount: String::from("/net/mesh/stats"),
             uname: String::from("none"),
+            service: String::from("/mnt/export"),
             aname: String::new(),
             rpc: String::from("/mnt/factotum/rpc"),
             repeat: 1,
             probes: 200,
+            probe_delay_ms: 0,
             wait_file: None,
             expect_denied: false,
         }
@@ -127,7 +131,10 @@ enum RunMode {
 }
 
 fn parse_args() -> Result<(RunMode, LiveOptions), String> {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    parse_args_from(std::env::args().skip(1).collect())
+}
+
+fn parse_args_from(raw: Vec<String>) -> Result<(RunMode, LiveOptions), String> {
     let mut mode = RunMode::Gui;
     let mut live = LiveOptions::defaults();
     let mut index = 0;
@@ -165,9 +172,17 @@ fn parse_args() -> Result<(RunMode, LiveOptions), String> {
                 index += 1;
                 live.uname = raw.get(index).ok_or("--uname needs a name")?.clone();
             }
+            "--profile" => {
+                index += 1;
+                live.profile = raw.get(index).ok_or("--profile needs a name")?.clone();
+            }
+            "--service" => {
+                index += 1;
+                live.service = raw.get(index).ok_or("--service needs a name")?.clone();
+            }
             "--aname" => {
                 index += 1;
-                live.aname = raw.get(index).ok_or("--aname needs a service")?.clone();
+                live.aname = raw.get(index).ok_or("--aname needs a name")?.clone();
             }
             "--rpc" => {
                 index += 1;
@@ -190,6 +205,16 @@ fn parse_args() -> Result<(RunMode, LiveOptions), String> {
                 );
             }
             "--expect-denied" => live.expect_denied = true,
+            "--probe-delay-ms" => {
+                index += 1;
+                let value = raw.get(index).ok_or("--probe-delay-ms needs milliseconds")?;
+                live.probe_delay_ms = value
+                    .parse::<u64>()
+                    .map_err(|_| "--probe-delay-ms needs milliseconds".to_string())?;
+                if live.probe_delay_ms > 1_000 {
+                    return Err("--probe-delay-ms must be 0..=1000".into());
+                }
+            }
             "--probes" => {
                 index += 1;
                 let value = raw.get(index).ok_or("--probes needs a count")?;
@@ -262,6 +287,7 @@ struct LiveFactory {
     node: Option<String>,
     rpc: String,
     uname: String,
+    service: String,
     aname: String,
 }
 
@@ -311,7 +337,7 @@ impl ProbeConnectionFactory for LiveFactory {
         let _ = (&self.node, &self.domain);
         let rpc = meshsession::FileRpc::open(&self.rpc).map_err(ProbeError::Sealed)?;
         let profile = if self.profile.is_empty() { "meshviz" } else { &self.profile };
-        let client = connect_sealed(data, rpc, profile, &self.aname, &self.uname)?;
+        let client = connect_sealed(data, rpc, profile, &self.service, &self.uname)?;
         let mut connection = SealedProbeConnection::from_client(client, closer);
         connection.set_attach_names(&self.uname, &self.aname);
         Ok(Box::new(connection))
@@ -458,6 +484,7 @@ fn run_probe_once(live: &LiveOptions) -> Result<(), String> {
         node: live.node.clone(),
         rpc: live.rpc.clone(),
         uname: live.uname.clone(),
+        service: live.service.clone(),
         aname: live.aname.clone(),
     };
     let target = PeerTarget::new(1, 1, (1, 2), live.mount.clone(), endpoint.clone())
@@ -548,6 +575,7 @@ fn run_probe_soak(live: &LiveOptions) -> Result<(), String> {
         node: live.node.clone(),
         rpc: live.rpc.clone(),
         uname: live.uname.clone(),
+        service: live.service.clone(),
         aname: live.aname.clone(),
     };
     let target = PeerTarget::new(1, 1, (1, 2), live.mount.clone(), endpoint.clone())
@@ -574,7 +602,10 @@ fn run_probe_soak(live: &LiveOptions) -> Result<(), String> {
     let mut last_shaping = 0usize;
     let mut last_policy_seq = 0u64;
     let started = Instant::now();
-    for _ in 0..live.probes {
+    for iteration in 0..live.probes {
+        if iteration > 0 && live.probe_delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(live.probe_delay_ms));
+        }
         let step_started = Instant::now();
         let result = connection.execute(&job).map_err(|error| {
             let _ = closer.close();
@@ -659,6 +690,7 @@ fn run_gui(live: LiveOptions) -> Result<(), String> {
             node: live.node.clone(),
             rpc: live.rpc.clone(),
             uname: live.uname.clone(),
+            service: live.service.clone(),
             aname: live.aname.clone(),
         };
         let transport = LiveProbeTransport::new(Box::new(factory));
@@ -743,4 +775,68 @@ fn run_gui(live: LiveOptions) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LiveOptions, parse_args_from};
+
+    #[test]
+    fn live_service_and_attach_aname_are_independent() {
+        let (_, defaults) = parse_args_from(vec![]).expect("defaults");
+        assert_eq!(defaults.service, "/mnt/export");
+        assert_eq!(defaults.profile, "meshviz");
+        assert_eq!(defaults.aname, "");
+
+        let (_, custom) = parse_args_from(vec![
+            "--service".into(),
+            "/mnt/export".into(),
+            "--profile".into(),
+            "mesh".into(),
+            "--aname".into(),
+            String::new(),
+            "--uname".into(),
+            "glenda".into(),
+        ])
+        .expect("canonical names");
+        assert_eq!(custom.service, "/mnt/export");
+        assert_eq!(custom.profile, "mesh");
+        assert_eq!(custom.aname, "");
+
+        let (_, explicit_attach) = parse_args_from(vec![
+            "--service".into(),
+            "/mnt/export".into(),
+            "--aname".into(),
+            "/not-the-export-root".into(),
+        ])
+        .expect("independent attach name");
+        assert_eq!(explicit_attach.service, "/mnt/export");
+        assert_eq!(explicit_attach.aname, "/not-the-export-root");
+    }
+
+    #[test]
+    fn live_options_default_service_is_not_empty_attach_aname() {
+        let defaults = LiveOptions::defaults();
+        assert!(!defaults.service.is_empty());
+        assert!(defaults.aname.is_empty());
+    }
+
+    #[test]
+    fn probe_delay_is_bounded_and_defaults_to_unthrottled() {
+        let defaults = LiveOptions::defaults();
+        assert_eq!(defaults.probe_delay_ms, 0);
+        let (_, paced) = parse_args_from(vec![
+            "--probe-soak".into(),
+            "--live".into(),
+            "127.0.0.1!564".into(),
+            "--domain".into(),
+            "mesh".into(),
+            "--probe-delay-ms".into(),
+            "10".into(),
+        ])
+        .expect("paced soak");
+        assert_eq!(paced.probe_delay_ms, 10);
+        assert!(parse_args_from(vec!["--probe-delay-ms".into(), "1001".into()]).is_err());
+        assert!(parse_args_from(vec!["--probe-delay-ms".into(), "nope".into()]).is_err());
+    }
 }

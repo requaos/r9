@@ -1,0 +1,63 @@
+# Node A: certified RBAC and export of the guest's real Fossil root.
+source [file join [file dirname [info script]] l2-common.tcl]
+fail_on {panic}
+fail_on {uart16550: WARNING: RX byte loss}
+fail_on {rc: .*syntax error}
+fail_on {mesh: certified export refused}
+fail_on {ramfs: *}
+fail_on {bind: *}
+fail_on {mkdir: *}
+fail_on {cp: *}
+
+proc tail_main {boot} {
+    global env
+    set aip $env(R9_A_IP)
+    set policy_key $env(R9_A_POLICY_KEY)
+    start_progress A "$env(R9_A_LOG).stages"
+
+    fresh_prompt prompt
+    puts stderr "A: ok prompt"
+    send "echo -n glenda > /dev/hostowner\r"
+    mesh_stage A hostowner-prompt {\n% }
+    send "$env(R9_RAMFS) -S ramfs\r"
+    mesh_stage A ramfs-prompt {\n% }
+    send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
+    mesh_stage A ramfs-mounted {\nramfs-ok\r}
+    mesh_stage A probe-prompt {\n% }
+    send "$env(R9_FACTOTUM) -P /mesh/profiles/server.conf -m /mnt < /mesh/keys/server.keyblob\r"
+    mesh_stage A factotum-prompt {\n% }
+    send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
+    mesh_stage A factotum {\nF-OK\r}
+    mesh_stage A rpc-prompt {\n% }
+    send "cd /mnt; echo -n 10 > /env/meshscale; echo CD-OK\r"
+    mesh_stage A cd {\nCD-OK\r}
+    send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $aip 255.255.0.0; cat /net/ipselftab; echo NET-OK\r"
+    mesh_stage A net {\nNET-OK\r}
+    load_file A $env(R9_A_USERS_HEX) /tmp/users.hex
+    load_file A $env(R9_A_USERS_SIG_HEX) /tmp/users.sig.hex
+    load_file A $env(R9_A_POLICY_HEX) /tmp/policy.hex
+    send "echo 'rbac-hex /tmp/policy.hex $policy_key /tmp/users.hex /tmp/users.sig.hex' >'#m/ctl'; echo RBAC-OK\r"
+    mesh_stage A policy {\nRBAC-OK\r}
+    send "meshviz --summary >/tmp/meshviz-summary && echo M-OK\r"
+    mesh_stage A meshviz {\nM-OK\r}
+    send "mkdir -p /tmp/publication/server && cp /mesh/publication/server/* /tmp/publication/server/ && cp /mesh/receipt /tmp/receipt && echo PUB-OK\r"
+    mesh_stage A publication {\nPUB-OK\r}
+    send "rc /mesh/export-b1.rc 564 'telemetry=mesh' &\r"
+    mesh_stage A announce-owner {mesh: announce ok}
+    send "rc /mesh/export-b2.rc 565 'telemetry=mesh' &\r"
+    mesh_stage A announce-auditor {mesh: announce ok}
+    send "rc /mesh/export-b3.rc 566 'telemetry=mesh' &\r"
+    mesh_stage A announce-denied {mesh: announce ok}
+    exec touch $env(R9_A_READY)
+
+    if {![wait_file $env(R9_B_FIRST)]} { return }
+    load_file A $env(R9_A_POLICY2_HEX) /tmp/policy2.hex
+    send "cp /mesh/policy-next /tmp/publication/server/policy && cp /mesh/receipt-next /tmp/receipt && hsha1sum /tmp/receipt /mesh/receipt-next\r"
+    mesh_stage A receipt-overlay {([0-9a-f]{40})[ \t]+/tmp/receipt\r*\n\1[ \t]+/mesh/receipt-next}
+    send "hsha1sum /tmp/publication/server/policy /mesh/policy-next\r"
+    mesh_stage A policy-overlay {([0-9a-f]{40})[ \t]+/tmp/publication/server/policy\r*\n\1[ \t]+/mesh/policy-next}
+    send "echo 'rbac-hex /tmp/policy2.hex $policy_key /tmp/users.hex /tmp/users.sig.hex' >'#m/ctl'; echo REQUOTA-OK\r"
+    mesh_stage A requota {\nREQUOTA-OK\r}
+    exec touch $env(R9_A_REQUOTED)
+    drain_until_stop 1
+}

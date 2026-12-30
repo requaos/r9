@@ -5754,6 +5754,7 @@ pub fn walk_with_deadline(
     nc.mnt_fid = Some(Arc::new(newfid));
     nc.devno = mnt.id;
     nc.untrusted_wire = c.untrusted_wire;
+    nc.export_reattached = c.export_reattached;
     nc.path = c.path.clone();
     nc.path.push(b'/');
     nc.path.extend_from_slice(name);
@@ -5777,6 +5778,7 @@ pub fn clone_chan(c: &Chan) -> Result<Chan> {
     nc.mnt_fid = Some(Arc::new(newfid));
     nc.devno = mnt.id;
     nc.untrusted_wire = c.untrusted_wire;
+    nc.export_reattached = c.export_reattached;
     nc.path = c.path.clone();
     Ok(nc)
 }
@@ -5807,6 +5809,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     nc.mnt_fid = c.mnt_fid.clone();
     nc.devno = mnt.id;
     nc.untrusted_wire = c.untrusted_wire;
+    nc.export_reattached = c.export_reattached;
     nc.path = c.path.clone();
     // Expose the clamped `iounit` through `#d/Nctl` so libdraw can size
     // its buffer without splitting a draw message across RPCs.
@@ -5915,6 +5918,7 @@ pub fn create_compound_with_deadline(
     nc.mnt_fid = Some(Arc::new(created.fid));
     nc.devno = mnt.id;
     nc.untrusted_wire = c.untrusted_wire;
+    nc.export_reattached = c.export_reattached;
     nc.path = c.path.clone();
     nc.path.push(b'/');
     nc.path.extend_from_slice(name);
@@ -5963,6 +5967,7 @@ pub fn create(c: &Chan, name: &[u8], mode: u32, perm: u32) -> Result<Chan> {
     nc.mnt_fid = Some(Arc::new(newfid));
     nc.devno = mnt.id;
     nc.untrusted_wire = c.untrusted_wire;
+    nc.export_reattached = c.export_reattached;
     nc.path = c.path.clone();
     nc.path.push(b'/');
     nc.path.extend_from_slice(name);

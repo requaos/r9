@@ -200,10 +200,18 @@ fn provision(out: &Path, domain_name: &str, gids: &[u64]) -> Result<(), String> 
     write(&out.join("b.cred.hex"), format!("{}\n", hex(&b_cred)).as_bytes())?;
     write(&out.join("req_groups.hex"), format!("{}\n", hex(&req_groups)).as_bytes())?;
 
-    let a_install =
-        format!("key proto=mesh_id dom={domain_name} role=server cred={}", hex(&a_cred));
-    let b_install =
-        format!("key proto=mesh_id dom={domain_name} role=client cred={}", hex(&b_cred));
+    let a_install = format!(
+        "key proto=mesh_id dom={domain_name} role=server issuer={issuer_id} serial={a_serial} cred={} !priv={} !sign={}",
+        hex(&a_cred),
+        hex(&a_static),
+        hex(&a_sign)
+    );
+    let b_install = format!(
+        "key proto=mesh_id dom={domain_name} role=client uid={b_uid} issuer={issuer_id} serial={b_serial} cred={} !priv={} !sign={}",
+        hex(&b_cred),
+        hex(&b_static),
+        hex(&b_sign)
+    );
     let crl_line =
         format!("key proto=mesh_crl dom={domain_name} path=/n/dom/{domain_name}/revoked.roar");
     write(&out.join("a.feed"), format!("{ca_line}\n{crl_line}\n{a_install}\n").as_bytes())?;
