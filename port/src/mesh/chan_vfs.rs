@@ -1710,6 +1710,18 @@ impl ChanVfs {
         if let Some(anchor) = &state.anchor {
             self.check_mount_chain(anchor)?;
         }
+        // A backend session that negotiated no FEAT_BURST_FENCED_WRITES
+        // cannot speak Tsync, and has nothing a barrier would wait for: each
+        // Twrite to it was answered before the next was sent.  The client's
+        // sync is already complete; refusing it left that client holding
+        // the fid open at every close of a written file.
+        if state.chan.dev == DEV_MNT
+            && state.chan.mnt_session().is_some_and(|mnt| {
+                mnt.negotiated_features() & crate::features::FEAT_BURST_FENCED_WRITES == 0
+            })
+        {
+            return Ok(());
+        }
         crate::namec::sync_chan(&state.chan)
     }
 
@@ -5574,6 +5586,34 @@ mod tests {
         vfs.clunk_fid(3, &mesh_dir);
         vfs.clunk_fid(2, &net);
         vfs.clunk_fid(1, &root);
+    }
+
+    /// A client that negotiated fenced writes closes a written file with a
+    /// Tsync, and keeps the fid if that is refused.  The exporter answered
+    /// it by syncing the backend, and a backend session without the feature
+    /// refused that sync itself: every close of a written file on a plain
+    /// service failed (boot-r9-canonical-export-rexec-x64, 2026-12-30).
+    /// Nothing is in flight on such a backend, so its sync is complete.
+    #[test]
+    fn a_sync_of_a_backend_that_cannot_speak_it_is_already_complete() {
+        let (mnt, mutations) = mock_mnt();
+        assert_eq!(mnt.negotiated_features() & crate::features::FEAT_BURST_FENCED_WRITES, 0);
+        let mut root_chan =
+            crate::devmnt::attach_as(&mnt, b"alice", b"").expect("attach mock root");
+        root_chan.export_reattached = true;
+        let mut vfs = ChanVfs::standalone(root_chan, true).expect("vfs over the plain mount");
+        let root = vfs.attach_fid(1, b"").expect("root");
+        let net = vfs.walk_fid(1, &root, 2, b"net").expect("net");
+        let mesh = vfs.walk_fid(2, &net, 3, b"mesh").expect("mesh");
+        let marker = vfs.walk_fid(3, &mesh, 4, b"marker").expect("marker");
+        vfs.sync_fid(4, &marker).expect("a plain backend has nothing to drain");
+        vfs.sync_fid_fenced(4, &marker, 7).expect("the same under a lease generation");
+        assert_eq!(
+            vfs.sync_fid_fenced(4, &marker, 0),
+            Err("mesh: invalid lease generation")
+        );
+        assert_eq!(vfs.sync_fid(9, &marker), Err("mesh: bad fid"));
+        assert_eq!(mutations.load(AtomicOrdering::SeqCst), 0);
     }
 
     #[test]
