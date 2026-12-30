@@ -1,5 +1,6 @@
 #!/amd64/bin/rc
-# Canonical export/rexec two-guest fixture: server half (guest A).
+# Canonical export/rexec two-guest fixture: server half (guest A).  The export is the
+# whole root (`root=/`, as every mesh gate's is); the tree under test is /tmp/export-root.
 # Inputs come from /is4 (staged into the runtime image from a fresh host
 # fixture run); no secret is ever printed or passed on argv.
 
@@ -84,19 +85,20 @@ if(~ $1 setup){
 	cp /is4/receipts/initial.ack /tmp/current || fail copy-ack
 
 	/amd64/bin/factotum -P /is4/profiles/server.conf -m /mnt < /is4/keys/server.keyblob || fail factotum
+	# A profile factotum keeps its one static key and PSK off the key ring, so
+	# ctl lists nothing; the mount above is what proves the profile loaded (the
+	# daemon exits before serving when Resident::load refuses it).
 	waitpath /mnt/factotum/rpc 30
-	if(! grep -s proto=mesh_id /mnt/factotum/ctl)
-		fail factotum-profile
 
 	bind -a '#l' /net || fail bind-loopback
 	bind -a '#I' /net || fail bind-ip
 	/amd64/bin/ip/ipconfig ether /net/ether0 add 169.254.9.1 255.255.0.0 || fail ipconfig
 
-	echo export 17011 cpu /mnt/factotum/rpc $user $uid 1 /tmp/pub-server /tmp/current /is4/witness.pub 'root=/tmp/export-root' 'mode=rw' >'#m/ctl' &
+	echo export 17011 cpu /mnt/factotum/rpc $user $uid 1 /tmp/pub-server /tmp/current /is4/witness.pub 'root=/' 'mode=rw' >'#m/ctl' &
 	sleep 1
 	waitport 17011 60
 
-	/amd64/bin/listen1 -t tcp!*!17009 /amd64/bin/rexexec dom=$domain service=rexec user=$user uid=$uid profile=cpu rpc=/mnt/factotum/rpc publication=/tmp/pub-server receipt=/tmp/current witness=$witness node_digest=$nodedigest epoch_floor=1 >/tmp/rexec-listen.log >[2=1] &
+	/amd64/bin/listen1 -t tcp!*!17009 /amd64/bin/rexexec 'dom='^$domain 'service=rexec' 'user='^$user 'uid='^$uid 'profile=cpu' 'rpc=/mnt/factotum/rpc' 'publication=/tmp/pub-server' 'receipt=/tmp/current' 'witness='^$witness 'node_digest='^$nodedigest 'epoch_floor=1' >/tmp/rexec-listen.log >[2=1] &
 	waitport 17009 60
 	echo $tag: SETUP-OK
 	exit 0

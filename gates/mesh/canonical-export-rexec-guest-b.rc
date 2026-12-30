@@ -7,6 +7,10 @@
 path=(/amd64/bin /bin)
 . /is4/meta.rc
 tag=ce-b
+# The export is the server's whole root (`root=/`), so each mount holds the tree under
+# test at its own path.
+exp=/tmp/n/exp/tmp/export-root
+exp2=/tmp/n/exp2/tmp/export-root
 
 fn fail {
 	echo $tag: FAIL $1
@@ -94,32 +98,32 @@ if(~ $1 setup){
 if(~ $1 export-initial){
 	mount_export 17011 cpu /mnt/factotum/rpc 169.254.9.1 /tmp/n/exp
 	sleep 1
-	expect_file /tmp/n/exp/base.txt base-file
-	expect_file /tmp/n/exp/sub/inner.txt nested-file
-	expect_file /tmp/n/exp/sub/union/from-a union-a
-	expect_file /tmp/n/exp/sub/union/from-b union-b
-	expect_file /tmp/n/exp/sub/mem/mem.txt nested-mem
-	echo -n created > /tmp/n/exp/new.txt || fail create
-	expect_file /tmp/n/exp/new.txt created
-	mkdir /tmp/n/exp/dir1 || fail mkdir-remote
-	echo -n inside > /tmp/n/exp/dir1/inside || fail write-inside
-	mv /tmp/n/exp/dir1/inside /tmp/n/exp/dir1/renamed || fail rename
-	expect_file /tmp/n/exp/dir1/renamed inside
-	chmod 600 /tmp/n/exp/new.txt || fail chmod
-	rm /tmp/n/exp/new.txt || fail remove
-	if(test -e /tmp/n/exp/new.txt)
+	expect_file $exp/base.txt base-file
+	expect_file $exp/sub/inner.txt nested-file
+	expect_file $exp/sub/union/from-a union-a
+	expect_file $exp/sub/union/from-b union-b
+	expect_file $exp/sub/mem/mem.txt nested-mem
+	echo -n created > $exp/new.txt || fail create
+	expect_file $exp/new.txt created
+	mkdir $exp/dir1 || fail mkdir-remote
+	echo -n inside > $exp/dir1/inside || fail write-inside
+	mv $exp/dir1/inside $exp/dir1/renamed || fail rename
+	expect_file $exp/dir1/renamed inside
+	chmod 600 $exp/new.txt || fail chmod
+	rm $exp/new.txt || fail remove
+	if(test -e $exp/new.txt)
 		fail remove-visible
-	if(cat /tmp/n/exp/missing >/dev/null >[2]/dev/null)
+	if(cat $exp/missing >/dev/null >[2]/dev/null)
 		fail missing-readable
 	echo $tag: EXPORT-OK
 	exit 0
 }
 
 if(~ $1 export-after-mutate){
-	if(test -e /tmp/n/exp/sub/union/from-late)
+	if(test -e $exp/sub/union/from-late)
 		fail late-bind-expanded-export
-	expect_file /tmp/n/exp/sub/union/from-a union-a
-	expect_file /tmp/n/exp/sub/union/from-b union-b
+	expect_file $exp/sub/union/from-a union-a
+	expect_file $exp/sub/union/from-b union-b
 	echo $tag: ISOLATION-OK
 	exit 0
 }
@@ -127,31 +131,31 @@ if(~ $1 export-after-mutate){
 if(~ $1 clients-rebind-ok){
 	mount_export 17011 cpu /tmp/f-parent/factotum/rpc 169.254.9.1 /tmp/n/exp2
 	sleep 1
-	expect_file /tmp/n/exp2/base.txt base-file
-	echo -n two > /tmp/n/exp2/two.txt || fail client2-write
-	expect_file /tmp/n/exp/two.txt two
-	echo -n one > /tmp/n/exp/one.txt || fail client1-write
-	expect_file /tmp/n/exp2/one.txt one
+	expect_file $exp2/base.txt base-file
+	echo -n two > $exp2/two.txt || fail client2-write
+	expect_file $exp/two.txt two
+	echo -n one > $exp/one.txt || fail client1-write
+	expect_file $exp2/one.txt one
 	echo rebind 1 169.254.9.1 17011 >'#m/ctl' || fail rebind
 	sleep 1
-	expect_file /tmp/n/exp2/base.txt base-file
-	echo -n rebound > /tmp/n/exp/rebound.txt || fail rebind-write
-	expect_file /tmp/n/exp2/rebound.txt rebound
+	expect_file $exp2/base.txt base-file
+	echo -n rebound > $exp/rebound.txt || fail rebind-write
+	expect_file $exp2/rebound.txt rebound
 	echo $tag: CLIENTS-REBIND-OK
 	exit 0
 }
 
 if(~ $1 demote){
-	expect_file /tmp/n/exp/base.txt base-file
-	if(echo -n blocked | tee /tmp/n/exp/after-demote.txt > /dev/null)
+	expect_file $exp/base.txt base-file
+	if(echo -n blocked | tee $exp/after-demote.txt > /dev/null)
 		fail write-allowed-after-demote
 	echo $tag: DEMOTE-OK
 	exit 0
 }
 
 if(~ $1 quota){
-	expect_file /tmp/n/exp/base.txt base-file
-	if(dd -if /dev/zero -of /tmp/n/exp/quota.bin -bs 4096 -count 1 >/tmp/quota.out >[2=1])
+	expect_file $exp/base.txt base-file
+	if(dd -if /dev/zero -of $exp/quota.bin -bs 4096 -count 1 >/tmp/quota.out >[2=1])
 		fail quota-not-enforced
 	echo $tag: QUOTA-OK
 	exit 0
@@ -194,7 +198,7 @@ if(~ $1 rexec-unauthorized){
 
 if(~ $1 start-leaf-active){
 	start_profile ada.conf ada.keyblob
-	expect_file /tmp/n/exp/base.txt base-file
+	expect_file $exp/base.txt base-file
 	{
 		/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo started > /tmp/rexec-leaf-active; while(true){ /amd64/bin/echo tick >> /tmp/rexec-leaf-active; sleep 1 }; /amd64/bin/echo done > /tmp/rexec-leaf-active.done' > /tmp/leaf-rx.out >[2]/tmp/leaf-rx.err
 		if(~ $status '')
@@ -211,7 +215,7 @@ if(~ $1 check-leaf-revoked){
 	wait_status /tmp/leaf-rx.status 40
 	st=`{cat /tmp/leaf-rx.status}
 	~ $st ZERO && fail leaf-rx-exit-zero
-	if(cat /tmp/n/exp/base.txt >/dev/null >[2]/dev/null)
+	if(cat $exp/base.txt >/dev/null >[2]/dev/null)
 		fail mount-readable-after-leaf-revoke
 	echo $tag: REV-LEAF-OK
 	exit 0
@@ -249,9 +253,9 @@ if(~ $1 check-uid-revoked){
 if(~ $1 negative-legacy){
 	if(/amd64/bin/rx -e -l $user -k 'profile=cpu' net!169.254.9.1!17009 /amd64/bin/echo legacy >/dev/null >[2]/dev/null)
 		fail rx-legacy-accepted
-	if(/amd64/bin/rexexec dom=$domain service=rexec user=$user uid=$uid profile=cpu rpc=/mnt/factotum/rpc publication=/tmp/pub-server receipt=/tmp/current witness=$witness node_digest=$nodedigest epoch_floor=1 crl=/tmp/legacy </dev/null >/dev/null >[2]/dev/null)
+	if(/amd64/bin/rexexec 'dom='^$domain 'service=rexec' 'user='^$user 'uid='^$uid 'profile=cpu' 'rpc=/mnt/factotum/rpc' 'publication=/tmp/pub-server' 'receipt=/tmp/current' 'witness='^$witness 'node_digest='^$nodedigest 'epoch_floor=1' 'crl=/tmp/legacy' </dev/null >/dev/null >[2]/dev/null)
 		fail rexexec-crl-accepted
-	if(/amd64/bin/rexexec dom=$domain service=rexec user=$user uid=$uid profile=cpu rpc=/mnt/factotum/rpc publication=/tmp/pub-server receipt=/tmp/current witness=$witness node_digest=$nodedigest epoch_floor=1 required_groups=cpu_access </dev/null >/dev/null >[2]/dev/null)
+	if(/amd64/bin/rexexec 'dom='^$domain 'service=rexec' 'user='^$user 'uid='^$uid 'profile=cpu' 'rpc=/mnt/factotum/rpc' 'publication=/tmp/pub-server' 'receipt=/tmp/current' 'witness='^$witness 'node_digest='^$nodedigest 'epoch_floor=1' 'required_groups=cpu_access' </dev/null >/dev/null >[2]/dev/null)
 		fail rexexec-groups-accepted
 	if(test -e /tmp/legacy-spawned)
 		fail legacy-spawned
