@@ -245,13 +245,15 @@ mod tests {
     }
 
     /// Check the slot size and the first-page guard at both arena boundaries,
-    /// including a 2 MiB-aligned base that is not a multiple of SLOT_BYTES.
+    /// including a page-aligned base that is not a multiple of SLOT_BYTES (the
+    /// host's block; a 2 MiB base is whole 64 KiB slots).
     #[test]
     fn a_slot_is_kstack_pages_and_its_first_page_is_the_guard() {
         assert_eq!(SLOT_BYTES, (KSTACK_PAGES * PAGE_SIZE_4K) as u64);
-        assert_eq!(SLOT_BYTES, 48 * 1024);
-        let base = 0xffff_ff00_0020_0000u64;
-        assert!(base.is_multiple_of(2 << 20));
+        assert_eq!(SLOT_BYTES, 64 * 1024);
+        assert!((2u64 << 20).is_multiple_of(SLOT_BYTES));
+        let base = 0xffff_ff00_0020_1000u64;
+        assert!(base.is_multiple_of(PAGE_SIZE_4K as u64));
         assert!(!base.is_multiple_of(SLOT_BYTES));
         let top = base + arena_bytes();
         assert!(is_guard_page(base, base), "the first slot's guard");
