@@ -80,6 +80,8 @@ pub struct DetailedMountRecord {
     pub spec: Vec<u8>,
     pub aname: Vec<u8>,
     pub mount_point: Vec<u8>,
+    /// `mount` labelled this entry with what it mounted; a `bind` never is.
+    pub labeled: bool,
 }
 
 /// The per-point union coordinator (route cache + soft-layer health).
@@ -857,6 +859,7 @@ impl Pgrp {
                     spec,
                     aname,
                     mount_point: point.to_vec(),
+                    labeled: entry.label.is_some(),
                 });
             }
         }

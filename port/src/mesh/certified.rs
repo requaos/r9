@@ -336,27 +336,10 @@ impl NamespaceBlueprint {
         let mounts = {
             let node = LockNode::new();
             let guard = pgrp.lock(&node);
-            guard
-                .detailed_mount_snapshot()
-                .into_iter()
-                // Replay only export storage, not caller control devices or
-                // services. The reconstructed root supplies the boot slash.
-                .filter(|record| match record.kind {
-                    crate::pgrp::MountRecordKind::LocalBind => true,
-                    crate::pgrp::MountRecordKind::DevAttach => record.spec.starts_with(b"#S"),
-                    crate::pgrp::MountRecordKind::Remote9p => {
-                        record.aname.is_empty() && chan_vfs::canonical_service_mount(&record.spec)
-                    }
-                })
-                .map(|record| NamespaceMount {
-                    mount_id: record.mount_id,
-                    mount_point: record.mount_point,
-                    flags: record.flags,
-                    kind: record.kind,
-                    spec: record.spec,
-                    aname: record.aname,
-                })
-                .collect()
+            // Replay only export storage, not caller control devices or services:
+            // chan_vfs::admit_mounts is that rule. The reconstructed root supplies
+            // the boot slash.
+            chan_vfs::admit_mounts(guard.detailed_mount_snapshot(), &slash_path)
         };
         Ok(NamespaceBlueprint { slash: slash_path, dot: dot_path, mounts })
     }

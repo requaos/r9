@@ -120,6 +120,85 @@ pub(crate) fn canonical_service_mount(spec: &[u8]) -> bool {
         .is_some_and(|name| is_valid_component(name))
 }
 
+/// Whether the blueprint keeps one of the caller's mount records as filed: every
+/// plain bind, a `#S` device attach, and the mount of a posted plain local service.
+/// An authenticated mount, or one whose pipe or socket the caller holds, has no
+/// source the worker could attach again.
+fn kept_mount(kind: MountRecordKind, spec: &[u8], aname: &[u8]) -> bool {
+    match kind {
+        MountRecordKind::LocalBind => true,
+        MountRecordKind::DevAttach => spec.starts_with(b"#S"),
+        MountRecordKind::Remote9p => aname.is_empty() && canonical_service_mount(spec),
+    }
+}
+
+/// Whether `path` is `point` or lies below it.
+fn at_or_below(path: &[u8], point: &[u8]) -> bool {
+    path == point || (path.starts_with(point) && path.get(point.len()) == Some(&b'/'))
+}
+
+/// The blueprint's mounts over the caller's exact records, in table order: every
+/// record [`kept_mount`] keeps, with a bind inside a kept service filed as the bind
+/// it is.
+///
+/// A `bind` of a directory that lives inside a mounted service arrives filed as that
+/// service: the bound channel has a mount session, so the table calls it `Remote9p`,
+/// unlabelled, its spec the path it was bound by.  Through a service the blueprint
+/// replays where the caller had it, that path names the same thing in the namespace
+/// the worker rebuilds, so there it is a bind of its path and is resolved against the
+/// rebuilt namespace like any other.  Through the caller's root service it does not:
+/// the rebuilt namespace has that service at `/` wherever the caller had it, so such
+/// a record is left as filed, and dropped as it always was.
+pub(crate) fn admit_mounts(
+    records: Vec<crate::pgrp::DetailedMountRecord>,
+    slash: &[u8],
+) -> Vec<NamespaceMount> {
+    // The record `reconstruct_namespace` takes as the rebuilt slash.
+    let relocated = if slash.is_empty() || slash == b"/" {
+        records.first().filter(|record| {
+            record.labeled
+                && record.mount_point == b"/root"
+                && record.flags & MORDER as u16 == MREPL as u16
+                && kept_mount(record.kind, &record.spec, &record.aname)
+        })
+    } else {
+        records.first()
+    };
+    let moved = |point: &[u8]| relocated.is_some_and(|root| at_or_below(point, &root.mount_point));
+    // The services the worker attaches again where the caller had them.
+    let stable: Vec<Vec<u8>> = records
+        .iter()
+        .filter(|record| {
+            record.kind == MountRecordKind::Remote9p
+                && kept_mount(record.kind, &record.spec, &record.aname)
+                && !moved(&record.mount_point)
+        })
+        .map(|record| record.mount_point.clone())
+        .collect();
+    records
+        .into_iter()
+        .filter_map(|record| {
+            let mut kind = record.kind;
+            if !record.labeled
+                && kind == MountRecordKind::Remote9p
+                && record.aname.is_empty()
+                && record.spec.first() == Some(&b'/')
+                && stable.iter().any(|point| at_or_below(&record.spec, point))
+            {
+                kind = MountRecordKind::LocalBind;
+            }
+            kept_mount(kind, &record.spec, &record.aname).then(|| NamespaceMount {
+                mount_id: record.mount_id,
+                mount_point: record.mount_point,
+                flags: record.flags,
+                kind,
+                spec: record.spec,
+                aname: record.aname,
+            })
+        })
+        .collect()
+}
+
 /// Reject every synthetic/control/runtime/unknown backend, including `#e`
 /// and `#s`, even when reached through a local bind, mount chain, pending
 /// open result, or pre-existing descriptor.
@@ -5513,4 +5592,148 @@ mod tests {
         }
     }
 
+}
+
+#[cfg(test)]
+mod admit_tests {
+    use super::{admit_mounts, MAFTER, MCREATE, MREPL};
+    use crate::dat::MBEFORE;
+    use crate::pgrp::{DetailedMountRecord, MountRecordKind};
+
+    fn rec(
+        id: u64,
+        point: &[u8],
+        flags: u16,
+        kind: MountRecordKind,
+        spec: &[u8],
+        labeled: bool,
+    ) -> DetailedMountRecord {
+        DetailedMountRecord {
+            mount_id: id,
+            flags,
+            kind,
+            spec: spec.to_vec(),
+            aname: Vec::new(),
+            mount_point: point.to_vec(),
+            labeled,
+        }
+    }
+
+    fn shape() -> Vec<DetailedMountRecord> {
+        vec![
+            // the launch base: its root service at /root, its /tmp posted
+            rec(1, b"/root", MREPL as u16, MountRecordKind::Remote9p, b"#s/boot", true),
+            rec(2, b"/tmp", (MREPL | MCREATE) as u16, MountRecordKind::Remote9p, b"#s/tmp", true),
+            // the canonical fixture: a union of two binds inside /tmp, then a
+            // ramfs it mounted over a pipe it holds
+            rec(3, b"/tmp/export-root/sub/union", MREPL as u16, MountRecordKind::Remote9p, b"/tmp/export-root/union-a", false),
+            rec(4, b"/tmp/export-root/sub/union", MAFTER as u16, MountRecordKind::Remote9p, b"/tmp/export-root/union-b", false),
+            rec(5, b"/tmp/export-root/sub/mem", (MREPL | MCREATE) as u16, MountRecordKind::Remote9p, b"#|/data1", true),
+            // the launch base's /bin members: binds through its root service
+            rec(6, b"/bin", MREPL as u16, MountRecordKind::Remote9p, b"/root/amd64/bin", false),
+            rec(7, b"/bin", MAFTER as u16, MountRecordKind::Remote9p, b"/root/rc/bin", false),
+            // control devices, a device bind, a plain bind
+            rec(8, b"/dev", MREPL as u16, MountRecordKind::DevAttach, b"#c", false),
+            rec(9, b"/n", MREPL as u16, MountRecordKind::LocalBind, b"/srv/child", false),
+            rec(10, b"/mnt", MBEFORE as u16, MountRecordKind::DevAttach, b"#S/sdF0/data", false),
+        ]
+    }
+
+    fn outline(mounts: &[super::NamespaceMount]) -> Vec<(u64, MountRecordKind, Vec<u8>)> {
+        mounts.iter().map(|m| (m.mount_id, m.kind, m.spec.clone())).collect()
+    }
+
+    #[test]
+    fn a_bind_inside_a_kept_service_is_filed_as_its_path() {
+        let mounts = admit_mounts(shape(), b"/");
+        assert_eq!(
+            outline(&mounts),
+            vec![
+                (1, MountRecordKind::Remote9p, b"#s/boot".to_vec()),
+                (2, MountRecordKind::Remote9p, b"#s/tmp".to_vec()),
+                (3, MountRecordKind::LocalBind, b"/tmp/export-root/union-a".to_vec()),
+                (4, MountRecordKind::LocalBind, b"/tmp/export-root/union-b".to_vec()),
+                (9, MountRecordKind::LocalBind, b"/srv/child".to_vec()),
+                (10, MountRecordKind::DevAttach, b"#S/sdF0/data".to_vec()),
+            ]
+        );
+        // the refiled binds keep their place, their point and their order bits
+        assert_eq!((mounts[2].mount_point.clone(), mounts[2].mount_id), (b"/tmp/export-root/sub/union".to_vec(), 3));
+        assert_eq!(mounts[3].flags, MAFTER as u16);
+        assert_eq!(mounts[2].flags, MREPL as u16);
+    }
+
+    #[test]
+    fn nothing_through_the_root_service_or_an_unkept_source_is_refiled() {
+        let mounts = admit_mounts(shape(), b"/");
+        // /root/amd64/bin and /root/rc/bin: filed as the root service, dropped as before
+        assert!(!mounts.iter().any(|m| m.spec.starts_with(b"/root")));
+        // the pipe the caller holds is not a posted service
+        assert!(!mounts.iter().any(|m| m.mount_point == b"/tmp/export-root/sub/mem"));
+        // and a control device never is
+        assert!(!mounts.iter().any(|m| m.mount_point == b"/dev"));
+    }
+
+    #[test]
+    fn a_labelled_mount_is_never_refiled_whatever_its_spec_names() {
+        let mut records = shape();
+        records.push(rec(11, b"/tmp/export-root/sub/union", MAFTER as u16, MountRecordKind::Remote9p, b"/tmp/export-root/union-c", true));
+        let mounts = admit_mounts(records, b"/");
+        assert!(!mounts.iter().any(|m| m.spec == b"/tmp/export-root/union-c"));
+    }
+
+    #[test]
+    fn a_bind_below_a_service_that_is_not_kept_is_left_as_filed() {
+        let records = vec![
+            rec(1, b"/root", MREPL as u16, MountRecordKind::Remote9p, b"#s/boot", true),
+            // a mount over a socket: not replayable, so nothing below it is either
+            rec(2, b"/net", MREPL as u16, MountRecordKind::Remote9p, b"#I/tcp/0/data", true),
+            rec(3, b"/n", MREPL as u16, MountRecordKind::Remote9p, b"/net/remote", false),
+            // nor below a service that is itself below the relocated root
+            rec(4, b"/root/srv", MREPL as u16, MountRecordKind::Remote9p, b"#s/s", true),
+            rec(5, b"/n2", MREPL as u16, MountRecordKind::Remote9p, b"/root/srv/x", false),
+        ];
+        let mounts = admit_mounts(records, b"/");
+        // the service under /root is admitted as filed, as it always was; it is
+        // no stable prefix, so the bind below it stays as filed and is dropped
+        assert_eq!(
+            outline(&mounts),
+            vec![
+                (1, MountRecordKind::Remote9p, b"#s/boot".to_vec()),
+                (4, MountRecordKind::Remote9p, b"#s/s".to_vec()),
+            ]
+        );
+        assert!(!mounts.iter().any(|m| m.spec == b"/net/remote" || m.spec == b"/root/srv/x"));
+    }
+
+    #[test]
+    fn a_chrooted_callers_first_mount_is_not_a_stable_prefix() {
+        // slash is not `/`: `reconstruct_namespace` takes the first record as the
+        // rebuilt root, wherever it was mounted
+        let mut records = shape();
+        records.remove(0);
+        let mounts = admit_mounts(records.clone(), b"/tmp");
+        // the first record, /tmp, is the rebuilt root: its binds are not refiled
+        assert!(!mounts.iter().any(|m| m.kind == MountRecordKind::LocalBind && m.spec.starts_with(b"/tmp")));
+        // and it is still the one record kept of the two that follow it
+        assert_eq!(mounts[0].mount_point, b"/tmp");
+        // with the whole root as slash the same records refile the binds
+        let mounts = admit_mounts(records, b"/");
+        assert!(mounts.iter().any(|m| m.kind == MountRecordKind::LocalBind && m.spec == b"/tmp/export-root/union-b"));
+    }
+
+    #[test]
+    fn a_prefix_is_a_path_component_not_a_string_start() {
+        let records = vec![
+            rec(1, b"/root", MREPL as u16, MountRecordKind::Remote9p, b"#s/boot", true),
+            rec(2, b"/tmp", MREPL as u16, MountRecordKind::Remote9p, b"#s/tmp", true),
+            rec(3, b"/n", MREPL as u16, MountRecordKind::Remote9p, b"/tmporary/x", false),
+        ];
+        assert_eq!(admit_mounts(records, b"/").len(), 2);
+    }
+
+    #[test]
+    fn an_empty_table_admits_nothing() {
+        assert!(admit_mounts(Vec::new(), b"/").is_empty());
+    }
 }

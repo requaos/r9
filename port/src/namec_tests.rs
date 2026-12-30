@@ -920,6 +920,50 @@ fn mount_labels_live_and_die_with_their_entries() {
     assert!(String::from_utf8(copy.ns_text(b"/")).unwrap().contains("mount  /srv/x /m spec"));
 }
 
+/// The exact records say which entries `mount` labelled and which a `bind` made:
+/// only a labelled one can name a service for the exporter to attach again.
+#[test]
+fn detailed_records_tell_a_labelled_mount_from_a_bind() {
+    let chan = |dev, devno: u32, path: u64, name: &[u8]| {
+        let mut c = Chan::new(dev, crate::dat::Qid { path, vers: 0, typ: 0x80 }, 0);
+        c.devno = devno;
+        c.path = name.to_vec();
+        c
+    };
+    let mut pg = Pgrp::new();
+    let n = chan(DEV_ROOT, 0, 9, b"/n");
+    let m = chan(DEV_ROOT, 0, 10, b"/m");
+    pg.bind(chan(DEV_ROOT, 0, 1, b"/a"), &n, pgrp::MREPL).unwrap();
+    pg.bind(chan(DEV_ROOT, 0, 2, b"/b"), &m, pgrp::MAFTER).unwrap();
+    let records = pg.detailed_mount_snapshot();
+    let outline = |records: &[pgrp::DetailedMountRecord]| {
+        records
+            .iter()
+            .map(|r| (r.mount_point.clone(), r.kind, r.labeled))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        outline(&records),
+        vec![
+            (b"/n".to_vec(), pgrp::MountRecordKind::LocalBind, false),
+            (b"/m".to_vec(), pgrp::MountRecordKind::LocalBind, false),
+        ]
+    );
+    assert_eq!((records[0].spec.as_slice(), records[1].flags), (b"/a".as_slice(), pgrp::MAFTER as u16));
+
+    // `mount` labels the newest entry with the mounted root's identity.
+    assert!(pg.label_mount(0, 2, b"#s/x", b""));
+    let records = pg.detailed_mount_snapshot();
+    assert_eq!(
+        outline(&records),
+        vec![
+            (b"/n".to_vec(), pgrp::MountRecordKind::LocalBind, false),
+            (b"/m".to_vec(), pgrp::MountRecordKind::Remote9p, true),
+        ]
+    );
+    assert_eq!((records[1].spec.clone(), records[1].aname.clone()), (b"#s/x".to_vec(), b"".to_vec()));
+}
+
 // ---------------------------------------------------------------------------
 // MCREATE enforcement on union mounts (chain.len() > 1)
 // ---------------------------------------------------------------------------
