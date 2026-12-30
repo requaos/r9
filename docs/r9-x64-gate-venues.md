@@ -480,6 +480,34 @@ verification and live HVF transport evidence under `target/gates/lb4-step5/`.
 | `boot-r9-mesh-two-vm-x64`, `boot-r9-mesh-discovery-x64`, `boot-r9-auth-x64` | `slirp-hostfwd` / `stream` (`x86_64-linux`) | `nix eval` plans verified for `x86_64-linux` (109–122 B boot strings, 1 deduplicated `r9Image`) | `port/src/mesh.rs:1278` (positive mounts) + `x86_64-linux`-only `iso-builder` (`grub2` unavailable on `aarch64-darwin`) |
 | `boot-r9-cpu-session-x64` | `stream` (`x86_64-linux`) | `nix eval` plan verified for `x86_64-linux` (2 images: cpu + terminal; 109 B boot string) | Not affected by `RootVfs` (uses userspace `cpusrv` on TCP 17010); venue-blocked on `aarch64-darwin` (`iso-builder` / `grub2` is `x86_64-linux`-only) |
 
+### The canonical export/rexec two-guest gate on Fossil roots (2026-12-30)
+
+`boot-r9-canonical-export-rexec-x64` was created for the canonical full-parity pass with the cpu manifest's tree staged as a boot module. At 234 MB that module overran the kernel's 64 MiB stash (`x86_64/src/l.S` `MODSTASHMAX` — the smoke gate's cpu leg above hit the same panic), and the gate ran nowhere, as its own entry in `docs/development/testing-and-ci.md` said. It now runs through the launch base as `boot-r9-smoke-x64` does: `gates/nix/canonical-export-rexec-x64.nix` gives each guest the cpu manifest's tree on its own Fossil root (512 MiB image, 96 MiB root budget, node A the `stream` server), the two `gates/mesh/canonical-export-rexec-{a,b}.tail` drivers replace the two `*.expect` ones, and `nix/gates/canonical-export-rexec-x64.sh` generates the fixture per run and stages it, with the two guest rc scripts, through the venue's `extraFiles` — the aarch64 Fossil-export gate's method. The per-run private keyblobs thereby enter the Nix store for the image build, as that gate's do; the ISO form kept them in a boot image. None enters argv or a log.
+
+Host: the x86_64 KVM host, `R9_ACCEL=kvm`, the tree `a32aaeb0` plus this change. Each run on fresh roots; wall clocks are the whole app, Nix's image build included.
+
+| Run | Wall s | Reached | Stopped at |
+|---|---|---|---|
+| 1 | — | node A booted from its Fossil root and typed its setup script | `rc: line 88: token '=': syntax error` |
+| 2 | 359 | node A: factotum serving, its RPC file present | `ce-a: FAIL factotum-profile` |
+| 3 | 454 | node A: `SETUP-OK`; node B: mounted, `base.txt` and `sub/inner.txt` read through the kernel exporter with the right bytes | `ce-b: FAIL content-…/sub/union/from-a` |
+| 4 | 400 | the same, the export being `root=/` | the same |
+
+**Defects of the fixture found and fixed** — every one older than this move, since neither guest script had ever been parsed by a real `rc`:
+
+- four `key=value` argument words were unquoted, and `rc` ends a word at a bare `=` (`'key='^$var` now); one negative check named `service=rexexec`, which would have been refused for the wrong reason (the plan's word is `service=rexec`). Both scripts now parse under `rc`'s own parser on the host.
+- the server grepped `proto=mesh_id` in its factotum's `ctl`. A `-P` profile factotum keeps its one static key and PSK out of the key ring (`factotum/src/proto/noise_ik/resident.rs` `Resident::load`), so `ctl` is empty by construction and the check could not pass; the mount is the proof it wanted.
+- the cpu manifest's tree already carries every program the scripts type; a first wrapper staged coreutils under fourteen of those names and so replaced the real `wc` with a binary that has no `wc` (`coreutils: unknown tool -c`).
+- the export is `root=/`, as every other mesh gate's is (their generated `export.rc`), and the client reads the tree under test at `<mount>/tmp/export-root`.
+
+**Where it stops — in the kernel, untouched.** The fixture's union is two binds of directories under `/tmp` (`union-a`, then `union-b` after it). On the launch base `/tmp` is a posted service, and a mount entry is recorded as that service whenever the mounted channel belongs to one, be it a `mount` or a `bind` (`port/src/pgrp.rs`, `detailed_mount_snapshot`: `Remote9p`, spec the channel's own path); the exporter's blueprint keeps a `Remote9p` record only when its spec names a posted `#s/` or `/srv/` service (`port/src/mesh/certified.rs`, `NamespaceBlueprint::capture`). So both union binds are dropped and the union's mount point stays the empty directory underneath — what node B reports. The nested `ramfs -m …/sub/mem` is likely of the same class and has not been reached (its check follows the union's). No check was removed or relaxed to get past it, and no kernel byte was changed; how a bind of a directory inside a posted service should be replayed is the owner's decision.
+
+**Also seen once, in a hand-driven pair rather than the gate:** node A's setup reached `mesh: announce ok` and did not print `SETUP-OK` for sixty seconds while its kernel printed `wedgedbg: fully idle — dumping (pipe-RPC wedge shape)`; none of the sixteen gate captures of the day holds that line. Recorded, not explained.
+
+**Not done:** the gate has no pass on any venue. The phases after `export-initial` (create/rename/remove, the union's isolation, two clients and rebind, `rx`/`rexexec`, the demotion, quota and revocation legs) have never executed on a guest, and are not claimed. The gate is in no CI workflow; TCG was not run here (CI owns that leg).
+
+Logs (x86_64 host): `target/gates/x64-verify-1229/` — `canonical-fossil{2,3,4}/` (`node-{a,b}.log`, each run's root images under `run.*/nodes/`), `canonical-keep/` (the ISO form's last boot and its kept `boot.iso`), and the single-guest probes under `probe-ce-a/`.
+
 ## LB-4 Step 7 — installer medium (2026-12-21)
 
 The two-stage installer medium landed as `boot-r9-installer` and
