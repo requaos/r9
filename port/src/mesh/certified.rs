@@ -4818,6 +4818,17 @@ impl ExportInstance {
     }
 }
 
+/// A frame began and its remainder did not arrive in the reader's wait again.
+/// The stream is mid-frame: a caller must close, never read on as if nothing
+/// had arrived.
+const STALLED: &str = "mesh: read stalled";
+
+/// Read one length-prefixed frame.  `timeout_ms` bounds the wait for the
+/// frame's first byte, and `mesh: read timeout` is returned only there: both
+/// callers take that error as "nothing arrived" and read again, so the stream
+/// has to be at a frame boundary when it is returned.  Once a byte is in hand
+/// the frame is read to its end, with `timeout_ms` more for the rest; a peer
+/// that stops halfway gets [`STALLED`].
 fn read_frame_timeout(
     io: &mut dyn MntIo,
     msize: u32,
@@ -4826,13 +4837,23 @@ fn read_frame_timeout(
     let mut prefix = [0u8; 4];
     let start = clock::now_ms();
     let mut read = 0usize;
+    let mut rest_deadline = u64::MAX;
     while read < prefix.len() {
-        if clock::now_ms().saturating_sub(start) > timeout_ms {
-            return Err("mesh: read timeout");
+        if read == 0 {
+            if clock::now_ms().saturating_sub(start) > timeout_ms {
+                return Err("mesh: read timeout");
+            }
+        } else if clock::now_ms() > rest_deadline {
+            return Err(STALLED);
         }
         match io.read_deadline(&mut prefix[read..], 100) {
             Ok(0) => return Err(DENIED),
-            Ok(n) => read += n as usize,
+            Ok(n) => {
+                if read == 0 {
+                    rest_deadline = clock::now_ms().saturating_add(timeout_ms);
+                }
+                read += n as usize;
+            }
             Err("connection timed out") | Err("mesh: read timeout") => continue,
             Err(e) => return Err(e),
         }
@@ -4845,8 +4866,8 @@ fn read_frame_timeout(
     frame[..4].copy_from_slice(&prefix);
     let mut got = 4usize;
     while got < size {
-        if clock::now_ms().saturating_sub(start) > timeout_ms {
-            return Err("mesh: read timeout");
+        if clock::now_ms() > rest_deadline {
+            return Err(STALLED);
         }
         match io.read_deadline(&mut frame[got..], 100) {
             Ok(0) => return Err(DENIED),
@@ -6273,6 +6294,139 @@ mod tests {
         fn read_some(&mut self, _buf: &mut [u8]) -> core::result::Result<u64, &'static str> {
             Ok(0)
         }
+    }
+
+    /// A wire with a clock.  A timed read moves the thread's tick counter to
+    /// the moment its next bytes arrive if that is within the read's wait, and
+    /// hands out all of them; otherwise the clock moves on by the wait and the
+    /// read times out.  An empty schedule is a peer that has gone quiet, or
+    /// one that closed when `eof` is set.
+    struct Wire {
+        /// `(time in ms, bytes)`, ascending in time.
+        schedule: std::collections::VecDeque<(u64, std::vec::Vec<u8>)>,
+        eof: bool,
+    }
+
+    impl Wire {
+        fn new(schedule: &[(u64, &[u8])]) -> Wire {
+            Wire {
+                schedule: schedule.iter().map(|(at, bytes)| (*at, bytes.to_vec())).collect(),
+                eof: false,
+            }
+        }
+    }
+
+    impl MntIo for Wire {
+        fn write_msg(&mut self, _buf: &[u8]) -> core::result::Result<u64, &'static str> {
+            Ok(0)
+        }
+
+        fn read_some(&mut self, _buf: &mut [u8]) -> core::result::Result<u64, &'static str> {
+            panic!("read_frame_timeout reads under a deadline")
+        }
+
+        fn read_deadline(
+            &mut self,
+            buf: &mut [u8],
+            timeout_ms: u64,
+        ) -> core::result::Result<u64, &'static str> {
+            let now = crate::clock::now_ms();
+            if let Some((at, bytes)) = self.schedule.front_mut()
+                && *at <= now + timeout_ms
+            {
+                if *at > now {
+                    crate::smp::test_hooks::set_ticks(*at);
+                }
+                let take = bytes.len().min(buf.len());
+                buf[..take].copy_from_slice(&bytes[..take]);
+                if take == bytes.len() {
+                    self.schedule.pop_front();
+                } else {
+                    bytes.drain(..take);
+                }
+                return Ok(take as u64);
+            }
+            if self.schedule.is_empty() && self.eof {
+                return Ok(0);
+            }
+            crate::smp::test_hooks::advance_ticks(timeout_ms);
+            Err("connection timed out")
+        }
+    }
+
+    /// A sealed frame of `len` bytes: the length prefix, a type byte, a tag.
+    fn sealed_frame(len: usize) -> std::vec::Vec<u8> {
+        let mut frame = (len as u32).to_le_bytes().to_vec();
+        frame.push(110);
+        frame.extend_from_slice(&[0x01, 0x00]);
+        frame.resize(len, 0x5a);
+        frame
+    }
+
+    const FRAME_MSIZE: u32 = crate::devmnt::DEFAULT_MSIZE;
+
+    /// The discovery gate's red (2026-12-30): the client's walk reached the
+    /// exporter 34 ms after the reader's second idle deadline and before the
+    /// read crossing it ended.  The reader consumed the prefix, then reported
+    /// `mesh: read timeout`; the loop read on from inside the frame, refused
+    /// it, and closed the mounted connection.
+    #[test]
+    fn a_frame_arriving_after_the_idle_deadline_is_read_whole() {
+        crate::smp::test_hooks::set_ticks(5_000);
+        let frame = sealed_frame(91);
+        let mut wire = Wire::new(&[(5_000 + 1_034, &frame)]);
+        let got = read_frame_timeout(&mut wire, FRAME_MSIZE, 1000).expect("the frame is read");
+        assert_eq!(got, frame);
+        assert!(wire.schedule.is_empty());
+    }
+
+    #[test]
+    fn a_frame_whose_prefix_straddles_the_idle_deadline_is_read_whole() {
+        crate::smp::test_hooks::set_ticks(5_000);
+        let frame = sealed_frame(91);
+        let mut wire = Wire::new(&[(5_000 + 1_034, &frame[..1]), (5_000 + 1_250, &frame[1..])]);
+        let got = read_frame_timeout(&mut wire, FRAME_MSIZE, 1000).expect("the frame is read");
+        assert_eq!(got, frame);
+        assert_eq!(crate::clock::now_ms(), 5_000 + 1_250);
+    }
+
+    #[test]
+    fn an_idle_reader_times_out_at_a_frame_boundary() {
+        crate::smp::test_hooks::set_ticks(9_000);
+        let mut wire = Wire::new(&[]);
+        assert_eq!(
+            read_frame_timeout(&mut wire, FRAME_MSIZE, 1000),
+            Err("mesh: read timeout")
+        );
+        assert_eq!(crate::clock::now_ms(), 9_000 + 1_100, "ten empty reads, then the deadline");
+        // Nothing was consumed: the next frame reads whole from its first byte.
+        let frame = sealed_frame(97);
+        wire.schedule.push_back((9_000 + 1_100, frame.clone()));
+        assert_eq!(read_frame_timeout(&mut wire, FRAME_MSIZE, 1000), Ok(frame));
+    }
+
+    #[test]
+    fn a_frame_that_stops_halfway_is_refused_within_the_wait_again() {
+        crate::smp::test_hooks::set_ticks(0);
+        let frame = sealed_frame(400);
+        let mut wire = Wire::new(&[(0, &frame[..200])]);
+        assert_eq!(
+            read_frame_timeout(&mut wire, FRAME_MSIZE, 1000),
+            Err("mesh: read stalled")
+        );
+        assert_eq!(
+            crate::clock::now_ms(),
+            1_100,
+            "the frame's wait again, to the end of the read that crosses it"
+        );
+    }
+
+    #[test]
+    fn a_peer_closing_inside_a_frame_is_refused() {
+        let frame = sealed_frame(40);
+        let mut wire = Wire::new(&[(0, &frame[..4])]);
+        wire.eof = true;
+        assert_eq!(read_frame_timeout(&mut wire, FRAME_MSIZE, 1000), Err(DENIED));
     }
 
     #[test]
