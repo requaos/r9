@@ -458,6 +458,22 @@ in `nix/launch/` with zero kernel edits.
 |---|---|---|---|
 | `boot-r9-mesh-two-vm-stream-crl-a64` (HVF) | run1 1216 s (cold commit-tagged kernel+initrd build), run2 67 s | node A ready 1.9 s / wall 16 s; node B ready 1.7–1.9 s / wall 10 s | **2× GREEN** (`6c38e857`); Fossil root on both nodes (slot 3, zero `paqfs...`), `mesh: bulkpage pager selftest ok`, `ramfs` + `factotum -s` + prompt-paced feed readback (4/4, 5/5), server-side CRL refusal (`mesh: bootstrap refused` ×3 on A), zero local factotum refusal, zero `hello from std`; expected diffs are Fossil/activation lines and `RAMFS-STARTED` prompt-sync echo |
 
+### The mesh discovery gate on the x86_64 KVM host: a read timeout inside a frame (2026-12-30)
+
+`boot-r9-mesh-discovery-x64` was green in CI's TCG leg and failed 5 times in 8 runs here under KVM at `a32aaeb0`, always at one line: after `discover: rebound mount=1`, `cat /n/remote/lib/namespace` answers `aeadloop: invalid sealed read or EOF (os error 1)` and the gate waits out `ROAM-OK` (122 s against a pass's 66–72 s).
+
+**Where it is.** With the exporter's connection job instrumented, the roam is four connections: the mount's first one, a standby the client closes cleanly, one more that carries no data, and the one to the server's new address (`169.254.9.11`) that carries the failing request. On that one the attach (174 B) and the rebind's reclaim (118 B) are read and answered within 8 ms; the reader then sits through a first idle timeout of 1100 ms, and in a failure its second read ends at 1034 ms and at 1056 ms in the two traced runs — not the 1100 ms an empty read takes — with `mesh: read timeout`, and the read after it refuses in 0 ms (`mesh certified export refused`). The loop detaches, the connection closes, and the client's sealed reader reports EOF. In the traced pass the same read returns the 91-byte walk whole at 995 ms and the rest of the exchange reads in 0–1 ms.
+
+**The cause.** `read_frame_timeout` (`port/src/mesh/certified.rs`) checked its deadline at the top of both of its loops, before asking whether anything had been read. A frame whose first bytes arrived after its 1000 ms idle deadline and before the 100 ms read crossing it ended was consumed, then reported as `mesh: read timeout`. Both callers take that error as "nothing arrived": the connection loop steps its deferred work and reads again, and the next read starts inside the frame, takes bytes of it for a length prefix, and refuses it. By the wire the server's stack ACKed the walk 1 ms after it arrived and FINned 2 ms later; nothing was held below the exporter. The driver sends the walk as soon as it sees the rebind marker, about 2.1 s after the rebind, which lands it 0–130 ms into the second read's crossing window — a pass before the deadline, a refusal after it.
+
+**The fix.** The idle timeout is returned only before a frame's first byte. Once a byte is in hand the frame is read to its end, with the same wait again for its remainder; a peer that stops halfway is refused with `mesh: read stalled`, which neither caller recovers from, and a peer that closes inside a frame is refused as before. The worst case stays bounded at two waits. Five host tests drive the reader over a wire with a clock (the SMP test tick hook): the frame arriving after the deadline, its prefix straddling it, an idle reader, a frame that stops halfway, and a peer that closes inside a frame; the first two and the stall fail on the old checks with the gate's own error.
+
+The client's own readers (`devmnt`'s `LocalExtReadIo`, `aead_loop`'s `read_reply`) fail closed on a timeout inside a message and tear the session down, so the exporter was the only reader that carried the continue-after-partial-read shape.
+
+**Reading the wire.** A capture is only conclusive packet by packet (seq, ack, length); a listing that groups a direction's packets into runs prints the run's first packet time, and an ACK followed 2.2 s later by the data reads as though the data came at once.
+
+**KVM results with the fix** — `a32aaeb0` and this change alone, `R9_ACCEL=kvm`, fresh images each run: `boot-r9-mesh-discovery-x64` passed 5 times in 5 runs (wall 63–176 s, the longest with its image build), where `a32aaeb0` alone had passed 3 times in 8. Captures in `target/gates/x64-verify-1229/disc-fix{1..5}/`. The TCG leg is CI's and was not run here.
+
 ### LB-4 Step 5 — gates stopped on kernel/venue blockers (not moved in `flake.nix`)
 
 Ten of the twelve Step 5 gates hit a single kernel blocker on the Fossil-root
