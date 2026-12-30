@@ -1597,7 +1597,7 @@ pub trait SealedHandles: Send + Sync {
     fn refresh_tokens(&self, token: [u8; 32]);
     /// Every fid with a live server handle (the reclaim replay set).
     fn active_fids(&self) -> Vec<u32>;
-    /// Forget a fid's handle/token after its `Tclunk` succeeded.
+    /// Forget a fid's handle/token once its `Tclunk` or `Tremove` was answered.
     fn forget(&self, fid: u32);
 }
 
@@ -5237,10 +5237,17 @@ impl Mnt {
         let mut body = Vec::new();
         pw32(&mut body, fid);
         let msg = tmsg(TREMOVE, tag, &body);
-        let reply = self.rpc(&msg, RREMOVE, tag)?;
-        RepCur::new(&reply[7..]).done()?;
+        let reply = self.transact_raw(&msg, tag)?;
+        // The fid left the session with that answer, refused or not: its handle
+        // goes here, as a clunked fid's does, or the next resume replays a
+        // reclaim for a fid the session no longer holds and the rebind fails.
         let node = LockNode::new();
         self.open_formats.lock(&node).remove(&fid);
+        if let Some(handles) = &self.sealed_handles {
+            handles.forget(fid);
+        }
+        Self::check_reply(&reply, RREMOVE, tag)?;
+        RepCur::new(&reply[7..]).done()?;
         Ok(())
     }
 
@@ -6444,6 +6451,98 @@ mod push_tests {
 
     fn park_one_tick() {
         std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    #[test]
+    fn a_removed_fid_leaves_the_reclaim_set_whether_or_not_the_remove_succeeds() {
+        // A peer that answers the one request it is sent, with the request's tag.
+        struct Peer {
+            sent: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+            reply: std::sync::Mutex<Vec<u8>>,
+            tagged: std::cell::Cell<bool>,
+        }
+        impl MntIo for Peer {
+            fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+                self.sent.lock().unwrap().push(buf.to_vec());
+                Ok(buf.len() as u64)
+            }
+            fn read_some(&mut self, out: &mut [u8]) -> Result<u64> {
+                let request = self.sent.lock().unwrap().last().cloned();
+                let Some(request) = request else { return Ok(0) };
+                let mut reply = self.reply.lock().unwrap();
+                if !self.tagged.replace(true) {
+                    reply[5] = request[5];
+                    reply[6] = request[6];
+                }
+                let n = out.len().min(reply.len());
+                out[..n].copy_from_slice(&reply[..n]);
+                reply.drain(..n);
+                Ok(n as u64)
+            }
+        }
+        struct Handles(std::sync::Mutex<Vec<(u32, [u8; 8], [u8; 32])>>);
+        impl SealedHandles for Handles {
+            fn handle(&self, fid: u32) -> Option<[u8; 8]> {
+                self.0.lock().unwrap().iter().find(|entry| entry.0 == fid).map(|entry| entry.1)
+            }
+            fn token(&self, fid: u32) -> Option<[u8; 32]> {
+                self.0.lock().unwrap().iter().find(|entry| entry.0 == fid).map(|entry| entry.2)
+            }
+            fn set_handle(&self, fid: u32, handle: [u8; 8]) {
+                self.0.lock().unwrap().iter_mut().find(|entry| entry.0 == fid).unwrap().1 = handle;
+            }
+            fn set_token(&self, fid: u32, token: [u8; 32]) {
+                let mut handles = self.0.lock().unwrap();
+                match handles.iter_mut().find(|entry| entry.0 == fid) {
+                    Some(entry) => entry.2 = token,
+                    None => handles.push((fid, [0; 8], token)),
+                }
+            }
+            fn refresh_tokens(&self, token: [u8; 32]) {
+                for (_, _, held) in self.0.lock().unwrap().iter_mut() {
+                    *held = token;
+                }
+            }
+            fn active_fids(&self) -> Vec<u32> {
+                self.0.lock().unwrap().iter().map(|entry| entry.0).collect()
+            }
+            fn forget(&self, fid: u32) {
+                self.0.lock().unwrap().retain(|entry| entry.0 != fid);
+            }
+        }
+        let removed = tmsg(RREMOVE, 0, &[]);
+        let mut ename = Vec::new();
+        msg::encode_body(&Msg::Rerror { ename: b"permission denied".to_vec() }, &mut ename).unwrap();
+        let refused = tmsg(RERROR, 0, &ename);
+        for reply in [&removed, &refused] {
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let handles = Arc::new(Handles(std::sync::Mutex::new(vec![
+                (4, [7; 8], [9; 32]),
+                (5, [8; 8], [9; 32]),
+            ])));
+            let mnt = Mnt::sealed_session(
+                Box::new(Peer {
+                    sent: sent.clone(),
+                    reply: std::sync::Mutex::new(reply.clone()),
+                    tagged: std::cell::Cell::new(false),
+                }),
+                Box::new(RecordIo(sent.clone())),
+                8192,
+                None,
+                None,
+                None,
+                Some(handles.clone()),
+                None,
+            );
+            // The answered error is the remove's own: a dropped reply would read differently.
+            assert_eq!(
+                mnt.remove(4).map_err(|e| e.to_string()),
+                if reply[4] == RERROR { Err("permission denied".to_string()) } else { Ok(()) },
+                "{reply:?}"
+            );
+            assert_eq!(mnt.sealed_handle_for_test(4), None);
+            assert_eq!(mnt.sealed_handle_for_test(5), Some([8; 8]));
+        }
     }
 
     #[test]
