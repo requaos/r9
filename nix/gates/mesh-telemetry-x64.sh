@@ -138,7 +138,8 @@ failure_logs() {
 }
 
 echo "== step 3/4: A policy+exporter and B meshviz live probe ($R9_ACCEL)"
-export R9_ISO R9_KERNEL="" R9_DTB="" R9_INITRD=""
+# The ISO is the boot medium here; the direct-kernel variables stay empty for the shared driver.
+export R9_ISO="$ISO" R9_KERNEL="" R9_DTB="" R9_INITRD=""
 export R9_QEMU R9_MACHINE="q35" R9_CPU R9_ACCEL
 export R9_NIC="virtio-net-pci-non-transitional"
 export R9_IPCONFIG="/amd64/bin/hipconfig"
