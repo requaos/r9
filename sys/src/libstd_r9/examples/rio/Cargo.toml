@@ -25,6 +25,6 @@ r9term-draw = { path = "../../../../../tools/r9term/crates/r9term-draw" }
 
 [profile.dev]
 panic = "abort"
-opt-level = 1
+opt-level = 3
 debug = 0
 strip = "none"

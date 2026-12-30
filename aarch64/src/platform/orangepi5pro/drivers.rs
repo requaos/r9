@@ -102,6 +102,21 @@ impl Mmio {
         // aligned; the volatile write is the MMIO-volatility floor.
         unsafe { write_volatile(p as *mut u64, val) }
     }
+
+    /// Copy a 4-byte-aligned byte slice into a mapped memory-like block.
+    pub fn write_bytes(&self, off: usize, data: &[u8]) {
+        let end = off.checked_add(data.len()).expect("mmio bulk write offset overflow");
+        assert!(
+            end <= self.range.size(),
+            "mmio bulk write outside mapped block ({off:#x}..{end:#x}, size {:#x})",
+            self.range.size()
+        );
+        let p = self.addr(off, 4);
+        // SAFETY: p lies inside this mapped range, `data.len()` bytes fit by
+        // the bounds check above, and `data` is a caller buffer distinct from
+        // the mapped range.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), p as *mut u8, data.len()) };
+    }
 }
 
 pub fn map_block(id: &'static str, base: u64, len: usize) -> Result<Mmio> {
@@ -423,6 +438,40 @@ impl drivers::xhci::XhciDma for OpiDma {
     }
 }
 
+#[cfg(any(test, feature = "drv-usb-hid"))]
+impl drivers::ohci::OhciDma for OpiDma {
+    fn alloc(&mut self, size: usize) -> Result<usize> {
+        Ok(self.alloc_store(size.max(1))?.id)
+    }
+    fn phys(&self, buf: usize) -> u64 {
+        self.find_id(buf).map_or(0, |a| a.phys)
+    }
+    fn write32(&mut self, buf: usize, off: usize, val: u32) {
+        let _ = self.write_bytes_at(buf, off, &val.to_le_bytes());
+    }
+    fn read32(&self, buf: usize, off: usize) -> u32 {
+        let mut bytes = [0u8; 4];
+        let _ = self.read_bytes_at(buf, off, &mut bytes);
+        u32::from_le_bytes(bytes)
+    }
+    fn write_bytes(&mut self, buf: usize, off: usize, data: &[u8]) {
+        let _ = self.write_bytes_at(buf, off, data);
+    }
+    fn read_bytes(&self, buf: usize, off: usize, out: &mut [u8]) {
+        let _ = self.read_bytes_at(buf, off, out);
+    }
+    fn sync_for_device(&mut self, buf: usize, off: usize, len: usize) {
+        if let Ok(alloc) = self.find_id(buf) {
+            self.sync_phys(alloc.phys + off as u64, len);
+        }
+    }
+    fn sync_for_cpu(&mut self, buf: usize, off: usize, len: usize) {
+        if let Ok(alloc) = self.find_id(buf) {
+            self.sync_phys(alloc.phys + off as u64, len);
+        }
+    }
+}
+
 #[cfg(any(test, feature = "drv-sdhci"))]
 impl drivers::sdhci::SdhciDma for OpiDma {
     fn prepare_dma(&self, buf: &[u8], _dir: drivers::sdhci::DmaDirection) -> Result<u64> {
@@ -611,6 +660,16 @@ impl drivers::sdhci::SdhciRegs for Mmio {
     fn write16(&self, off: usize, val: u16) {
         Mmio::write16(self, off, val)
     }
+    fn read32(&self, off: usize) -> u32 {
+        Mmio::read32(self, off)
+    }
+    fn write32(&self, off: usize, val: u32) {
+        Mmio::write32(self, off, val)
+    }
+}
+
+#[cfg(any(test, feature = "drv-usb-hid"))]
+impl drivers::ohci::OhciRegs for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
     }

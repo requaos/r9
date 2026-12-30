@@ -75,6 +75,7 @@ pub const NODE_MALI_DISPLAY_MODE: u8 = 0x33;
 pub const NODE_MALI_DISPLAY_EDID: u8 = 0x34;
 pub const NODE_MALI_DISPLAY_PRESENT: u8 = 0x35;
 pub const NODE_MALI_DISPLAY_DAMAGE: u8 = 0x36;
+pub const NODE_MALI_DISPLAY_RELEASE: u8 = 0x3d;
 pub const NODE_MALI_CTXDIR: u8 = 0x37;
 pub const NODE_MALI_CTL: u8 = 0x38;
 pub const NODE_MALI_CMD: u8 = 0x39;
@@ -1648,6 +1649,12 @@ pub trait MaliDisplayBackend {
     fn damage(&mut self, _rect: MaliRect) -> Result<()> {
         Err(MALI_DISPLAY_NOT_IMPLEMENTED)
     }
+    /// Wait until the display has released the presented buffer carrying
+    /// `fence` (scanout no longer owns it).  The default fails closed: a GPU
+    /// completion fence alone is not display release.
+    fn wait_release(&mut self, _fence: u64) -> Result<()> {
+        Err(MALI_DISPLAY_NOT_IMPLEMENTED)
+    }
 }
 
 struct MaliContext {
@@ -1697,6 +1704,7 @@ fn mali_display_node(node: u8) -> bool {
             | NODE_MALI_DISPLAY_EDID
             | NODE_MALI_DISPLAY_PRESENT
             | NODE_MALI_DISPLAY_DAMAGE
+            | NODE_MALI_DISPLAY_RELEASE
     )
 }
 
@@ -1839,6 +1847,7 @@ impl MaliDevice {
                     (b"edid".as_slice(), NODE_MALI_DISPLAY_EDID),
                     (b"present".as_slice(), NODE_MALI_DISPLAY_PRESENT),
                     (b"damage".as_slice(), NODE_MALI_DISPLAY_DAMAGE),
+                    (b"release".as_slice(), NODE_MALI_DISPLAY_RELEASE),
                 ] {
                     append_stat_record(&mut listing, name, qid_path(0, child), QTFILE)?;
                 }
@@ -1891,6 +1900,7 @@ impl MaliDevice {
                     b"edid" => NODE_MALI_DISPLAY_EDID,
                     b"present" => NODE_MALI_DISPLAY_PRESENT,
                     b"damage" => NODE_MALI_DISPLAY_DAMAGE,
+                    b"release" => NODE_MALI_DISPLAY_RELEASE,
                     _ => return Err("devgpu: no such file"),
                 };
                 (qid_path(0, child), QTFILE)
@@ -2088,6 +2098,26 @@ impl MaliDevice {
                         .as_mut()
                         .ok_or(MALI_DISPLAY_NOT_BOUND)?
                         .present(&MaliPresent { slot, fence })?;
+                    return Ok(buf.len() as u64);
+                }
+                NODE_MALI_DISPLAY_RELEASE => {
+                    let text = core::str::from_utf8(buf)
+                        .map_err(|_| "devgpu: Mali release request is text")?;
+                    let mut words = text.split_ascii_whitespace();
+                    if words.next() != Some("wait") {
+                        return Err("devgpu: Mali release wait takes a fence");
+                    }
+                    let fence = words
+                        .next()
+                        .and_then(|w| parse_dec_u64(w.as_bytes()))
+                        .ok_or("devgpu: Mali release wait takes a fence")?;
+                    if fence == 0 || words.next().is_some() {
+                        return Err("devgpu: Mali release wait takes a fence");
+                    }
+                    self.display
+                        .as_mut()
+                        .ok_or(MALI_DISPLAY_NOT_BOUND)?
+                        .wait_release(fence)?;
                     return Ok(buf.len() as u64);
                 }
                 NODE_MALI_DISPLAY_DAMAGE => {
@@ -2392,6 +2422,7 @@ impl MaliDevice {
             NODE_MALI_DISPLAY_EDID => b"edid",
             NODE_MALI_DISPLAY_PRESENT => b"present",
             NODE_MALI_DISPLAY_DAMAGE => b"damage",
+            NODE_MALI_DISPLAY_RELEASE => b"release",
             NODE_MALI_CTXDIR => b".",
             NODE_MALI_CTL => b"ctl",
             NODE_MALI_CMD => b"cmd",
@@ -4998,6 +5029,7 @@ fn is_mali_node(node: u8) -> bool {
             | NODE_MALI_DISPLAY_EDID
             | NODE_MALI_DISPLAY_PRESENT
             | NODE_MALI_DISPLAY_DAMAGE
+            | NODE_MALI_DISPLAY_RELEASE
             | NODE_MALI_CTXDIR
             | NODE_MALI_CTL
             | NODE_MALI_CMD

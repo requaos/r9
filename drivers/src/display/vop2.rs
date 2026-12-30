@@ -28,6 +28,7 @@ pub const REG_DSP_IF_EN: usize = 0x028;
 pub const REG_DSP_IF_CTRL: usize = 0x02c;
 pub const REG_DSP_IF_POL: usize = 0x030;
 pub const REG_SYS_PD_CTRL: usize = 0x034;
+pub const REG_SYS_VAR_FREQ_CTRL: usize = 0x038;
 pub const REG_VP_LINE_FLAG0: usize = 0x070;
 pub const REG_SYS0_INT_EN: usize = 0x080;
 pub const REG_SYS0_INT_CLR: usize = 0x084;
@@ -43,12 +44,18 @@ pub const REG_VP_INT_RAW_STATUS0: usize = 0x0AC;
 pub const OVL_CTRL: usize = 0x600;
 pub const OVL_LAYER_SEL: usize = 0x604;
 pub const OVL_PORT_SEL: usize = 0x608;
+pub const CLUSTER0_MIX_SRC_COLOR_CTRL: usize = 0x610;
+pub const CLUSTER0_MIX_DST_COLOR_CTRL: usize = 0x614;
+pub const CLUSTER0_MIX_SRC_ALPHA_CTRL: usize = 0x618;
+pub const CLUSTER0_MIX_DST_ALPHA_CTRL: usize = 0x61c;
+pub const HDR0_SRC_COLOR_CTRL: usize = 0x6c0;
 
 pub const VP0_BASE: usize = 0x0C00;
 pub const VP_DSP_CTRL: usize = 0x00;
 pub const VP_MIPI_CTRL: usize = 0x04;
 pub const VP_CLK_CTRL: usize = 0x0C;
 pub const VP_DSP_BG: usize = 0x2C;
+pub const VP_PRE_SCAN_HTIMING: usize = 0x30;
 pub const VP_POST_DSP_HACT_INFO: usize = 0x34;
 pub const VP_POST_DSP_VACT_INFO: usize = 0x38;
 pub const VP_POST_SCL_FACTOR_YRGB: usize = 0x3C;
@@ -58,6 +65,8 @@ pub const VP_DSP_HACT_ST_END: usize = 0x4C;
 pub const VP_DSP_VTOTAL_VS_END: usize = 0x50;
 pub const VP_DSP_VACT_ST_END: usize = 0x54;
 
+pub const VP_BG_MIX_CTRL: usize = 0x6E0;
+pub const CLUSTER_DLY_NUM: usize = 0x6F0;
 pub const CLUSTER0_BASE: usize = 0x1000;
 pub const CLUSTER_WIN_CTRL0: usize = 0x00;
 pub const CLUSTER_WIN_CTRL1: usize = 0x04;
@@ -69,7 +78,24 @@ pub const CLUSTER_WIN_DSP_INFO: usize = 0x24;
 pub const CLUSTER_WIN_DSP_ST: usize = 0x28;
 pub const CLUSTER_WIN_SCL_FACTOR_YRGB: usize = 0x30;
 pub const CLUSTER_WIN_TRANSFORM_OFFSET: usize = 0x3C;
+pub const CLUSTER_WIN_AFBCD_CTRL: usize = 0x6C;
 pub const CLUSTER_CTRL: usize = 0x100;
+
+pub const ESMART0_BASE: usize = 0x1800;
+pub const SMART_CTRL0: usize = 0x00;
+pub const SMART_CTRL1: usize = 0x04;
+pub const SMART_AXI_CTRL: usize = 0x08;
+pub const ESMART_REGION0_CTRL: usize = 0x10;
+pub const ESMART_REGION0_YRGB_MST: usize = 0x14;
+pub const ESMART_REGION0_VIR: usize = 0x1C;
+pub const ESMART_REGION0_ACT_INFO: usize = 0x20;
+pub const ESMART_REGION0_DSP_INFO: usize = 0x24;
+pub const ESMART_REGION0_DSP_ST: usize = 0x28;
+pub const ESMART_REGION0_SCL_CTRL: usize = 0x30;
+pub const ESMART_REGION0_SCL_FACTOR_YRGB: usize = 0x34;
+pub const ESMART_REGION0_SCL_OFFSET: usize = 0x3C;
+pub const SMART_COLOR_KEY_CTRL: usize = 0xD0;
+pub const SMART_DLY_NUM: usize = 0x6F8;
 
 pub const VOP_VERSION_RK3588_LEGACY: u32 = 0x4015_8023; // rockchip_drm_vop2.h RK3568 (documentation)
 pub const VOP_VERSION_RK3588: u32 = 0x4017_6786;
@@ -119,6 +145,11 @@ pub trait Vop2Platform {
     fn reset(&mut self) -> Result<()>;
     /// Write HDMI0 sync polarity into the RK3588 VO1_GRF (bits 6:5).
     fn set_hdmi0_sync_polarity(&mut self, hsync_pos: bool, vsync_pos: bool) -> Result<()>;
+    /// Switch VOP0 DCLK to the HDMI PHY pixel clock once the PHY PLL is up.
+    fn set_dclk_hdmiphy(&mut self) -> Result<()> { Ok(()) }
+    /// Pulse the video-port DCLK reset after programming timing/plane.
+    fn reset_dclk(&mut self) -> Result<()> { Ok(()) }
+    fn delay_us(&mut self, _us: u32) {}
     fn disable_clocks(&mut self) {}
 }
 
@@ -130,6 +161,10 @@ pub trait FrameMemory {
     /// Flush CPU writes to a scanout buffer before the display engine reads it.
     fn sync_for_device(&mut self, _phys: u64) -> Result<()> {
         Ok(())
+    }
+    /// Flush the byte range `[offset, offset + len)` of a scanout buffer.
+    fn sync_range(&mut self, phys: u64, _offset: usize, _len: usize) -> Result<()> {
+        self.sync_for_device(phys)
     }
 }
 
@@ -191,6 +226,8 @@ struct PendingFlip {
     phys: u64,
     out_fence: Option<u32>,
     deadline_ns: u64,
+    /// Region changed in this frame; `None` means unknown/full.
+    dirty: Option<Rect>,
 }
 
 /// Compute the RK3588 VOP2 VP0 timing programming values for `mode`.
@@ -222,13 +259,14 @@ pub fn timing_registers(mode: &Mode) -> Result<Vop2Timing> {
         hact_st_end: (hact_st << 16) | hact_end,
         vtotal_vs_end: (vtotal << 16) | u32::from(mode.vsync),
         vact_st_end: (vact_st << 16) | vact_end,
-        // rk3588_calc_cru_cfg HDMI path: dclk_rate = pixel clock,
-        // dclk_core_rate = pixel clock / 4 -> DCLK_CORE_DIV = 2, OUT_DIV = 0;
-        // if_pixclk_div = 2 (ilog2=1 at bit 18), if_dclk_div = 4 (ilog2=2 at 17:16).
-        vp_clk_ctrl: 0x2,
+        // Linux's working RK3588 1080p dump has VP_CLK_CTRL = 0x0e:
+        // DCLK_CORE_DIV = 2, DCLK_OUT_DIV = 3 (the reset default; HDMI
+        // non-DSC leaves DCLK_OUT_DIV untouched).
+        vp_clk_ctrl: 0x0e,
         dsp_if_ctrl: HDMI0_PCLK_DIV | (2 << 16),
         dsp_if_en_bits: HDMI0_IF_EN,
         dsp_if_pol_bit: CFG_DONE_CFG_DONE_IMD,
+        // Linux's working RK3588 1080p dump has VP_DSP_CTRL = 0x0f (AAAA).
         vp_dsp_ctrl: VP_OUT_MODE_AAAA,
         dclk_khz: mode.pixel_clock_khz,
     })
@@ -238,7 +276,10 @@ fn pack_xrgb(rgba: u32) -> u32 {
     let r = (rgba >> 24) & 0xFF;
     let g = (rgba >> 16) & 0xFF;
     let b = (rgba >> 8) & 0xFF;
-    (r << 16) | (g << 8) | b
+    // VOP2's ARGB8888 format passes the alpha byte through the cluster mix;
+    // keep scanout pixels opaque so an unused Plan 9 alpha does not make the
+    // window transparent.
+    0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
 fn clipped_dimensions(mode: &Mode, fb: &Framebuffer2D) -> (i32, i32) {
@@ -265,15 +306,15 @@ fn copy_rect<M: FrameMemory>(
     if width <= 0 || area.dy() <= 0 {
         return Ok(());
     }
-    let mut row = Vec::with_capacity(width as usize * 4);
+    let width = width as usize;
+    let mut row = Vec::with_capacity(width * 4);
+    row.resize(width * 4, 0u8);
     let src_stride = fb.width() as usize;
     let dst_stride = buffer.stride as usize;
     for y in area.min.y..area.max.y {
-        row.clear();
-        let src_row = y as usize * src_stride;
-        for x in area.min.x..area.max.x {
-            let rgba = fb.pixels().get(src_row + x as usize).copied().unwrap_or(0);
-            row.extend_from_slice(&pack_xrgb(rgba).to_le_bytes());
+        let src_at = y as usize * src_stride + area.min.x as usize;
+        for (slot, &rgba) in row.chunks_exact_mut(4).zip(&fb.pixels()[src_at..src_at + width]) {
+            slot.copy_from_slice(&pack_xrgb(rgba).to_le_bytes());
         }
         let offset = y as usize * dst_stride + area.min.x as usize * 4;
         mem.write_row(buffer.phys, offset, &row)?;
@@ -297,7 +338,7 @@ fn blend_xrgb(dst: u32, src_rgba: u32) -> u32 {
     let dg = (dst >> 8) & 0xFF;
     let db = dst & 0xFF;
     let blend = |s: u32, d: u32| ((s * a + d * (255 - a) + 127) / 255) & 0xFF;
-    (blend(sr, dr) << 16) | (blend(sg, dg) << 8) | blend(sb, db)
+    0xFF00_0000 | (blend(sr, dr) << 16) | (blend(sg, dg) << 8) | blend(sb, db)
 }
 
 fn draw_cursor<M: FrameMemory>(
@@ -334,23 +375,45 @@ fn draw_cursor<M: FrameMemory>(
     Ok(())
 }
 
-/// Copy the complete source framebuffer into `buffer`, clipped to the source
-/// framebuffer and active mode, then draw the software cursor on top. Previous
-/// cursor pixels are naturally restored by the complete copy.
+/// Copy the requested region of the source framebuffer into `buffer`, then
+/// draw the software cursor on top. Returns the row range written.
 fn compose<M: FrameMemory>(
     mode: &Mode,
     buffer: BufferConfig,
     fb: &Framebuffer2D,
     cursor: Option<&Cursor>,
     mem: &mut M,
-) -> Result<()> {
-    if let Some(area) = full_clip(mode, fb) {
+    copy_area: Option<Rect>,
+) -> Result<Option<(u32, u32)>> {
+    let mut rows: Option<(u32, u32)> = None;
+    if let Some(area) = copy_area
+        && area.dx() > 0
+        && area.dy() > 0
+    {
         copy_rect(mem, buffer, fb, area)?;
+        rows = Some((area.min.y.max(0) as u32, area.max.y.max(0) as u32));
     }
     if let Some(c) = cursor {
         draw_cursor(mem, buffer, mode, c)?;
+        if let Some(rect) = cursor_rect(c, mode) {
+            let top = rect.min.y.max(0) as u32;
+            let bottom = rect.max.y.max(0) as u32;
+            rows = Some(match rows {
+                Some((t, b)) => (t.min(top), b.max(bottom)),
+                None => (top, bottom),
+            });
+        }
     }
-    Ok(())
+    Ok(rows)
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    Rect::from_coords(
+        a.min.x.min(b.min.x),
+        a.min.y.min(b.min.y),
+        a.max.x.max(b.max.x),
+        a.max.y.max(b.max.y),
+    )
 }
 
 fn validate_buffer(buffer: BufferConfig, mode: &Mode) -> Result<()> {
@@ -394,6 +457,9 @@ pub struct Vop2Display<M: Vop2Mmio, P: Vop2Platform> {
     front: usize,
     front_phys: u64,
     pending: Option<PendingFlip>,
+    /// Region changed in the frame currently on the front buffer; `None`
+    /// means unknown/full.
+    last_frame_dirty: Option<Rect>,
     vblank_seq: u32,
     last_vblank_ns: u64,
     last_signaled_fence: Option<u32>,
@@ -411,6 +477,7 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
             front: 0,
             front_phys: 0,
             pending: None,
+            last_frame_dirty: None,
             vblank_seq: 0,
             last_vblank_ns: 0,
             last_signaled_fence: None,
@@ -440,6 +507,9 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         self.mmio.write32(REG_SYS0_INT_EN, bus_err);
         self.mmio.write32(REG_SYS1_INT_CLR, bus_err);
         self.mmio.write32(REG_SYS1_INT_EN, bus_err);
+        // line_flag_or_en / almost_full_or_en for VP0.
+        let var = self.mmio.read32(REG_SYS_VAR_FREQ_CTRL);
+        self.mmio.write32(REG_SYS_VAR_FREQ_CTRL, var | (1 << 20) | (1 << 28));
     }
 
     fn enable_vblank_irq(&self) {
@@ -450,23 +520,28 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
     }
 
     fn program_plane(&self, mode: &Mode, buffer: BufferConfig) {
-        let base = CLUSTER0_BASE;
+        let base = ESMART0_BASE;
         let act = ((u32::from(mode.vactive) - 1) << 16) | (u32::from(mode.hactive) - 1);
-        // Cluster0-win0: VOP2_FMT_ARGB8888 (0), linear, RB_SWAP=0.
-        self.mmio.write32(base + CLUSTER_WIN_CTRL0, 0);
-        self.mmio.write32(base + CLUSTER_WIN_CTRL1, 0);
-        // RK3588 Cluster0 AXI read ids: bus 0, yrgb 2, uv 3.
-        self.mmio.write32(base + CLUSTER_WIN_CTRL2, 2 | (3 << 5));
-        self.mmio.write32(base + CLUSTER_WIN_YRGB_MST, buffer.phys as u32);
-        self.mmio.write32(base + CLUSTER_WIN_YRGB_VIR, buffer.stride / 4);
-        self.mmio.write32(base + CLUSTER_WIN_ACT_INFO, act);
-        self.mmio.write32(base + CLUSTER_WIN_DSP_INFO, act);
-        self.mmio.write32(base + CLUSTER_WIN_DSP_ST, 0);
-        self.mmio.write32(base + CLUSTER_WIN_SCL_FACTOR_YRGB, 0);
-        self.mmio.write32(base + CLUSTER_WIN_TRANSFORM_OFFSET, 0);
-        // Linear XRGB8888 + window enable.
-        self.mmio.write32(base + CLUSTER_WIN_CTRL0, 1);
-        self.mmio.write32(base + CLUSTER_CTRL, 1);
+        // Ensure the Cluster0 path is disabled; scanout uses linear Esmart0.
+        self.mmio.write32(CLUSTER0_BASE + CLUSTER_WIN_CTRL0, 0);
+        self.mmio.write32(CLUSTER0_BASE + CLUSTER_CTRL, 0);
+        // Esmart0 linear ARGB8888 (format code 0), no RB swap, no CSC.
+        self.mmio.write32(base + SMART_CTRL0, 0);
+        // RK3588 Esmart0 AXI read ids: yrgb 0x0a, uv 0x0b; bus id 0.
+        self.mmio.write32(base + SMART_CTRL1, (0x0a << 4) | (0x0b << 12));
+        self.mmio.write32(base + SMART_AXI_CTRL, 0);
+        self.mmio.write32(base + ESMART_REGION0_CTRL, 0);
+        self.mmio.write32(base + ESMART_REGION0_YRGB_MST, buffer.phys as u32);
+        self.mmio.write32(base + ESMART_REGION0_VIR, buffer.stride / 4);
+        self.mmio.write32(base + ESMART_REGION0_ACT_INFO, act);
+        self.mmio.write32(base + ESMART_REGION0_DSP_INFO, act);
+        self.mmio.write32(base + ESMART_REGION0_DSP_ST, 0);
+        self.mmio.write32(base + ESMART_REGION0_SCL_CTRL, 0);
+        self.mmio.write32(base + ESMART_REGION0_SCL_FACTOR_YRGB, 0);
+        self.mmio.write32(base + ESMART_REGION0_SCL_OFFSET, 0);
+        self.mmio.write32(base + SMART_COLOR_KEY_CTRL, 0);
+        self.mmio.write32(HDR0_SRC_COLOR_CTRL, 0);
+        self.mmio.write32(base + ESMART_REGION0_CTRL, 1);
     }
 
     fn program_timing(&self, mode: &Mode, timing: &Vop2Timing) {
@@ -477,6 +552,15 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         self.mmio.write32(vp + VP_DSP_VACT_ST_END, timing.vact_st_end);
         self.mmio.write32(vp + VP_DSP_VTOTAL_VS_END, timing.vtotal_vs_end);
         self.mmio.write32(vp + VP_DSP_BG, 0);
+        // vop2_post_config / setup_bg_dly (RK3588 VP0 pre_scan_max_dly[3] = 54)
+        // and rk3568_vop2_setup_dly_for_windows (Cluster0 default delay = 4).
+        const BG_DLY: u32 = 54;
+        let hsync = u32::from(mode.hsync);
+        let pre_scan = ((BG_DLY + (u32::from(mode.hactive) >> 1) - 1) << 16) | hsync;
+        self.mmio.write32(vp + VP_PRE_SCAN_HTIMING, pre_scan);
+        self.mmio.write32(VP_BG_MIX_CTRL, BG_DLY << 24);
+        // Esmart0 default window delay (rk3588_vop_win_data.dly[0] = 23).
+        self.mmio.write32(SMART_DLY_NUM, 23);
         // vop2_post_config: full-frame, no post scaling.
         self.mmio.write32(vp + VP_POST_DSP_HACT_INFO, timing.hact_st_end);
         self.mmio.write32(vp + VP_POST_DSP_VACT_INFO, timing.vact_st_end);
@@ -504,7 +588,7 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         }
         // Prepare the initial scanout buffer before enabling the controller;
         // memory failure leaves all hardware untouched.
-        compose(&mode, front, fb, self.cursor.as_ref(), mem)?;
+        compose(&mode, front, fb, self.cursor.as_ref(), mem, full_clip(&mode, fb))?;
         mem.sync_for_device(front.phys)?;
 
         self.platform.enable_power()?;
@@ -528,13 +612,16 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
             return Err(e);
         }
         // Overlay layer/port selection for Cluster0 -> VP0, one layer.
-        self.mmio.write32(OVL_CTRL, 0);
+        // OVL_PORT_MUX_REG_DONE_IMD: apply overlay port/layer selection now.
+        self.mmio.write32(OVL_CTRL, 1 << 28);
         self.mmio.write32(OVL_PORT_SEL, OVL_PORT_SEL_VP0_CLUSTER0);
-        self.mmio.write32(OVL_LAYER_SEL, 0);
+        // Layer0 selects Esmart0 (layer_sel_id 2).
+        self.mmio.write32(OVL_LAYER_SEL, 2);
         self.program_timing(&mode, &timing);
         self.program_plane(&mode, front);
         self.cfg_done();
         self.mmio.write32(VP0_BASE + VP_DSP_CTRL, timing.vp_dsp_ctrl);
+        self.platform.reset_dclk()?;
         self.enable_vblank_irq();
 
         self.mode = Some(mode);
@@ -543,6 +630,7 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         self.front = 0;
         self.front_phys = front.phys;
         self.pending = None;
+        self.last_frame_dirty = None;
         self.vblank_seq = 0;
         self.last_vblank_ns = now_ns;
         self.last_signaled_fence = None;
@@ -593,6 +681,24 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         out_fence: Option<u32>,
         now_ns: u64,
     ) -> Result<()> {
+        self.queue_flip_region(target_phys, fb, mem, None, out_fence, now_ns)
+    }
+
+    /// Queue a flip whose changed region is `dirty` (`None` = full frame).
+    ///
+    /// The CPU double buffer not currently on screen missed the previous
+    /// frame's changes, so a new target copies the union of the previous
+    /// frame's dirty region and this frame's. A coalesced flip into the
+    /// already-pending target only copies this frame's region.
+    pub fn queue_flip_region(
+        &mut self,
+        target_phys: u64,
+        fb: &Framebuffer2D,
+        mem: &mut impl FrameMemory,
+        dirty: Option<Rect>,
+        out_fence: Option<u32>,
+        now_ns: u64,
+    ) -> Result<()> {
         if !self.enabled {
             return Err("vop2: display not enabled");
         }
@@ -607,19 +713,52 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         if target_slot == self.front {
             return Err("vop2: scanout buffer still front (not released)");
         }
-        // A pending flip targets this same non-front buffer, so coalesce the
-        // latest complete frame into it and replace the pending fence/deadline.
+        let full = full_clip(&mode, fb);
+        let coalescing = self.pending.is_some_and(|p| p.slot == Some(target_slot));
+        let copy_area = match full {
+            None => None,
+            Some(full_rect) => {
+                let want = if coalescing {
+                    match dirty {
+                        Some(d) => d.intersect(full_rect),
+                        None => Some(full_rect),
+                    }
+                } else {
+                    match (self.last_frame_dirty, dirty) {
+                        (Some(prev), Some(cur)) => {
+                            union_rect(prev, cur).intersect(full_rect)
+                        }
+                        _ => Some(full_rect),
+                    }
+                };
+                want.filter(|r| !r.is_empty())
+            }
+        };
         let buffer = self.buffers[target_slot];
-        compose(&mode, buffer, fb, self.cursor.as_ref(), mem)?;
-        mem.sync_for_device(target_phys)?;
+        let rows = compose(&mode, buffer, fb, self.cursor.as_ref(), mem, copy_area)?;
+        if let Some((top, bottom)) = rows {
+            let stride = buffer.stride as usize;
+            let offset = (top as usize).saturating_mul(stride);
+            let len = (bottom.saturating_sub(top) as usize).saturating_mul(stride);
+            mem.sync_range(target_phys, offset, len)?;
+        }
+        let pending_dirty = if coalescing {
+            match (self.pending.and_then(|p| p.dirty), dirty) {
+                (Some(a), Some(b)) => Some(union_rect(a, b)),
+                _ => None,
+            }
+        } else {
+            dirty
+        };
         self.mmio
-            .write32(CLUSTER0_BASE + CLUSTER_WIN_YRGB_MST, target_phys as u32);
+            .write32(ESMART0_BASE + ESMART_REGION0_YRGB_MST, target_phys as u32);
         self.cfg_done();
         self.pending = Some(PendingFlip {
             slot: Some(target_slot),
             phys: target_phys,
             out_fence,
             deadline_ns: now_ns.saturating_add(FLIP_TIMEOUT_NS),
+            dirty: pending_dirty,
         });
         Ok(())
     }
@@ -636,20 +775,36 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         if !self.enabled {
             return Err("vop2: display not enabled");
         }
-        if self.pending.is_some() {
-            return Err("vop2: flip already pending");
-        }
         if target_phys == 0 || !target_phys.is_multiple_of(4) {
             return Err("vop2: bad direct scanout address");
         }
+        if let Some(pending) = self.pending {
+            if pending.slot.is_some() {
+                return Err("vop2: flip already pending");
+            }
+            // Coalesce a newer direct flip into the pending non-front scanout
+            // target; the next vblank displays the latest complete frame.
+            self.mmio
+                .write32(ESMART0_BASE + ESMART_REGION0_YRGB_MST, target_phys as u32);
+            self.cfg_done();
+            self.pending = Some(PendingFlip {
+                slot: None,
+                phys: target_phys,
+                out_fence,
+                deadline_ns: now_ns.saturating_add(FLIP_TIMEOUT_NS),
+                dirty: None,
+            });
+            return Ok(());
+        }
         self.mmio
-            .write32(CLUSTER0_BASE + CLUSTER_WIN_YRGB_MST, target_phys as u32);
+            .write32(ESMART0_BASE + ESMART_REGION0_YRGB_MST, target_phys as u32);
         self.cfg_done();
         self.pending = Some(PendingFlip {
             slot: None,
             phys: target_phys,
             out_fence,
             deadline_ns: now_ns.saturating_add(FLIP_TIMEOUT_NS),
+            dirty: None,
         });
         Ok(())
     }
@@ -675,6 +830,12 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         if let Some(pending) = self.pending.take() {
             if let Some(slot) = pending.slot {
                 self.front = slot;
+                self.last_frame_dirty = pending.dirty;
+            } else {
+                // A direct (GPU) buffer is now front: neither CPU slot is in
+                // use by the display, so a software fallback may flip either.
+                self.front = usize::MAX;
+                self.last_frame_dirty = None;
             }
             self.front_phys = pending.phys;
             self.last_signaled_fence = pending.out_fence;
@@ -704,7 +865,7 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         self.pending = None;
         let front_phys = self.front_phys;
         self.mmio
-            .write32(CLUSTER0_BASE + CLUSTER_WIN_YRGB_MST, front_phys as u32);
+            .write32(ESMART0_BASE + ESMART_REGION0_YRGB_MST, front_phys as u32);
         self.cfg_done();
         Err("vop2: flip timeout")
     }
@@ -765,6 +926,122 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
         self.platform
             .set_hdmi0_sync_polarity(mode.hsync_pos, mode.vsync_pos)?;
         Ok(())
+    }
+
+    /// Switch the VOP0 DCLK source to the HDMI PHY pixel clock.
+    pub fn use_hdmi_phy_dclk(&mut self) -> Result<()> {
+        self.platform.set_dclk_hdmiphy()
+    }
+
+    /// Read back plane/address details for bring-up diagnostics.
+    pub fn debug_regs2(&self) -> [u32; 8] {
+        [
+            self.mmio.read32(ESMART0_BASE + ESMART_REGION0_YRGB_MST),
+            self.mmio.read32(ESMART0_BASE + ESMART_REGION0_VIR),
+            self.mmio.read32(ESMART0_BASE + ESMART_REGION0_ACT_INFO),
+            self.mmio.read32(ESMART0_BASE + ESMART_REGION0_DSP_INFO),
+            self.mmio.read32(ESMART0_BASE + SMART_CTRL1),
+            self.mmio.read32(ESMART0_BASE + ESMART_REGION0_DSP_ST),
+            self.mmio.read32(VP0_BASE + VP_CLK_CTRL),
+            self.mmio.read32(REG_DSP_IF_POL),
+        ]
+    }
+
+    /// Read VOP SYS_PD_CTRL for bring-up diagnostics.
+    pub fn debug_sys_pd(&self) -> u32 {
+        self.mmio.read32(REG_SYS_PD_CTRL)
+    }
+
+    /// Enable a raw VP0 interrupt bit (for bring-up diagnostics).
+    pub fn enable_irq_bit(&mut self, bit: u32) {
+        self.mmio.write32(REG_VP_INT_EN0, (bit << 16) | bit);
+    }
+
+    /// Clear all VP0 interrupt status bits.
+    pub fn clear_all_irqs(&mut self) {
+        self.mmio.write32(REG_VP_INT_CLR0, 0xffff_ffff);
+    }
+
+    /// Read the masked VP0 interrupt status.
+    pub fn irq_status(&self) -> u32 {
+        self.mmio.read32(REG_VP_INT_STATUS0)
+    }
+
+    /// Clear the frame-start status bit.
+    pub fn clear_frame_start(&mut self) {
+        self.mmio.write32(
+            REG_VP_INT_CLR0,
+            (VOP_IRQ_FS_FIELD << 16) | VOP_IRQ_FS_FIELD,
+        );
+    }
+
+    /// True if the VOP frame-start status bit is set.
+    pub fn frame_start_pending(&self) -> bool {
+        self.mmio.read32(REG_VP_INT_STATUS0) & VOP_IRQ_FS_FIELD != 0
+    }
+
+    /// Read the VP0 timing registers for bring-up diagnostics.
+    pub fn debug_timing(&self) -> [u32; 8] {
+        let vp = VP0_BASE;
+        [
+            self.mmio.read32(vp + VP_DSP_HTOTAL_HS_END),
+            self.mmio.read32(vp + VP_DSP_HACT_ST_END),
+            self.mmio.read32(vp + VP_DSP_VTOTAL_VS_END),
+            self.mmio.read32(vp + VP_DSP_VACT_ST_END),
+            self.mmio.read32(vp + VP_POST_DSP_HACT_INFO),
+            self.mmio.read32(vp + VP_POST_DSP_VACT_INFO),
+            self.mmio.read32(vp + VP_POST_SCL_FACTOR_YRGB),
+            self.mmio.read32(VP0_BASE + VP_DSP_CTRL),
+        ]
+    }
+
+    /// Read the VOP raw interrupt status and the timing-delay registers.
+    pub fn debug_raw_and_delays(&self) -> [u32; 4] {
+        [
+            self.mmio.read32(REG_VP_INT_RAW_STATUS0),
+            self.mmio.read32(VP0_BASE + VP_PRE_SCAN_HTIMING),
+            self.mmio.read32(VP_BG_MIX_CTRL),
+            self.mmio.read32(SMART_DLY_NUM),
+        ]
+    }
+
+    /// Clear the frame-start status, wait, and report whether VOP produced
+    /// another frame.  Returns (VP_DSP_BG, frame_start_seen).
+    pub fn debug_frame_check(&mut self) -> (u32, bool, u32) {
+        self.mmio.write32(REG_VP_INT_CLR0, 0xffff_ffff);
+        self.platform.delay_us(20_000);
+        let status = self.mmio.read32(REG_VP_INT_STATUS0);
+        let raw = self.mmio.read32(REG_VP_INT_RAW_STATUS0);
+        (
+            self.mmio.read32(VP0_BASE + VP_DSP_BG),
+            status & VOP_IRQ_FS_FIELD != 0,
+            raw,
+        )
+    }
+
+    /// Read back Cluster0 mix alpha registers for diagnostics.
+    pub fn mix_debug(&self) -> [u32; 4] {
+        [
+            self.mmio.read32(CLUSTER0_MIX_SRC_COLOR_CTRL),
+            self.mmio.read32(CLUSTER0_MIX_DST_COLOR_CTRL),
+            self.mmio.read32(CLUSTER0_MIX_SRC_ALPHA_CTRL),
+            self.mmio.read32(CLUSTER0_MIX_DST_ALPHA_CTRL),
+        ]
+    }
+
+    /// Read back the key VOP2 registers for bring-up diagnostics.
+    pub fn debug_regs(&self) -> [u32; 9] {
+        [
+            self.mmio.read32(REG_DSP_IF_EN),
+            self.mmio.read32(REG_DSP_IF_CTRL),
+            self.mmio.read32(VP0_BASE + VP_DSP_CTRL),
+            self.mmio.read32(OVL_PORT_SEL),
+            self.mmio.read32(OVL_LAYER_SEL),
+            self.mmio.read32(REG_VP_INT_STATUS0),
+            self.mmio.read32(ESMART0_BASE + ESMART_REGION0_CTRL),
+            self.mmio.read32(SMART_CTRL0),
+            self.mmio.read32(REG_SYS0_INT_STATUS),
+        ]
     }
 
     pub fn disable(&mut self) -> Result<()> {

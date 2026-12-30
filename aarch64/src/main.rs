@@ -965,7 +965,7 @@ fn exec_bootstrap(
     swap_arch::start_pager();
     #[cfg(dev_exec)]
     let _ = port::kproc::spawn_session_poller_worker();
-    #[cfg(platform = "raspi4b")]
+    #[cfg(any(platform = "raspi4b", platform = "orangepi5pro"))]
     platform::board::start_usb_hotplug_kproc();
     #[cfg(platform = "raspi4b")]
     platform::board::start_wifi_kproc();

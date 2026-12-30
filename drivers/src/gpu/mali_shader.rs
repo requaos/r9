@@ -16,7 +16,8 @@ use alloc::vec::Vec;
 use port::Result;
 
 use super::mali_csf::{
-    cs_error_barrier, cs_run_fullscreen, cs_sync_add64, cs_wait,
+    cs_error_barrier, cs_flush_cache2, cs_move32, cs_move48, cs_run_fullscreen, cs_sync_add64,
+    cs_wait,
 };
 
 // ---------------------------------------------------------------------------
@@ -783,4 +784,355 @@ pub fn encode_presenter_frame(
         stream,
         draws,
     })
+}
+
+
+// ---------------------------------------------------------------------------
+// Native `#G/mali` presenter job lowering.
+// ---------------------------------------------------------------------------
+//
+// The userland `MaliPresenter` submits neutral job words (`MALI_JOB_MAGIC`).
+// The kernel lowers each frame into compute shader dispatches on the Panthor
+// CSF core: one 16x16 workgroup grid per clipped draw, with per-draw push
+// constants in an internal scratch blob.  The shaders rasterize into the
+// ARGB8888 target blob in the layout VOP2 scans out (B,G,R,A bytes).
+
+pub const MALI_JOB_MAGIC: u32 = 0x4D41_4C49;
+pub const MALI_JOB_VERSION: u32 = 1;
+pub const MALI_JOB_HEADER_WORDS: usize = 10;
+pub const MALI_OP_END: u32 = 0;
+pub const MALI_OP_SET_PIPELINE: u32 = 1;
+pub const MALI_OP_SET_SCISSOR: u32 = 2;
+pub const MALI_OP_SET_BLEND: u32 = 3;
+pub const MALI_OP_DRAW_SOLID: u32 = 4;
+pub const MALI_OP_DRAW_TEXTURED: u32 = 5;
+pub const MALI_TEXTURE_MONO: u32 = 0;
+pub const MALI_TEXTURE_POLY: u32 = 1;
+
+/// Internal scratch blob layout (relative to its GPU VA).
+pub const SCRATCH_SIZE: u64 = 0x10000;
+pub const SCRATCH_SHADER_SOLID: u64 = 0x0000;
+pub const SCRATCH_SHADER_MONO: u64 = 0x0400;
+pub const SCRATCH_SHADER_POLY: u64 = 0x0800;
+pub const SCRATCH_SPD_SOLID: u64 = 0x1000;
+pub const SCRATCH_SPD_MONO: u64 = 0x1020;
+pub const SCRATCH_SPD_POLY: u64 = 0x1040;
+pub const SCRATCH_TSD: u64 = 0x1080;
+pub const SCRATCH_SRT: u64 = 0x10C0;
+pub const SCRATCH_FAU_BASE: u64 = 0x2000;
+pub const SCRATCH_FAU_STRIDE: u64 = 128;
+pub const SCRATCH_DUMMY: u64 = 0xF000;
+pub const FAU_SLOTS: u32 = 28;
+pub const INV_255_F32_BITS: u32 = 0x3B80_8081;
+
+pub const PRESENTER_SHADER_SOLID: [u64; 37] = [
+    0x0110D400000000C0, 0x0110D500000001C0, 0x0110D6000000FFC0, 0x0091D7000000009A, 
+    0x0150D8041415963C, 0x0150D8041418973D, 0x00A0C6000000943C, 0x00A0C7000000953D, 
+    0x00A0C400000A8C07, 0x00A0C40000000604, 0x01A3C20020270480, 0x0150C20398021418, 
+    0x0150C30399031418, 0x0060898218000042, 0x0091CA0000000082, 0x0090CE0000190018, 
+    0x0090CC003011000A, 0x00B2CC0000C00E0C, 0x00B2C80000C0170C, 0x0090CD000011000A, 
+    0x0090CE001011000A, 0x0090CF002011000A, 0x0890D00020110009, 0x0090D10010110009, 
+    0x0090D20000110009, 0x00A4D3100000100D, 0x00B2D30000100813, 0x00A4D0100000110E, 
+    0x00B2D00000110810, 0x00A4D1100000120F, 0x00B2D10000120811, 0x0090CD00001C0013, 
+    0x0090CE00001C0010, 0x0090CF00001C0011, 0x00BDC10000C0160D, 0x00BDC00000010E0F, 
+    0x7861400218000042, 
+];
+
+pub const PRESENTER_SHADER_MONO: [u64; 49] = [
+    0x0110D400000000C0, 0x0110D500000001C0, 0x0110D6000000FFC0, 0x0091D7000000009A, 
+    0x0150D8041415963C, 0x0150D8041418973D, 0x00A0C6000000943C, 0x00A0C7000000953D, 
+    0x00A0C400000A8C07, 0x00A0C40000000604, 0x01A3C20020270480, 0x0150C20398021418, 
+    0x0150C30399031418, 0x0060898218000042, 0x00A0D00000009006, 0x00A0D10000009107, 
+    0x0110D200000400C0, 0x00A0C400000A1211, 0x00A0C40000001004, 0x01A3DA002007048E, 
+    0x0150DA03981A1418, 0x0150DB03991B1418, 0x00608A824000005A, 0x0091CB0000000082, 
+    0x0090CE0000190018, 0x1090CC000011000A, 0x0090CD003011000B, 0x00B2CC0000C00D0C, 
+    0x00B2CC0000C00E0C, 0x00B2CC0000C0170C, 0x00B2C80000C0170C, 0x0090CD000011000B, 
+    0x0090CE001011000B, 0x0090CF002011000B, 0x0890D00020110009, 0x0090D10010110009, 
+    0x0090D20000110009, 0x00A4D3100000100D, 0x00B2D30000100813, 0x00A4D0100000110E, 
+    0x00B2D00000110810, 0x00A4D1100000120F, 0x00B2D10000120811, 0x0090CD00001C0013, 
+    0x0090CE00001C0010, 0x0090CF00001C0011, 0x00BDC10000C0160D, 0x00BDC00000010E0F, 
+    0x7861400218000042, 
+];
+
+pub const PRESENTER_SHADER_POLY: [u64; 49] = [
+    0x0110D400000000C0, 0x0110D500000001C0, 0x0110D6000000FFC0, 0x0091D7000000009A, 
+    0x0150D8041415963C, 0x0150D8041418973D, 0x00A0C6000000943C, 0x00A0C7000000953D, 
+    0x00A0C400000A8C07, 0x00A0C40000000604, 0x01A3C20020270480, 0x0150C20398021418, 
+    0x0150C30399031418, 0x0060898218000042, 0x00A0D00000009006, 0x00A0D10000009107, 
+    0x0110D200000400C0, 0x00A0C400000A1211, 0x00A0C40000001004, 0x01A3DA002027048E, 
+    0x0150DA03981A1418, 0x0150DB03991B1418, 0x00608A825800005A, 0x0091CB0000000082, 
+    0x0090CE0000190018, 0x1090CC003011000A, 0x0090CD003011000B, 0x00B2CC0000C00D0C, 
+    0x00B2CC0000C00E0C, 0x00B2CC0000C0170C, 0x00B2C80000C0170C, 0x0090CD000011000A, 
+    0x0090CE001011000A, 0x0090CF002011000A, 0x0890D00020110009, 0x0090D10010110009, 
+    0x0090D20000110009, 0x00A4D3100000100D, 0x00B2D30000100813, 0x00A4D0100000110E, 
+    0x00B2D00000110810, 0x00A4D1100000120F, 0x00B2D10000120811, 0x0090CD00001C0013, 
+    0x0090CE00001C0010, 0x0090CF00001C0011, 0x00BDC10000C0160D, 0x00BDC00000010E0F, 
+    0x7861400218000042, 
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresenterDrawKind {
+    Solid,
+    Mono,
+    Poly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresenterDraw {
+    pub kind: PresenterDrawKind,
+    /// Clipped dispatch rectangle in screen coordinates.
+    pub rect: ValhallRect,
+    /// Packed RGBA job colour (solid colour or tint).
+    pub color: u32,
+    pub radii: [u32; 4],
+    pub atlas_dx: i32,
+    pub atlas_dy: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresenterFrame {
+    pub width: u32,
+    pub height: u32,
+    pub target_slot: u32,
+    pub mono_slot: u32,
+    pub poly_slot: u32,
+    pub draws: Vec<PresenterDraw>,
+}
+
+pub struct PresenterSubmission {
+    pub cs: Vec<u8>,
+    pub fau: Vec<u8>,
+}
+
+fn take_words<'a>(words: &'a [u32], index: &mut usize, count: usize) -> Result<&'a [u32]> {
+    let start = *index;
+    let end = start.checked_add(count).ok_or("mali: job length overflow")?;
+    if end > words.len() {
+        return Err("mali: truncated presenter job");
+    }
+    *index = end;
+    Ok(&words[start..end])
+}
+
+fn word_rect(words: &[u32]) -> ValhallRect {
+    ValhallRect::new(words[0], words[1], words[2], words[3])
+}
+
+fn clip_to_screen(rect: ValhallRect, clip: ValhallRect, width: u32, height: u32) -> Option<ValhallRect> {
+    let screen = ValhallRect::new(0, 0, width, height);
+    let clipped = rect_intersection(rect, clip)?;
+    rect_intersection(clipped, screen)
+}
+
+/// Parse a userland neutral Mali job into clipped draws for the compute
+/// rasterizer.  The scene background is emitted as the first full-screen
+/// opaque solid draw.
+pub fn parse_presenter_job(bytes: &[u8]) -> Result<PresenterFrame> {
+    if bytes.len() < MALI_JOB_HEADER_WORDS * 4 || !bytes.len().is_multiple_of(4) {
+        return Err("mali: malformed presenter job length");
+    }
+    let mut words = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    if words[0] != MALI_JOB_MAGIC {
+        return Err("mali: bad presenter job magic");
+    }
+    if words[1] != MALI_JOB_VERSION {
+        return Err("mali: unsupported presenter job version");
+    }
+    let width = words[2];
+    let height = words[3];
+    if width == 0 || height == 0 || width > VALHALL_MAX_DIM || height > VALHALL_MAX_DIM {
+        return Err("mali: bad presenter geometry");
+    }
+    let background = words[4];
+    let mono_slot = words[6];
+    let poly_slot = words[7];
+    let target_slot = words[8];
+    let screen = ValhallRect::new(0, 0, width, height);
+    let mut draws = Vec::new();
+    draws.push(PresenterDraw {
+        kind: PresenterDrawKind::Solid,
+        rect: screen,
+        color: (background & 0x00FF_FFFF) | 0xFF00_0000,
+        radii: [0; 4],
+        atlas_dx: 0,
+        atlas_dy: 0,
+    });
+    let mut clip = screen;
+    let mut index = MALI_JOB_HEADER_WORDS;
+    while index < words.len() {
+        let op = words[index];
+        index += 1;
+        match op {
+            MALI_OP_END => break,
+            MALI_OP_SET_PIPELINE => {
+                let w = take_words(&words, &mut index, 1)?;
+                if w[0] >= 5 {
+                    return Err("mali: bad presenter pipeline kind");
+                }
+            }
+            MALI_OP_SET_SCISSOR => {
+                let w = take_words(&words, &mut index, 4)?;
+                clip = word_rect(w);
+            }
+            MALI_OP_SET_BLEND => {
+                let _ = take_words(&words, &mut index, 5)?;
+            }
+            MALI_OP_DRAW_SOLID => {
+                let w = take_words(&words, &mut index, 10)?;
+                let rect = word_rect(&w[0..4]);
+                let color = w[4];
+                let radii = [w[5], w[6], w[7], w[8]];
+                if let Some(clipped) = clip_to_screen(rect, clip, width, height) {
+                    if draws.len() >= MAX_PRESENTER_DRAWS {
+                        return Err(ERR_SHADER_DRAW_LIMIT);
+                    }
+                    draws.push(PresenterDraw {
+                        kind: PresenterDrawKind::Solid,
+                        rect: clipped,
+                        color,
+                        radii,
+                        atlas_dx: 0,
+                        atlas_dy: 0,
+                    });
+                }
+            }
+            MALI_OP_DRAW_TEXTURED => {
+                let w = take_words(&words, &mut index, 11)?;
+                let texture = w[0];
+                let rect = word_rect(&w[1..5]);
+                let tile = word_rect(&w[5..9]);
+                let tint = w[9];
+                let kind = match texture {
+                    MALI_TEXTURE_MONO => PresenterDrawKind::Mono,
+                    MALI_TEXTURE_POLY => PresenterDrawKind::Poly,
+                    _ => return Err("mali: bad presenter texture selector"),
+                };
+                if let Some(clipped) = clip_to_screen(rect, clip, width, height) {
+                    if draws.len() >= MAX_PRESENTER_DRAWS {
+                        return Err(ERR_SHADER_DRAW_LIMIT);
+                    }
+                    draws.push(PresenterDraw {
+                        kind,
+                        rect: clipped,
+                        color: tint,
+                        radii: [0; 4],
+                        atlas_dx: tile.x as i32 - rect.x as i32,
+                        atlas_dy: tile.y as i32 - rect.y as i32,
+                    });
+                }
+            }
+            _ => return Err("mali: unknown presenter opcode"),
+        }
+    }
+    Ok(PresenterFrame { width, height, target_slot, mono_slot, poly_slot, draws })
+}
+
+fn write_u32_le(out: &mut [u8], offset: usize, value: u32) {
+    out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn push_cs_word(out: &mut Vec<u8>, word: u64) {
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
+pub fn draw_fau_words(
+    frame: &PresenterFrame,
+    draw: &PresenterDraw,
+    scratch_base: u64,
+    target_va: u64,
+    atlas_va: u64,
+) -> [u32; 28] {
+    let dummy_va = scratch_base + SCRATCH_DUMMY;
+    let mut w = [0u32; 28];
+    w[0] = target_va as u32;
+    w[1] = (target_va >> 32) as u32;
+    w[2] = draw.color;
+    w[3] = 0;
+    w[4] = draw.rect.x;
+    w[5] = draw.rect.y;
+    w[6] = draw.rect.width;
+    w[7] = draw.rect.height;
+    w[8] = draw.radii[0];
+    w[9] = draw.radii[1];
+    w[10] = draw.radii[2];
+    w[11] = draw.radii[3];
+    w[12] = frame.width;
+    w[13] = frame.height;
+    w[14] = atlas_va as u32;
+    w[15] = (atlas_va >> 32) as u32;
+    w[16] = draw.atlas_dx as u32;
+    w[17] = draw.atlas_dy as u32;
+    w[18] = 0;
+    w[19] = 0;
+    w[20] = draw.rect.x;
+    w[21] = draw.rect.y;
+    w[22] = draw.rect.width;
+    w[23] = draw.rect.height;
+    w[24] = dummy_va as u32;
+    w[25] = (dummy_va >> 32) as u32;
+    w[26] = INV_255_F32_BITS;
+    w[27] = 0;
+    w
+}
+
+/// Lower a parsed frame into a CSF compute stream and the per-draw push
+/// constant bytes to write into the scratch blob.
+pub fn lower_presenter_frame(
+    frame: &PresenterFrame,
+    scratch_base: u64,
+    target_va: u64,
+    mono_va: u64,
+    poly_va: u64,
+) -> Result<PresenterSubmission> {
+    let mut cs = Vec::with_capacity(frame.draws.len() * 128 + 64);
+    let mut fau = Vec::with_capacity(frame.draws.len() * SCRATCH_FAU_STRIDE as usize);
+    fau.resize(frame.draws.len() * SCRATCH_FAU_STRIDE as usize, 0);
+    let srt_va = scratch_base + SCRATCH_SRT;
+    let tsd_va = scratch_base + SCRATCH_TSD;
+    // Select scoreboard entry 0 for endpoint (compute) tasks and "other"
+    // tasks, matching the wait mask used after each RUN_COMPUTE.
+    push_cs_word(&mut cs, (23u64 << 56) | 0);
+    for (i, draw) in frame.draws.iter().enumerate() {
+        let (spd_off, atlas_va) = match draw.kind {
+            PresenterDrawKind::Solid => (SCRATCH_SPD_SOLID, 0u64),
+            PresenterDrawKind::Mono => (SCRATCH_SPD_MONO, mono_va),
+            PresenterDrawKind::Poly => (SCRATCH_SPD_POLY, poly_va),
+        };
+        let fau_va = scratch_base + SCRATCH_FAU_BASE + i as u64 * SCRATCH_FAU_STRIDE;
+        let words = draw_fau_words(frame, draw, scratch_base, target_va, atlas_va);
+        let base = i * SCRATCH_FAU_STRIDE as usize;
+        for (j, word) in words.iter().enumerate() {
+            write_u32_le(&mut fau, base + j * 4, *word);
+        }
+        let wg_x = (draw.rect.width + 15) / 16;
+        let wg_y = (draw.rect.height + 15) / 16;
+        push_cs_word(&mut cs, cs_move48(0, srt_va));
+        push_cs_word(&mut cs, cs_move32(8, fau_va as u32));
+        push_cs_word(&mut cs, cs_move32(9, ((fau_va >> 32) as u32) | (FAU_SLOTS << 24)));
+        push_cs_word(&mut cs, cs_move48(16, scratch_base + spd_off));
+        push_cs_word(&mut cs, cs_move48(24, tsd_va));
+        push_cs_word(&mut cs, cs_move32(32, 0));
+        push_cs_word(&mut cs, cs_move32(33, 15 | (15 << 10)));
+        push_cs_word(&mut cs, cs_move32(34, 0));
+        push_cs_word(&mut cs, cs_move32(35, 0));
+        push_cs_word(&mut cs, cs_move32(36, 0));
+        push_cs_word(&mut cs, cs_move32(37, wg_x));
+        push_cs_word(&mut cs, cs_move32(38, wg_y));
+        push_cs_word(&mut cs, cs_move32(39, 1));
+        push_cs_word(&mut cs, 1 | (34u64 << 56));
+        push_cs_word(&mut cs, 1 | (4u64 << 56));
+        push_cs_word(&mut cs, cs_wait(1, false));
+    }
+    // Clean and invalidate the GPU L2 so VOP2's DMA sees the finished frame.
+    push_cs_word(&mut cs, cs_move32(0, 0));
+    push_cs_word(&mut cs, cs_flush_cache2(3, 3, 0, 0, 0, 0));
+    push_cs_word(&mut cs, cs_wait(1, false));
+    push_cs_word(&mut cs, cs_error_barrier());
+    if cs.len() > 64 * 1024 {
+        return Err(ERR_SHADER_DRAW_LIMIT);
+    }
+    Ok(PresenterSubmission { cs, fau })
 }

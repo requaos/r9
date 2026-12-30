@@ -199,6 +199,30 @@ from = "xtask/fixtures/root/build/aarch64/root-tree/lib/namespace.opidesk"
 mode = "0644"
 
 [[dir]]
+path = "/lib/font"
+
+[[dir]]
+path = "/lib/font/ttf"
+
+[[file]]
+path = "/lib/font/ttf/HackNerdFontMono-Regular.ttf"
+source = "workspace"
+from = "xtask/fixtures/fonts/nerd/HackNerdFontMono-Regular.ttf"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/ttf/DejaVuSansMNerdFontMono-Regular.ttf"
+source = "workspace"
+from = "xtask/fixtures/fonts/nerd/DejaVuSansMNerdFontMono-Regular.ttf"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/ttf/NOTICE"
+source = "workspace"
+from = "xtask/fixtures/fonts/nerd/NOTICE"
+mode = "0644"
+
+[[dir]]
 path = "/lib/install-base"
 
 [[dir]]
@@ -270,7 +294,7 @@ mode = "0755"
 [[file]]
 path = "/rc/bin/termrc"
 source = "workspace"
-from = "xtask/fixtures/root/rc/install/termrc"
+from = "xtask/fixtures/root/rc/install/termrc-opidesk"
 mode = "0755"
 
 [[dir]]

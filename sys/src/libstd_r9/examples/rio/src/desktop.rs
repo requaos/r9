@@ -2890,6 +2890,9 @@ pub enum SurfaceOp {
 pub trait Surface {
     /// The window's named GUI image exists and can be composited.
     fn has_gui(&self, win: WinId) -> bool;
+    /// Scheduling hint for the next base upload: the regions that changed
+    /// since the last frame. An empty slice means the base is unchanged.
+    fn upload_hint(&mut self, _dirty: &[Rectangle]) {}
     fn upload(&mut self, src: &Image, rect: Rectangle, blend: bool) -> io::Result<()>;
     fn gui(&mut self, win: WinId, rect: Rectangle, opacity: u8) -> io::Result<()>;
     /// Draw a GUI image clipped to `shape` (a rounded inner window shape).
@@ -3279,6 +3282,8 @@ struct SoftwareLayout {
     screen: Rectangle,
     snapshot: SceneSnapshot,
     scene_due: bool,
+    /// Regions of the base that changed since the last frame (scheduling hint).
+    dirty: Vec<Rectangle>,
     windows: Vec<SoftwareWindowLayout>,
     window_ids: Vec<WinId>,
     holes: Vec<SoftwareGuiHole>,
@@ -3301,6 +3306,7 @@ enum SoftwareFrameStep {
 struct SoftwareFramePlan {
     screen: Rectangle,
     scene_due: bool,
+    dirty: Vec<Rectangle>,
     hitboxes: Vec<Hitbox>,
     steps: Vec<SoftwareFrameStep>,
     overlays: Vec<Image>,
@@ -3382,13 +3388,28 @@ impl FullScenePresenter {
         desk: &WindowedDesktop,
         at: Point,
     ) -> io::Result<()> {
+        let t0 = Instant::now();
         let Some(layout) = self.layout(surface, renderer, desk, at) else { return Ok(()) };
+        let t1 = Instant::now();
         let ticket = self.phases.begin();
         self.phases.layout(ticket).expect("layout phase follows scheduling");
         let plan = self.prepaint(renderer, desk, &layout);
+        let t2 = Instant::now();
         self.phases.prepaint(ticket).expect("prepaint follows layout");
         self.phases.paint(ticket).expect("paint follows prepaint");
-        self.paint(surface, layout, plan)
+        let result = self.paint(surface, layout, plan);
+        let t3 = Instant::now();
+        let total = t3.duration_since(t0).as_millis();
+        if total > 50 {
+            eprintln!(
+                "rio: frame phases layout={}ms prepaint={}ms paint={}ms total={}ms",
+                t1.duration_since(t0).as_millis(),
+                t2.duration_since(t1).as_millis(),
+                t3.duration_since(t2).as_millis(),
+                total
+            );
+        }
+        result
     }
 
     /// `/dev/screen`: the composed frame (rio's scene, without the pointer) as an
@@ -3415,15 +3436,34 @@ impl FullScenePresenter {
             self.full = true;
         }
         let snap = SceneSnapshot::of(desk, renderer.backdrop_serial(), &|id| surface.has_gui(id));
+        let full_frame = self.full;
         let changed = match &self.snapshot {
-            Some(old) if !self.full => old.damage(&snap),
+            Some(old) if !full_frame => old.damage(&snap),
             _ => None,
         };
-        let explicit = !self.damage.is_empty();
-        self.damage.clear();
+        let explicit_rects = core::mem::take(&mut self.damage);
+        let explicit = !explicit_rects.is_empty();
         let scene_due =
-            self.full || explicit || changed.as_ref().is_none_or(|rects| !rects.is_empty());
+            full_frame || explicit || changed.as_ref().is_none_or(|rects| !rects.is_empty());
         self.full = false;
+        let mut dirty: Vec<Rectangle> = Vec::new();
+        if scene_due {
+            if full_frame {
+                dirty.push(screen);
+            } else {
+                if explicit {
+                    dirty.extend(explicit_rects);
+                }
+                if let Some(rects) = changed {
+                    dirty.extend(rects);
+                }
+                if dirty.is_empty() {
+                    dirty.push(screen);
+                }
+            }
+        }
+        let dirty: Vec<Rectangle> =
+            dirty.into_iter().filter_map(|r| r.intersect(screen)).filter(|r| !r.is_empty()).collect();
         let (origin, pointer) = match window_cursor(desk, at) {
             Some(found) => found,
             None => (at, renderer.pointer(&desk.style.theme).clone()),
@@ -3492,6 +3532,7 @@ impl FullScenePresenter {
             screen,
             snapshot: snap,
             scene_due,
+            dirty,
             windows,
             window_ids,
             holes,
@@ -3557,6 +3598,7 @@ impl FullScenePresenter {
         SoftwareFramePlan {
             screen,
             scene_due: layout.scene_due,
+            dirty: layout.dirty.clone(),
             hitboxes,
             steps,
             overlays,
@@ -3582,6 +3624,8 @@ impl FullScenePresenter {
         }
         self.counters.full_uploads += 1;
         self.counters.upload_pixels += area(screen);
+        let p0 = Instant::now();
+        surface.upload_hint(&plan.dirty);
         surface.upload(&self.base, screen, false)?;
         for step in &plan.steps {
             match step {
@@ -3596,11 +3640,27 @@ impl FullScenePresenter {
                 }
             }
         }
+        let p1 = Instant::now();
         surface.show(screen)?;
+        let p2 = Instant::now();
         surface.pointer(plan.pointer_origin, &plan.pointer)?;
+        let p3 = Instant::now();
         self.cursor = Some((plan.pointer_origin, plan.pointer));
         self.snapshot = Some(layout.snapshot);
-        surface.flush()
+        let result = surface.flush();
+        let p4 = Instant::now();
+        let total = p4.duration_since(p0).as_millis();
+        if total > 50 {
+            eprintln!(
+                "rio: paint phases upload={}ms show={}ms pointer={}ms flush={}ms total={}ms",
+                p1.duration_since(p0).as_millis(),
+                p2.duration_since(p1).as_millis(),
+                p3.duration_since(p2).as_millis(),
+                p4.duration_since(p3).as_millis(),
+                total
+            );
+        }
+        result
     }
 
     /// Observable phase counters for tests and diagnostics.
@@ -4378,6 +4438,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
     let mut last_mali_state_line: Option<String> = None;
     let mut next_hw_stats_at = 0u64;
     let mut last_pointer: Option<PointerKey> = None;
+    let mut last_slow_log_ms = 0u64;
 
     if let Some(initial_win) = initial_win {
         let initial_rect = desktop.wm.window(initial_win).map(|w| w.rect).unwrap_or(screen);
@@ -4404,12 +4465,14 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
         let keyboard_tx = tx.clone();
         std::thread::Builder::new().name("rio-keyboard".into()).spawn(move || {
             if let Err(error) = keyboard_loop(&keyboard_tx) {
+                eprintln!("rio: keyboard thread failed: {error}");
                 let _ = keyboard_tx.send(InputEvent::Failed(format!("console input: {error}")));
             }
         })?;
         let mouse_tx = tx.clone();
         std::thread::Builder::new().name("rio-mouse".into()).spawn(move || {
             if let Err(error) = mouse_loop(mousex, &mouse_tx, clock) {
+                eprintln!("rio: mouse thread failed: {error}");
                 let _ = mouse_tx.send(InputEvent::Failed(format!("mouse input: {error}")));
             }
         })?;
@@ -4707,10 +4770,19 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
         if changes.frame_requested() {
             native.request_frame();
         }
+        let frame_start_ms = elapsed_ms(clock);
         let frame_begun =
             native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at, now)?;
         if frame_begun && let Some(seat) = seat.as_mut() {
             seat.paint(&mut native.display, &mut device, pointer_at)?;
+        }
+        if frame_begun {
+            let frame_end_ms = elapsed_ms(clock);
+            let frame_ms = frame_end_ms.saturating_sub(frame_start_ms);
+            if frame_ms > 50 && frame_end_ms.saturating_sub(last_slow_log_ms) > 1000 {
+                last_slow_log_ms = frame_end_ms;
+                eprintln!("rio: slow frame {frame_ms} ms at {frame_end_ms} ms");
+            }
         }
         log_all(renderer.take_diagnostics());
         if stats {
@@ -5121,10 +5193,21 @@ impl Native {
 pub struct DeviceSurface {
     offscreen: bool,
     dirty: bool,
+    screen_rect: Rectangle,
     retained: r9_draw::Image,
     layer: r9_draw::Image,
     cursor: Option<(Image, r9_draw::Image, r9_draw::Image)>,
     masks: BTreeMap<u8, r9_draw::Image>,
+    /// Reused upload staging buffer.
+    wire: Vec<u8>,
+    /// Last base image uploaded in full, for incremental uploads.
+    base_cache: Vec<Px>,
+    base_size: (u32, u32),
+    base_cache_valid: bool,
+    /// Regions of the screen that need redrawing this frame.
+    frame_dirty: Option<Rectangle>,
+    /// Where the pointer was last drawn on screen (to erase on a move).
+    cursor_rect: Option<Rectangle>,
 }
 
 impl DeviceSurface {
@@ -5132,17 +5215,46 @@ impl DeviceSurface {
         Ok(Self {
             offscreen:false,
             dirty:false,
+            screen_rect: screen,
             retained: display.alloc_image(screen, RGBA32, false, Color::BLACK)?,
             layer: display.alloc_image(screen, RGBA32, false, Color::TRANSPARENT)?,
             cursor: None,
             masks: BTreeMap::new(),
+            wire: Vec::new(),
+            base_cache: Vec::new(),
+            base_size: (0, 0),
+            base_cache_valid: false,
+            frame_dirty: None,
+            cursor_rect: None,
         })
     }
 
     pub fn resize<T: DrawTransport>(&mut self, display: &mut Display<T>, screen: Rectangle) -> io::Result<()> {
+        self.screen_rect = screen;
         self.retained = display.alloc_image(screen, RGBA32, false, Color::BLACK)?;
         self.layer = display.alloc_image(screen, RGBA32, false, Color::TRANSPARENT)?;
+        self.base_cache.clear();
+        self.base_size = (0, 0);
+        self.base_cache_valid = false;
+        self.frame_dirty = None;
+        self.cursor_rect = None;
         Ok(())
+    }
+
+    fn add_dirty(&mut self, r: Rectangle) {
+        let Some(r) = r.intersect(self.screen_rect) else { return };
+        if r.is_empty() {
+            return;
+        }
+        self.frame_dirty = Some(match self.frame_dirty {
+            Some(d) => Rectangle::from_coords(
+                d.min.x.min(r.min.x),
+                d.min.y.min(r.min.y),
+                d.max.x.max(r.max.x),
+                d.max.y.max(r.max.y),
+            ),
+            None => r,
+        });
     }
 }
 
@@ -5151,12 +5263,13 @@ pub struct DrawTarget<'a, T: DrawTransport + 'static> {
     dev: &'a mut DeviceSurface,
     display: &'a mut Display<T>,
     gui: BTreeMap<WinId, &'a r9_draw::Image>,
+    upload_hint: Option<Vec<Rectangle>>,
 }
 
 impl<'a, T: DrawTransport + 'static> DrawTarget<'a, T> {
     /// `gui` maps each window with a live named image to that image.
     pub fn new(dev: &'a mut DeviceSurface, display: &'a mut Display<T>, gui: BTreeMap<WinId, &'a r9_draw::Image>) -> Self {
-        Self { dev, display, gui }
+        Self { dev, display, gui, upload_hint: None }
     }
 }
 
@@ -5186,6 +5299,26 @@ fn premultiplied_wire(image: &Image, rect: Rectangle) -> Option<(Rectangle, Vec<
         }
     }
     Some((r, wire))
+}
+
+/// `rect` of `image` as premultiplied RGBA32 channel bytes (A,B,G,R) in `out`.
+fn premultiplied_rgba32_into(image: &Image, rect: Rectangle, out: &mut Vec<u8>) -> Option<Rectangle> {
+    let r = rect.intersect(bounds(image))?;
+    let iw = image.width as usize;
+    let bytes = area(r) as usize * 4;
+    out.clear();
+    out.resize(bytes, 0);
+    let mut dst = out.chunks_exact_mut(4);
+    for y in r.min.y as usize..r.max.y as usize {
+        for &p in &image.pixels[y * iw + r.min.x as usize..y * iw + r.max.x as usize] {
+            let [rr, gg, bb, aa] = premultiply(p);
+            let word = ((rr as u32) << 24) | ((gg as u32) << 16) | ((bb as u32) << 8) | aa as u32;
+            if let Some(slot) = dst.next() {
+                slot.copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+    Some(r)
 }
 
 fn draw_gui_spans(
@@ -5218,15 +5351,110 @@ impl<T: DrawTransport + 'static> Surface for DrawTarget<'_, T> {
         self.gui.contains_key(&win)
     }
 
+    fn upload_hint(&mut self, dirty: &[Rectangle]) {
+        self.upload_hint = Some(dirty.to_vec());
+    }
+
     fn upload(&mut self, src: &Image, rect: Rectangle, blend: bool) -> io::Result<()> {
-        let Some((r, wire)) = premultiplied_wire(src, rect) else { return Ok(()) };
-        let DeviceSurface { retained, layer, .. } = &mut *self.dev;
-        if blend {
-            // Premultiplied layer, then SoverD onto the retained frame.
-            layer.load_rgba(r, &wire)?;
-            retained.draw(r, layer, None, r.min)
+        let hint = self.upload_hint.take();
+        let DeviceSurface {
+            retained,
+            layer,
+            wire,
+            base_cache,
+            base_size,
+            base_cache_valid,
+            ..
+        } = &mut *self.dev;
+        if retained.channel() == RGBA32 {
+            let Some(r) = rect.intersect(bounds(src)) else { return Ok(()) };
+            let full = r == Rectangle::from_coords(0, 0, src.width as i32, src.height as i32);
+            if !blend
+                && full
+                && *base_cache_valid
+                && *base_size == (src.width, src.height)
+                && let Some(hint) = hint
+            {
+                let iw = src.width as usize;
+                let t0 = Instant::now();
+                let mut rects = 0usize;
+                let mut changed: Option<Rectangle> = None;
+                for rect in hint {
+                    let Some(d) = rect.intersect(r) else { continue };
+                    if d.is_empty() {
+                        continue;
+                    }
+                    let Some(dr) = premultiplied_rgba32_into(src, d, wire) else { continue };
+                    retained.load_pixels_channel(dr, wire)?;
+                    for y in dr.min.y as usize..dr.max.y as usize {
+                        let at = y * iw + dr.min.x as usize..y * iw + dr.max.x as usize;
+                        base_cache[at.clone()].copy_from_slice(&src.pixels[at]);
+                    }
+                    changed = Some(match changed {
+                        Some(c) => Rectangle::from_coords(
+                            c.min.x.min(dr.min.x),
+                            c.min.y.min(dr.min.y),
+                            c.max.x.max(dr.max.x),
+                            c.max.y.max(dr.max.y),
+                        ),
+                        None => dr,
+                    });
+                    rects += 1;
+                }
+                let total = t0.elapsed().as_millis();
+                if total > 50 {
+                    eprintln!("rio: upload hint rects={rects} total={total}ms");
+                }
+                if let Some(c) = changed {
+                    self.dev.add_dirty(c);
+                }
+                return Ok(());
+            }
+            let t0 = Instant::now();
+            let Some(r) = premultiplied_rgba32_into(src, rect, wire) else {
+                return Ok(());
+            };
+            let t1 = Instant::now();
+            let result = if blend {
+                *base_cache_valid = false;
+                layer.load_pixels_channel(r, wire)?;
+                retained.draw(r, layer, None, r.min)
+            } else {
+                retained.load_pixels_channel(r, wire)
+            };
+            let t2 = Instant::now();
+            if result.is_ok() && !blend && full {
+                base_cache.clear();
+                base_cache.extend_from_slice(&src.pixels);
+                *base_size = (src.width, src.height);
+                *base_cache_valid = true;
+            } else if !blend {
+                *base_cache_valid = false;
+            }
+            if t2.duration_since(t0).as_millis() > 50 {
+                eprintln!(
+                    "rio: upload split pack={}ms send={}ms",
+                    t1.duration_since(t0).as_millis(),
+                    t2.duration_since(t1).as_millis()
+                );
+            }
+            if result.is_ok() {
+                self.dev.add_dirty(r);
+            }
+            result
         } else {
-            retained.load_rgba(r, &wire)
+            *base_cache_valid = false;
+            let Some((r, wire)) = premultiplied_wire(src, rect) else { return Ok(()) };
+            let result = if blend {
+                layer.load_rgba(r, &wire)?;
+                retained.draw(r, layer, None, r.min)
+            } else {
+                retained.load_rgba(r, &wire)
+            };
+            if result.is_ok() {
+                self.dev.add_dirty(r);
+            }
+            result
         }
     }
 
@@ -5244,19 +5472,32 @@ impl<T: DrawTransport + 'static> Surface for DrawTarget<'_, T> {
     ) -> io::Result<()> {
         let Some(&img) = self.gui.get(&win) else { return Ok(()) };
         let Some(r) = rect.intersect(img.rect()) else { return Ok(()) };
-        let DeviceSurface { retained, masks, .. } = &mut *self.dev;
-        if opacity >= 100 {
-            return draw_gui_spans(retained, r, img, None, shape, radius);
-        }
-        let mask = match masks.entry(opacity) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => {
-                let a = u32::from(scale_alpha(255, opacity));
-                let unit = Rectangle::from_coords(0, 0, 1, 1);
-                e.insert(self.display.alloc_image(unit, RGBA32, true, Color(a * 0x0101_0101))?)
+        let result = {
+            let DeviceSurface { retained, masks, .. } = &mut *self.dev;
+            if opacity >= 100 {
+                draw_gui_spans(retained, r, img, None, shape, radius)
+            } else {
+                let mask = match masks.entry(opacity) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let a = u32::from(scale_alpha(255, opacity));
+                        let unit = Rectangle::from_coords(0, 0, 1, 1);
+                        e.insert(self.display.alloc_image(
+                            unit,
+                            RGBA32,
+                            true,
+                            Color(a * 0x0101_0101),
+                        )?)
+                    }
+                };
+                draw_gui_spans(retained, r, img, Some(mask), shape, radius)
             }
         };
-        draw_gui_spans(retained, r, img, Some(mask), shape, radius)
+        self.dev.base_cache_valid = false;
+        if result.is_ok() {
+            self.dev.add_dirty(r);
+        }
+        result
     }
 
     fn show(&mut self, rect: Rectangle) -> io::Result<()> {
@@ -5264,7 +5505,16 @@ impl<T: DrawTransport + 'static> Surface for DrawTarget<'_, T> {
             self.dev.dirty = true;
             return Ok(());
         }
-        self.display.draw_screen(rect, &self.dev.retained, None, rect.min)
+        if let Some(old) = self.dev.cursor_rect {
+            self.dev.add_dirty(old);
+        }
+        let dirty = self.dev.frame_dirty.take().and_then(|d| d.intersect(rect));
+        let Some(d) = dirty else { return Ok(()) };
+        if d.is_empty() {
+            return Ok(());
+        }
+        let DeviceSurface { retained, .. } = &mut *self.dev;
+        self.display.draw_screen(d, retained, None, d.min)
     }
 
     fn pointer(&mut self, at: Point, image: &Image) -> io::Result<()> {
@@ -5278,8 +5528,10 @@ impl<T: DrawTransport + 'static> Surface for DrawTarget<'_, T> {
         let Some((_, img, mask)) = &self.dev.cursor else { return Ok(()) };
         let r = cursor_rect(at, image, self.display.screen_rect());
         if r.is_empty() {
+            self.dev.cursor_rect = None;
             return Ok(());
         }
+        self.dev.cursor_rect = Some(r);
         self.display.draw_screen(r, img, Some(mask), Point::new(r.min.x - at.x, r.min.y - at.y))
     }
 
@@ -5377,8 +5629,10 @@ fn spawn_window_server(_devs: WinDevRegistry, _tx: mpsc::Sender<InputEvent>) -> 
 
 fn keyboard_loop(tx: &mpsc::Sender<InputEvent>) -> io::Result<()> {
     let mut keyboard = Keyboardctl::open()?;
+    eprintln!("rio: keyboard thread ready");
     loop {
         let rune = keyboard.read_rune()?;
+        eprintln!("rio: keyboard rune {rune:?}");
         if tx.send(InputEvent::Rune(rune)).is_err() {
             return Ok(());
         }

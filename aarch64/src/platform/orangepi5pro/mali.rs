@@ -31,11 +31,13 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use drivers::mali::{self, MaliDma, MaliMmio, MaliPageTables, MaliPlatform};
-use drivers::mali_csf::MaliCsf;
+use drivers::mali_csf::{MaliCsf, cs_error_barrier, cs_move32, cs_move48};
+use drivers::mali_shader::{self, PresenterDrawKind, PresenterFrame, PresenterSubmission};
 use drivers::mali_mmu::MALI_MMU_PT_ENTRIES;
 use drivers::soc::rk3588_accel::{AccelNode, inventory};
 use drivers::soc::rk3588_gpu_clk as gpu_clk;
@@ -219,6 +221,455 @@ fn mali_validate_firmware(firmware: &[u8]) -> Result<()> {
 /// FDT/MMIO/hardware access; failures leave SimpleFB untouched and roll back
 /// GPU power/clocks.  This never publishes a display backend or claims
 /// presentation; `#G/mali/display` remains fail-closed/unbound.
+/// Minimal Valhall v10 compute selftest: fill a 32x32 RGBA8 blob on the GPU
+/// and read it back.  The shader is assembled offline from Mesa's Valhall
+/// assembler (`asm.py`); push constants carry the target GPU VA and color.
+fn gpu_fill_selftest<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform>(
+    csf: &mut MaliCsf<M, D, P>,
+) -> Result<()> {
+    const CTX: u32 = 1;
+    const SLOT_TARGET: u32 = 1;
+    const SLOT_SHADER: u32 = 2;
+    const SLOT_SPD: u32 = 3;
+    const SLOT_TSD: u32 = 4;
+    const SLOT_FAU: u32 = 5;
+    const SLOT_SRT: u32 = 6;
+    const PAGE: u64 = 4096;
+    const COLOR: u32 = 0xFF00_FF00;
+
+    for slot in SLOT_TARGET..=SLOT_SRT {
+        csf.alloc_blob(CTX, slot, PAGE)?;
+    }
+    let target_va = csf.blob_va(CTX, SLOT_TARGET).ok_or("mali selftest: target va missing")?;
+    let shader_va = csf.blob_va(CTX, SLOT_SHADER).ok_or("mali selftest: shader va missing")?;
+    let spd_va = csf.blob_va(CTX, SLOT_SPD).ok_or("mali selftest: spd va missing")?;
+    let tsd_va = csf.blob_va(CTX, SLOT_TSD).ok_or("mali selftest: tsd va missing")?;
+    let fau_va = csf.blob_va(CTX, SLOT_FAU).ok_or("mali selftest: fau va missing")?;
+    let srt_va = csf.blob_va(CTX, SLOT_SRT).ok_or("mali selftest: srt va missing")?;
+    port::println!(
+        "mali selftest va target={:#x} shader={:#x} spd={:#x} tsd={:#x} fau={:#x} srt={:#x}",
+        target_va, shader_va, spd_va, tsd_va, fau_va, srt_va
+    );
+    let mut sentinel = [0u8; 4096];
+    for chunk in sentinel.chunks_exact_mut(4) {
+        chunk.copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    }
+    csf.write_blob(CTX, SLOT_TARGET, 0, &sentinel)?;
+
+    let mut spd = [0u32; 8];
+    spd[0] = 0x8000_0018; // Shader descriptor, compute stage, 32 regs/thread
+    spd[1] = 0x0000_FFFF; // preload r48-r63 (compute invocation coordinates)
+    spd[2] = shader_va as u32;
+    spd[3] = (shader_va >> 32) as u32;
+    let mut spd_bytes = [0u8; 32];
+    for (i, word) in spd.iter().enumerate() {
+        spd_bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    csf.write_blob(CTX, SLOT_SPD, 0, &spd_bytes)?;
+
+    let mut tsd = [0u32; 8];
+    tsd[1] = 31; // WLS instances = NO_WORKGROUP_MEM (0x80000000 encoded log2)
+    let mut tsd_bytes = [0u8; 32];
+    for (i, word) in tsd.iter().enumerate() {
+        tsd_bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    csf.write_blob(CTX, SLOT_TSD, 0, &tsd_bytes)?;
+
+    let mut fau = [0u32; 4];
+    fau[0] = target_va as u32;
+    fau[1] = (target_va >> 32) as u32;
+    fau[2] = COLOR;
+    let mut fau_bytes = [0u8; 16];
+    for (i, word) in fau.iter().enumerate() {
+        fau_bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    csf.write_blob(CTX, SLOT_FAU, 0, &fau_bytes)?;
+    csf.write_blob(CTX, SLOT_SRT, 0, &[0u8; 64])?;
+
+    let mut cs = Vec::new();
+    let mut push = |word: u64| cs.extend_from_slice(&word.to_le_bytes());
+    push(cs_move48(0, srt_va)); // SRT_0
+    push(cs_move32(8, fau_va as u32)); // FAU_0 low
+    push(cs_move32(9, (fau_va >> 32) as u32 | (2u32 << 24))); // FAU_0 high + count=2
+    push(cs_move48(16, spd_va)); // SPD_0
+    push(cs_move48(24, tsd_va)); // TSD_0
+    push(cs_move32(32, 0)); // GLOBAL_ATTRIBUTE_OFFSET
+    push(cs_move32(33, 15 | (15 << 10))); // WG_SIZE 16x16x1
+    push(cs_move32(34, 0)); // JOB_OFFSET_X
+    push(cs_move32(35, 0)); // JOB_OFFSET_Y
+    push(cs_move32(36, 0)); // JOB_OFFSET_Z
+    push(cs_move32(37, 2)); // JOB_SIZE_X = 32/16
+    push(cs_move32(38, 2)); // JOB_SIZE_Y = 32/16
+    push(cs_move32(39, 1)); // JOB_SIZE_Z
+    push(1 | (34u64 << 56)); // REQ_RESOURCE: compute
+    push(1 | (4u64 << 56)); // RUN_COMPUTE: task increment 1, axis X, selects 0
+    push(cs_error_barrier());
+
+    // First prove the ring/sync path with a barrier-only stream.
+    let mut ping = Vec::new();
+    ping.extend_from_slice(&cs_error_barrier().to_le_bytes());
+    csf.submit(CTX, 1, &ping)?;
+    if let Err(err) = csf.wait_fence(CTX, 1) {
+        port::println!(
+            "orangepi5pro: mali selftest ring wait failed: {err} stats={:?} mmu={:?} pending={}",
+            csf.stats_snapshot(),
+            csf.last_mmu_fault(),
+            csf.pending_jobs(CTX)
+        );
+        let _ = csf.drain_context(CTX);
+        return Err("mali selftest: ring wait failed");
+    }
+    // IADD_IMM.i32 r5, 0x0, #0x20
+    // IMUL.i32 r4, r61, r5
+    // IADD.u32 r4, r4, r60
+    // SHADDX.u64 [r2:r3], u0, [r4:r5].w0, shift:0x2
+    // MOV.i32 r0, u1.w0
+    // STORE.i32.slot0.end @r0, [r2^:r3^], offset:0
+    let fill_shader: [u64; 6] = [
+        0x0110_C500_0000_20C0,
+        0x00A0_C400_000A_053D,
+        0x00A0_C400_0000_3C04,
+        0x01A3_C200_2027_0480,
+        0x0091_C000_0000_0082,
+        0x7861_4002_1800_0042,
+    ];
+    let mut sb = [0u8; 64];
+    for (i, word) in fill_shader.iter().enumerate() {
+        sb[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    csf.write_blob(CTX, SLOT_SHADER, 0, &sb)?;
+    csf.write_blob(CTX, SLOT_TARGET, 0, &sentinel)?;
+    csf.submit(CTX, 2, &cs)?;
+    match csf.wait_fence(CTX, 2) {
+        Ok(()) => {
+            let mut out = [0u8; 4096];
+            csf.read_blob(CTX, SLOT_TARGET, 0, &mut out)?;
+            let mut bad = 0usize;
+            let mut first = 0u32;
+            for i in 0..1024 {
+                let c = &out[i * 4..i * 4 + 4];
+                let word = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                if word != COLOR {
+                    if bad == 0 {
+                        first = word;
+                    }
+                    bad += 1;
+                }
+            }
+            port::println!("mali selftest fill bad={bad} first={first:#x}");
+            if bad != 0 {
+                let _ = csf.drain_context(CTX);
+                return Err("mali selftest: fill mismatch");
+            }
+        }
+        Err(err) => {
+            port::println!(
+                "mali selftest fill failed={err} mmu={:?} stats={:?} pending={}",
+                csf.last_mmu_fault(),
+                csf.stats_snapshot(),
+                csf.pending_jobs(CTX)
+            );
+            let _ = csf.drain_context(CTX);
+            return Err("mali selftest: fill wait failed");
+        }
+    }
+    let _ = csf.drain_context(CTX);
+    Ok(())
+}
+
+fn gpu_presenter_selftest<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform>(
+    csf: &mut MaliCsf<M, D, P>,
+) -> Result<()> {
+    const SLOT_TARGET: u32 = 20;
+    const SLOT_MONO: u32 = 21;
+    const SLOT_POLY: u32 = 22;
+    const W: u32 = 64;
+    const H: u32 = 64;
+    const TARGET_BYTES: u64 = (W * H * 4) as u64;
+    const MONO_BYTES: u64 = 4096;
+    const POLY_BYTES: u64 = 16384;
+    const BG_WORD: u32 = 0xFF10_2030;
+    const RED_WORD: u32 = 0xFFFF_0000;
+    const GREEN_WORD: u32 = 0xFF00_FF00;
+    const BLUE_WORD: u32 = 0xFF00_00FF;
+    const ALPHA_WORD: u32 = 0xFF88_9098;
+    const DEBUG_U_SHADER: [u64; 18] = [
+        0x0091CA000000008C, 0x0091CB0000000094, 0x0091CC0000000096, 0x0091CD0000000097, 
+        0x0091CE0000000098, 0x0091CF0000000099, 0x0091D0000000009A, 0x0091D10000000082, 
+        0x0110C400000000C0, 0x01A3C20020270480, 0x00614A0218000042, 0x00614B0218000442, 
+        0x00614C0218000842, 0x00614D0218000C42, 0x00614E0218001042, 0x00614F0218001442, 
+        0x0061500218001842, 0x7861510218001C42, 
+    ];
+
+    let mut scratch = BTreeMap::new();
+    let mut failures = 0usize;
+    for stage in 0u32..5 {
+        let ctx = 2 + stage;
+        let mut words: Vec<u32> = Vec::new();
+        words.extend_from_slice(&[
+            mali_shader::MALI_JOB_MAGIC,
+            mali_shader::MALI_JOB_VERSION,
+            W,
+            H,
+            0xFF30_2010,
+            0,
+            SLOT_MONO,
+            SLOT_POLY,
+            SLOT_TARGET,
+            0,
+        ]);
+        let mut state = |words: &mut Vec<u32>, kind: u32, blend: bool| {
+            words.extend_from_slice(&[
+                mali_shader::MALI_OP_SET_PIPELINE,
+                kind,
+                mali_shader::MALI_OP_SET_SCISSOR,
+                0,
+                0,
+                W,
+                H,
+                mali_shader::MALI_OP_SET_BLEND,
+                u32::from(blend),
+                0,
+                0,
+                0,
+                0,
+            ]);
+        };
+        match stage {
+            1 => {
+                state(&mut words, 0, false);
+                words.extend_from_slice(&[
+                    mali_shader::MALI_OP_DRAW_SOLID,
+                    10,
+                    10,
+                    20,
+                    20,
+                    0xFF00_00FF,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]);
+            }
+            2 => {
+                state(&mut words, 2, true);
+                words.extend_from_slice(&[
+                    mali_shader::MALI_OP_DRAW_TEXTURED,
+                    mali_shader::MALI_TEXTURE_MONO,
+                    0,
+                    0,
+                    8,
+                    4,
+                    0,
+                    0,
+                    8,
+                    4,
+                    0xFF00_FF00,
+                    0,
+                ]);
+            }
+            3 => {
+                state(&mut words, 3, true);
+                words.extend_from_slice(&[
+                    mali_shader::MALI_OP_DRAW_TEXTURED,
+                    mali_shader::MALI_TEXTURE_POLY,
+                    32,
+                    0,
+                    4,
+                    4,
+                    0,
+                    0,
+                    4,
+                    4,
+                    0xFFFF_FFFF,
+                    0,
+                ]);
+            }
+            4 => {
+                state(&mut words, 0, true);
+                words.extend_from_slice(&[
+                    mali_shader::MALI_OP_DRAW_SOLID,
+                    40,
+                    40,
+                    10,
+                    10,
+                    0x80FF_FFFF,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]);
+            }
+            _ => {}
+        }
+        words.push(mali_shader::MALI_OP_END);
+        let mut job = Vec::with_capacity(words.len() * 4);
+        for word in words {
+            job.extend_from_slice(&word.to_le_bytes());
+        }
+        let stage_result = (|| -> Result<()> {
+            csf.alloc_blob(ctx, SLOT_TARGET, TARGET_BYTES)?;
+            csf.alloc_blob(ctx, SLOT_MONO, MONO_BYTES)?;
+            csf.alloc_blob(ctx, SLOT_POLY, POLY_BYTES)?;
+            let mut target = vec![0u8; TARGET_BYTES as usize];
+            for chunk in target.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+            }
+            csf.write_blob(ctx, SLOT_TARGET, 0, &target)?;
+            csf.write_blob(ctx, SLOT_MONO, 0, &vec![0xFFu8; MONO_BYTES as usize])?;
+            let mut poly = vec![0u8; POLY_BYTES as usize];
+            for px in poly.chunks_exact_mut(4) {
+                px[2] = 255;
+                px[3] = 255;
+            }
+            csf.write_blob(ctx, SLOT_POLY, 0, &poly)?;
+            if stage == 0 {
+                const S_SHADER: u32 = 23;
+                const S_SPD: u32 = 24;
+                const S_TSD: u32 = 25;
+                const S_FAU: u32 = 26;
+                const S_SRT: u32 = 27;
+                csf.alloc_blob(ctx, S_SHADER, 4096)?;
+                csf.alloc_blob(ctx, S_SPD, 4096)?;
+                csf.alloc_blob(ctx, S_TSD, 4096)?;
+                csf.alloc_blob(ctx, S_FAU, 4096)?;
+                csf.alloc_blob(ctx, S_SRT, 4096)?;
+                let target_va = csf
+                    .blob_va(ctx, SLOT_TARGET)
+                    .ok_or("mali presenter selftest: target va missing")?;
+                let shader_va = csf.blob_va(ctx, S_SHADER).ok_or("selftest: shader va")?;
+                let spd_va = csf.blob_va(ctx, S_SPD).ok_or("selftest: spd va")?;
+                let tsd_va = csf.blob_va(ctx, S_TSD).ok_or("selftest: tsd va")?;
+                let fau_va = csf.blob_va(ctx, S_FAU).ok_or("selftest: fau va")?;
+                let srt_va = csf.blob_va(ctx, S_SRT).ok_or("selftest: srt va")?;
+                let fill: [u64; 6] = [
+                    0x0110_C500_0000_20C0,
+                    0x00A0_C400_000A_053D,
+                    0x00A0_C400_0000_3C04,
+                    0x01A3_C200_2027_0480,
+                    0x0091_C000_0000_0082,
+                    0x7861_4002_1800_0042,
+                ];
+                let mut shader = Vec::new();
+                for w in fill {
+                    shader.extend_from_slice(&w.to_le_bytes());
+                }
+                csf.write_blob(ctx, S_SHADER, 0, &shader)?;
+                csf.write_blob(ctx, S_SPD, 0, &spd_bytes(shader_va))?;
+                let mut tsd = [0u8; 64];
+                tsd[4..8].copy_from_slice(&31u32.to_le_bytes());
+                csf.write_blob(ctx, S_TSD, 0, &tsd)?;
+                let mut fau = [0u32; 4];
+                fau[0] = target_va as u32;
+                fau[1] = (target_va >> 32) as u32;
+                fau[2] = 0xFF00_FF00;
+                let mut fau_bytes = Vec::new();
+                for w in fau {
+                    fau_bytes.extend_from_slice(&w.to_le_bytes());
+                }
+                csf.write_blob(ctx, S_FAU, 0, &fau_bytes)?;
+                csf.write_blob(ctx, S_SRT, 0, &[0u8; 64])?;
+                let mut cs: Vec<u64> = Vec::new();
+                cs.push(cs_move48(0, srt_va));
+                cs.push(cs_move32(8, fau_va as u32));
+                cs.push(cs_move32(9, ((fau_va >> 32) as u32) | (2u32 << 24)));
+                cs.push(cs_move48(16, spd_va));
+                cs.push(cs_move48(24, tsd_va));
+                cs.push(cs_move32(32, 0));
+                cs.push(cs_move32(33, 15 | (15 << 10)));
+                cs.push(cs_move32(34, 0));
+                cs.push(cs_move32(35, 0));
+                cs.push(cs_move32(36, 0));
+                cs.push(cs_move32(37, 2));
+                cs.push(cs_move32(38, 2));
+                cs.push(cs_move32(39, 1));
+                cs.push(1 | (34u64 << 56));
+                cs.push(1 | (4u64 << 56));
+                cs.push(cs_error_barrier());
+                let mut bytes = Vec::new();
+                for w in cs {
+                    bytes.extend_from_slice(&w.to_le_bytes());
+                }
+                port::println!(
+                    "mali presenter stage0 separate target={target_va:#x} shader={shader_va:#x} spd={spd_va:#x} tsd={tsd_va:#x} fau={fau_va:#x} srt={srt_va:#x}"
+                );
+                csf.submit(ctx, 10, &bytes)?;
+                csf.wait_fence(ctx, 10)?;
+            } else {
+                submit_presenter_job(csf, &mut scratch, ctx, 10, &job)?;
+                csf.wait_fence(ctx, 10)?;
+            }
+            let mut out = vec![0u8; TARGET_BYTES as usize];
+            csf.read_blob(ctx, SLOT_TARGET, 0, &mut out)?;
+            let word = |x: u32, y: u32| {
+                let off = ((y * W + x) * 4) as usize;
+                u32::from_le_bytes([out[off], out[off + 1], out[off + 2], out[off + 3]])
+            };
+            let bg = word(5, 5);
+            if stage == 0 {
+                let fill_px = word(5, 5);
+                port::println!("mali presenter stage0 scratch-fill pixel={fill_px:#x}");
+                return if fill_px == 0xFF00_FF00 {
+                    Ok(())
+                } else {
+                    Err("mali presenter selftest: scratch fill mismatch")
+                };
+            }
+            let solid = word(15, 15);
+            let mono = word(2, 2);
+            let poly_px = word(33, 1);
+            let alpha = word(45, 45);
+            port::println!(
+                "mali presenter stage {stage} bg={bg:#x} solid={solid:#x} mono={mono:#x} poly={poly_px:#x} alpha={alpha:#x}"
+            );
+            match stage {
+                0 if bg == BG_WORD => Ok(()),
+                1 if bg == BG_WORD && solid == RED_WORD => Ok(()),
+                2 if bg == BG_WORD && mono == GREEN_WORD => Ok(()),
+                3 if bg == BG_WORD && poly_px == BLUE_WORD => Ok(()),
+                4 if bg == BG_WORD => {
+                    let channels = |v: u32| [(v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF];
+                    let a = channels(alpha);
+                    let e = channels(ALPHA_WORD);
+                    for i in 0..3 {
+                        if a[i].abs_diff(e[i]) > 3 {
+                            return Err("mali presenter selftest: blend mismatch");
+                        }
+                    }
+                    Ok(())
+                }
+                _ => Err("mali presenter selftest: pixel mismatch"),
+            }
+        })();
+        if let Err(err) = &stage_result {
+            failures += 1;
+            port::println!(
+                "mali presenter stage {stage} failed: {err} cs={:?} mmu={:?} stats={:?}",
+                csf.context_cs_status(ctx),
+                csf.last_mmu_fault(),
+                csf.stats_snapshot()
+            );
+        }
+        if let Some((slot, _)) = scratch.remove(&ctx) {
+            let _ = csf.free_blob(ctx, slot);
+        }
+        let _ = csf.free_blob(ctx, SLOT_TARGET);
+        let _ = csf.free_blob(ctx, SLOT_MONO);
+        let _ = csf.free_blob(ctx, SLOT_POLY);
+        for slot in 23..=27u32 {
+            let _ = csf.free_blob(ctx, slot);
+        }
+    }
+    if failures == 0 {
+        port::println!("mali presenter selftest ok (5 stages)");
+        Ok(())
+    } else {
+        Err("mali presenter selftest: stage failure")
+    }
+}
+
 pub fn init_with_firmware(dt: &DeviceTree<'_>, firmware: &[u8]) -> Result<()> {
     crate::pre_mmu::util::putstr_post_mmu("mali: validate fw\n");
     // Validate firmware (size, pinned hash, format) before any MMIO or
@@ -273,11 +724,19 @@ pub fn init_with_firmware(dt: &DeviceTree<'_>, firmware: &[u8]) -> Result<()> {
     crate::pre_mmu::util::putstr_post_mmu("mali: boot returned\n");
     boot_result?;
     crate::pre_mmu::util::putstr_post_mmu("mali: booted\n");
+    match gpu_fill_selftest(&mut csf) {
+        Ok(()) => port::println!("orangepi5pro: mali: gpu fill selftest ok"),
+        Err(err) => port::println!("orangepi5pro: mali: gpu fill selftest failed: {err}"),
+    }
+    match gpu_presenter_selftest(&mut csf) {
+        Ok(()) => port::println!("orangepi5pro: mali: presenter selftest ok"),
+        Err(err) => port::println!("orangepi5pro: mali: presenter selftest failed: {err}"),
+    }
     let groups = csf.group_count();
     let streams = csf.streams_per_group();
     let iface = csf.interface_version();
     let node_path = node.path.clone();
-    publish_mali(Box::new(OpiMaliBackend { csf }))?;
+    publish_mali(Box::new(OpiMaliBackend { csf, scratch_blobs: BTreeMap::new() }))?;
     crate::pre_mmu::util::putstr_post_mmu("mali: published\n");
     #[cfg(all(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))]
     publish_mali_display(Box::new(OpiMaliDisplay))?;
@@ -315,9 +774,15 @@ pub fn init(dt: &DeviceTree<'_>) {
     let result = init_with_firmware(dt, firmware);
     crate::pre_mmu::util::putstr_post_mmu("mali: init returned\n");
     if let Err(err) = result {
-        crate::pre_mmu::util::putstr_post_mmu("mali: failed\n");
+        for _ in 0..3 {
+            crate::pre_mmu::util::putstr_post_mmu("MALI_FAIL ");
+            crate::pre_mmu::util::putstr_post_mmu(err);
+            crate::pre_mmu::util::putstr_post_mmu("\n");
+        }
         port::println!("orangepi5pro: mali unavailable: {err}; preserving simplefb");
         log_display_fail_closed();
+    } else {
+        crate::pre_mmu::util::putstr_post_mmu("MALI_OK\n");
     }
 }
 
@@ -330,12 +795,141 @@ fn embedded_firmware() -> &'static [u8] {
 // `#G/mali` backend adapter + display backend
 // ---------------------------------------------------------------------------
 
+const SCRATCH_SLOT_TAG: u32 = 0xF000_0000;
+
+fn shader_bytes(words: &[u64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.len() * 8);
+    for word in words {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+fn spd_bytes(shader_va: u64) -> [u8; 32] {
+    let mut spd = [0u32; 8];
+    spd[0] = 0x8000_0018; // Shader descriptor, compute stage, 32 regs/thread
+    spd[1] = 0x0000_FFFF; // preload r48-r63 (compute invocation coordinates)
+    spd[2] = shader_va as u32;
+    spd[3] = (shader_va >> 32) as u32;
+    let mut out = [0u8; 32];
+    for (i, word) in spd.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+fn ensure_scratch<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform>(
+    csf: &mut MaliCsf<M, D, P>,
+    ctx_id: u32,
+    scratch: &mut BTreeMap<u32, (u32, u64)>,
+) -> Result<(u32, u64)> {
+    if let Some(entry) = scratch.get(&ctx_id) {
+        return Ok(*entry);
+    }
+    let slot = SCRATCH_SLOT_TAG | (ctx_id & 0x0FFF_FFFF);
+    csf.alloc_blob(ctx_id, slot, mali_shader::SCRATCH_SIZE)?;
+    let base_va = csf
+        .blob_va(ctx_id, slot)
+        .ok_or("orangepi5pro: mali: scratch blob has no GPU VA")?;
+    let upload = (|| -> Result<()> {
+        let zeros = [0u8; 4096];
+        let mut off = 0u64;
+        while off < mali_shader::SCRATCH_SIZE {
+            csf.write_blob(ctx_id, slot, off, &zeros)?;
+            off += zeros.len() as u64;
+        }
+        csf.write_blob(
+            ctx_id,
+            slot,
+            mali_shader::SCRATCH_SHADER_SOLID,
+            &shader_bytes(&mali_shader::PRESENTER_SHADER_SOLID),
+        )?;
+        csf.write_blob(
+            ctx_id,
+            slot,
+            mali_shader::SCRATCH_SHADER_MONO,
+            &shader_bytes(&mali_shader::PRESENTER_SHADER_MONO),
+        )?;
+        csf.write_blob(
+            ctx_id,
+            slot,
+            mali_shader::SCRATCH_SHADER_POLY,
+            &shader_bytes(&mali_shader::PRESENTER_SHADER_POLY),
+        )?;
+        let solid_va = base_va + mali_shader::SCRATCH_SHADER_SOLID;
+        let mono_va = base_va + mali_shader::SCRATCH_SHADER_MONO;
+        let poly_va = base_va + mali_shader::SCRATCH_SHADER_POLY;
+        csf.write_blob(
+            ctx_id,
+            slot,
+            mali_shader::SCRATCH_SPD_SOLID,
+            &spd_bytes(solid_va),
+        )?;
+        csf.write_blob(
+            ctx_id,
+            slot,
+            mali_shader::SCRATCH_SPD_MONO,
+            &spd_bytes(mono_va),
+        )?;
+        csf.write_blob(
+            ctx_id,
+            slot,
+            mali_shader::SCRATCH_SPD_POLY,
+            &spd_bytes(poly_va),
+        )?;
+        let mut tsd = [0u8; 64];
+        tsd[4..8].copy_from_slice(&31u32.to_le_bytes());
+        csf.write_blob(ctx_id, slot, mali_shader::SCRATCH_TSD, &tsd)?;
+        csf.write_blob(ctx_id, slot, mali_shader::SCRATCH_SRT, &[0u8; 64])?;
+        csf.write_blob(ctx_id, slot, mali_shader::SCRATCH_DUMMY, &[0u8; 4])?;
+        Ok(())
+    })();
+    if let Err(err) = upload {
+        let _ = csf.free_blob(ctx_id, slot);
+        return Err(err);
+    }
+    scratch.insert(ctx_id, (slot, base_va));
+    Ok((slot, base_va))
+}
+
+fn submit_presenter_job<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform>(
+    csf: &mut MaliCsf<M, D, P>,
+    scratch: &mut BTreeMap<u32, (u32, u64)>,
+    ctx_id: u32,
+    fence: u64,
+    job: &[u8],
+) -> Result<()> {
+    let frame = mali_shader::parse_presenter_job(job)?;
+    let target_va = csf
+        .blob_va(ctx_id, frame.target_slot)
+        .ok_or("orangepi5pro: mali: presenter target blob has no GPU VA")?;
+    let mono_va = csf
+        .blob_va(ctx_id, frame.mono_slot)
+        .ok_or("orangepi5pro: mali: presenter mono atlas has no GPU VA")?;
+    let poly_va = csf
+        .blob_va(ctx_id, frame.poly_slot)
+        .ok_or("orangepi5pro: mali: presenter poly atlas has no GPU VA")?;
+    let (scratch_slot, scratch_va) = ensure_scratch(csf, ctx_id, scratch)?;
+    port::println!(
+        "mali presenter submit ctx={ctx_id} target={target_va:#x} mono={mono_va:#x} poly={poly_va:#x} scratch={scratch_va:#x} draws={}",
+        frame.draws.len()
+    );
+    let submission =
+        mali_shader::lower_presenter_frame(&frame, scratch_va, target_va, mono_va, poly_va)?;
+    if !submission.fau.is_empty() {
+        csf.write_blob(ctx_id, scratch_slot, mali_shader::SCRATCH_FAU_BASE, &submission.fau)?;
+    }
+    csf.submit(ctx_id, fence, &submission.cs)
+}
+
 /// Adapter around `MaliCsf` that records each live blob slot's physical
 /// address so the display backend can scan out a GPU-rendered target
 /// zero-copy.  The portable core stays display-agnostic; the slot table is
 /// platform state.
 struct OpiMaliBackend<M, D, P> {
     csf: MaliCsf<M, D, P>,
+    /// Per-context internal scratch blob (slot id, GPU VA).
+    scratch_blobs: BTreeMap<u32, (u32, u64)>,
 }
 
 impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliBackend
@@ -385,7 +979,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliBackend
     }
 
     fn submit(&mut self, ctx_id: u32, fence: u64, cmd: &[u8]) -> Result<()> {
-        self.csf.submit(ctx_id, fence, cmd)
+        submit_presenter_job(&mut self.csf, &mut self.scratch_blobs, ctx_id, fence, cmd)
     }
 
     fn fence_completed(&mut self, ctx_id: u32, fence: u64) -> Result<bool> {
@@ -397,6 +991,9 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliBackend
     }
 
     fn drain_context(&mut self, ctx_id: u32) -> Result<()> {
+        if let Some((slot, _)) = self.scratch_blobs.remove(&ctx_id) {
+            let _ = self.csf.free_blob(ctx_id, slot);
+        }
         self.csf.drain_context(ctx_id)
     }
 }
@@ -425,7 +1022,7 @@ impl MaliDisplayBackend for OpiMaliDisplay {
                 .get(&request.slot)
                 .ok_or("orangepi5pro: mali display: unknown blob slot")?
         };
-        super::hdmi::present_direct(phys)
+        super::hdmi::present_direct(phys, request.fence)
     }
 
     fn damage(&mut self, rect: MaliRect) -> Result<()> {
@@ -433,6 +1030,10 @@ impl MaliDisplayBackend for OpiMaliDisplay {
             return Err("orangepi5pro: mali display: empty damage rectangle");
         }
         Ok(())
+    }
+
+    fn wait_release(&mut self, fence: u64) -> Result<()> {
+        super::hdmi::wait_release(fence)
     }
 }
 
@@ -598,6 +1199,18 @@ impl MaliPlatform for OpiMaliPlatform {
 
     fn debug_marker(&mut self, marker: &str) {
         crate::pre_mmu::util::putstr_post_mmu(marker);
+    }
+
+    fn debug_u64(&mut self, label: &str, value: u64) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        crate::pre_mmu::util::putstr_post_mmu(label);
+        crate::pre_mmu::util::putstr_post_mmu("0x");
+        let mut buf = [0u8; 16];
+        for (i, slot) in buf.iter_mut().enumerate() {
+            *slot = HEX[((value >> ((15 - i) * 4)) & 0xf) as usize];
+        }
+        crate::pre_mmu::util::putstr_post_mmu(core::str::from_utf8(&buf).unwrap_or(""));
+        crate::pre_mmu::util::putstr_post_mmu("\n");
     }
 }
 
@@ -876,11 +1489,17 @@ impl MaliMmio for Mmio {
     }
 
     fn read64(&self, off: usize) -> u64 {
-        Mmio::read64(self, off)
+        // Mali register pairs are separate 32-bit LO/HI registers (Panthor
+        // uses two gpu_read32/gpu_write32 accesses); a single 64-bit access
+        // can stall the GPU bus on some blocks (notably AS_TRANSCFG).
+        let lo = u64::from(Mmio::read32(self, off));
+        let hi = u64::from(Mmio::read32(self, off + 4));
+        lo | (hi << 32)
     }
 
     fn write64(&self, off: usize, val: u64) {
-        Mmio::write64(self, off, val)
+        Mmio::write32(self, off, val as u32);
+        Mmio::write32(self, off + 4, (val >> 32) as u32);
     }
 
     fn debug_marker(&self, marker: &str) {

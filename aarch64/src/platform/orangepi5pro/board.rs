@@ -17,8 +17,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 #[cfg(any(test, feature = "drv-rk3588-aux", feature = "drv-simplefb"))]
 use core::cell::SyncUnsafeCell;
-#[cfg(any(test, feature = "drv-rk3588-aux"))]
+#[cfg(any(test, feature = "drv-rk3588-aux", feature = "drv-usb-hid"))]
 use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(all(dev_exec, any(test, feature = "drv-usb-hid")))]
+use core::sync::atomic::AtomicU64;
 
 #[cfg(any(
     test,
@@ -134,6 +136,10 @@ use drivers::sdhci::{BusVoltage, BusWidth, Command, ResponseType, Sdhci};
 use drivers::simplefb::SimpleFbConfig;
 #[cfg(any(test, feature = "drv-usb-hid"))]
 use drivers::usb_hid::{MouseSample, XhciHidHost};
+#[cfg(any(test, feature = "drv-usb-hid"))]
+use drivers::ohci::OhciHidHost;
+#[cfg(any(test, feature = "drv-usb-hid"))]
+use drivers::rk3588_display_clk as dispclk;
 
 #[cfg(any(
     test,
@@ -1208,21 +1214,525 @@ static LIVE_USB_HID: IrqSpinLock<Option<LiveUsbHid>> =
     IrqSpinLock::new("orangepi5pro-usb-hid", LockRank::NetIrq, None);
 
 #[cfg(any(test, feature = "drv-usb-hid"))]
+struct LiveOhci {
+    host: OhciHidHost<'static, Mmio, OpiDma>,
+}
+
+// SAFETY: LiveOhci is exclusively accessed under its LIVE_OHCI IrqSpinLock.
+#[cfg(any(test, feature = "drv-usb-hid"))]
+unsafe impl Send for LiveOhci {}
+
+#[cfg(any(test, feature = "drv-usb-hid"))]
+static LIVE_OHCI0: IrqSpinLock<Option<LiveOhci>> =
+    IrqSpinLock::new("orangepi5pro-ohci0", LockRank::NetIrq, None);
+#[cfg(any(test, feature = "drv-usb-hid"))]
+static LIVE_OHCI1: IrqSpinLock<Option<LiveOhci>> =
+    IrqSpinLock::new("orangepi5pro-ohci1", LockRank::NetIrq, None);
+#[cfg(any(test, feature = "drv-usb-hid"))]
+static OHCI_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(test, feature = "drv-usb-hid"))]
+static USB_HOTPLUG_PENDING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(dev_exec, any(test, feature = "drv-usb-hid")))]
+static USB_HOTPLUG_PID: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(dev_exec, any(test, feature = "drv-usb-hid")))]
+static USB_HOTPLUG_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Raw-counter timestamp of the last processed xHCI keyboard report and the
+/// last slow-wake diagnostic (bring-up latency probe).
+#[cfg(all(dev_exec, any(test, feature = "drv-usb-hid")))]
+static USB_KBD_REPORT_AT: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(dev_exec, any(test, feature = "drv-usb-hid")))]
+static USB_KBD_SLOW_AT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(test, feature = "drv-usb-hid"))]
+fn usb_wait_us(us: u32) {
+    #[cfg(dev_exec)]
+    {
+        let freq = super::timer::raw_counter_freq();
+        let start = super::timer::raw_counter();
+        let delta = freq.saturating_mul(u64::from(us)) / 1_000_000;
+        while super::timer::raw_counter().wrapping_sub(start) < delta {
+            core::hint::spin_loop();
+        }
+    }
+    #[cfg(not(dev_exec))]
+    let _ = us;
+}
+
+#[cfg(any(test, feature = "drv-usb-hid"))]
+fn usb_cru_gate_on(cru: &Mmio, con: usize, bit: u32) {
+    let reg = dispclk::cru_clkgate_con(con);
+    let mask = 1u32 << bit;
+    if cru.read32(reg) & mask == 0 {
+        return;
+    }
+    cru.write32(reg, dispclk::hiword_update(0, mask, 0));
+    for _ in 0..1000 {
+        if cru.read32(reg) & mask == 0 {
+            return;
+        }
+        usb_wait_us(10);
+    }
+}
+
+#[cfg(any(test, feature = "drv-usb-hid"))]
+fn usb_pmu1_gate_on(cru: &Mmio, con: usize, bit: u32) {
+    let reg = dispclk::PMU1_CRU_OFFSET + 0x800 + con * 4;
+    let mask = 1u32 << bit;
+    if cru.read32(reg) & mask == 0 {
+        return;
+    }
+    cru.write32(reg, dispclk::hiword_update(0, mask, 0));
+    for _ in 0..1000 {
+        if cru.read32(reg) & mask == 0 {
+            return;
+        }
+        usb_wait_us(10);
+    }
+}
+
+#[cfg(any(test, feature = "drv-usb-hid"))]
+fn usb_reset_ctl(cru: &Mmio, reg: usize, bit: u32, assert: bool) {
+    let mask = 1u32 << bit;
+    let val = if assert { mask } else { 0 };
+    cru.write32(reg, dispclk::hiword_update(val, mask, 0));
+    for _ in 0..1000 {
+        if cru.read32(reg) & mask == val {
+            return;
+        }
+        usb_wait_us(10);
+    }
+}
+
+const USBDP_INIT_SEQ: &[(u32, u32)] = &[
+    (0x0104, 0x44), (0x0234, 0xe8), (0x0248, 0x44), (0x028c, 0x18), (0x081c, 0xe5), (0x0878, 0x00), (0x0994, 0x1c), (0x0af0, 0x00),
+    (0x181c, 0xe5), (0x1878, 0x00), (0x1994, 0x1c), (0x1af0, 0x00), (0x0428, 0x60), (0x0d58, 0x33), (0x1d58, 0x33), (0x0990, 0x74),
+    (0x0d64, 0x17), (0x08c8, 0x13), (0x1990, 0x74), (0x1d64, 0x17), (0x18c8, 0x13), (0x0d90, 0x40), (0x0da8, 0x40), (0x0dc0, 0x40),
+    (0x0dd8, 0x40), (0x1d90, 0x40), (0x1da8, 0x40), (0x1dc0, 0x40), (0x1dd8, 0x40), (0x03c0, 0x30), (0x03c4, 0x06), (0x0e10, 0x00),
+    (0x1e10, 0x00), (0x043c, 0x0f), (0x0d2c, 0xff), (0x1d2c, 0xff), (0x0d34, 0x0f), (0x1d34, 0x0f), (0x08fc, 0x2a), (0x0914, 0x28),
+    (0x0a30, 0x03), (0x0e38, 0x03), (0x0ecc, 0x27), (0x0ed0, 0x22), (0x0ed4, 0x26), (0x18fc, 0x2a), (0x1914, 0x28), (0x1a30, 0x03),
+    (0x1e38, 0x03), (0x1ecc, 0x27), (0x1ed0, 0x22), (0x1ed4, 0x26), (0x0048, 0x0f), (0x0060, 0x3c), (0x0064, 0xf7), (0x006c, 0x20),
+    (0x0070, 0x7d), (0x0074, 0x68), (0x0af4, 0x1a), (0x1af4, 0x1a), (0x0440, 0x3f), (0x10d4, 0x08), (0x20d4, 0x08), (0x00d4, 0x30),
+    (0x0024, 0x6e),
+];
+
+const USBDP_24M_SEQ: &[(u32, u32)] = &[
+    (0x0090, 0x68), (0x0094, 0x68), (0x0128, 0x24), (0x012c, 0x44), (0x0130, 0x3f), (0x0134, 0x44), (0x015c, 0xa9), (0x0160, 0x71),
+    (0x0164, 0x71), (0x0168, 0xa9), (0x0174, 0xa9), (0x0178, 0x71), (0x017c, 0x71), (0x0180, 0xa9), (0x018c, 0x41), (0x0190, 0x00),
+    (0x0194, 0x05), (0x01ac, 0x2a), (0x01b0, 0x17), (0x01b4, 0x17), (0x01b8, 0x2a), (0x01c8, 0x04), (0x01cc, 0x08), (0x01d0, 0x08),
+    (0x01d4, 0x04), (0x01d8, 0x20), (0x01dc, 0x01), (0x01e0, 0x09), (0x01e4, 0x03), (0x01f0, 0x29), (0x01f4, 0x02), (0x01f8, 0x02),
+    (0x01fc, 0x29), (0x0208, 0x2a), (0x020c, 0x17), (0x0210, 0x17), (0x0214, 0x2a), (0x0224, 0x20), (0x03f0, 0x0a), (0x03f4, 0x07),
+    (0x03f8, 0x07), (0x03fc, 0x0c), (0x0404, 0x12), (0x0408, 0x1a), (0x040c, 0x1a), (0x0410, 0x3f), (0x0ce0, 0x68), (0x0ce8, 0xd0),
+    (0x0cf0, 0x87), (0x0cf8, 0x70), (0x0d00, 0x70), (0x0d08, 0xa9), (0x1ce0, 0x68), (0x1ce8, 0xd0), (0x1cf0, 0x87), (0x1cf8, 0x70),
+    (0x1d00, 0x70), (0x1d08, 0xa9), (0x0a3c, 0xd0), (0x0a44, 0xd0), (0x0a48, 0x01), (0x0a4c, 0x0d), (0x0a54, 0xe0), (0x0a5c, 0xe0),
+    (0x0a64, 0xa8), (0x1a3c, 0xd0), (0x1a44, 0xd0), (0x1a48, 0x01), (0x1a4c, 0x0d), (0x1a54, 0xe0), (0x1a5c, 0xe0), (0x1a64, 0xa8),
+];
+
+#[cfg(any(test, feature = "drv-usb-hid"))]
+fn init_usb2_host_phy(cru: &Mmio, grf: &Mmio, rst_reg: usize, rst_bit: u32) {
+    grf.write32(0x0008, dispclk::hiword_update(0, 1 << 13, 0));
+    usb_reset_ctl(cru, rst_reg, rst_bit, true);
+    usb_wait_us(10);
+    usb_reset_ctl(cru, rst_reg, rst_bit, false);
+    usb_wait_us(200);
+    grf.write32(0x000c, dispclk::hiword_update(0x14, 0x1f, 0));
+    grf.write32(0x0004, dispclk::hiword_update(0x0900, 0x0f00, 0));
+    grf.write32(0x0008, dispclk::hiword_update(0x0010, 0x0018, 0));
+    grf.write32(0x000c, dispclk::hiword_update(0, 1 << 11, 0));
+    // clkout_ctl bit 0 enables the PHY's 480 MHz clock output.
+    grf.write32(0x0000, dispclk::hiword_update(1, 0x1, 0));
+    usb_wait_us(2_000);
+}
+
+#[cfg(any(test, feature = "drv-usb-hid"))]
+fn init_usb_host_phy() {
+    let Ok(cru) = map_block("cru-usb", dispclk::CRU_BASE, dispclk::CRU_SIZE) else {
+        println!("orangepi5pro: usb phy: cru map failed");
+        return;
+    };
+    let Ok(pmu) = map_block("pmu-usb", dispclk::PMU_BASE, dispclk::PMU_SIZE) else {
+        println!("orangepi5pro: usb phy: pmu map failed");
+        return;
+    };
+    let Ok(usb2grf) = map_block("usb2phy0-grf", 0xFD5D_0000, 0x4000) else {
+        println!("orangepi5pro: usb phy: usb2phy grf map failed");
+        return;
+    };
+    let Ok(usbgrf) = map_block("usb-grf", 0xFD5A_C000, 0x4000) else {
+        println!("orangepi5pro: usb phy: usb-grf map failed");
+        return;
+    };
+    let Ok(usbdpgrf) = map_block("usbdpphy-grf", 0xFD5C_8000, 0x4000) else {
+        println!("orangepi5pro: usb phy: usbdpphy-grf map failed");
+        return;
+    };
+    let Ok(usbdp) = map_block("usbdpphy0", 0xFED8_0000, 0x10000) else {
+        println!("orangepi5pro: usb phy: usbdpphy map failed");
+        return;
+    };
+
+    let ctrl = dispclk::Rk3588DisplayClk::new(&cru, &pmu)
+        .with_delay(usb_wait_us, 1000, 10);
+    if let Err(err) = ctrl.power_domain_on(dispclk::PD_USB) {
+        println!("orangepi5pro: usb phy: pd_usb on failed: {err}");
+    }
+
+    for bit in 0..=6 {
+        usb_cru_gate_on(&cru, 42, bit);
+    }
+    // HCLK_HOST0/ARB0 and HCLK_HOST1/ARB1 for the two EHCI/OHCI pairs.
+    for bit in 10..=13 {
+        usb_cru_gate_on(&cru, 42, bit);
+    }
+    usb_cru_gate_on(&cru, 72, 2);
+    usb_cru_gate_on(&cru, 2, 8);
+    usb_pmu1_gate_on(&cru, 4, 3);
+    usb_pmu1_gate_on(&cru, 4, 7);
+    let sel14 = dispclk::PMU1_CRU_OFFSET + 0x300 + 14 * 4;
+    cru.write32(sel14, dispclk::hiword_update(0, 0x3, 7));
+    cru.write32(sel14, dispclk::hiword_update(0, 0x7f, 0));
+    cru.write32(sel14, dispclk::hiword_update(0, 0x1, 14));
+    cru.write32(sel14, dispclk::hiword_update(0, 0x1f, 9));
+
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(42), 2, false); // A_USB_BIU
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(42), 3, false); // H_USB_BIU
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(42), 4, false); // A_USB3OTG0
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(42), 14, false); // A_USB_GRF
+    // EHCI/OHCI host controllers and their UTMI interfaces.
+    for (con, bit) in [
+        (42, 10), // H_HOST0
+        (42, 11), // H_HOST_ARB0
+        (42, 12), // H_HOST1
+        (42, 13), // H_HOST_ARB1
+        (42, 15), // C_USB2P0_HOST0
+        (43, 0),  // C_USB2P0_HOST1
+        (43, 1),  // HOST_UTMI0
+        (43, 2),  // HOST_UTMI1
+    ] {
+        usb_reset_ctl(&cru, dispclk::cru_softrst_con(con), bit, false);
+    }
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(72), 1, false); // P_USBDPGRF0
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(72), 8, false); // P_USB2PHY_U3_0_GRF0
+
+    usb2grf.write32(0x0008, dispclk::hiword_update(0, 1 << 13, 0));
+    usb_reset_ctl(&cru, dispclk::pmu1_cru_softrst_con(4), 7, true);
+    usb_wait_us(10);
+    usb_reset_ctl(&cru, dispclk::pmu1_cru_softrst_con(4), 7, false);
+    usb_wait_us(200);
+    usb2grf.write32(0x000c, dispclk::hiword_update(0x15, 0x1f, 0));
+    usb2grf.write32(0x0004, dispclk::hiword_update(0x0900, 0x0f00, 0));
+    usb2grf.write32(0x0008, dispclk::hiword_update(0x0010, 0x0018, 0));
+    usb2grf.write32(0x0010, dispclk::hiword_update(0x0003, 0x0003, 0));
+    usb2grf.write32(0x000c, dispclk::hiword_update(0, 1 << 11, 0));
+    usb2grf.write32(0x0000, dispclk::hiword_update(1, 0x1, 0));
+    usb_wait_us(2_000);
+
+    // USB2 host PHYs for the two white USB2 port controllers.
+    let Ok(usb2grf2) = map_block("usb2phy2-grf", 0xFD5D_8000, 0x4000) else {
+        println!("orangepi5pro: usb phy: usb2phy2 grf map failed");
+        return;
+    };
+    let Ok(usb2grf3) = map_block("usb2phy3-grf", 0xFD5D_C000, 0x4000) else {
+        println!("orangepi5pro: usb phy: usb2phy3 grf map failed");
+        return;
+    };
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(72), 10, false); // U2_0_GRF0
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(72), 11, false); // U2_1_GRF0
+    init_usb2_host_phy(&cru, &usb2grf2, dispclk::pmu1_cru_softrst_con(4), 9);
+    init_usb2_host_phy(&cru, &usb2grf3, dispclk::pmu1_cru_softrst_con(4), 10);
+    println!(
+        "orangepi5pro: usb2 host phys usb2phy2=[{:08x},{:08x},{:08x},{:08x},{:08x}] usb2phy3=[{:08x},{:08x},{:08x},{:08x},{:08x}]",
+        usb2grf2.read32(0),
+        usb2grf2.read32(4),
+        usb2grf2.read32(8),
+        usb2grf2.read32(0xc),
+        usb2grf2.read32(0x10),
+        usb2grf3.read32(0),
+        usb2grf3.read32(4),
+        usb2grf3.read32(8),
+        usb2grf3.read32(0xc),
+        usb2grf3.read32(0x10),
+    );
+
+
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(72), 2, false);
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(2), 8, true);
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(2), 9, true);
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(2), 10, true);
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(2), 11, true);
+    usb_wait_us(10_000);
+    usbdpgrf.write32(0x0004, dispclk::hiword_update(0x6000, 0x6000, 0));
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(72), 2, false);
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(2), 11, false);
+    for &(off, val) in USBDP_INIT_SEQ {
+        usbdp.write32(0x8000 + off as usize, val);
+    }
+    for &(off, val) in USBDP_24M_SEQ {
+        usbdp.write32(0x8000 + off as usize, val);
+    }
+    let lane_mux = usbdp.read32(0x8000 + 0x288);
+    usbdp.write32(0x8000 + 0x288, (lane_mux & !0xff) | 0x30);
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(2), 8, false);
+    usb_wait_us(1);
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(2), 9, false);
+    usb_reset_ctl(&cru, dispclk::cru_softrst_con(2), 10, false);
+
+    let mut lcpll = false;
+    for _ in 0..1000 {
+        if usbdp.read32(0x8000 + 0x350) & 0xc0 == 0xc0 {
+            lcpll = true;
+            break;
+        }
+        usb_wait_us(100);
+    }
+    let mut cdr = false;
+    for _ in 0..1000 {
+        if usbdp.read32(0x8000 + 0x1b84) & 1 != 0 {
+            cdr = true;
+            break;
+        }
+        usb_wait_us(100);
+    }
+    usbgrf.write32(0x001c, dispclk::hiword_update(0x0188, 0xffff, 0));
+    println!(
+        "orangepi5pro: usb phy lcpll={lcpll} cdr={cdr} usb2=[{:08x},{:08x},{:08x},{:08x},{:08x}] pma350={:#x} mux={:#x}",
+        usb2grf.read32(0x0000),
+        usb2grf.read32(0x0004),
+        usb2grf.read32(0x0008),
+        usb2grf.read32(0x000c),
+        usb2grf.read32(0x0010),
+        usbdp.read32(0x8000 + 0x350),
+        usbdp.read32(0x8000 + 0x288),
+    );
+    println!(
+        "orangepi5pro: usb2 host ls_det usb2phy2=[{:08x},{:08x}] usb2phy3=[{:08x},{:08x}]",
+        usb2grf2.read32(0x0084),
+        usb2grf2.read32(0x00c0),
+        usb2grf3.read32(0x0084),
+        usb2grf3.read32(0x00c0),
+    );
+}
+
+#[cfg(all(dev_exec, any(test, feature = "drv-usb-hid")))]
+fn usb_hotplug_worker() -> ! {
+    if let Ok(pid) = port::kproc::current_pid() {
+        USB_HOTPLUG_PID.store(pid, Ordering::Release);
+    }
+    let mut last_hub = 0u64;
+    loop {
+        if USB_HOTPLUG_PENDING.swap(false, Ordering::AcqRel) {
+            let taken = {
+                let node = LockNode::new();
+                LIVE_USB_HID.lock(&node).take()
+            };
+            if let Some(mut live) = taken {
+                let (added, removed) = live.host.service_hotplug();
+                let total = live.host.active_endpoint_count();
+                let more = live.host.hotplug_pending();
+                {
+                    let node = LockNode::new();
+                    *LIVE_USB_HID.lock(&node) = Some(live);
+                }
+                if added > 0 || removed > 0 {
+                    println!(
+                        "orangepi5pro: usb-hid hotplug +{added} -{removed} (active endpoints={total})"
+                    );
+                }
+                if more {
+                    USB_HOTPLUG_PENDING.store(true, Ordering::Release);
+                    continue;
+                }
+            }
+        }
+        let now = super::timer::raw_counter();
+        let freq = super::timer::raw_counter_freq();
+        if now.wrapping_sub(last_hub) >= freq.saturating_mul(2) {
+            last_hub = now;
+            for (name, slot) in [("ohci0", &LIVE_OHCI0), ("ohci1", &LIVE_OHCI1)] {
+                let taken = {
+                    let node = LockNode::new();
+                    slot.lock(&node).take()
+                };
+                if let Some(mut live) = taken {
+                    let st = live.host.hub_port_status_debug();
+                    {
+                        let node = LockNode::new();
+                        *slot.lock(&node) = Some(live);
+                    }
+                    if let Some((port, status, change)) = st {
+                        println!(
+                            "orangepi5pro: {name} hub port {port} status={status:04x} change={change:04x}"
+                        );
+                    }
+                }
+            }
+        }
+        if port::kproc::sleep_ms(200).is_err() {
+            usb_wait_us(200_000);
+        }
+    }
+}
+
+#[cfg(all(dev_exec, any(test, feature = "drv-usb-hid")))]
+pub fn start_usb_hotplug_kproc() {
+    let has_usb = {
+        let node = LockNode::new();
+        LIVE_USB_HID.lock(&node).is_some()
+    } || {
+        let node = LockNode::new();
+        LIVE_OHCI0.lock(&node).is_some()
+    } || {
+        let node = LockNode::new();
+        LIVE_OHCI1.lock(&node).is_some()
+    };
+    if !has_usb || USB_HOTPLUG_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Err(e) = port::kproc::kproc_create("usb-hotplug", usb_hotplug_worker) {
+        USB_HOTPLUG_STARTED.store(false, Ordering::Release);
+        println!("orangepi5pro: usb hotplug worker unavailable ({e})");
+    }
+}
+
+#[cfg(not(all(dev_exec, any(test, feature = "drv-usb-hid"))))]
+pub fn start_usb_hotplug_kproc() {}
+
+#[cfg(any(test, feature = "drv-usb-hid"))]
 pub fn poll_usb_hid() {
     let mut live = {
         let node = LockNode::new();
         LIVE_USB_HID.lock(&node).take()
     };
+    let mut hotplug = false;
+    if let Some(mut live) = live.take() {
+        let mut mouse_samples: Vec<MouseSample> = Vec::new();
+        let (w, h) = port::devdraw::live_screen_size();
+        live.host.set_screen(w, h);
+        live.host.poll(&mut mouse_samples);
+        #[cfg(all(dev_exec, any(test, feature = "drv-usb-hid")))]
+        {
+            static POLL_LOGGED: AtomicBool = AtomicBool::new(false);
+            if !POLL_LOGGED.swap(true, Ordering::Relaxed) {
+                port::iprintln!("orangepi5pro: usb-hid poll running");
+            }
+        }
+        #[cfg(all(dev_exec, any(test, feature = "drv-usb-hid")))]
+        {
+            static LAST_EV: AtomicU64 = AtomicU64::new(0);
+            static LAST_ERR: AtomicU64 = AtomicU64::new(0);
+            static LAST_REARM: AtomicU64 = AtomicU64::new(0);
+            static LAST_KBD: AtomicU64 = AtomicU64::new(0);
+            let st = live.host.intr_stats();
+            let prev_ev = LAST_EV.swap(st.events, Ordering::Relaxed);
+            let prev_err = LAST_ERR.swap(st.errors, Ordering::Relaxed);
+            let prev_rearm = LAST_REARM.swap(st.rearm_errors, Ordering::Relaxed);
+            let prev_kbd = LAST_KBD.swap(st.kbd_reports, Ordering::Relaxed);
+            if st.kbd_reports != prev_kbd {
+                USB_KBD_REPORT_AT.store(super::timer::raw_counter(), Ordering::Relaxed);
+                port::iprintln!(
+                    "orangepi5pro: usb-kbd report ev={} ok={} kbd={} xfer={} cc={}",
+                    st.events,
+                    st.ok,
+                    st.kbd_reports,
+                    st.last_xfer,
+                    st.last_cc
+                );
+            }
+            let _ = prev_ev;
+            // Only surface errors from the IRQ path; per-report logging over the
+            // UART stalls keyboard input.
+            if st.errors != prev_err || st.rearm_errors != prev_rearm {
+                port::iprintln!(
+                    "orangepi5pro: usb-hid intr ev={} ok={} err={} cc={} role={} xfer={} rearm={} kbd={} mouse={}",
+                    st.events,
+                    st.ok,
+                    st.errors,
+                    st.last_cc,
+                    st.last_role,
+                    st.last_xfer,
+                    st.rearm_errors,
+                    st.kbd_reports,
+                    st.mouse_reports
+                );
+            }
+        }
+        hotplug = live.host.hotplug_pending();
+        {
+            let node = LockNode::new();
+            *LIVE_USB_HID.lock(&node) = Some(live);
+        }
+        for s in mouse_samples {
+            port::devdraw::push_mouse(s.x, s.y, s.buttons, s.mods);
+        }
+    }
+    poll_ohci_one(&LIVE_OHCI0, "ohci0", 0);
+    poll_ohci_one(&LIVE_OHCI1, "ohci1", 1);
+    if hotplug {
+        USB_HOTPLUG_PENDING.store(true, Ordering::Release);
+        #[cfg(dev_exec)]
+        {
+            let pid = USB_HOTPLUG_PID.load(Ordering::Acquire);
+            if pid != 0 {
+                crate::proc::pipe_wake(&[pid]);
+            }
+        }
+    }
+}
+
+#[cfg(any(test, feature = "drv-usb-hid"))]
+fn poll_ohci_one(slot: &IrqSpinLock<Option<LiveOhci>>, name: &'static str, slot_idx: usize) {
+    let mut live = {
+        let node = LockNode::new();
+        slot.lock(&node).take()
+    };
     let Some(mut live) = live.take() else { return };
-    let mut mouse_samples: Vec<MouseSample> = Vec::new();
+    let mut samples = Vec::new();
     let (w, h) = port::devdraw::live_screen_size();
     live.host.set_screen(w, h);
-    live.host.poll(&mut mouse_samples);
+    live.host.poll(&mut samples);
+    #[cfg(dev_exec)]
+    {
+        static LAST0: AtomicU64 = AtomicU64::new(0);
+        static LAST1: AtomicU64 = AtomicU64::new(0);
+        let last_atomic = if slot_idx == 0 { &LAST0 } else { &LAST1 };
+        let now = super::timer::raw_counter();
+        let freq = super::timer::raw_counter_freq();
+        let last = last_atomic.load(Ordering::Relaxed);
+        if now.wrapping_sub(last) >= freq.saturating_mul(2) {
+            last_atomic.store(now, Ordering::Relaxed);
+            let (mouse, kbd, errors, cc) = live.host.poll_stats();
+            let d = live.host.debug_state();
+            port::iprintln!(
+                "{name} m={mouse} k={kbd} e={errors} cc={cc} s={} p={:08x} c={:08x} i={:08x} f={} dh={:08x} h0={:08x} ed={:08x}/{:08x}/{:08x} pi={} di={} td={:08x}/{:08x} pd={:08x}@{:08x} dm={:08x} last={:02x?}",
+                samples.len(),
+                d.port,
+                d.control,
+                d.intr,
+                d.frame,
+                d.done_head,
+                d.hcca0,
+                d.ed_info,
+                d.ed_head,
+                d.ed_tail,
+                d.pending_idx,
+                d.dummy_idx,
+                d.td0_info,
+                d.td1_info,
+                d.pending_info,
+                d.pending_phys,
+                d.dummy_info,
+                &d.last_raw[..usize::from(d.last_len)]
+            );
+        }
+    }
     {
         let node = LockNode::new();
-        *LIVE_USB_HID.lock(&node) = Some(live);
+        *slot.lock(&node) = Some(live);
     }
-    for s in mouse_samples {
+    for s in samples {
         port::devdraw::push_mouse(s.x, s.y, s.buttons, s.mods);
     }
 }
@@ -1230,16 +1740,58 @@ pub fn poll_usb_hid() {
 #[cfg(any(test, feature = "drv-usb-hid"))]
 pub fn usb_kbd_read(out: &mut [u8]) -> usize {
     poll_usb_hid();
-    let node = LockNode::new();
-    let mut guard = LIVE_USB_HID.lock(&node);
-    guard.as_mut().map_or(0, |live| live.host.pop_kbd_bytes(out))
+    let mut n = 0;
+    {
+        let node = LockNode::new();
+        let mut guard = LIVE_USB_HID.lock(&node);
+        if let Some(live) = guard.as_mut() {
+            n += live.host.pop_kbd_bytes(&mut out[n..]);
+        }
+    }
+    for slot in [&LIVE_OHCI0, &LIVE_OHCI1] {
+        let node = LockNode::new();
+        let mut guard = slot.lock(&node);
+        if let Some(live) = guard.as_mut() {
+            n += live.host.pop_kbd_bytes(&mut out[n..]);
+        }
+    }
+    #[cfg(dev_exec)]
+    if n > 0 {
+        port::iprintln!("orangepi5pro: usb-kbd read n={n}");
+        let reported = USB_KBD_REPORT_AT.load(Ordering::Relaxed);
+        if reported != 0 {
+            let freq = super::timer::raw_counter_freq();
+            let now = super::timer::raw_counter();
+            let delta = now.wrapping_sub(reported);
+            if delta.saturating_mul(1000) > freq.saturating_mul(50) {
+                let last = USB_KBD_SLOW_AT.load(Ordering::Relaxed);
+                if now.wrapping_sub(last).saturating_mul(1000) > freq {
+                    USB_KBD_SLOW_AT.store(now, Ordering::Relaxed);
+                    port::iprintln!(
+                        "orangepi5pro: usb-kbd wake delay {} us",
+                        delta.saturating_mul(1_000_000) / freq.max(1)
+                    );
+                }
+            }
+        }
+    }
+    n
 }
 
 #[cfg(any(test, feature = "drv-usb-hid"))]
 pub fn usb_kbd_pending() -> bool {
     let node = LockNode::new();
-    let guard = LIVE_USB_HID.lock(&node);
-    guard.as_ref().is_some_and(|live| live.host.kbd_pending())
+    if LIVE_USB_HID.lock(&node).as_ref().is_some_and(|live| live.host.kbd_pending()) {
+        return true;
+    }
+    drop(node);
+    for slot in [&LIVE_OHCI0, &LIVE_OHCI1] {
+        let node = LockNode::new();
+        if slot.lock(&node).as_ref().is_some_and(|live| live.host.kbd_pending()) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(not(any(test, feature = "drv-usb-hid")))]
@@ -1255,6 +1807,132 @@ pub fn usb_kbd_pending() -> bool {
     false
 }
 
+#[cfg(any(test, feature = "drv-usb-hid"))]
+fn init_ohci_hosts() {
+    if OHCI_INITIALIZED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // Bring both EHCI controllers up so their root-hub port state machines
+    // run, then hand every connected port to the OHCI companion.  A stopped
+    // EHCI never routes a port to its companion, so OHCI sees no connection.
+    for (name, base) in [("ehci0", 0xFC80_0000u64), ("ehci1", 0xFC88_0000u64)] {
+        if let Ok(mmio) = map_block(name, base, 0x10000) {
+            let cap = usize::from(mmio.read8(0x00));
+            let op = cap.min(0x1000);
+            // Stop, then reset the controller.
+            let mut cmd = mmio.read32(op);
+            cmd &= !1;
+            mmio.write32(op, cmd);
+            cmd |= 1 << 1; // HCRESET
+            mmio.write32(op, cmd);
+            for _ in 0..1000 {
+                if mmio.read32(op) & (1 << 1) == 0 {
+                    break;
+                }
+                usb_wait_us(10);
+            }
+            // Start the controller and set CONFIGFLAG (companions configured).
+            let cmd = mmio.read32(op) | 1;
+            mmio.write32(op, cmd);
+            mmio.write32(op + 0x40, 1);
+            usb_wait_us(5_000);
+            let hcsparams = mmio.read32(0x04); // capability HCSPARAMS
+            let nports = (hcsparams & 0xf).min(4) as usize;
+            // Power every port (PORT_POWER = bit 12) and clear stale change
+            // bits (PORT_CSC/PEC/OCC are write-1-to-clear).
+            for port in 0..nports {
+                let reg = op + 0x44 + port * 4;
+                let ps = mmio.read32(reg);
+                let next = (ps | (1 << 12) | 0x2a) & !((1 << 2) | (1 << 13));
+                mmio.write32(reg, next);
+            }
+            usb_wait_us(100_000);
+            let mut before = [0u32; 4];
+            for port in 0..nports {
+                let reg = op + 0x44 + port * 4;
+                before[port] = mmio.read32(reg);
+            }
+            // Hand any connected port to the companion OHCI (PO=1, keep PP,
+            // clear PE and the RW1C change bits).
+            for port in 0..nports {
+                let reg = op + 0x44 + port * 4;
+                let ps = before[port];
+                if ps & 1 != 0 && ps & (1 << 13) == 0 {
+                    let next = (ps | (1 << 12) | (1 << 13) | 0x2a) & !(1 << 2);
+                    mmio.write32(reg, next);
+                }
+            }
+            usb_wait_us(20_000);
+            let mut after = [0u32; 4];
+            for port in 0..nports {
+                after[port] = mmio.read32(op + 0x44 + port * 4);
+            }
+            let cfg = mmio.read32(op + 0x40);
+            let sts = mmio.read32(op + 4);
+            println!(
+                "orangepi5pro: {name} ehci cap={cap:#x} nports={nports} cfg={cfg:#x} sts={sts:#x} before={before:08x?} after={after:08x?}"
+            );
+        }
+    }
+    usb_wait_us(150_000);
+    println!("orangepi5pro: ehci handoff wait done");
+    for (name, base, slot) in [
+        ("ohci0", 0xFC84_0000u64, &LIVE_OHCI0),
+        ("ohci1", 0xFC8C_0000u64, &LIVE_OHCI1),
+    ] {
+        let Ok(mmio) = map_block(name, base, 0x10000) else {
+            println!("orangepi5pro: {name}: map failed");
+            continue;
+        };
+        let regs: &'static Mmio = Box::leak(Box::new(mmio));
+        let dma: &'static mut OpiDma = Box::leak(Box::new(OpiDma::new()));
+        println!("orangepi5pro: {name} init");
+        match OhciHidHost::init(regs, dma, usb_wait_us) {
+            Ok(mut host) => {
+                let ports = host.ports();
+                println!("orangepi5pro: {name} enumerate");
+                let eps = host.enumerate_hid_devices();
+                let mut statuses = [0u32; 2];
+                for port in 1..=ports.min(2) {
+                    statuses[usize::from(port - 1)] = host.port_status_raw(port);
+                }
+                let (vid, pid, class, ifaces) = host.last_device();
+                println!(
+                    "orangepi5pro: {name} ports={ports} hid_endpoints={eps} portstatus={statuses:08x?} vid={vid:#06x} pid={pid:#06x} class={class} ifaces={ifaces} err={:?}",
+                    host.last_enum_error()
+                );
+                let node = LockNode::new();
+                *slot.lock(&node) = Some(LiveOhci { host });
+            }
+            Err(e) => println!("orangepi5pro: {name} init skipped ({e})"),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "drv-usb-hid"))]
+fn init_dwc3_host(mmio: &Mmio) {
+    const DWC3_GCTL: usize = 0xC110;
+    const DWC3_GUSB2PHYCFG0: usize = 0xC200;
+    const DWC3_GUSB3PIPECTL0: usize = 0xC2C0;
+    let mut gctl = mmio.read32(DWC3_GCTL);
+    gctl &= !((3 << 12) | (3 << 4));
+    gctl |= 1 << 12; // PRTCAPDIR = HOST
+    mmio.write32(DWC3_GCTL, gctl);
+    let mut usb2cfg = mmio.read32(DWC3_GUSB2PHYCFG0);
+    usb2cfg &= !((1 << 3) | (0xf << 10) | (1 << 6) | (1 << 8) | (1 << 30) | (1 << 4));
+    usb2cfg |= (1 << 3) | (5 << 10); // UTMIW 16-bit, USBTRDTIM=5
+    mmio.write32(DWC3_GUSB2PHYCFG0, usb2cfg);
+    let mut usb3ctl = mmio.read32(DWC3_GUSB3PIPECTL0);
+    usb3ctl &= !((1 << 27) | (1 << 17) | (1 << 18));
+    mmio.write32(DWC3_GUSB3PIPECTL0, usb3ctl);
+    println!(
+        "orangepi5pro: dwc3 host gctl={:#x} usb2cfg={:#x} usb3ctl={:#x}",
+        mmio.read32(DWC3_GCTL),
+        mmio.read32(DWC3_GUSB2PHYCFG0),
+        mmio.read32(DWC3_GUSB3PIPECTL0)
+    );
+}
+
 #[cfg(any(
     test,
     all(
@@ -1268,6 +1946,7 @@ fn init_xhci(dt: &DeviceTree) {
     #[cfg(platform = "orangepi5pro")]
     crate::pre_mmu::util::putstr_post_mmu("xhci: enter\n");
     let _ = drive_gpio(GPIO_USB_VBUS, true);
+    init_usb_host_phy();
     let mmio = match map_block("xhci0", XHCI_BASE, 0x10000) {
         Ok(m) => m,
         Err(e) => {
@@ -1277,25 +1956,58 @@ fn init_xhci(dt: &DeviceTree) {
     };
     let caps = drivers::xhci::Caps::probe(&mmio);
     println!(
-        "orangepi5pro: xhci @ {XHCI_BASE:#x} v{:#x} slots={} ports={}",
-        caps.hci_version, caps.max_slots, caps.max_ports
+        "orangepi5pro: xhci @ {XHCI_BASE:#x} v{:#x} slots={} ports={} csz={} hcc1={:#x} scratch={} ac64={} erst_max={}",
+        caps.hci_version, caps.max_slots, caps.max_ports, caps.context_size,
+        caps.hccparams1, caps.max_scratchpad_bufs, caps.ac64, caps.erst_max
     );
     if caps.max_slots == 0 || caps.max_ports == 0 {
         println!("orangepi5pro: xhci caps invalid; skipping");
         return;
     }
+    init_dwc3_host(&mmio);
     let xmmio: &'static Mmio = Box::leak(Box::new(mmio));
-    let xdma: &'static mut OpiDma = Box::leak(Box::new(OpiDma::new()));
-    match XhciHidHost::init(xmmio, xdma) {
-        Ok(mut host) => {
-            let hid_eps = host.enumerate_hid_devices();
-            println!("orangepi5pro: usb-hid active endpoints={hid_eps}");
-            let node = LockNode::new();
-            *LIVE_USB_HID.lock(&node) = Some(LiveUsbHid { host });
-            port::devdraw::set_mouse_poll_hook(poll_usb_hid);
+    let mut live = None;
+    for attempt in 0..3u32 {
+        let xdma: &'static mut OpiDma = Box::leak(Box::new(OpiDma::new()));
+        match XhciHidHost::init(xmmio, xdma) {
+            Ok(mut host) => {
+                host.set_delay_us(usb_wait_us);
+                host.power_root_ports();
+                usb_wait_us(150_000);
+                let ports = host.root_port_status();
+                println!("orangepi5pro: xhci root portsc={ports:08x?} attempt={attempt}");
+                let hid_eps = host.enumerate_hid_devices();
+                let st = host.enum_stats();
+                println!(
+                    "orangepi5pro: usb-hid active endpoints={hid_eps} (root={} hubs={} devs={} cc={} err={:?}) attempt={attempt}",
+                    st.root_connected, st.hubs_found, st.devices_probed, st.last_cc, st.last_err
+                );
+                println!(
+                    "orangepi5pro: usb-hid enum portsc={:#x} vid={:#06x} pid={:#06x} class={} cfg={} ifaces={} eps={} bindings={}",
+                    st.root_post, st.dev_vid, st.dev_pid, st.dev_class, st.cfg_total,
+                    st.iface_count, st.ep_count, st.bindings
+                );
+                if hid_eps > 0 {
+                    live = Some(LiveUsbHid { host });
+                    break;
+                }
+                drop(host);
+                usb_wait_us(250_000);
+            }
+            Err(e) => {
+                println!("orangepi5pro: xhci hid init skipped ({e}) attempt={attempt}");
+                usb_wait_us(250_000);
+            }
         }
-        Err(e) => println!("orangepi5pro: xhci hid init skipped ({e})"),
     }
+    if let Some(live) = live {
+        let node = LockNode::new();
+        *LIVE_USB_HID.lock(&node) = Some(live);
+    } else {
+        println!("orangepi5pro: xhci hid enumeration gave up");
+    }
+    port::devdraw::set_mouse_poll_hook(poll_usb_hid);
+    init_ohci_hosts();
 }
 
 // ---------------------------------------------------------------------------

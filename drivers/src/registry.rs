@@ -161,6 +161,16 @@ pub fn nodrv_excludes(cmdline: &str, name: &str) -> bool {
     false
 }
 
+fn node_is_disabled(dt: &DeviceTree<'_>, node: &Node) -> bool {
+    let Some(prop) = dt.property(node, "status") else {
+        return false;
+    };
+    let Some(value) = dt.property_value_bytes(&prop) else {
+        return false;
+    };
+    value.split(|byte| *byte == 0).any(|entry| entry == b"disabled")
+}
+
 fn node_matches_compatibles(dt: &DeviceTree<'_>, node: &Node, compatibles: &[&str]) -> bool {
     let Some(prop) = dt.property(node, "compatible") else {
         return false;
@@ -213,7 +223,9 @@ pub fn probe_fdt_table_cmdline<Ctx>(
             }
             let mut matched_any = false;
             for (index, node) in dt.nodes().enumerate() {
-                if !node_matches_compatibles(dt, &node, driver.compatibles) {
+                if node_is_disabled(dt, &node)
+                    || !node_matches_compatibles(dt, &node, driver.compatibles)
+                {
                     continue;
                 }
                 matched_any = true;

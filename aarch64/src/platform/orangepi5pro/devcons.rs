@@ -71,7 +71,9 @@ pub fn init(dt: &DeviceTree) {
 
 #[cfg(dev_exec)]
 pub fn cons_read(buf: &mut [u8]) -> usize {
-    super::uart::cons_rx_drain(buf)
+    let serial = super::uart::cons_rx_drain(buf);
+    let usb = super::board::usb_kbd_read(&mut buf[serial..]);
+    serial + usb
 }
 
 #[cfg(dev_exec)]

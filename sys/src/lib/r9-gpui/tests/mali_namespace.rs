@@ -44,6 +44,8 @@ struct NsState {
     ctl_writes: Vec<String>,
     present_cmds: Vec<String>,
     presents: Vec<(u32, u64)>,
+    release_cmds: Vec<String>,
+    fail_release: bool,
     fail_present: bool,
     stats: String,
     stats_reads: u32,
@@ -325,6 +327,29 @@ impl MaliNamespaceIo for MockMaliIo {
         Ok(n)
     }
 
+    fn write_release(&mut self, data: &[u8]) -> io::Result<()> {
+        let text = std::str::from_utf8(data).map_err(io::Error::other)?;
+        let mut state = self.state.borrow_mut();
+        if state.fail_release {
+            return Err(io::Error::other("mock: display release failure"));
+        }
+        for line in text.lines() {
+            let mut words = line.split_ascii_whitespace();
+            if words.next() != Some("wait") {
+                return Err(io::Error::other("mock: bad release"));
+            }
+            let _fence: u64 = words
+                .next()
+                .and_then(|w| w.parse().ok())
+                .ok_or_else(|| io::Error::other("mock: bad release fence"))?;
+            if words.next().is_some() {
+                return Err(io::Error::other("mock: trailing release"));
+            }
+            state.release_cmds.push(line.to_owned());
+        }
+        Ok(())
+    }
+
     fn write_present(&mut self, data: &[u8]) -> io::Result<()> {
         let text = std::str::from_utf8(data).map_err(io::Error::other)?;
         let mut state = self.state.borrow_mut();
@@ -471,11 +496,7 @@ fn namespace_mali_device_submits_waits_presents_and_reads_stats() {
     dev.wait_fence(fence).expect("wait 1");
     dev.wait_fence(0).expect("wait zero is a no-op");
     dev.wait_fence(fence2).expect("wait 2");
-    let release_err = dev.wait_display_release(fence2).expect_err("no release protocol");
-    assert!(
-        release_err.to_string().contains("mali: display release fences unavailable"),
-        "{release_err}"
-    );
+    dev.wait_display_release(fence2).expect("release wait");
     dev.flip(target.id, fence2).expect("present");
     {
         let st = state.borrow();
@@ -487,6 +508,7 @@ fn namespace_mali_device_submits_waits_presents_and_reads_stats() {
         assert_eq!(st.fence_cmds, vec!["emit", "emit", "wait 1", "wait 2"]);
         assert_eq!(st.present_cmds, vec!["present 1 2"]);
         assert_eq!(st.presents, vec![(1, 2)]);
+        assert_eq!(st.release_cmds, vec!["wait 2"]);
         assert_eq!(st.cmd_chunks.len(), 2);
         assert_eq!(st.cmd_chunks[0].len(), expected.len());
     }
@@ -720,40 +742,44 @@ fn namespace_mali_device_drives_presenter_end_to_end() {
     }
 
     let blob_cmds_after_first = state.borrow().blob_cmds.len();
-    // The namespace exposes no display-release fence, so reusing a presented
-    // target fails closed before any submit, present or BO overwrite.
-    let err = presenter.render(&scene).expect_err("display release unavailable");
-    assert!(err.to_string().contains("mali: display release fences unavailable"), "{err}");
+    // The release node lets a single-buffer presenter reclaim the presented
+    // target after the display release wait before reusing it.
+    let frame1 = presenter.render(&scene).expect("frame 1 with display release");
+    assert_eq!(frame1.presentation, Presentation::MaliSlot { slot: 2, fence: 2 });
     {
         let st = state.borrow();
         assert_eq!(st.blob_cmds.len(), blob_cmds_after_first, "no steady-state blob traffic");
-        assert_eq!(st.submits.len(), 1, "second frame must not submit over displayed target");
-        assert_eq!(st.presents, vec![(2, 1)]);
-        assert_eq!(st.fence_cmds, vec!["emit", "wait 1"], "no extra GPU wait or submit");
+        assert_eq!(st.submits.len(), 2);
+        assert_eq!(st.presents, vec![(2, 1), (2, 2)]);
+        assert_eq!(st.release_cmds, vec!["wait 1"]);
+        assert_eq!(st.fence_cmds, vec!["emit", "wait 1", "emit", "wait 2"]);
     }
     let ownership = presenter.target_ownership();
     assert_eq!(ownership.len(), 1);
-    assert_eq!(ownership[0].state, SwapchainSlotState::Presented { fence: 1 });
-    assert_eq!(ownership[0].display_fence, Some(1));
+    assert_eq!(ownership[0].state, SwapchainSlotState::Presented { fence: 2 });
+    assert_eq!(ownership[0].display_fence, Some(2));
     assert_eq!(ownership[0].pending_fence, None);
     {
         let stats = presenter.stats();
-        assert_eq!(stats.frames_rendered, 1);
-        assert_eq!(stats.render_failures, 1);
-        assert_eq!(stats.display_release_failures, 1);
-        assert_eq!(stats.display_releases_waited, 0);
+        assert_eq!(stats.frames_rendered, 2);
+        assert_eq!(stats.render_failures, 0);
+        assert_eq!(stats.display_release_failures, 0);
+        assert_eq!(stats.display_releases_waited, 1);
     }
 
-    // Resize must fail closed rather than free the displayed BO.
-    let err = presenter.resize(640, 480).expect_err("resize requires display release");
-    assert!(err.to_string().contains("mali: display release fences unavailable"), "{err}");
+    // Resize waits display release for the displayed target, then replaces it.
+    presenter.resize(640, 480).expect("resize with display release");
     {
         let st = state.borrow();
-        assert_eq!(st.blob_cmds.len(), blob_cmds_after_first, "no alloc/free before release");
-        assert!(st.blobs.contains_key(&2), "displayed target BO must remain allocated");
+        assert!(st.release_cmds.contains(&"wait 2".to_owned()));
+        assert!(!st.blobs.contains_key(&2), "old displayed target BO is freed after release");
+        assert!(
+            st.blob_cmds.contains(&"alloc 5 1228800".to_owned()),
+            "resized target BO is allocated at 640x480 RGBA: {:?}",
+            st.blob_cmds
+        );
     }
-    assert_eq!(presenter.device_info().width, 1280);
-    assert_eq!(presenter.target_resource(), 2);
+    assert_eq!(presenter.device_info().width, 1280, "device mode stays the panel mode");
 
     drop(presenter);
     drop(shared);

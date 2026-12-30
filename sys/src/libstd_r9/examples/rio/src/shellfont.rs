@@ -18,6 +18,9 @@ use r9_draw::fontfile::{FontAssetSource, FontFace, FontLoadOptions};
 
 use crate::effects::Canvas;
 
+pub const DEFAULT_FONT_PATH: &str = "/lib/font/ttf/HackNerdFontMono-Regular.ttf";
+pub const DEFAULT_FALLBACK_PATH: &str = "/lib/font/ttf/DejaVuSansMNerdFontMono-Regular.ttf";
+
 const BUILTIN_W: i32 = 6;
 const BUILTIN_H: i32 = 8;
 const BUILTIN_ASCENT: i32 = 7;
@@ -229,21 +232,81 @@ impl ShellFont {
     pub const MAX_CACHED_GLYPHS: usize = 4096;
     pub const MAX_CACHE_BYTES: usize = 8 << 20;
 
+    fn load_ttf_chain(paths: &[String]) -> Result<(TtfFace, Vec<LazyFace>), String> {
+        let mut first_err = None;
+        for (idx, path) in paths.iter().enumerate() {
+            match TtfFace::load(path) {
+                Ok(primary) => {
+                    let lazy = paths[idx + 1..].iter().map(|p| LazyFace::new(p)).collect();
+                    return Ok((primary, lazy));
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        Err(first_err.unwrap_or_else(|| "no font paths".into()))
+    }
+
+    fn default_ttf_paths() -> Vec<String> {
+        vec![DEFAULT_FONT_PATH.to_string(), DEFAULT_FALLBACK_PATH.to_string()]
+    }
+
     /// Build the shell font; an unusable Plan 9 face yields the builtin face at
     /// the requested settings plus one diagnostic.
+    ///
+    /// `FontSpec::Builtin` uses the same default TTF chain as the rest of the
+    /// desktop (Hack Nerd Font Mono primary, lazily-loaded DejaVu Sans Mono
+    /// Nerd Font fallback) and only drops to the 5×7 builtin face when neither
+    /// font file can be loaded.
     pub fn from_spec(spec: &FontSpec, source: &dyn FontAssetSource) -> (Self, Option<FontDiagnostic>) {
         match spec {
             FontSpec::Builtin { scale, size, line_spacing, padding, weight, antialias } => {
-                let font = Self::build(None, Vec::new(), Vec::new(), None, *scale, *size, *line_spacing, *padding, *weight, *antialias);
+                let paths = Self::default_ttf_paths();
+                let font = match Self::load_ttf_chain(&paths) {
+                    Ok((primary, lazy_faces)) => {
+                        let native = primary.native_metrics();
+                        Self::build(
+                            None,
+                            vec![primary],
+                            lazy_faces,
+                            Some(native),
+                            *scale,
+                            *size,
+                            *line_spacing,
+                            *padding,
+                            *weight,
+                            true,
+                        )
+                    }
+                    Err(_) => Self::build(
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        *scale,
+                        *size,
+                        *line_spacing,
+                        *padding,
+                        *weight,
+                        *antialias,
+                    ),
+                };
                 (font, None)
             }
             FontSpec::Ttf { path, fallback_paths, scale, size, line_spacing, padding, weight, antialias } => {
                 let fail = |reason: String| FontDiagnostic { path: path.clone(), reason };
-                let (faces, lazy_faces, native, diag) = match TtfFace::load(path) {
-                    Ok(primary) => {
+                let mut paths = Vec::with_capacity(fallback_paths.len() + 2);
+                paths.push(path.clone());
+                paths.extend(fallback_paths.iter().cloned());
+                if !paths.iter().any(|p| p == DEFAULT_FALLBACK_PATH) {
+                    paths.push(DEFAULT_FALLBACK_PATH.to_string());
+                }
+                let (faces, lazy_faces, native, diag) = match Self::load_ttf_chain(&paths) {
+                    Ok((primary, lazy_faces)) => {
                         let native = primary.native_metrics();
-                        let lazy_faces =
-                            fallback_paths.iter().map(|fallback| LazyFace::new(fallback)).collect();
                         (vec![primary], lazy_faces, native, None)
                     }
                     Err(reason) => {

@@ -43,7 +43,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 
 [profile.dev]
 panic = "abort"
-opt-level = 1
+opt-level = 3
 
 [profile.release]
 panic = "abort"

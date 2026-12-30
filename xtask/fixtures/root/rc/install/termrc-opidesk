@@ -1,0 +1,12 @@
+#!/bin/rc
+# opidesk bring-up: start rio on the physical display (software presenter
+# until the Mali job lowering and shader images exist).
+# rio owns console input so the physical USB keyboard/mouse drive the desktop;
+# if rio exits, fall back to the serial shell.
+R9_RIO_NO_MALI=1
+if(/bin/test -x /bin/rio){
+	if(/bin/test -e /dev/draw/new){
+		/bin/rio > '#c/cons' >[2=1]
+	}
+}
+exec rc -i

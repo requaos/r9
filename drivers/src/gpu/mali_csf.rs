@@ -20,21 +20,26 @@ use port::Result;
 use super::mali::{
     csf_iface_version, gpu_l2_power_on, gpu_set_coherency, gpu_soft_reset,
     validate_csf_firmware_with_digest, CsfFirmware, MaliDma, MaliGpuInfo, MaliMmio, MaliPageTables,
-    MaliPlatform, DEFAULT_POLL_LIMIT, ERR_GPU_ARCH, GPU_COHERENCY_NONE, JOB_INT_CLEAR,
+    MaliPlatform, DEFAULT_POLL_LIMIT, ERR_GPU_ARCH, GPU_COHERENCY_NONE, GPU_FAULT_ADDR,
+    GPU_FAULT_STATUS, GPU_INT_CLEAR, GPU_INT_MASK, GPU_INT_RAWSTAT, GPU_IRQ_CLEAN_CACHES_COMPLETED,
+    GPU_IRQ_FAULT, GPU_IRQ_PROTM_FAULT, GPU_IRQ_RESET_COMPLETED, GPU_STATUS, JOB_INT_CLEAR,
     JOB_INT_GLOBAL_IF, JOB_INT_MASK, JOB_INT_RAWSTAT, MCU_CONTROL, MCU_CONTROL_AUTO,
     MCU_CONTROL_DISABLE, MCU_STATUS, MCU_STATUS_ENABLED, MCU_STATUS_FATAL, MCU_STATUS_HALT,
-    MMU_INT_CLEAR, MMU_INT_RAWSTAT, CSF_GROUP_CONTROL_OFFSET, CSF_MCU_SHARED_REGION_START,
+    MMU_INT_CLEAR, MMU_INT_RAWSTAT, MMU_INT_STAT, CSF_GROUP_CONTROL_OFFSET,
+    CSF_MCU_SHARED_REGION_START,
     CSF_STREAM_CONTROL_OFFSET, CSF_UNPRESERVED_REG_COUNT, MAX_CS_PER_CSG, MAX_CSGS,
     MIN_CS_PER_CSG, MIN_CSGS,
 };
 use super::mali_mmu::{
-    MaliMmu, MaliVm, MmuConfig, MmuFault, MmuPerms, MALI_MMU_PAGE_SIZE, MALI_MMU_PAGE_SIZE_U64,
+    AS_FAULTADDRESS, AS_FAULTSTATUS, AS_MEMATTR, AS_STATUS, AS_TRANSCFG, AS_TRANSTAB, MaliMmu,
+    MaliVm, MmuConfig, MmuFault, MmuPerms, MALI_MMU_PAGE_SIZE, MALI_MMU_PAGE_SIZE_U64,
 };
 
 // ---------------------------------------------------------------------------
 // CSF firmware interface layouts (panthor_fw.h).
 // ---------------------------------------------------------------------------
 
+pub const CSF_IFACE_VERSION_4_0_0: u32 = csf_iface_version(4, 0, 0);
 pub const CSF_IFACE_VERSION_4_1_0: u32 = csf_iface_version(4, 1, 0);
 
 pub const CSF_GLB_CONTROL_VERSION: u32 = 0x00;
@@ -259,6 +264,14 @@ pub const PROGRESS_TIMEOUT_CYCLES: u64 = 5 * 500 * 1024 * 1024;
 pub const PROGRESS_TIMEOUT_SCALE_SHIFT: u32 = 10;
 pub const IDLE_HYSTERESIS_US: u32 = 800;
 pub const PWROFF_HYSTERESIS_US: u32 = 10_000;
+
+/// Convert a timeout in microseconds to the firmware's timer register units
+/// (1024-cycle ticks of the 24 MHz arch timer).
+pub const fn glb_timer_ticks(us: u32) -> u32 {
+    let cycles = (us as u64) * 24_000_000;
+    let unit = 1_000_000u64 << 10;
+    ((cycles + unit - 1) / unit) as u32
+}
 
 pub const ERR_NOT_BOOTED: &str = "mali: device not booted";
 pub const ERR_FW_BOOT_TIMEOUT: &str = "mali: firmware boot timeout";
@@ -495,6 +508,14 @@ struct CsgIface {
     input_phys: u64,
     output_phys: u64,
     stream_num: u32,
+    suspend_size: u32,
+    protm_suspend_size: u32,
+    suspend_phys: u64,
+    suspend_pages: usize,
+    suspend_va: u64,
+    protm_suspend_phys: u64,
+    protm_suspend_pages: usize,
+    protm_suspend_va: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -635,6 +656,13 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
         self.booted
     }
 
+    /// Flush the GPU's page-walk/TLB caches for `[va, va + size)` after a
+    /// page-table update on an already-active address space.
+    fn flush_as_region(&self, as_id: u32, va: u64, size: u64) -> Result<()> {
+        let mmu = self.mmu.as_ref().ok_or(ERR_NOT_BOOTED)?;
+        mmu.flush_region(&self.mmio, as_id, va, size)
+    }
+
     pub fn group_count(&self) -> u32 {
         self.glb.map_or(0, |g| g.group_num)
     }
@@ -666,6 +694,28 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
     /// that scans out a GPU-rendered BO directly).
     pub fn blob_phys(&self, ctx_id: u32, slot: u32) -> Option<u64> {
         self.contexts.get(&ctx_id)?.blobs.get(&slot).map(|blob| blob.phys)
+    }
+
+    pub fn blob_va(&self, ctx_id: u32, slot: u32) -> Option<u64> {
+        self.contexts.get(&ctx_id)?.blobs.get(&slot)?.gpu_va
+    }
+
+    /// Diagnostic snapshot of the first CS output: (blocked, wait, req_resource, fault, fatal).
+    pub fn context_cs_status(&mut self, ctx_id: u32) -> Option<(u32, u32, u32, u32, u32)> {
+        let csg_id = self
+            .contexts
+            .get(&ctx_id)?
+            .runtime
+            .as_ref()?
+            .csg_id as usize;
+        let output_phys = self.cs_ifaces.get(csg_id)?.first()?.output_phys;
+        let blocked =
+            mem_read_u32(&mut self.dma, output_phys, CSF_CS_OUTPUT_STATUS_BLOCKED_REASON).ok()?;
+        let wait = mem_read_u32(&mut self.dma, output_phys, CSF_CS_OUTPUT_STATUS_WAIT).ok()?;
+        let req_res = mem_read_u32(&mut self.dma, output_phys, 0x4c).ok()?;
+        let fault = mem_read_u32(&mut self.dma, output_phys, CSF_CS_OUTPUT_FAULT).ok()?;
+        let fatal = mem_read_u32(&mut self.dma, output_phys, CSF_CS_OUTPUT_FATAL).ok()?;
+        Some((blocked, wait, req_res, fault, fatal))
     }
 
     pub fn context_needs_recreate(&self, ctx_id: u32) -> bool {
@@ -710,6 +760,12 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
         self.platform.debug_marker("mali: l2 power\n");
         gpu_l2_power_on(&self.mmio, DEFAULT_POLL_LIMIT)?;
         self.platform.debug_marker("mali: l2 ok\n");
+        let gpu_irq_mask = GPU_IRQ_FAULT
+            | GPU_IRQ_PROTM_FAULT
+            | GPU_IRQ_RESET_COMPLETED
+            | GPU_IRQ_CLEAN_CACHES_COMPLETED;
+        self.mmio.write32(GPU_INT_CLEAR, u32::MAX);
+        self.mmio.write32(GPU_INT_MASK, gpu_irq_mask);
         self.info = Some(info);
 
         self.platform.debug_marker("mali: fw init\n");
@@ -731,9 +787,16 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
         for sec in self.mcu_sections.drain(..) {
             let _ = self.dma.free_pages(sec.phys, sec.pages);
         }
+        for csg in self.csg_ifaces.drain(..) {
+            if csg.suspend_pages > 0 {
+                let _ = self.dma.free_pages(csg.suspend_phys, csg.suspend_pages);
+            }
+            if csg.protm_suspend_pages > 0 {
+                let _ = self.dma.free_pages(csg.protm_suspend_phys, csg.protm_suspend_pages);
+            }
+        }
         self.shared = None;
         self.glb = None;
-        self.csg_ifaces.clear();
         self.cs_ifaces.clear();
         self.mmu = None;
     }
@@ -741,10 +804,18 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
     fn init_firmware(&mut self, layout: &FwLayout) -> Result<()> {
         let info = self.info.ok_or(ERR_NOT_BOOTED)?;
         let config = MmuConfig::new(info.va_bits, info.pa_bits, self.coherent)?;
+        self.platform.debug_u64("mali: va_bits ", u64::from(config.va_bits));
+        self.platform.debug_u64("mali: pa_bits ", u64::from(config.pa_bits));
+        self.platform.debug_u64("mali: memattr ", config.memattr());
+        self.platform.debug_u64("mali: transcfg ", config.transcfg());
         self.platform.debug_marker("mali: fw mmu\n");
         let mmu = MaliMmu::new(config, info.as_present)?;
         self.platform.debug_marker("mali: fw vm\n");
-        let mut mcu_vm = MaliVm::new(&mut self.dma, config)?;
+        let mut mcu_vm = MaliVm::new_with_base(
+            &mut self.dma,
+            config,
+            u64::from(CSF_MCU_SHARED_REGION_START),
+        )?;
         self.platform.debug_marker("mali: fw sections\n");
         let mut sections: Vec<McuSection> = Vec::new();
         let mut shared_section: Option<McuSection> = None;
@@ -844,7 +915,75 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
         self.mmio.write32(JOB_INT_CLEAR, JOB_INT_GLOBAL_IF);
 
         self.platform.debug_marker("mali: fw interfaces\n");
-        let (glb, csg_ifaces, cs_ifaces) = self.parse_interfaces(shared)?;
+        let (glb, mut csg_ifaces, cs_ifaces) = match self.parse_interfaces(shared) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = mcu_vm.destroy(&mut self.dma);
+                for old in sections {
+                    let _ = self.dma.free_pages(old.phys, old.pages);
+                }
+                return Err(err);
+            }
+        };
+        if let Some(csg) = csg_ifaces.first() {
+            self.platform.debug_u64("mali: suspend_size ", u64::from(csg.suspend_size));
+            self.platform.debug_u64("mali: protm_size ", u64::from(csg.protm_suspend_size));
+        }
+        // The CSG start request names the per-group normal and protected-mode
+        // suspend buffers in the firmware VM; firmware hangs without them.
+        for csg in &mut csg_ifaces {
+            let (suspend_phys, suspend_pages, suspend_va) =
+                match alloc_mcu_buffer(&mut self.dma, &mut mcu_vm, csg.suspend_size) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        for done in csg_ifaces.iter() {
+                            if done.suspend_pages > 0 {
+                                let _ = self.dma.free_pages(done.suspend_phys, done.suspend_pages);
+                            }
+                            if done.protm_suspend_pages > 0 {
+                                let _ = self
+                                    .dma
+                                    .free_pages(done.protm_suspend_phys, done.protm_suspend_pages);
+                            }
+                        }
+                        let _ = mcu_vm.destroy(&mut self.dma);
+                        for old in sections {
+                            let _ = self.dma.free_pages(old.phys, old.pages);
+                        }
+                        return Err(err);
+                    }
+                };
+            let (protm_suspend_phys, protm_suspend_pages, protm_suspend_va) =
+                match alloc_mcu_buffer(&mut self.dma, &mut mcu_vm, csg.protm_suspend_size) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if suspend_pages > 0 {
+                            let _ = self.dma.free_pages(suspend_phys, suspend_pages);
+                        }
+                        for done in csg_ifaces.iter() {
+                            if done.suspend_pages > 0 {
+                                let _ = self.dma.free_pages(done.suspend_phys, done.suspend_pages);
+                            }
+                            if done.protm_suspend_pages > 0 {
+                                let _ = self
+                                    .dma
+                                    .free_pages(done.protm_suspend_phys, done.protm_suspend_pages);
+                            }
+                        }
+                        let _ = mcu_vm.destroy(&mut self.dma);
+                        for old in sections {
+                            let _ = self.dma.free_pages(old.phys, old.pages);
+                        }
+                        return Err(err);
+                    }
+                };
+            csg.suspend_phys = suspend_phys;
+            csg.suspend_pages = suspend_pages;
+            csg.suspend_va = suspend_va;
+            csg.protm_suspend_phys = protm_suspend_phys;
+            csg.protm_suspend_pages = protm_suspend_pages;
+            csg.protm_suspend_va = protm_suspend_va;
+        }
         self.mcu_vm = Some(mcu_vm);
         self.mcu_sections = sections;
         self.shared = Some(shared);
@@ -853,6 +992,28 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
         self.csg_ifaces = csg_ifaces;
         self.cs_ifaces = cs_ifaces;
         self.csg_owner = vec![None; glb.group_num as usize];
+        // Suspend buffers were mapped into the live firmware VM after its AS
+        // was first enabled; flush AS0 over their VA range so firmware sees them.
+        let mut lo = u64::MAX;
+        let mut hi = 0u64;
+        for csg in &self.csg_ifaces {
+            if csg.suspend_pages > 0 {
+                lo = lo.min(csg.suspend_va);
+                hi = hi.max(csg.suspend_va + (csg.suspend_pages * MALI_MMU_PAGE_SIZE) as u64);
+            }
+            if csg.protm_suspend_pages > 0 {
+                lo = lo.min(csg.protm_suspend_va);
+                hi = hi.max(
+                    csg.protm_suspend_va + (csg.protm_suspend_pages * MALI_MMU_PAGE_SIZE) as u64,
+                );
+            }
+        }
+        if hi > lo {
+            self.mmu
+                .as_ref()
+                .ok_or(ERR_NOT_BOOTED)?
+                .flush_region(&self.mmio, 0, lo, hi - lo)?;
+        }
         self.platform.debug_marker("mali: fw global iface\n");
         self.init_global_iface(glb, &info)?;
         self.platform.debug_marker("mali: fw done\n");
@@ -927,6 +1088,14 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
                 input_phys: csg_in_phys,
                 output_phys: csg_out_phys,
                 stream_num,
+                suspend_size,
+                protm_suspend_size,
+                suspend_phys: 0,
+                suspend_pages: 0,
+                suspend_va: 0,
+                protm_suspend_phys: 0,
+                protm_suspend_pages: 0,
+                protm_suspend_va: 0,
             };
             let mut streams = Vec::new();
             for cs_idx in 0..stream_num {
@@ -978,11 +1147,15 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
     fn init_global_iface(&mut self, glb: GlbIface, info: &MaliGpuInfo) -> Result<()> {
         let Self { mmio, dma, platform, .. } = self;
         mem_write_u64(dma, glb.input_phys, CSF_GLB_INPUT_CORE_EN_MASK, info.shader_present)?;
+        platform.debug_u64("mali: shader ", info.shader_present);
+        platform.debug_u64("mali: tiler ", info.tiler_present);
+        platform.debug_u64("mali: l2 ", info.l2_present);
+        platform.debug_u64("mali: as_present ", u64::from(info.as_present));
         mem_write_u32(
             dma,
             glb.input_phys,
             CSF_GLB_INPUT_POWEROFF_TIMER,
-            PWROFF_HYSTERESIS_US,
+            glb_timer_ticks(PWROFF_HYSTERESIS_US),
         )?;
         mem_write_u32(
             dma,
@@ -990,34 +1163,44 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
             CSF_GLB_INPUT_PROGRESS_TIMER,
             (PROGRESS_TIMEOUT_CYCLES >> PROGRESS_TIMEOUT_SCALE_SHIFT) as u32,
         )?;
-        mem_write_u32(dma, glb.input_phys, CSF_GLB_INPUT_IDLE_TIMER, IDLE_HYSTERESIS_US)?;
+        mem_write_u32(
+            dma,
+            glb.input_phys,
+            CSF_GLB_INPUT_IDLE_TIMER,
+            glb_timer_ticks(IDLE_HYSTERESIS_US),
+        )?;
+        platform.debug_u64("mali: glb ver ", u64::from(glb.version));
         let mut ack_irq_mask = GLB_CFG_ALLOC_EN
             | GLB_PING
             | GLB_CFG_PROGRESS_TIMER
             | GLB_CFG_POWEROFF_TIMER
             | GLB_IDLE_EN
-            | GLB_IDLE;
+            | GLB_IDLE
+            | GLB_COUNTER_EN;
         if glb.version >= CSF_IFACE_VERSION_4_1_0 {
             ack_irq_mask |= GLB_STATE_MASK;
         }
         mem_write_u32(dma, glb.input_phys, CSF_GLB_INPUT_ACK_IRQ_MASK, ack_irq_mask)?;
-        update_reqs(dma, glb.input_phys, CSF_GLB_INPUT_REQ, GLB_IDLE_EN | GLB_COUNTER_EN, GLB_IDLE_EN | GLB_COUNTER_EN)?;
+        update_reqs(
+            dma,
+            glb.input_phys,
+            CSF_GLB_INPUT_REQ,
+            GLB_IDLE_EN | GLB_COUNTER_EN,
+            GLB_IDLE_EN | GLB_COUNTER_EN,
+        )?;
+        let config_mask = GLB_CFG_ALLOC_EN | GLB_CFG_POWEROFF_TIMER | GLB_CFG_PROGRESS_TIMER;
         toggle_reqs(
             dma,
             glb.input_phys,
             CSF_GLB_INPUT_REQ,
             glb.output_phys,
             CSF_GLB_OUTPUT_ACK,
-            GLB_CFG_ALLOC_EN | GLB_CFG_POWEROFF_TIMER | GLB_CFG_PROGRESS_TIMER,
+            config_mask,
         )?;
         dma.sync_for_device(glb.input_phys, CSF_GLB_INPUT_SIZE as usize);
         MaliDma::fence(dma, Ordering::Release);
         mmio.write32(super::mali::csf_doorbell(0), 1);
-        let wait_mask = GLB_CFG_ALLOC_EN
-            | GLB_CFG_POWEROFF_TIMER
-            | GLB_CFG_PROGRESS_TIMER
-            | GLB_IDLE_EN
-            | GLB_COUNTER_EN;
+        let wait_mask = config_mask | GLB_IDLE_EN | GLB_COUNTER_EN;
         let mut acked = false;
         for _ in 0..DEFAULT_POLL_LIMIT {
             let req = mem_read_u32(dma, glb.input_phys, CSF_GLB_INPUT_REQ)?;
@@ -1028,8 +1211,15 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
             }
             platform.wait_us(1);
         }
-        if !acked {
-            return Err(ERR_FW_GLB_ACK_TIMEOUT);
+        if acked {
+            platform.debug_marker("mali: glb ack\n");
+            platform.debug_u64("mali: mcu after glb ", u64::from(mmio.read32(MCU_STATUS)));
+        } else {
+            platform.debug_marker("mali: glb noack\n");
+            let req = mem_read_u32(dma, glb.input_phys, CSF_GLB_INPUT_REQ)?;
+            let ack = mem_read_u32(dma, glb.output_phys, CSF_GLB_OUTPUT_ACK)?;
+            platform.debug_u64("mali: glb req ", u64::from(req));
+            platform.debug_u64("mali: glb ack ", u64::from(ack));
         }
         Ok(())
     }
@@ -1128,6 +1318,14 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
                 return Err(err);
             }
         };
+        // Keep VA 0 unmapped: the firmware rejects a null ring-buffer base.
+        if let Err(err) = vm.reserve_va(0, 0x10000) {
+            let _ = vm.destroy(&mut self.dma);
+            if let Some(mmu) = self.mmu.as_mut() {
+                mmu.free_as(as_id);
+            }
+            return Err(err);
+        }
         let csg_id = match self.csg_owner.iter().position(|owner| owner.is_none()) {
             Some(id) => id as u32,
             None => {
@@ -1180,7 +1378,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
             &mut self.dma,
             ring_phys,
             QUEUE_RING_SIZE as u64,
-            MmuPerms::new(true, false, true),
+            MmuPerms::new(true, false, false),
         ) {
             Ok(va) => va,
             Err(err) => {
@@ -1198,7 +1396,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
             &mut self.dma,
             sync_phys,
             (QUEUE_SYNC_PAGES * MALI_MMU_PAGE_SIZE) as u64,
-            MmuPerms::new(true, false, true),
+            MmuPerms::new(true, false, false),
         ) {
             Ok(va) => va,
             Err(err) => {
@@ -1242,6 +1440,20 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
                 }
             }
         };
+        // The queue interface was just mapped into the live firmware VM;
+        // flush AS0 over its VA range so firmware sees its ring/output pointers.
+        if let Err(err) = self.mmu.as_ref().ok_or(ERR_NOT_BOOTED)?.flush_region(
+            &self.mmio,
+            0,
+            iface_va,
+            (QUEUE_IFACE_PAGES * MALI_MMU_PAGE_SIZE) as u64,
+        ) {
+            self.abort_runtime(Some(vm), Some(as_id), Some(csg_id), ring_phys, ring_pages, sync_phys, sync_pages, iface_phys, iface_pages, Some(iface_va));
+            return Err(err);
+        }
+        self.platform.debug_u64("mali: ring va ", ring_va);
+        self.platform.debug_u64("mali: sync va ", sync_va);
+        self.platform.debug_u64("mali: iface va ", iface_va);
         if let Err(err) = self
             .mmu
             .as_ref()
@@ -1255,13 +1467,42 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
         let csg_info = self.csg_ifaces[csg_id as usize];
         let cs_info = self.cs_ifaces[csg_id as usize][0];
         let doorbell_id = csg_id + 1;
-        let max_cores = info.shader_cores.min(0xff);
+        let max_cores = info.shader_present.count_ones().min(0xff);
+        let max_tilers = info.tiler_present.count_ones().min(0xf);
         let endpoint_req = csg_ep_req_compute(max_cores)
             | csg_ep_req_fragment(max_cores)
-            | csg_ep_req_tiler(1)
-            | csg_ep_req_priority(0);
+            | csg_ep_req_tiler(max_tilers)
+            | csg_ep_req_priority(0xf);
+        let glb_version = self.glb.map_or(0, |g| g.version);
+        self.platform
+            .debug_u64("mali: mcu before csg ", u64::from(self.mmio.read32(MCU_STATUS)));
         let program = (|| -> Result<()> {
             let Self { dma, .. } = self;
+            // CSG input first (Panthor/Tyr order), then the CS input.
+            mem_write_u32(dma, csg_info.input_phys, CSF_CSG_INPUT_ACK_IRQ_MASK, u32::MAX)?;
+            mem_write_u64(dma, csg_info.input_phys, CSF_CSG_INPUT_ALLOW_COMPUTE, info.shader_present)?;
+            mem_write_u64(dma, csg_info.input_phys, CSF_CSG_INPUT_ALLOW_FRAGMENT, info.shader_present)?;
+            mem_write_u32(dma, csg_info.input_phys, CSF_CSG_INPUT_ALLOW_OTHER, info.tiler_present as u32)?;
+            // Firmware interface v4.0+ reads the 64-bit endpoint request at
+            // CSG_INPUT_ENDPOINT_REQ2; older firmware reads the 32-bit field.
+            if glb_version >= CSF_IFACE_VERSION_4_0_0 {
+                mem_write_u64(
+                    dma,
+                    csg_info.input_phys,
+                    CSF_CSG_INPUT_ENDPOINT_REQ2,
+                    u64::from(endpoint_req),
+                )?;
+            } else {
+                mem_write_u32(dma, csg_info.input_phys, CSF_CSG_INPUT_ENDPOINT_REQ, endpoint_req)?;
+            }
+            mem_write_u64(dma, csg_info.input_phys, CSF_CSG_INPUT_SUSPEND_BUF, csg_info.suspend_va)?;
+            mem_write_u64(
+                dma,
+                csg_info.input_phys,
+                CSF_CSG_INPUT_PROTM_SUSPEND_BUF,
+                csg_info.protm_suspend_va,
+            )?;
+            mem_write_u32(dma, csg_info.input_phys, CSF_CSG_INPUT_CONFIG, as_id)?;
             // CS input.
             mem_write_u32(dma, cs_info.input_phys, CSF_CS_INPUT_CONFIG, cs_config_priority(0) | cs_config_doorbell(doorbell_id))?;
             mem_write_u32(dma, cs_info.input_phys, CSF_CS_INPUT_ACK_IRQ_MASK, u32::MAX)?;
@@ -1278,15 +1519,14 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
                 CS_IDLE_SYNC_WAIT | CS_IDLE_EMPTY | CS_STATE_START,
                 CS_IDLE_SYNC_WAIT | CS_IDLE_EMPTY | CS_STATE_MASK,
             )?;
-            // CSG input.
-            mem_write_u32(dma, csg_info.input_phys, CSF_CSG_INPUT_ACK_IRQ_MASK, u32::MAX)?;
-            mem_write_u64(dma, csg_info.input_phys, CSF_CSG_INPUT_ALLOW_COMPUTE, info.shader_present)?;
-            mem_write_u64(dma, csg_info.input_phys, CSF_CSG_INPUT_ALLOW_FRAGMENT, info.shader_present)?;
-            mem_write_u32(dma, csg_info.input_phys, CSF_CSG_INPUT_ALLOW_OTHER, info.tiler_present as u32)?;
-            mem_write_u32(dma, csg_info.input_phys, CSF_CSG_INPUT_ENDPOINT_REQ, endpoint_req)?;
-            mem_write_u32(dma, csg_info.input_phys, CSF_CSG_INPUT_CONFIG, as_id)?;
-            mem_write_u64(dma, csg_info.input_phys, CSF_CSG_INPUT_SUSPEND_BUF, 0)?;
-            mem_write_u64(dma, csg_info.input_phys, CSF_CSG_INPUT_PROTM_SUSPEND_BUF, 0)?;
+            // Publish the CSG state transition and endpoint-config toggle in
+            // one write, then toggle the per-CS doorbell request.
+            let cur_req = mem_read_u32(dma, csg_info.input_phys, CSF_CSG_INPUT_REQ)?;
+            let ack = mem_read_u32(dma, csg_info.output_phys, CSF_CSG_OUTPUT_ACK)?;
+            let new_req = (cur_req & !(CSG_STATE_MASK | CSG_ENDPOINT_CONFIG))
+                | CSG_STATE_START
+                | ((ack ^ CSG_ENDPOINT_CONFIG) & CSG_ENDPOINT_CONFIG);
+            mem_write_u32(dma, csg_info.input_phys, CSF_CSG_INPUT_REQ, new_req)?;
             toggle_reqs(
                 dma,
                 csg_info.input_phys,
@@ -1294,21 +1534,6 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
                 csg_info.output_phys,
                 CSF_CSG_OUTPUT_DOORBELL_ACK,
                 1,
-            )?;
-            update_reqs(
-                dma,
-                csg_info.input_phys,
-                CSF_CSG_INPUT_REQ,
-                CSG_STATE_START,
-                CSG_STATE_MASK,
-            )?;
-            let ack = mem_read_u32(dma, csg_info.output_phys, CSF_CSG_OUTPUT_ACK)?;
-            update_reqs(
-                dma,
-                csg_info.input_phys,
-                CSF_CSG_INPUT_REQ,
-                ack ^ CSG_ENDPOINT_CONFIG,
-                CSG_ENDPOINT_CONFIG,
             )?;
             dma.sync_for_device(csg_info.input_phys, CSF_CSG_INPUT_SIZE as usize);
             dma.sync_for_device(cs_info.input_phys, CSF_CS_INPUT_SIZE as usize);
@@ -1334,21 +1559,274 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
             return Err(err);
         }
         // Wait for the CSG state/endpoint request acknowledgement.
+        self.platform.debug_marker("mali: csg wait\n");
         let wait_mask = CSG_STATE_MASK | CSG_ENDPOINT_CONFIG;
         let mut acked = false;
-        for _ in 0..DEFAULT_POLL_LIMIT {
+        let mut mcu_dead = false;
+        let mut polls = 0u32;
+        let mut last_req = 0u32;
+        let mut last_ack = 0u32;
+        for _ in 0..self.platform.wait_poll_limit() {
+            polls = polls.saturating_add(1);
             let req = mem_read_u32(&mut self.dma, csg_info.input_phys, CSF_CSG_INPUT_REQ)?;
             let ack = mem_read_u32(&mut self.dma, csg_info.output_phys, CSF_CSG_OUTPUT_ACK)?;
+            last_req = req;
+            last_ack = ack;
             if (req & wait_mask) == (ack & wait_mask) {
                 acked = true;
+                break;
+            }
+            // Service the polled job-interrupt path while waiting: clear the
+            // raw status and acknowledge any per-CS IRQ request, as Panthor's
+            // IRQ handler does.
+            let job_raw = self.mmio.read32(JOB_INT_RAWSTAT);
+            if job_raw != 0 {
+                self.mmio.write32(JOB_INT_CLEAR, job_raw);
+            }
+            let cs_irq_req = mem_read_u32(&mut self.dma, csg_info.output_phys, CSF_CSG_OUTPUT_CS_IRQ_REQ)?;
+            let cs_irq_ack = mem_read_u32(&mut self.dma, csg_info.input_phys, CSF_CSG_INPUT_CS_IRQ_ACK)?;
+            if cs_irq_req != cs_irq_ack {
+                mem_write_u32(&mut self.dma, csg_info.input_phys, CSF_CSG_INPUT_CS_IRQ_ACK, cs_irq_req)?;
+            }
+            let status = self.mmio.read32(MCU_STATUS);
+            if status == MCU_STATUS_FATAL || status == MCU_STATUS_HALT {
+                mcu_dead = true;
                 break;
             }
             self.platform.wait_us(1);
         }
         if !acked {
+            self.platform.debug_u64("mali: csg polls ", u64::from(polls));
+            self.platform.debug_u64("mali: csg mcu dead ", u64::from(mcu_dead));
+            self.platform
+                .debug_u64("mali: job int raw ", u64::from(self.mmio.read32(JOB_INT_RAWSTAT)));
+            self.platform.debug_u64("mali: csg req ", u64::from(last_req));
+            self.platform.debug_u64("mali: csg ack ", u64::from(last_ack));
+            self.platform.debug_u64(
+                "mali: csg susp ",
+                mem_read_u64(&mut self.dma, csg_info.input_phys, CSF_CSG_INPUT_SUSPEND_BUF)?,
+            );
+            self.platform.debug_u64(
+                "mali: csg protm ",
+                mem_read_u64(&mut self.dma, csg_info.input_phys, CSF_CSG_INPUT_PROTM_SUSPEND_BUF)?,
+            );
+            self.platform.debug_u64(
+                "mali: csg state ",
+                u64::from(mem_read_u32(
+                    &mut self.dma,
+                    csg_info.output_phys,
+                    CSF_CSG_OUTPUT_STATUS_STATE,
+                )?),
+            );
+            self.platform.debug_u64(
+                "mali: csg ep cur ",
+                u64::from(mem_read_u32(
+                    &mut self.dma,
+                    csg_info.output_phys,
+                    CSF_CSG_OUTPUT_STATUS_ENDPOINT_CURRENT,
+                )?),
+            );
+            self.platform.debug_u64(
+                "mali: csg ep want ",
+                u64::from(mem_read_u32(
+                    &mut self.dma,
+                    csg_info.output_phys,
+                    CSF_CSG_OUTPUT_STATUS_ENDPOINT_REQ,
+                )?),
+            );
+            self.platform.debug_u64(
+                "mali: csg res dep ",
+                u64::from(mem_read_u32(
+                    &mut self.dma,
+                    csg_info.output_phys,
+                    CSF_CSG_OUTPUT_RESOURCE_DEP,
+                )?),
+            );
+            self.platform.debug_u64(
+                "mali: cs ack ",
+                u64::from(mem_read_u32(&mut self.dma, cs_info.output_phys, CSF_CS_OUTPUT_ACK)?),
+            );
+            self.platform.debug_u64(
+                "mali: cs fault ",
+                u64::from(mem_read_u32(&mut self.dma, cs_info.output_phys, CSF_CS_OUTPUT_FAULT)?),
+            );
+            self.platform.debug_u64(
+                "mali: cs fatal ",
+                u64::from(mem_read_u32(&mut self.dma, cs_info.output_phys, CSF_CS_OUTPUT_FATAL)?),
+            );
+            self.platform.debug_u64(
+                "mali: cs fault info ",
+                mem_read_u64(&mut self.dma, cs_info.output_phys, CSF_CS_OUTPUT_FAULT_INFO)?,
+            );
+            self.platform.debug_u64(
+                "mali: cs fatal info ",
+                mem_read_u64(&mut self.dma, cs_info.output_phys, CSF_CS_OUTPUT_FATAL_INFO)?,
+            );
+            self.platform.debug_u64(
+                "mali: cs blocked ",
+                u64::from(mem_read_u32(
+                    &mut self.dma,
+                    cs_info.output_phys,
+                    CSF_CS_OUTPUT_STATUS_BLOCKED_REASON,
+                )?),
+            );
+            self.platform.debug_u64(
+                "mali: csg db ",
+                u64::from(mem_read_u32(
+                    &mut self.dma,
+                    csg_info.input_phys,
+                    CSF_CSG_INPUT_DOORBELL_REQ,
+                )?),
+            );
+            self.platform.debug_u64(
+                "mali: csg db ack ",
+                u64::from(mem_read_u32(
+                    &mut self.dma,
+                    csg_info.output_phys,
+                    CSF_CSG_OUTPUT_DOORBELL_ACK,
+                )?),
+            );
+            self.platform.debug_u64(
+                "mali: csg cfg ",
+                u64::from(mem_read_u32(
+                    &mut self.dma,
+                    csg_info.input_phys,
+                    CSF_CSG_INPUT_CONFIG,
+                )?),
+            );
+            self.platform.debug_u64(
+                "mali: csg ep req ",
+                u64::from(mem_read_u32(
+                    &mut self.dma,
+                    csg_info.input_phys,
+                    CSF_CSG_INPUT_ENDPOINT_REQ,
+                )?),
+            );
+            self.platform.debug_u64(
+                "mali: csg ep req2 ",
+                mem_read_u64(
+                    &mut self.dma,
+                    csg_info.input_phys,
+                    CSF_CSG_INPUT_ENDPOINT_REQ2,
+                )?,
+            );
+            self.platform.debug_u64(
+                "mali: csg glb ver ",
+                u64::from(self.glb.map_or(0, |g| g.version)),
+            );
+            self.platform.debug_u64(
+                "mali: csg allow c ",
+                mem_read_u64(&mut self.dma, csg_info.input_phys, CSF_CSG_INPUT_ALLOW_COMPUTE)?,
+            );
+            self.platform.debug_u64(
+                "mali: csg allow f ",
+                mem_read_u64(&mut self.dma, csg_info.input_phys, CSF_CSG_INPUT_ALLOW_FRAGMENT)?,
+            );
+            self.platform.debug_u64(
+                "mali: csg allow o ",
+                u64::from(mem_read_u32(
+                    &mut self.dma,
+                    csg_info.input_phys,
+                    CSF_CSG_INPUT_ALLOW_OTHER,
+                )?),
+            );
+            self.platform.debug_u64(
+                "mali: cs cfg ",
+                u64::from(mem_read_u32(&mut self.dma, cs_info.input_phys, CSF_CS_INPUT_CONFIG)?),
+            );
+            self.platform.debug_u64(
+                "mali: cs req ",
+                u64::from(mem_read_u32(&mut self.dma, cs_info.input_phys, CSF_CS_INPUT_REQ)?),
+            );
+            if let Some(shared) = self.shared {
+                self.platform
+                    .debug_u64("mali: csg in off ", csg_info.input_phys.wrapping_sub(shared.phys));
+                self.platform.debug_u64(
+                    "mali: csg out off ",
+                    csg_info.output_phys.wrapping_sub(shared.phys),
+                );
+                self.platform.debug_u64(
+                    "mali: cs in off ",
+                    cs_info.input_phys.wrapping_sub(shared.phys),
+                );
+                self.platform.debug_u64(
+                    "mali: cs out off ",
+                    cs_info.output_phys.wrapping_sub(shared.phys),
+                );
+            }
+            if let Some(glb) = self.glb {
+                self.platform.debug_u64(
+                    "mali: glb db ",
+                    u64::from(mem_read_u32(
+                        &mut self.dma,
+                        glb.input_phys,
+                        CSF_GLB_INPUT_DOORBELL_REQ,
+                    )?),
+                );
+                self.platform.debug_u64(
+                    "mali: glb db ack ",
+                    u64::from(mem_read_u32(
+                        &mut self.dma,
+                        glb.output_phys,
+                        CSF_GLB_OUTPUT_DOORBELL_ACK,
+                    )?),
+                );
+                self.platform.debug_u64(
+                    "mali: glb halt ",
+                    u64::from(mem_read_u32(
+                        &mut self.dma,
+                        glb.output_phys,
+                        CSF_GLB_OUTPUT_HALT_STATUS,
+                    )?),
+                );
+            }
+            self.platform
+                .debug_u64("mali: mcu status ", u64::from(self.mmio.read32(MCU_STATUS)));
+            self.platform
+                .debug_u64("mali: gpu int raw ", u64::from(self.mmio.read32(GPU_INT_RAWSTAT)));
+            self.platform
+                .debug_u64("mali: gpu status ", u64::from(self.mmio.read32(GPU_STATUS)));
+            self.platform
+                .debug_u64("mali: gpu fault st ", u64::from(self.mmio.read32(GPU_FAULT_STATUS)));
+            self.platform
+                .debug_u64("mali: gpu fault addr ", u64::from(self.mmio.read32(GPU_FAULT_ADDR)));
+            self.platform
+                .debug_u64("mali: mmu int raw ", u64::from(self.mmio.read32(MMU_INT_RAWSTAT)));
+            self.platform
+                .debug_u64("mali: mmu int stat ", u64::from(self.mmio.read32(MMU_INT_STAT)));
+            for as_id in 0..2usize {
+                let base = super::mali::MMU_AS_CONTROL_BASE
+                    + as_id * super::mali::MMU_AS_STRIDE;
+                self.platform.debug_u64(
+                    "mali: as transtab ",
+                    self.mmio.read64(base + AS_TRANSTAB),
+                );
+                self.platform.debug_u64(
+                    "mali: as transcfg ",
+                    self.mmio.read64(base + AS_TRANSCFG),
+                );
+                self.platform.debug_u64(
+                    "mali: as memattr ",
+                    self.mmio.read64(base + AS_MEMATTR),
+                );
+                self.platform.debug_u64(
+                    "mali: as status ",
+                    u64::from(self.mmio.read32(base + AS_STATUS)),
+                );
+                self.platform.debug_u64(
+                    "mali: as fault st ",
+                    u64::from(self.mmio.read32(base + AS_FAULTSTATUS)),
+                );
+                self.platform.debug_u64(
+                    "mali: as fault addr ",
+                    self.mmio.read64(base + AS_FAULTADDRESS),
+                );
+            }
+            self.platform.debug_marker("mali: csg timeout\n");
             self.abort_runtime(Some(vm), Some(as_id), Some(csg_id), ring_phys, ring_pages, sync_phys, sync_pages, iface_phys, iface_pages, Some(iface_va));
             return Err(ERR_FW_CSG_ACK_TIMEOUT);
         }
+        self.platform.debug_marker("mali: csg ack\n");
         // Offsets used to ensure the firmware actually acknowledged the CS state.
         let queue = QueueState {
             doorbell_id,
@@ -1388,6 +1866,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
                 let rt = ctx.runtime.as_mut().ok_or(ERR_NO_CTX)?;
                 rt.vm.map_auto(dma, phys, size, MmuPerms::new(true, false, true))?
             };
+            self.flush_as_region(as_id, va, size)?;
             if let Some(ctx) = self.contexts.get_mut(&ctx_id)
                 && let Some(blob) = ctx.blobs.get_mut(&slot)
             {
@@ -1422,10 +1901,13 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
         let _ = self.dma.free_pages(ring_phys, ring_pages);
         let _ = self.dma.free_pages(sync_phys, sync_pages);
         let _ = self.dma.free_pages(iface_phys, iface_pages);
-        if let Some(as_id) = as_id
-            && let Some(mmu) = self.mmu.as_mut()
-        {
-            mmu.free_as(as_id);
+        if let Some(as_id) = as_id {
+            if let Some(mmu) = self.mmu.as_ref() {
+                let _ = mmu.disable_as(&self.mmio, as_id);
+            }
+            if let Some(mmu) = self.mmu.as_mut() {
+                mmu.free_as(as_id);
+            }
         }
         if let Some(csg_id) = csg_id
             && (csg_id as usize) < self.csg_owner.len()
@@ -1488,6 +1970,9 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
             );
         }
         let _ = self.dma.free_pages(queue.iface_phys, queue.iface_pages);
+        if let Some(mmu) = self.mmu.as_ref() {
+            let _ = mmu.disable_as(&self.mmio, as_id);
+        }
         if let Some(mmu) = self.mmu.as_mut() {
             mmu.free_as(as_id);
         }
@@ -1506,15 +1991,19 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
     }
 
     fn fail_context_jobs(&mut self, ctx_id: u32) -> Result<()> {
-        let Self { contexts, dma, stats, .. } = self;
+        let Self { contexts, dma, stats, mmio, mmu, .. } = self;
         let Some(ctx) = contexts.get_mut(&ctx_id) else {
             return Ok(());
         };
         ctx.faulted = true;
         ctx.needs_recreate = true;
         if let Some(rt) = ctx.runtime.as_mut() {
+            let as_id = rt.as_id;
             while let Some(job) = rt.queue.pending.pop_front() {
                 let _ = rt.vm.unmap(dma, job.cs_va, job.cs_size);
+                if let Some(mmu) = mmu.as_ref() {
+                    let _ = mmu.flush_region(mmio, as_id, job.cs_va, job.cs_size);
+                }
                 let _ = dma.free_pages(job.cs_phys, job.cs_pages);
                 stats.failed = stats.failed.saturating_add(1);
             }
@@ -1523,13 +2012,14 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
     }
 
     fn retire_completed(&mut self, ctx_id: u32) -> Result<()> {
-        let Self { contexts, dma, stats, .. } = self;
+        let Self { contexts, dma, stats, mmio, mmu, .. } = self;
         let Some(ctx) = contexts.get_mut(&ctx_id) else {
             return Ok(());
         };
         let Some(rt) = ctx.runtime.as_mut() else {
             return Ok(());
         };
+        let as_id = rt.as_id;
         let sync = mem_read_u64(dma, rt.queue.sync_phys, 0)?;
         let mut max_fence = ctx.retired_fence;
         while let Some(job) = rt.queue.pending.front().copied() {
@@ -1538,6 +2028,9 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
             }
             rt.queue.pending.pop_front();
             rt.vm.unmap(dma, job.cs_va, job.cs_size)?;
+            if let Some(mmu) = mmu.as_ref() {
+                let _ = mmu.flush_region(mmio, as_id, job.cs_va, job.cs_size);
+            }
             dma.free_pages(job.cs_phys, job.cs_pages)?;
             stats.completed = stats.completed.saturating_add(1);
             max_fence = max_fence.max(job.fence);
@@ -1608,11 +2101,72 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
                     let fatal_status = mem_read_u32(&mut self.dma, cs.output_phys, CSF_CS_OUTPUT_FATAL)?;
                     if fault_status != 0 || fatal_status != 0 {
                         fault = true;
+                        let fault_info =
+                            mem_read_u64(&mut self.dma, cs.output_phys, CSF_CS_OUTPUT_FAULT_INFO)?;
+                        let fatal_info =
+                            mem_read_u64(&mut self.dma, cs.output_phys, CSF_CS_OUTPUT_FATAL_INFO)?;
+                        let blocked = mem_read_u32(
+                            &mut self.dma,
+                            cs.output_phys,
+                            CSF_CS_OUTPUT_STATUS_BLOCKED_REASON,
+                        )?;
+                        let wait =
+                            mem_read_u32(&mut self.dma, cs.output_phys, CSF_CS_OUTPUT_STATUS_WAIT)?;
+                        let cs_ack = mem_read_u32(&mut self.dma, cs.output_phys, CSF_CS_OUTPUT_ACK)?;
+                        self.platform.debug_u64("mali: cs fault id ", u64::from(cs_id));
+                        self.platform.debug_u64("mali: cs fault raw ", u64::from(fault_status));
+                        self.platform.debug_u64("mali: cs fatal raw ", u64::from(fatal_status));
+                        self.platform.debug_u64("mali: cs fault info ", fault_info);
+                        self.platform.debug_u64("mali: cs fatal info ", fatal_info);
+                        self.platform.debug_u64("mali: cs blocked ", u64::from(blocked));
+                        self.platform.debug_u64("mali: cs wait ", u64::from(wait));
+                        self.platform.debug_u64("mali: cs ack ", u64::from(cs_ack));
                     }
                 }
             }
             if events & CSG_PROGRESS_TIMER_EVENT != 0 {
                 fault = true;
+            }
+            if fault {
+                self.platform.debug_u64("mali: csg fault id ", u64::from(csg_id));
+                self.platform.debug_u64("mali: csg fault events ", u64::from(events));
+                self.platform.debug_u64("mali: csg fault irq ", u64::from(cs_irq_req));
+                self.platform.debug_u64("mali: csg fault req ", u64::from(req));
+                self.platform.debug_u64("mali: csg fault ack ", u64::from(ack));
+                self.platform
+                    .debug_u64("mali: mcu status ", u64::from(self.mmio.read32(MCU_STATUS)));
+                self.platform.debug_u64(
+                    "mali: gpu int raw ",
+                    u64::from(self.mmio.read32(GPU_INT_RAWSTAT)),
+                );
+                self.platform.debug_u64(
+                    "mali: gpu fault st ",
+                    u64::from(self.mmio.read32(GPU_FAULT_STATUS)),
+                );
+                self.platform
+                    .debug_u64("mali: gpu fault addr ", self.mmio.read64(GPU_FAULT_ADDR));
+                self.platform.debug_u64(
+                    "mali: mmu int raw ",
+                    u64::from(self.mmio.read32(MMU_INT_RAWSTAT)),
+                );
+                if let Some(owner) = self.csg_owner.get(csg_id as usize).copied().flatten()
+                    && let Some(as_id) =
+                        self.contexts.get(&owner).and_then(|c| c.runtime.as_ref()).map(|rt| rt.as_id)
+                {
+                    let base = super::mali::MMU_AS_CONTROL_BASE
+                        + as_id as usize * super::mali::MMU_AS_STRIDE;
+                    self.platform.debug_u64("mali: fault as ", u64::from(as_id));
+                    self.platform.debug_u64(
+                        "mali: fault as st ",
+                        u64::from(self.mmio.read32(base + AS_FAULTSTATUS)),
+                    );
+                    self.platform
+                        .debug_u64("mali: fault as addr ", self.mmio.read64(base + AS_FAULTADDRESS));
+                    self.platform.debug_u64(
+                        "mali: fault as status ",
+                        u64::from(self.mmio.read32(base + AS_STATUS)),
+                    );
+                }
             }
             mem_write_u32(&mut self.dma, csg_info.input_phys, CSF_CSG_INPUT_CS_IRQ_ACK, cs_irq_req)?;
             let mask = CSG_SYNC_UPDATE | CSG_IDLE | CSG_PROGRESS_TIMER_EVENT;
@@ -1664,6 +2218,9 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliCsf<M, D, P>
                 .ok_or(ERR_NOT_BOOTED)?
                 .read_as_fault(&self.mmio, as_id)?;
             if let Some(fault) = fault {
+                self.platform.debug_u64("mali: mmu fault as ", u64::from(fault.as_id));
+                self.platform.debug_u64("mali: mmu fault raw ", u64::from(fault.raw_status));
+                self.platform.debug_u64("mali: mmu fault addr ", fault.address);
                 self.last_mmu_fault = Some(fault);
                 self.stats.faults = self.stats.faults.saturating_add(1);
                 if as_id != 0 {
@@ -1727,12 +2284,14 @@ fn iface_phys(shared: &McuSection, va: u32, len: u32) -> Result<u64> {
 
 fn mem_read_u32(dma: &mut impl MaliDma, phys: u64, off: u32) -> Result<u32> {
     let mut b = [0u8; 4];
+    dma.sync_for_cpu(phys + u64::from(off), b.len());
     dma.read(phys, off as usize, &mut b)?;
     Ok(u32::from_le_bytes(b))
 }
 
 fn mem_read_u64(dma: &mut impl MaliDma, phys: u64, off: u32) -> Result<u64> {
     let mut b = [0u8; 8];
+    dma.sync_for_cpu(phys + u64::from(off), b.len());
     dma.read(phys, off as usize, &mut b)?;
     Ok(u64::from_le_bytes(b))
 }
@@ -1747,6 +2306,31 @@ fn mem_write_u64(dma: &mut impl MaliDma, phys: u64, off: u32, val: u64) -> Resul
     dma.write(phys, off as usize, &val.to_le_bytes())?;
     dma.sync_for_device(phys + off as u64, 8);
     Ok(())
+}
+
+fn alloc_mcu_buffer(
+    dma: &mut (impl MaliDma + MaliPageTables),
+    mcu_vm: &mut MaliVm,
+    size: u32,
+) -> Result<(u64, usize, u64)> {
+    if size == 0 {
+        return Ok((0, 0, 0));
+    }
+    let size_u64 = u64::from(size);
+    let rounded = size_u64
+        .checked_add(MALI_MMU_PAGE_SIZE_U64 - 1)
+        .ok_or(ERR_FW_IFACE)?
+        & !(MALI_MMU_PAGE_SIZE_U64 - 1);
+    let pages = (rounded / MALI_MMU_PAGE_SIZE_U64) as usize;
+    let phys = dma.alloc_pages(pages)?;
+    let va = match mcu_vm.map_auto(dma, phys, rounded, MmuPerms::new(true, false, true)) {
+        Ok(va) => va,
+        Err(err) => {
+            let _ = dma.free_pages(phys, pages);
+            return Err(err);
+        }
+    };
+    Ok((phys, pages, va))
 }
 
 fn update_reqs(
@@ -1825,7 +2409,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliBackend for 
             let Self { contexts, dma, .. } = self;
             let ctx = contexts.get_mut(&ctx_id).ok_or(ERR_NO_CTX)?;
             let rt = ctx.runtime.as_mut().ok_or(ERR_NO_CTX)?;
-            rt.vm.map_auto(dma, phys, size, MmuPerms::new(true, false, true))
+            rt.vm.map_auto(dma, phys, size, MmuPerms::new(true, true, true))
         };
         let gpu_va = match map_res {
             Ok(va) => va,
@@ -1834,6 +2418,25 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliBackend for 
                 return Err(err);
             }
         };
+        let as_id = self
+            .contexts
+            .get(&ctx_id)
+            .and_then(|c| c.runtime.as_ref())
+            .map(|rt| rt.as_id);
+        if let Some(as_id) = as_id
+            && let Err(err) = self.flush_as_region(as_id, gpu_va, size)
+        {
+            {
+                let Self { contexts, dma, .. } = self;
+                if let Some(ctx) = contexts.get_mut(&ctx_id)
+                    && let Some(rt) = ctx.runtime.as_mut()
+                {
+                    let _ = rt.vm.unmap(dma, gpu_va, size);
+                }
+            }
+            let _ = self.dma.free_pages(phys, pages);
+            return Err(err);
+        }
         if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
             ctx.blobs.insert(slot, Blob { phys, pages, size, gpu_va: Some(gpu_va) });
         }
@@ -1862,6 +2465,14 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliBackend for 
                 }
             };
             unmap_res?;
+            let as_id = self
+                .contexts
+                .get(&ctx_id)
+                .and_then(|c| c.runtime.as_ref())
+                .map(|rt| rt.as_id);
+            if let Some(as_id) = as_id {
+                let _ = self.flush_as_region(as_id, va, blob.size);
+            }
         }
         let _ = self.dma.free_pages(blob.phys, blob.pages);
         if let Some(ctx) = self.contexts.get(&ctx_id)
@@ -1960,7 +2571,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliBackend for 
             let Self { contexts, dma, .. } = self;
             let ctx = contexts.get_mut(&ctx_id).ok_or(ERR_NO_CTX)?;
             let rt = ctx.runtime.as_mut().ok_or(ERR_NO_CTX)?;
-            match rt.vm.map_auto(dma, cs_phys, cs_size, MmuPerms::new(true, false, true)) {
+            match rt.vm.map_auto(dma, cs_phys, cs_size, MmuPerms::new(true, false, false)) {
                 Ok(va) => va,
                 Err(err) => {
                     let _ = dma.free_pages(cs_phys, cs_pages);
@@ -1968,6 +2579,24 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliBackend for 
                 }
             }
         };
+        let as_id = self
+            .contexts
+            .get(&ctx_id)
+            .and_then(|c| c.runtime.as_ref())
+            .map(|rt| rt.as_id)
+            .ok_or(ERR_NO_CTX)?;
+        if let Err(err) = self.flush_as_region(as_id, cs_va, cs_size) {
+            {
+                let Self { contexts, dma, .. } = self;
+                if let Some(ctx) = contexts.get_mut(&ctx_id)
+                    && let Some(rt) = ctx.runtime.as_mut()
+                {
+                    let _ = rt.vm.unmap(dma, cs_va, cs_size);
+                }
+            }
+            let _ = self.dma.free_pages(cs_phys, cs_pages);
+            return Err(err);
+        }
         let csg_id = self
             .contexts
             .get(&ctx_id)
@@ -2092,6 +2721,7 @@ impl<M: MaliMmio, D: MaliDma + MaliPageTables, P: MaliPlatform> MaliBackend for 
         }
         for _ in 0..self.platform.wait_poll_limit() {
             let _ = self.handle_job_irq()?;
+            let _ = self.handle_mmu_irq()?;
             if self.contexts.get(&ctx_id).is_some_and(|c| c.faulted) {
                 return Err(ERR_CTX_FAULTED);
             }

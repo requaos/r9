@@ -27,7 +27,7 @@ pub const HDMI14_MAX_TMDS_CHAR_RATE: u64 = 340_000_000;
 pub const DDC_I2C_ADDR: u8 = 0x50;
 pub const DDC_SEGMENT_ADDR: u8 = 0x30;
 pub const DDC_MAX_BLOCKS: u8 = 4;
-pub const I2C_POLL_LIMIT: usize = 2000;
+pub const I2C_POLL_LIMIT: usize = 50_000;
 pub const PLL_POLL_LIMIT: usize = 20;
 pub const LANE_POLL_LIMIT: usize = 50;
 
@@ -35,9 +35,12 @@ pub const LANE_POLL_LIMIT: usize = 50;
 const TIMER_BASE_CONFIG0: usize = 0x80;
 const I2CM_FM_SCL_CONFIG0: usize = 0xe4;
 const I2CM_CONTROL0: usize = 0xec;
+const I2CM_STATUS0: usize = 0xf0;
 const I2CM_INTERFACE_CONTROL0: usize = 0xf4;
 const I2CM_INTERFACE_CONTROL1: usize = 0xf8;
 const I2CM_INTERFACE_RDDATA_0_3: usize = 0x10c;
+const GLOBAL_SWDISABLE: usize = 0x44;
+const AVP_DATAPATH_VIDEO_SWDISABLE: u32 = 1 << 6;
 const HDCP2LOGIC_CONFIG0: usize = 0x8e0;
 const SCRAMB_CONFIG0: usize = 0x960;
 const LINK_CONFIG0: usize = 0x968;
@@ -78,7 +81,9 @@ const SYS_GRF_SOC_CON2: usize = 0x0308;
 const SYS_GRF_SOC_CON7: usize = 0x031c;
 const SYS_GRF_SOC_STATUS1: usize = 0x0384;
 const VO1_GRF_CON3: usize = 0x000c;
+const VO1_GRF_CON4: usize = 0x0010;
 const VO1_GRF_CON6: usize = 0x0018;
+const VO1_GRF_CON7: usize = 0x001c;
 const VO1_GRF_CON9: usize = 0x0024;
 const VO1_SCLIN_MASK: u32 = 1 << 9;
 const VO1_SDAIN_MASK: u32 = 1 << 10;
@@ -101,6 +106,7 @@ const VO1_HDMI1_GRANT_SEL: u32 = 1 << 12;
 const GRF_HDPTX_CON0: usize = 0x00;
 const GRF_HDPTX_STATUS: usize = 0x80;
 const LC_REF_CLK_SEL_MASK: u32 = 1 << 11;
+const HDPTX_MODE_SEL_MASK: u32 = 1 << 0;
 const HDPTX_I_PLL_EN_MASK: u32 = 1 << 7;
 const HDPTX_I_BIAS_EN_MASK: u32 = 1 << 6;
 const HDPTX_I_BGR_EN_MASK: u32 = 1 << 5;
@@ -445,6 +451,33 @@ impl<M: HdmiMmio, G: HdmiMmio, R: HdptxPlatform> HdptxPhy<M, G, R> {
         self.status() & required == required
     }
 
+    /// ROPLL CMN registers for bring-up diagnostics.
+    pub fn debug_pll(&self) -> [u32; 12] {
+        let regs = [
+            0x0051usize, 0x0055, 0x0059, 0x005a, 0x005e, 0x0060, 0x0064, 0x0065,
+            0x0069, 0x006c, 0x0070, 0x0086,
+        ];
+        let mut out = [0u32; 12];
+        for (slot, &reg) in out.iter_mut().zip(regs.iter()) {
+            *slot = self.mmio.read32(hdptx_reg(reg));
+        }
+        out
+    }
+
+    /// GRF CON0/STATUS and key PHY registers for bring-up diagnostics.
+    pub fn debug_regs(&self) -> [u32; 8] {
+        [
+            self.grf.read32(GRF_HDPTX_CON0),
+            self.grf.read32(GRF_HDPTX_STATUS),
+            self.mmio.read32(hdptx_reg(0x0200)),
+            self.mmio.read32(hdptx_reg(0x0206)),
+            self.mmio.read32(hdptx_reg(0x0207)),
+            self.mmio.read32(hdptx_reg(0x0300)),
+            self.mmio.read32(hdptx_reg(0x0303)),
+            self.mmio.read32(hdptx_reg(0x031e)),
+        ]
+    }
+
     fn write_reg(&self, reg: usize, val: u32) {
         self.mmio.write32(hdptx_reg(reg), val);
     }
@@ -520,6 +553,8 @@ impl<M: HdmiMmio, G: HdmiMmio, R: HdptxPlatform> HdptxPhy<M, G, R> {
     }
 
     fn tmds_mode_config(&mut self, rate_hz: u64) -> Result<()> {
+        // HDMI (TMDS) mode: HDPTX_MODE_SEL = 0.
+        self.write_grf(HDPTX_MODE_SEL_MASK, 0);
         self.write_seq(COMMON_SB_INIT);
         self.write_reg(0x0200, 0x06);
         if rate_hz > HDMI14_MAX_TMDS_CHAR_RATE {
@@ -682,6 +717,23 @@ pub struct AviInfoFrame {
     pub pixel_repeat: u8,
 }
 
+const fn cta_vic(mode: &Mode) -> u8 {
+    // The base EDID block has no CTA extension, so the DTD carries no VIC.
+    // Supply the standard CTA-861 VIC for the common modes we support.
+    match (
+        mode.hactive,
+        mode.vactive,
+        mode.pixel_clock_khz,
+        mode.hsync_pos,
+        mode.vsync_pos,
+    ) {
+        (1920, 1080, 148_500, true, true) => 16,
+        (1280, 720, 74_250, true, true) => 4,
+        (3840, 2160, 297_000, true, true) => 95,
+        _ => 0,
+    }
+}
+
 impl AviInfoFrame {
     pub const fn for_mode(mode: &Mode) -> Self {
         Self {
@@ -691,7 +743,7 @@ impl AviInfoFrame {
             picture_aspect: 2,    // 16:9
             active_aspect: 8,     // same as picture aspect
             rgb_quant_range: 2,   // full range
-            vic: mode.vic,
+            vic: if mode.vic != 0 { mode.vic } else { cta_vic(mode) },
             pixel_repeat: 0,
         }
     }
@@ -801,6 +853,10 @@ pub trait HdmiLink {
     fn disable_link(&mut self) -> Result<()> {
         Ok(())
     }
+    /// Switch VOP DCLK to the HDMI PHY PLL once the PHY has locked.
+    fn use_hdmi_phy_clock(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub struct HdmiQp<M: HdmiMmio, S: HdmiMmio, V: HdmiMmio> {
@@ -811,6 +867,9 @@ pub struct HdmiQp<M: HdmiMmio, S: HdmiMmio, V: HdmiMmio> {
     ref_clk_hz: u32,
     debounce: HpdDebouncer,
     state: HdmiState,
+    last_i2c_status: u32,
+    last_edid_head: [u8; 8],
+    last_edid_ext: u8,
 }
 
 impl<M: HdmiMmio, S: HdmiMmio, V: HdmiMmio> HdmiQp<M, S, V> {
@@ -832,6 +891,9 @@ impl<M: HdmiMmio, S: HdmiMmio, V: HdmiMmio> HdmiQp<M, S, V> {
             ref_clk_hz,
             debounce: HpdDebouncer::new(HOTPLUG_DEBOUNCE_NS),
             state: HdmiState::Disconnected,
+            last_i2c_status: 0,
+            last_edid_head: [0; 8],
+            last_edid_ext: 0,
         })
     }
 
@@ -856,10 +918,30 @@ impl<M: HdmiMmio, S: HdmiMmio, V: HdmiMmio> HdmiQp<M, S, V> {
         if self.port_id == 0 { VO1_GRF_CON3 } else { VO1_GRF_CON6 }
     }
 
+    /// VO1_GRF_CON3/6 bits 0..7: color format (0=RGB) and depth (0=8bpc);
+    /// bit 12 is compress mode (0=off).  VO1_GRF_CON4/7 bit 0 is HDMI21
+    /// (FRL/DSC) link mode, cleared for TMDS.
+    fn set_rgb888_color_format(&self) {
+        self.vo_grf.write32(self.vo_color_con(), wm16(0x10ff, 0));
+        let con4 = if self.port_id == 0 { VO1_GRF_CON4 } else { VO1_GRF_CON7 };
+        self.vo_grf.write32(con4, wm16(0x0001, 0));
+    }
+
+    /// Clear TMDS/FRL mode and RGB888 color-format GRF bits before the PHY
+    /// and VOP are enabled.
+    pub fn prepare_tmds_video(&self) {
+        self.set_rgb888_color_format();
+    }
+
     pub fn init(&mut self) -> Result<()> {
         self.write_reg(MAINUNIT_0_INT_MASK_N, 0);
         self.write_reg(MAINUNIT_1_INT_MASK_N, 0);
         self.write_reg(TIMER_BASE_CONFIG0, self.ref_clk_hz);
+        // Match the Linux 1080p dump's CMU configuration (clock monitors).
+        self.write_reg(0xa0, 0x0000_0001);
+        self.write_reg(0xa4, 0x0001_0001);
+        self.write_reg(0xa8, 0x0001_0001);
+        self.write_reg(0xac, 0x0000_0001);
         self.write_reg(I2CM_CONTROL0, 0x01);
         self.write_reg(I2CM_FM_SCL_CONFIG0, 0x085c_085c);
         self.mod_reg(I2CM_INTERFACE_CONTROL0, I2CM_FM_EN, 0);
@@ -932,9 +1014,11 @@ impl<M: HdmiMmio, S: HdmiMmio, V: HdmiMmio> HdmiQp<M, S, V> {
         self.state
     }
 
-    fn poll_i2c(&self) -> Result<()> {
+    fn poll_i2c(&mut self) -> Result<()> {
         for _ in 0..I2C_POLL_LIMIT {
             let status = self.read_reg(MAINUNIT_1_INT_STATUS);
+            self.last_i2c_status = status;
+            core::hint::spin_loop();
             if status & I2CM_NACK_RCVD_IRQ != 0 {
                 self.write_reg(I2CM_CONTROL0, 0x01);
                 return Err("hdmi: DDC NACK");
@@ -950,6 +1034,73 @@ impl<M: HdmiMmio, S: HdmiMmio, V: HdmiMmio> HdmiQp<M, S, V> {
         }
         self.write_reg(I2CM_CONTROL0, 0x01);
         Err("hdmi: DDC timeout")
+    }
+
+    pub fn last_i2c_status(&self) -> u32 {
+        self.last_i2c_status
+    }
+
+    /// DDC controller state for bring-up diagnostics:
+    /// (I2CM_STATUS0, I2CM_INTERFACE_CONTROL0, I2CM_INTERFACE_CONTROL1,
+    /// MAINUNIT_1_INT_STATUS).
+    /// I2CM_CONTROL0 (0xec) is write-only; reading it raises an external
+    /// abort on this controller.
+    pub fn ddc_debug(&self) -> (u32, u32, u32, u32) {
+        (
+            self.read_reg(I2CM_STATUS0),
+            self.read_reg(I2CM_INTERFACE_CONTROL0),
+            self.read_reg(I2CM_INTERFACE_CONTROL1),
+            self.read_reg(MAINUNIT_1_INT_STATUS),
+        )
+    }
+
+    /// CMU status and measured clock frequencies for bring-up diagnostics.
+    pub fn cmu_debug(&self) -> [u32; 9] {
+        [
+            self.read_reg(0xb0),
+            self.read_reg(0xb4),
+            self.read_reg(0xb8),
+            self.read_reg(0xbc),
+            self.read_reg(0xc0),
+            self.read_reg(0xa0),
+            self.read_reg(0xa4),
+            self.read_reg(0xa8),
+            self.read_reg(0xac),
+        ]
+    }
+
+    /// Link-path registers for bring-up diagnostics:
+    /// (GLOBAL_SWDISABLE, LINK_CONFIG0, PKTSCHED_PKT_EN).
+    pub fn link_debug(&self) -> (u32, u32, u32) {
+        (
+            self.read_reg(GLOBAL_SWDISABLE),
+            self.read_reg(LINK_CONFIG0),
+            self.read_reg(PKTSCHED_PKT_EN),
+        )
+    }
+
+    /// Readable video/reset status registers for bring-up diagnostics:
+    /// (VIDEO_INTERFACE_STATUS0, VIDEO_INTERFACE_CONFIG0,
+    /// VIDEO_MONITOR_STATUS0, VIDEO_MONITOR_STATUS1,
+    /// RESET_MANAGER_STATUS0, RESET_MANAGER_STATUS1,
+    /// RESET_MANAGER_STATUS2).
+    /// Control registers 0x40, 0x80c, 0x880 and 0xaac are write-only or
+    /// abort on read on this controller.
+    pub fn video_debug(&self) -> [u32; 7] {
+        [
+            self.read_reg(0x814),
+            self.read_reg(0x800),
+            self.read_reg(0x884),
+            self.read_reg(0x888),
+            self.read_reg(0x50),
+            self.read_reg(0x54),
+            self.read_reg(0x58),
+        ]
+    }
+
+    /// First 8 bytes and extension count of the last base EDID block read.
+    pub fn edid_debug(&self) -> ([u8; 8], u8) {
+        (self.last_edid_head, self.last_edid_ext)
     }
 
     pub fn read_edid_block(&mut self, block: u8) -> Result<[u8; 128]> {
@@ -993,11 +1144,30 @@ impl<M: HdmiMmio, S: HdmiMmio, V: HdmiMmio> HdmiQp<M, S, V> {
         Ok(out)
     }
 
+    /// Read only the 128-byte base EDID block and return a self-consistent
+    /// base-only image (extension count zeroed, checksum repaired).  Used when
+    /// the sink's extended block cannot be read but the base block is valid.
+    pub fn read_edid_base_only(&mut self) -> Result<Vec<u8>> {
+        if !self.stable_hpd() {
+            return Err("hdmi: no hotplug");
+        }
+        let mut base = self.read_edid_block(0)?;
+        self.last_edid_head.copy_from_slice(&base[..8]);
+        self.last_edid_ext = base[126];
+        base[126] = 0;
+        let sum = base[..127].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        base[127] = 0u8.wrapping_sub(sum);
+        self.state = HdmiState::EdidReady;
+        Ok(base.to_vec())
+    }
+
     pub fn read_edid_raw(&mut self) -> Result<Vec<u8>> {
         if !self.stable_hpd() {
             return Err("hdmi: no hotplug");
         }
         let base = self.read_edid_block(0)?;
+        self.last_edid_head.copy_from_slice(&base[..8]);
+        self.last_edid_ext = base[126];
         let extensions = base[126];
         if extensions > DDC_MAX_BLOCKS {
             return Err("edid: too many extension blocks");
@@ -1058,14 +1228,30 @@ impl<M: HdmiMmio, S: HdmiMmio, V: HdmiMmio> HdmiQp<M, S, V> {
         phy: &mut HdptxPhy<PM, PG, PR>,
         link: &mut L,
     ) -> Result<LinkValidation> {
+        self.bring_up_with_phy_ready(mode, edid, bpc, phy, link, false)
+    }
+
+    /// Bring the link up; when `phy_ready` is true the PHY PLL has already
+    /// been configured (so VOP DCLK could be sourced from it before timing).
+    pub fn bring_up_with_phy_ready<PM: HdmiMmio, PG: HdmiMmio, PR: HdptxPlatform, L: HdmiLink>(
+        &mut self,
+        mode: &Mode,
+        edid: &Edid,
+        bpc: u8,
+        phy: &mut HdptxPhy<PM, PG, PR>,
+        link: &mut L,
+        phy_ready: bool,
+    ) -> Result<LinkValidation> {
         let preflight = validate_preflight(mode, edid, self.stable_hpd(), bpc)?;
         if let Err(e) = link.configure_link(mode, preflight.tmds_char_rate_hz, bpc) {
             let _ = link.disable_link();
             return Err(e);
         }
-        if let Err(e) = phy.enable_tmds(preflight.tmds_char_rate_hz, bpc) {
-            let _ = link.disable_link();
-            return Err(e);
+        if !phy_ready {
+            if let Err(e) = phy.enable_tmds(preflight.tmds_char_rate_hz, bpc) {
+                let _ = link.disable_link();
+                return Err(e);
+            }
         }
         let validated = match validate_link(
             mode,
@@ -1081,6 +1267,10 @@ impl<M: HdmiMmio, S: HdmiMmio, V: HdmiMmio> HdmiQp<M, S, V> {
                 return Err(e);
             }
         };
+        // Make sure the AVP video datapath is not software-disabled (a
+        // bootloader may have left GLOBAL_SWDISABLE.BIT(6) set).
+        self.mod_reg(GLOBAL_SWDISABLE, AVP_DATAPATH_VIDEO_SWDISABLE, 0);
+        self.set_rgb888_color_format();
         self.mod_reg(HDCP2LOGIC_CONFIG0, HDCP2_BYPASS, HDCP2_BYPASS);
         self.mod_reg(LINK_CONFIG0, OPMODE_DVI | OPMODE_FRL, 0);
         self.write_avi_infoframe(mode);

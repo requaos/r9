@@ -1056,6 +1056,14 @@ impl<'a, R: XhciRegs, D: XhciDma> Xhci<'a, R, D> {
         &self.caps
     }
 
+    pub fn usbcmd(&self) -> u32 {
+        self.regs.read32(self.caps.usbcmd_off())
+    }
+
+    pub fn usbsts(&self) -> u32 {
+        self.regs.read32(self.caps.usbsts_off())
+    }
+
     pub fn set_poll_limit(&mut self, limit: usize) {
         self.poll_limit = limit;
     }
@@ -1437,13 +1445,18 @@ impl<'a, R: XhciRegs, D: XhciDma> Xhci<'a, R, D> {
         if cur & PORTSC_CCS == 0 {
             return Err("xhci: port not connected");
         }
-        let reset_val = portsc_next_value(cur, PORTSC_PR, 0);
+        // Clear PLS (the port may still be in Polling after power-on) before
+        // asserting PR; preserving PLS=7 can leave the reset incomplete.
+        let reset_val = portsc_next_value(cur, PORTSC_PR, PORTSC_PLS_MASK);
         self.regs.write32(off, reset_val);
         let mut status = 0u32;
         let mut done = false;
         for _ in 0..self.poll_limit {
             status = self.regs.read32(off);
-            if status & PORTSC_PR == 0 {
+            if status & PORTSC_PR == 0
+                && status & PORTSC_PED != 0
+                && status & PORTSC_PLS_MASK == 0
+            {
                 done = true;
                 break;
             }
@@ -1454,9 +1467,6 @@ impl<'a, R: XhciRegs, D: XhciDma> Xhci<'a, R, D> {
         if status & PORTSC_PRC != 0 {
             let clear_val = portsc_next_value(status, 0, PORTSC_PRC);
             self.regs.write32(off, clear_val);
-        }
-        if status & PORTSC_PED == 0 {
-            return Err("xhci: port reset failed");
         }
         Ok(status)
     }

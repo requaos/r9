@@ -322,11 +322,17 @@ pub fn decode_leaf_perms(pte: u64) -> MmuPerms {
 pub struct VaAllocator {
     limit: u64,
     used: Vec<(u64, u64)>,
+    /// Lowest address the automatic allocator may hand out.
+    base: u64,
 }
 
 impl VaAllocator {
     pub fn new(limit: u64) -> Self {
-        Self { limit, used: Vec::new() }
+        Self { limit, used: Vec::new(), base: 0 }
+    }
+
+    pub fn with_base(limit: u64, base: u64) -> Self {
+        Self { limit, used: Vec::new(), base }
     }
 
     pub fn limit(&self) -> u64 {
@@ -359,9 +365,12 @@ impl VaAllocator {
         if size > self.limit {
             return Err(ERR_MMU_RANGE);
         }
-        let mut gap_start = 0u64;
+        let mut gap_start = self.base;
         let mut found = None;
         for &(start, end) in &self.used {
+            if end <= gap_start {
+                continue;
+            }
             if let Some(cand) = Self::first_fit(gap_start, start, size, align) {
                 found = Some(cand);
                 break;
@@ -449,6 +458,16 @@ pub struct MaliVm {
 
 impl MaliVm {
     pub fn new<P: MaliPageTables + ?Sized>(pt: &mut P, config: MmuConfig) -> Result<Self> {
+        Self::new_with_base(pt, config, 0)
+    }
+
+    /// Create a VM whose automatic allocations start at `va_base`, matching
+    /// Panthor's firmware VM auto-VA window inside the shared region.
+    pub fn new_with_base<P: MaliPageTables + ?Sized>(
+        pt: &mut P,
+        config: MmuConfig,
+        va_base: u64,
+    ) -> Result<Self> {
         let root = pt.alloc_table()?;
         if !root.is_multiple_of(MALI_MMU_PAGE_SIZE_U64)
             || root >= (1u64 << 48)
@@ -457,7 +476,12 @@ impl MaliVm {
             let _ = pt.free_table(root);
             return Err(ERR_MMU_ALIGN);
         }
-        Ok(Self { config, root, va: VaAllocator::new(config.va_limit()), mapped_bytes: 0 })
+        Ok(Self {
+            config,
+            root,
+            va: VaAllocator::with_base(config.va_limit(), va_base),
+            mapped_bytes: 0,
+        })
     }
 
     pub fn config(&self) -> MmuConfig {
@@ -478,6 +502,10 @@ impl MaliVm {
 
     pub fn free_va(&mut self, start: u64, size: u64) -> Result<()> {
         self.va.free(start, size)
+    }
+
+    pub fn reserve_va(&mut self, start: u64, size: u64) -> Result<()> {
+        self.va.reserve_fixed(start, size)
     }
 
     fn level_shift(&self, level: usize) -> u32 {
@@ -1322,6 +1350,40 @@ impl MaliMmu {
             }
         }
         Err(ERR_GPU_TIMEOUT)
+    }
+
+    /// Flush GPU caches and the AS TLB/page-table walker for `[start, start+size)`
+    /// using Panthor's LOCK / cache flush / UNLOCK sequence.
+    pub fn flush_region<M: MaliMmio + ?Sized>(
+        &self,
+        mmio: &M,
+        as_id: u32,
+        start: u64,
+        size: u64,
+    ) -> Result<()> {
+        if as_id >= 32 || self.as_present & (1 << as_id) == 0 {
+            return Err(ERR_GPU_NO_AS);
+        }
+        if size == 0 {
+            return Ok(());
+        }
+        let end = start.checked_add(size).ok_or(ERR_MMU_RANGE)?;
+        let xor = start ^ (end - 1);
+        let fls = 64 - xor.leading_zeros();
+        // AS_LOCK_REGION_MIN_SIZE = 8 pages = 32 KiB (ilog2 = 15).
+        let width = core::cmp::max(fls, 15) - 1;
+        let region_start = start & !((1u64 << (width + 1)) - 1);
+        let lockaddr = region_start | u64::from(width);
+        self.wait_as_ready(mmio, as_id, DEFAULT_POLL_LIMIT)?;
+        mmio.write64(Self::as_reg(as_id, AS_LOCKADDR), lockaddr);
+        self.wait_as_ready(mmio, as_id, DEFAULT_POLL_LIMIT)?;
+        mmio.write32(Self::as_reg(as_id, AS_COMMAND), AS_COMMAND_LOCK);
+        self.wait_as_ready(mmio, as_id, DEFAULT_POLL_LIMIT)?;
+        gpu_flush_caches(mmio, DEFAULT_POLL_LIMIT)?;
+        self.wait_as_ready(mmio, as_id, DEFAULT_POLL_LIMIT)?;
+        mmio.write32(Self::as_reg(as_id, AS_COMMAND), AS_COMMAND_UNLOCK);
+        self.wait_as_ready(mmio, as_id, DEFAULT_POLL_LIMIT)?;
+        Ok(())
     }
 
     pub fn enable_as<M: MaliMmio + ?Sized>(

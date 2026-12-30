@@ -37,6 +37,8 @@ pub use bus::bcm2711_bus;
 pub use usb::xhci;
 #[cfg(any(test, feature = "drv-usb-hid"))]
 pub use usb::usb_hid;
+#[cfg(any(test, feature = "drv-usb-hid"))]
+pub use usb::ohci;
 #[cfg(any(test, feature = "drv-dwc2"))]
 pub use usb::dwc2;
 #[cfg(any(test, feature = "drv-nvme"))]

@@ -1827,8 +1827,8 @@ impl DrawDevice {
         wire: &[u8],
         format: PixelFormat,
     ) -> Result<()> {
-        let (client, store) = self.split(client_id)?;
         if id == 0 && format == PixelFormat::RGBA32 && r.min.x >= 0 && r.min.y >= 0 {
+            let (client, _store) = self.split(client_id)?;
             let fb = Arc::make_mut(&mut client.fb);
             let fw = fb.width as usize;
             let fh = fb.height as usize;
@@ -1850,6 +1850,45 @@ impl DrawDevice {
             client.push_dirty(0, r);
             return Ok(());
         }
+        if format == PixelFormat::RGBA32 {
+            let row_w = r.dx() as usize;
+            let height = r.dy() as usize;
+            let copied = {
+                let (client, store) = self.split(client_id)?;
+                let Some((rect, pixels)) = client.pixels_mut(store, id) else {
+                    return Err(DrawError::BadImage(id).message());
+                };
+                let dst_w = rect.width_usize();
+                let x0 = i64::from(r.min.x) - i64::from(rect.min.x);
+                let y0 = i64::from(r.min.y) - i64::from(rect.min.y);
+                if x0 >= 0
+                    && y0 >= 0
+                    && (x0 as usize) + row_w <= dst_w
+                    && (y0 as usize) + height <= rect.height_usize()
+                {
+                    let x0 = x0 as usize;
+                    let y0 = y0 as usize;
+                    for (dy, y) in (y0..y0 + height).enumerate() {
+                        let src_row = dy * row_w * 4;
+                        let dst_row = y * dst_w + x0;
+                        let dst = &mut pixels[dst_row..dst_row + row_w];
+                        let src = &wire[src_row..src_row + row_w * 4];
+                        for (slot, chunk) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                            *slot = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        }
+                    }
+                    client.push_dirty(id, r);
+                    true
+                } else {
+                    false
+                }
+            };
+            if copied {
+                self.mirror_named_pixels(client_id, id, r);
+                return Ok(());
+            }
+        }
+        let (client, store) = self.split(client_id)?;
         let bpl = bytes_per_line(r, format.depth());
         let cmap = core::mem::take(&mut client.colormap);
         for (row, y) in wire.chunks_exact(bpl.max(1)).zip(r.min.y..r.max.y) {
@@ -2011,21 +2050,23 @@ impl DrawDevice {
             return Ok(());
         }
 
-        let client = self.clients.get(&client_id).ok_or("devdraw: unknown client")?;
-        let store = &self.store;
-        let douts = op & OP_DOUTS != 0;
-        if douts && simple_pixel(client, store, &src).is_some_and(|px| px & 0xFF == 0) {
-            return Ok(());
-        }
-        let mask_bits = mask.as_ref().and_then(|m| {
-            simple_pixel(client, store, m).map(|px| m.format.encode(px, &client.colormap))
-        });
-        if douts && mask_bits == Some(0) {
-            return Ok(());
-        }
-        let full_mask = match &mask {
-            None => true,
-            Some(m) => mask_bits == Some(all_ones(m.format.depth())),
+        let full_mask = {
+            let client = self.clients.get(&client_id).ok_or("devdraw: unknown client")?;
+            let store = &self.store;
+            let douts = op & OP_DOUTS != 0;
+            if douts && simple_pixel(client, store, &src).is_some_and(|px| px & 0xFF == 0) {
+                return Ok(());
+            }
+            let mask_bits = mask.as_ref().and_then(|m| {
+                simple_pixel(client, store, m).map(|px| m.format.encode(px, &client.colormap))
+            });
+            if douts && mask_bits == Some(0) {
+                return Ok(());
+            }
+            match &mask {
+                None => true,
+                Some(m) => mask_bits == Some(all_ones(m.format.depth())),
+            }
         };
 
         // An opaque mask and a non-replicated source that S or an opaque
@@ -2079,16 +2120,151 @@ impl DrawDevice {
             return Ok(());
         }
 
-        let out = composite_rect(client, store, op, &dst, &src, mask.as_ref(), &clip);
+        if full_mask
+            && dst_id != src_id
+            && dst.format == PixelFormat::RGBA32
+            && src.format == PixelFormat::RGBA32
+            && !src.repl
+            && !dst.repl
+            && (op == OP_S || op == OP_SOVERD)
+        {
+            let w = clip.r.width_usize();
+            let h = clip.r.height_usize();
+            let sw = src.rect.width_usize();
+            let sh = src.rect.height_usize();
+            let dw = dst.rect.width_usize();
+            let dh = dst.rect.height_usize();
+            let sx0 = i64::from(clip.sp.x) - i64::from(src.rect.min.x);
+            let sy0 = i64::from(clip.sp.y) - i64::from(src.rect.min.y);
+            let dx0 = i64::from(clip.r.min.x) - i64::from(dst.rect.min.x);
+            let dy0 = i64::from(clip.r.min.y) - i64::from(dst.rect.min.y);
+            if sx0 >= 0
+                && sy0 >= 0
+                && dx0 >= 0
+                && dy0 >= 0
+                && (sx0 as usize) + w <= sw
+                && (sy0 as usize) + h <= sh
+                && (dx0 as usize) + w <= dw
+                && (dy0 as usize) + h <= dh
+            {
+                let (sx0, sy0) = (sx0 as usize, sy0 as usize);
+                let (client, store) = self.split(client_id)?;
+                let src_pixels = if src_id == 0 {
+                    let fb = Arc::make_mut(&mut client.fb);
+                    core::mem::take(&mut fb.pixels)
+                } else if let Some(image) = client.image_mut_in(store, src_id) {
+                    core::mem::take(&mut image.pixels)
+                } else {
+                    Vec::new()
+                };
+                let mut wrote = false;
+                if !src_pixels.is_empty()
+                    && let Some((rect, dst_pixels)) = client.pixels_mut(store, dst_id)
+                {
+                    let dst_w = rect.width_usize();
+                    let x0 = i64::from(clip.r.min.x) - i64::from(rect.min.x);
+                    let y0 = i64::from(clip.r.min.y) - i64::from(rect.min.y);
+                    if x0 >= 0
+                        && y0 >= 0
+                        && (x0 as usize) + w <= dst_w
+                        && (y0 as usize) + h <= rect.height_usize()
+                    {
+                        let (x0, y0) = (x0 as usize, y0 as usize);
+                        for j in 0..h {
+                            let s_at = (sy0 + j) * sw + sx0;
+                            let srow = &src_pixels[s_at..s_at + w];
+                            let d_at = (y0 + j) * dst_w + x0;
+                            let drow = &mut dst_pixels[d_at..d_at + w];
+                            if op == OP_S {
+                                drow.copy_from_slice(srow);
+                            } else {
+                                for (&s, d) in srow.iter().zip(drow.iter_mut()) {
+                                    let sa = s & 0xFF;
+                                    if sa == 0xFF {
+                                        *d = s;
+                                    } else if sa != 0 {
+                                        let px = composite(
+                                            OP_SOVERD,
+                                            [
+                                                (s >> 24) & 0xFF,
+                                                (s >> 16) & 0xFF,
+                                                (s >> 8) & 0xFF,
+                                                sa,
+                                            ],
+                                            255,
+                                            [
+                                                (*d >> 24) & 0xFF,
+                                                (*d >> 16) & 0xFF,
+                                                (*d >> 8) & 0xFF,
+                                                *d & 0xFF,
+                                            ],
+                                        );
+                                        *d = (px[0] << 24)
+                                            | (px[1] << 16)
+                                            | (px[2] << 8)
+                                            | px[3];
+                                    }
+                                }
+                            }
+                        }
+                        wrote = true;
+                    }
+                }
+                if src_id == 0 {
+                    let fb = Arc::make_mut(&mut client.fb);
+                    fb.pixels = src_pixels;
+                } else if let Some(image) = client.image_mut_in(store, src_id) {
+                    image.pixels = src_pixels;
+                }
+                if wrote {
+                    client.push_dirty(dst_id, clip.r);
+                    self.mirror_named_pixels(client_id, dst_id, clip.r);
+                    return Ok(());
+                }
+            }
+        }
+
+        let out = {
+            let (client, store) = self.split(client_id)?;
+            composite_rect(
+                client,
+                store,
+                op,
+                &dst,
+                &src,
+                if full_mask { None } else { mask.as_ref() },
+                &clip,
+            )
+        };
         let (client, store) = self.split(client_id)?;
         if let Some((rect, pixels)) = client.pixels_mut(store, dst_id) {
             let w = clip.r.width_usize();
-            for (j, row) in out.chunks_exact(w.max(1)).enumerate() {
-                let y = i64::from(clip.r.min.y) + j as i64;
-                for (i, &px) in row.iter().enumerate() {
-                    let x = i64::from(clip.r.min.x) + i as i64;
-                    if let Some(slot) = pixel_index(rect, x, y).and_then(|at| pixels.get_mut(at)) {
-                        *slot = px;
+            let h = clip.r.height_usize();
+            let dst_w = rect.width_usize();
+            let x0 = i64::from(clip.r.min.x) - i64::from(rect.min.x);
+            let y0 = i64::from(clip.r.min.y) - i64::from(rect.min.y);
+            if !out.is_empty()
+                && w > 0
+                && x0 >= 0
+                && y0 >= 0
+                && (x0 as usize) + w <= dst_w
+                && (y0 as usize) + h <= rect.height_usize()
+            {
+                let (x0, y0) = (x0 as usize, y0 as usize);
+                for (j, row) in out.chunks_exact(w).enumerate() {
+                    let at = (y0 + j) * dst_w + x0;
+                    pixels[at..at + w].copy_from_slice(row);
+                }
+            } else {
+                for (j, row) in out.chunks_exact(w.max(1)).enumerate() {
+                    let y = i64::from(clip.r.min.y) + j as i64;
+                    for (i, &px) in row.iter().enumerate() {
+                        let x = i64::from(clip.r.min.x) + i as i64;
+                        if let Some(slot) =
+                            pixel_index(rect, x, y).and_then(|at| pixels.get_mut(at))
+                        {
+                            *slot = px;
+                        }
                     }
                 }
             }
@@ -3116,6 +3292,63 @@ fn composite_rect(
     let (Some(dv), Some(sv)) = (client.view(store, dst.id), client.view(store, src.id)) else {
         return Vec::new();
     };
+    if mask.is_none()
+        && dst.format == PixelFormat::RGBA32
+        && src.format == PixelFormat::RGBA32
+        && !src.repl
+        && !dst.repl
+        && (op == OP_S || op == OP_SOVERD)
+    {
+        let w = clip.r.width_usize();
+        let h = clip.r.height_usize();
+        let sw = sv.rect.width_usize();
+        let sh = sv.rect.height_usize();
+        let dw = dv.rect.width_usize();
+        let dh = dv.rect.height_usize();
+        let sx0 = i64::from(clip.sp.x) - i64::from(sv.rect.min.x);
+        let sy0 = i64::from(clip.sp.y) - i64::from(sv.rect.min.y);
+        let dx0 = i64::from(clip.r.min.x) - i64::from(dv.rect.min.x);
+        let dy0 = i64::from(clip.r.min.y) - i64::from(dv.rect.min.y);
+        if sx0 >= 0
+            && sy0 >= 0
+            && dx0 >= 0
+            && dy0 >= 0
+            && (sx0 as usize) + w <= sw
+            && (sy0 as usize) + h <= sh
+            && (dx0 as usize) + w <= dw
+            && (dy0 as usize) + h <= dh
+        {
+            let (sx0, sy0, dx0, dy0) = (sx0 as usize, sy0 as usize, dx0 as usize, dy0 as usize);
+            let mut out = Vec::with_capacity(w * h);
+            for j in 0..h {
+                let s_at = (sy0 + j) * sw + sx0;
+                let srow = &sv.pixels[s_at..s_at + w];
+                if op == OP_S {
+                    out.extend_from_slice(srow);
+                } else {
+                    let d_at = (dy0 + j) * dw + dx0;
+                    let drow = &dv.pixels[d_at..d_at + w];
+                    for (&s, &d) in srow.iter().zip(drow) {
+                        let sa = s & 0xFF;
+                        if sa == 0xFF {
+                            out.push(s);
+                        } else if sa == 0 {
+                            out.push(d);
+                        } else {
+                            let px = composite(
+                                OP_SOVERD,
+                                [(s >> 24) & 0xFF, (s >> 16) & 0xFF, (s >> 8) & 0xFF, sa],
+                                255,
+                                [(d >> 24) & 0xFF, (d >> 16) & 0xFF, (d >> 8) & 0xFF, d & 0xFF],
+                            );
+                            out.push((px[0] << 24) | (px[1] << 16) | (px[2] << 8) | px[3]);
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+    }
     let mv = mask.and_then(|m| Some((m, client.view(store, m.id)?)));
     let grey = dst.format.has(CGREY);
     let (sread, dread) = (Reader::new(src.format, grey), Reader::new(dst.format, false));

@@ -690,6 +690,8 @@ pub trait MaliPlatform {
     /// Optional bring-up marker sink (the OPi platform routes this to the
     /// early UART; the mock and other platforms ignore it).
     fn debug_marker(&mut self, _marker: &str) {}
+    /// Optional bring-up value sink paired with `debug_marker`.
+    fn debug_u64(&mut self, _label: &str, _value: u64) {}
 }
 
 impl<T: MaliPlatform + ?Sized> MaliPlatform for &mut T {
@@ -719,6 +721,9 @@ impl<T: MaliPlatform + ?Sized> MaliPlatform for &mut T {
     }
     fn debug_marker(&mut self, marker: &str) {
         (**self).debug_marker(marker)
+    }
+    fn debug_u64(&mut self, label: &str, value: u64) {
+        (**self).debug_u64(label, value)
     }
 }
 

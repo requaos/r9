@@ -1025,6 +1025,30 @@ pub struct HidEnumStats {
     pub endpoints: usize,
     pub last_cc: u8,
     pub last_err: Option<&'static str>,
+    /// Raw PORTSC after the connected root port was enabled (bring-up).
+    pub root_post: u32,
+    /// Device descriptor fields of the last probed device (bring-up).
+    pub dev_vid: u16,
+    pub dev_pid: u16,
+    pub dev_class: u8,
+    /// Configuration descriptor walk of the last probed device (bring-up).
+    pub cfg_total: u16,
+    pub iface_count: u8,
+    pub ep_count: u8,
+    pub bindings: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HidIntrStats {
+    pub events: u64,
+    pub ok: u64,
+    pub errors: u64,
+    pub last_cc: u8,
+    pub last_role: u8,
+    pub last_xfer: usize,
+    pub rearm_errors: u64,
+    pub kbd_reports: u64,
+    pub mouse_reports: u64,
 }
 
 /// High-level xHCI USB HID host supporting direct and hub-attached keyboards,
@@ -1037,6 +1061,7 @@ pub struct XhciHidHost<'a, R: XhciRegs, D: XhciDma> {
     ctx_size: usize,
     delay_us: fn(u32),
     enum_stats: HidEnumStats,
+    intr_stats: HidIntrStats,
     hubs: Vec<ActiveHub>,
     endpoints: Vec<ActiveHidEndpoint>,
     root_slots: [u8; 32],
@@ -1060,6 +1085,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
             ctx_size,
             delay_us: noop_delay,
             enum_stats: HidEnumStats::default(),
+            intr_stats: HidIntrStats::default(),
             hubs: Vec::new(),
             endpoints: Vec::new(),
             root_slots: [0u8; 32],
@@ -1078,8 +1104,27 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
         self.enum_stats
     }
 
+    pub fn intr_stats(&self) -> HidIntrStats {
+        self.intr_stats
+    }
+
     pub fn active_endpoint_count(&self) -> usize {
         self.endpoints.len()
+    }
+
+    /// Set Port Power on every root port so VBUS is enabled before probing
+    /// connection status (xHCI port power is controller-owned on DWC3).
+    pub fn power_root_ports(&mut self) {
+        let max_ports = self.xhci.caps().max_ports;
+        for port in 1..=max_ports {
+            let _ = self.xhci.port_power(port, true);
+        }
+    }
+
+    /// Raw PORTSC values for the root ports (bring-up diagnostics).
+    pub fn root_port_status(&self) -> Vec<u32> {
+        let max_ports = self.xhci.caps().max_ports;
+        (1..=max_ports).map(|port| self.xhci.read_portsc(port).unwrap_or(0)).collect()
     }
 
     pub fn hotplug_pending(&self) -> bool {
@@ -1125,7 +1170,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
             } else {
                 match self.xhci.port_enable(port) {
                     Ok(p) => {
-                        (self.delay_us)(10_000);
+                        (self.delay_us)(50_000);
                         p
                     }
                     Err(e) => {
@@ -1134,6 +1179,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                     }
                 }
             };
+            self.enum_stats.root_post = post;
             let speed = PortSpeed::from_portsc(post);
             match self.probe_device(UsbRoute::root(port, speed), true) {
                 Ok(slot_id) => {
@@ -1171,37 +1217,77 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
     }
 
     fn run_command(&mut self, cmd: Trb) -> Result<CommandCompletionEventTrb> {
+        let cmd_type = cmd.trb_type();
         self.xhci.submit_command(&mut self.cmd_ring, &cmd)?;
         for _ in 0..64 {
-            match self.xhci.wait_event(&mut self.event_ring)? {
+            let event = match self.xhci.wait_event(&mut self.event_ring) {
+                Ok(event) => event,
+                Err(e) => {
+                    port::println!(
+                        "usb-hid: command type={cmd_type} wait failed: {e} sts={:#x} cmd={:#x} portsc={:#x} deq={} cyc={}",
+                        self.xhci.usbsts(),
+                        self.xhci.usbcmd(),
+                        self.xhci.read_portsc(1).unwrap_or(0),
+                        self.event_ring.dequeue,
+                        self.event_ring.cycle
+                    );
+                    return Err(e);
+                }
+            };
+            match event {
                 Trb::CommandCompletionEvent(ev) => {
                     if ev.completion_code == COMPLETION_SUCCESS {
                         return Ok(ev);
                     }
+                    port::println!(
+                        "usb-hid: command type={cmd_type} slot={} failed cc={}",
+                        ev.slot_id,
+                        ev.completion_code
+                    );
                     self.enum_stats.last_cc = ev.completion_code;
                     return Err("usb-hid: xhci command failed");
                 }
                 _ => continue,
             }
         }
+        port::println!("usb-hid: command type={cmd_type} completion timeout");
         Err("usb-hid: command completion timeout")
     }
 
     fn wait_transfer(&mut self, slot_id: u8) -> Result<()> {
         for _ in 0..64 {
-            match self.xhci.wait_event(&mut self.event_ring)? {
+            let event = match self.xhci.wait_event(&mut self.event_ring) {
+                Ok(event) => event,
+                Err(e) => {
+                    port::println!(
+                        "usb-hid: transfer slot={slot_id} wait failed: {e} sts={:#x} cmd={:#x} portsc={:#x} deq={} cyc={}",
+                        self.xhci.usbsts(),
+                        self.xhci.usbcmd(),
+                        self.xhci.read_portsc(1).unwrap_or(0),
+                        self.event_ring.dequeue,
+                        self.event_ring.cycle
+                    );
+                    return Err(e);
+                }
+            };
+            match event {
                 Trb::TransferEvent(ev) if ev.slot_id == slot_id => {
                     if ev.completion_code == COMPLETION_SUCCESS
                         || ev.completion_code == COMPLETION_SHORT_PACKET
                     {
                         return Ok(());
                     }
+                    port::println!(
+                        "usb-hid: transfer slot={slot_id} failed cc={}",
+                        ev.completion_code
+                    );
                     self.enum_stats.last_cc = ev.completion_code;
                     return Err("usb-hid: control transfer error");
                 }
                 _ => continue,
             }
         }
+        port::println!("usb-hid: transfer slot={slot_id} completion timeout");
         Err("usb-hid: transfer timeout")
     }
 
@@ -1241,7 +1327,25 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                 1,
             )?;
         }
-        self.wait_transfer(slot_id)
+        let result = self.wait_transfer(slot_id);
+        if let Err(e) = result {
+            port::println!(
+                "usb-hid: ctrl slot={slot_id} setup={:02x?} wlen={} in={} failed: {e}",
+                [
+                    setup.bm_request_type,
+                    setup.b_request,
+                    setup.w_value as u8,
+                    (setup.w_value >> 8) as u8,
+                    setup.w_index as u8,
+                    (setup.w_index >> 8) as u8,
+                    setup.w_length as u8,
+                    (setup.w_length >> 8) as u8,
+                ],
+                setup.w_length,
+                dir_in
+            );
+        }
+        result
     }
 
     fn probe_device(&mut self, route: UsbRoute, recurse_hub: bool) -> Result<u8> {
@@ -1269,12 +1373,30 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
             0,
         );
         self.xhci.dma_mut().sync_for_device(input_ctx.phys, input_ctx.len);
+        let add = self.xhci.dma_mut().read32(input_ctx.id, 4);
+        let sc0 = self.xhci.dma_mut().read32(input_ctx.id, self.ctx_size);
+        let sc1 = self.xhci.dma_mut().read32(input_ctx.id, self.ctx_size + 4);
+        let sc2 = self.xhci.dma_mut().read32(input_ctx.id, self.ctx_size + 8);
+        let ep1 = self.xhci.dma_mut().read32(input_ctx.id, self.ctx_size * 2 + 4);
+        let deq = self.xhci.dma_mut().read64(input_ctx.id, self.ctx_size * 2 + 8);
+        let tx = self.xhci.dma_mut().read32(input_ctx.id, self.ctx_size * 2 + 16);
+        let dcbaa_entry = self.xhci.dma_mut().read64(self.dcbaa.id, usize::from(slot_id) * 8);
+        port::println!(
+            "usb-hid: address slot={slot_id} port={} speed={:?} mps={} ctx={} in={:#x} dev={:#x} ep0={:#x} add={add:#x} sc={sc0:#x}/{sc1:#x}/{sc2:#x} ep1={ep1:#x} deq={deq:#x} tx={tx:#x} dcbaa={dcbaa_entry:#x}",
+            route.root_port,
+            route.speed,
+            route.ep0_max_packet_size(),
+            self.ctx_size,
+            input_ctx.phys,
+            dev_ctx.phys,
+            ep0_ring.buf.phys
+        );
         self.run_command(Trb::AddressDeviceCommand(AddressDeviceCommandTrb {
             input_context: input_ctx.phys,
             bsr: false,
             flags: TrbFlags::NONE.with_slot(slot_id),
         }))?;
-        (self.delay_us)(2_000); // USB 2.0 §9.2.6.3 SetAddress recovery interval
+        (self.delay_us)(10_000); // USB 2.0 §9.2.6.3 SetAddress recovery interval
 
         let ctrl_buf = self.xhci.dma_mut().alloc(512, 64)?;
         // Per xHCI §4.3: Full-Speed devices may use bMaxPacketSize0 of 8/16/32/64;
@@ -1322,6 +1444,9 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
         self.xhci.dma_mut().read_bytes(ctrl_buf.id, 0, &mut raw_dev);
         let dev_desc = DeviceDescriptor::parse(&raw_dev)?;
         self.enum_stats.devices_probed += 1;
+        self.enum_stats.dev_vid = dev_desc.id_vendor;
+        self.enum_stats.dev_pid = dev_desc.id_product;
+        self.enum_stats.dev_class = dev_desc.b_device_class;
 
         // Read full Configuration 0 descriptor.
         let get_cfg_hdr = Self::make_setup(
@@ -1350,6 +1475,18 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
         self.xhci.dma_mut().sync_for_cpu(ctrl_buf.phys, total_len);
         let mut cfg_blob = alloc::vec![0u8; total_len];
         self.xhci.dma_mut().read_bytes(ctrl_buf.id, 0, &mut cfg_blob);
+        self.enum_stats.cfg_total = total_len as u16;
+        let mut iface_count = 0u8;
+        let mut ep_count = 0u8;
+        for item in walk_descriptors(&cfg_blob).flatten() {
+            match item {
+                Descriptor::Interface(_) => iface_count = iface_count.saturating_add(1),
+                Descriptor::Endpoint(_) => ep_count = ep_count.saturating_add(1),
+                _ => {}
+            }
+        }
+        self.enum_stats.iface_count = iface_count;
+        self.enum_stats.ep_count = ep_count;
 
         let set_cfg = Self::make_setup(
             0x00,
@@ -1498,6 +1635,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
         // HID branch: discover Keyboard & Mouse/Trackpad interfaces (Logitech K400+ has both).
         let unifying = is_logitech_unifying(dev_desc.id_vendor, dev_desc.id_product);
         let (_, bindings) = discover_hid_interfaces(dev_desc.id_vendor, dev_desc.id_product, &cfg_blob)?;
+        self.enum_stats.bindings = bindings.len() as u8;
         let mut max_dci = 1u8;
         for b in bindings {
             let proto = if b.use_report_protocol { HID_PROTOCOL_REPORT } else { HID_PROTOCOL_BOOT };
@@ -1899,8 +2037,16 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                     let buf_id = self.endpoints[idx].data_buf.id;
                     let ok = te.completion_code == COMPLETION_SUCCESS
                         || te.completion_code == COMPLETION_SHORT_PACKET;
+                    self.intr_stats.events = self.intr_stats.events.saturating_add(1);
+                    self.intr_stats.last_cc = te.completion_code;
+                    self.intr_stats.last_role = match self.endpoints[idx].role {
+                        HidRole::Keyboard => 1,
+                        HidRole::Mouse => 2,
+                    };
                     if ok {
                         let xferred = mps.saturating_sub(te.length as usize).min(mps);
+                        self.intr_stats.ok = self.intr_stats.ok.saturating_add(1);
+                        self.intr_stats.last_xfer = xferred;
                         self.xhci.dma_mut().sync_for_cpu(phys, mps);
                         self.xhci.dma_mut().read_bytes(buf_id, 0, &mut raw[..mps]);
                         let slice = if xferred > 0 { &raw[..xferred] } else { &raw[..mps] };
@@ -1909,6 +2055,8 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                         let mouse_layout = self.endpoints[idx].mouse_layout;
                         match role {
                             HidRole::Keyboard => {
+                                self.intr_stats.kbd_reports =
+                                    self.intr_stats.kbd_reports.saturating_add(1);
                                 if let Ok(delta) = self.endpoints[idx].kbd.update(slice) {
                                     self.cursor.mods = hid_modifiers_to_r9(delta.modifiers);
                                     for &usage in delta.pressed.as_slice() {
@@ -1923,6 +2071,8 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                                 }
                             }
                             HidRole::Mouse => {
+                                self.intr_stats.mouse_reports =
+                                    self.intr_stats.mouse_reports.saturating_add(1);
                                 let decoded = match mouse_layout {
                                     Some(layout) => decode_mouse_report(slice, &layout),
                                     None => decode_pointer_report(slice, report_proto),
@@ -1941,8 +2091,13 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                         // Re-arm interrupt-IN transfer for the next report (skip on error
                         // so a disconnected device doesn't storm the event ring).
                         let mut ep = self.endpoints.swap_remove(idx);
-                        let _ = self.arm_interrupt_in(&mut ep);
+                        if self.arm_interrupt_in(&mut ep).is_err() {
+                            self.intr_stats.rearm_errors =
+                                self.intr_stats.rearm_errors.saturating_add(1);
+                        }
                         self.endpoints.push(ep);
+                    } else {
+                        self.intr_stats.errors = self.intr_stats.errors.saturating_add(1);
                     }
                 }
                 _ => continue,

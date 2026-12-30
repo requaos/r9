@@ -44,6 +44,7 @@ struct MaliState {
     edid: Vec<u8>,
     presents: Vec<MaliPresent>,
     damages: Vec<MaliRect>,
+    releases: Vec<u64>,
 }
 
 struct MockMali {
@@ -154,6 +155,11 @@ impl MaliDisplayBackend for MockMaliDisplay {
 
     fn damage(&mut self, rect: MaliRect) -> port::Result<()> {
         self.state.lock().unwrap().damages.push(rect);
+        Ok(())
+    }
+
+    fn wait_release(&mut self, fence: u64) -> port::Result<()> {
+        self.state.lock().unwrap().releases.push(fence);
         Ok(())
     }
 }
@@ -342,6 +348,7 @@ fn publish_all() -> (Arc<Mutex<MaliState>>, Arc<Mutex<NpuState>>) {
             edid: vec![0x00, 0xff, 0x10, 0x20],
             presents: Vec::new(),
             damages: Vec::new(),
+            releases: Vec::new(),
         }));
         let npu = Arc::new(Mutex::new(NpuState {
             events: Vec::new(),
@@ -388,6 +395,7 @@ fn backends_publish_once() {
         edid: Vec::new(),
         presents: Vec::new(),
         damages: Vec::new(),
+        releases: Vec::new(),
     }));
     assert_eq!(
         devgpu::publish_mali(Box::new(MockMali { state: Arc::clone(&state) })).unwrap_err(),
@@ -494,6 +502,14 @@ fn mali_context_blob_cmd_fence_display_and_close() {
     );
     devgpu::write(&mut damage, b"damage 1 2 30 40\n", 0).expect("damage");
     devgpu::write(&mut damage, b"damage 1 2 0 40\n", 0).unwrap_err();
+    let mut release = open_ctx_node(
+        &devgpu::walk(&devgpu::walk(&root, b"mali").unwrap(), b"display").unwrap(),
+        b"release",
+        OWRITE,
+    );
+    devgpu::write(&mut release, b"wait 1\n", 0).expect("release wait");
+    devgpu::write(&mut release, b"wait nope\n", 0).unwrap_err();
+    devgpu::write(&mut release, b"wait 0\n", 0).unwrap_err();
 
     {
         let st = mali_state.lock().unwrap();
@@ -527,12 +543,14 @@ fn mali_context_blob_cmd_fence_display_and_close() {
     devgpu::close(&edid);
     devgpu::close(&present);
     devgpu::close(&damage);
+    devgpu::close(&release);
     assert!(devgpu::walk(&mali_dir, id.to_string().as_bytes()).is_err());
     let state = mali_state.lock().unwrap();
     assert!(state.blobs.keys().all(|(ctx, _)| *ctx != id));
     assert_eq!(state.events.iter().filter(|e| *e == &format!("drain {id}")).count(), 1);
     assert_eq!(state.presents, vec![MaliPresent { slot: 2, fence: 1 }]);
     assert_eq!(state.damages, vec![MaliRect { x: 1, y: 2, width: 30, height: 40 }]);
+    assert_eq!(state.releases, vec![1]);
 }
 
 fn assert_eq_display(st: &MaliState) {

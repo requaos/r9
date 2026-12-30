@@ -124,6 +124,7 @@ pub const SRST_HDPTX0_LANE: u32 = 613;
 pub const PD_VOP: u32 = 24;
 pub const PD_VO0: u32 = 25;
 pub const PD_VO1: u32 = 26;
+pub const PD_USB: u32 = 31;
 
 // PMU register offsets (drivers/pmdomain/rockchip/pm-domains.c rk3588_pmu).
 pub const PMU_PWR_OFFSET: usize = 0x14C;
@@ -308,6 +309,19 @@ pub const fn display_power_domain(id: u32) -> Option<PowerDomain> {
             req_mask: 1 << 0,
             idle_mask: 1 << 16,
             ack_mask: 1 << 16,
+        }),
+        PD_USB => Some(PowerDomain {
+            id,
+            name: "usb",
+            pwr_offset: 0x4,
+            pwr_mask: 1 << 11,
+            mem_offset: 0x4,
+            mem_status_mask: 1 << 3,
+            repair_status_mask: 1 << 25,
+            req_offset: 0x4,
+            req_mask: 1 << 4,
+            idle_mask: 1 << 20,
+            ack_mask: 1 << 20,
         }),
         _ => None,
     }
@@ -793,6 +807,16 @@ impl<'a, C: RegMmio + ?Sized, P: RegMmio + ?Sized> Rk3588DisplayClk<'a, C, P> {
         let clksel112 = cru_clksel_con(112);
         self.cru.write32(clksel112, hiword_update(0, 0x3, 7));
         self.program_v0pll(params)?;
+        self.clock_enable(DCLK_VOP0)
+    }
+
+    /// Switch DCLK_VOP0 to the HDMI HDPTX PHY pixel clock
+    /// (`clk_hdmiphy_pixel0`, mux index 1) so VOP2 and the HDMI PHY share
+    /// one PLL, as Linux's `clk_set_parent(vp->dclk, pll_hdmiphy0)` does.
+    pub fn set_dclk_from_hdmiphy(&self) -> Result<()> {
+        self.clock_disable(DCLK_VOP0)?;
+        let clksel112 = cru_clksel_con(112);
+        self.cru.write32(clksel112, hiword_update(1, 0x3, 7));
         self.clock_enable(DCLK_VOP0)
     }
 }

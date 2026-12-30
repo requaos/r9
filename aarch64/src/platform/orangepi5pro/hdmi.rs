@@ -24,8 +24,9 @@ use drivers::rockchip_hdmi::{
     HdmiLink, HdmiMmio, HdmiQp, HdptxPhy, HdptxPlatform, HdptxReset,
 };
 use drivers::soc::rk3588_accel::{AccelNode, inventory};
+use drivers::soc::rk3588_soc::{GpioPin, GpioV2};
 use drivers::vop2::{
-    BufferConfig, FrameMemory, Vop2Display, Vop2Mmio, Vop2Platform,
+    BufferConfig, FrameMemory, VOP_IRQ_FS_FIELD, Vop2Display, Vop2Mmio, Vop2Platform,
 };
 
 use super::drivers::{Mmio, map_block};
@@ -44,8 +45,15 @@ const VO1_GRF_SIZE: usize = 0x4000;
 const HDPTXPHY0_GRF_BASE: u64 = 0xFD5E_0000;
 const HDPTXPHY0_GRF_SIZE: usize = 0x100;
 const HDPTXPHY0_BASE: u64 = 0xFED6_0000;
+const IOC_BASE: u64 = 0xFD5F_0000;
+const IOC_SIZE: usize = 0x10000;
+const GPIO4_BASE: u64 = 0xFEC5_0000;
+const GPIO4_SIZE: usize = 0x100;
+const VOP_MMU_BASE: u64 = 0xFDD9_7E00;
+const VOP_MMU_SIZE: usize = 0x200;
 
-const REF_CLK_HZ: u32 = 24_000_000;
+const REF_CLK_HZ: u32 = 1_188_000_000;
+const MALI_RELEASED_MAX: usize = 64;
 const IRQ_PRIO: u8 = 0xA0;
 const POLL_LIMIT: usize = 1000;
 const POLL_DELAY_US: u32 = 10;
@@ -211,10 +219,123 @@ impl OpiDisplayClocks {
     fn set_dclk_khz(&self, khz: u32) -> Result<()> {
         self.controller().set_dclk_khz(khz)
     }
+
+    fn set_dclk_from_hdmiphy(&self) -> Result<()> {
+        self.controller().set_dclk_from_hdmiphy()
+    }
+
+    /// Force the HDPTX PHY reference clock (`clk_usb2phy_hdptxrxphy_ref`) to
+    /// its 24 MHz crystal parent with divider 1.  The ROPLL table assumes a
+    /// 24 MHz reference.
+    fn set_hdptx_phy_ref_24m(&self) -> Result<()> {
+        let reg = dispclk::PMU1_CRU_OFFSET + 0x300 + 14 * 4;
+        // PMU_CLKSEL_CON(14): mux at bit 14 (0=xin24m, 1=ppll),
+        // divider at bits 9..13 (div-1).
+        self.cru
+            .write32(reg, dispclk::hiword_update(0, 0x1, 14));
+        self.cru
+            .write32(reg, dispclk::hiword_update(0, 0x1f, 9));
+        Ok(())
+    }
+
+    /// Program ACLK_VOP_ROOT from CPLL/3 = 500 MHz (Linux's working RK3588
+    /// state: CLKSEL_CON(110) = 0x22), with both ACLK gates off during the
+    /// mux change.
+    fn configure_vop_aclk_500m(&self) -> Result<()> {
+        let ctrl = self.controller();
+        ctrl.clock_disable(dispclk::ACLK_VOP_ROOT)?;
+        ctrl.clock_disable(dispclk::ACLK_VOP)?;
+        let sel110 = dispclk::cru_clksel_con(110);
+        self.cru.write32(sel110, dispclk::hiword_update(1, 0x7, 5));
+        self.cru.write32(sel110, dispclk::hiword_update(2, 0x1f, 0));
+        let sel115 = dispclk::cru_clksel_con(115);
+        self.cru.write32(sel115, dispclk::hiword_update(0, 0x1, 9));
+        Ok(())
+    }
+
+    /// Compute the current rate of `clk_hdmitx0_ref` (gate over
+    /// `aclk_hdcp1_root`) from the CRU state.  Linux passes this exact
+    /// value to `HdmiQp::new` and writes it to TIMER_BASE_CONFIG0.
+    fn hdmi_ref_clk_hz(&self) -> u32 {
+        fn pll_rate(cru: &Mmio, con0: usize) -> u64 {
+            let c0 = cru.read32(con0);
+            let c1 = cru.read32(con0 + 4);
+            let c2 = cru.read32(con0 + 8);
+            let m = (c0 & 0x3ff) as u64;
+            let p = (c1 & 0x3f) as u64;
+            let s = ((c1 >> 6) & 0x7) as u32;
+            let k = (c2 & 0xffff) as u16 as i16 as i64;
+            let fin = 24_000_000i64;
+            let frac = (k * fin) / 65536;
+            let vco = ((m as i64 * fin) + frac) / p as i64;
+            if vco <= 0 {
+                0
+            } else {
+                (vco as u64) >> s
+            }
+        }
+        let gpll = pll_rate(&self.cru, dispclk::cru_pll_con(112));
+        let cpll = pll_rate(&self.cru, dispclk::cru_pll_con(104));
+        let sel157 = self.cru.read32(dispclk::cru_clksel_con(157));
+        let ref_parent = if (sel157 >> 7) & 1 == 0 { gpll } else { cpll };
+        let halfdiv = ((sel157 >> 2) & 0x1f) as u64;
+        let divisor = halfdiv * 2 + 3;
+        let refsrc = (ref_parent * 2).div_ceil(divisor);
+        let sel128 = self.cru.read32(dispclk::cru_clksel_con(128));
+        let parent = match (sel128 >> 5) & 0x3 {
+            0 => gpll,
+            1 => cpll,
+            2 => refsrc,
+            _ => 0,
+        };
+        let div = ((sel128 & 0x1f) + 1) as u64;
+        (parent / div) as u32
+    }
 }
 
 fn wm16(mask: u32, val: u32) -> u32 {
     (val & mask & 0xffff) | ((mask & 0xffff) << 16)
+}
+
+/// Apply the HDMI0 `pinctrl-0` groups from the board DTB:
+/// hdmim0-tx0-hpd (GPIO1_A5, mux 5), hdmim0-tx0-cec (GPIO4_C1, mux 5),
+/// hdmim0-tx0-scl (GPIO4_B7, mux 5), hdmim0-tx0-sda (GPIO4_C0, mux 5) and
+/// hdmi0-tx-on-h (GPIO4_B6, mux 0).  Linux programs these through
+/// pinctrl-rockchip and requests GPIO4_B6 as the active-low `frl-enable`
+/// output (physical high); without them the HPD level and DDC lines never
+/// reach the HDMI controller.
+fn apply_hdmi_pinctrl(ioc: &Mmio, gpio4: &Mmio) -> Result<()> {
+    // (register offset, bit offset, field width, value)
+    let writes: [(usize, u32, u32, u32); 5] = [
+        // hdmim0-tx0-hpd: bank 1 pin 5, mux 5.
+        (0x8024, 4, 0xf, 5),
+        // hdmim0-tx0-cec: bank 4 pin 17, mux 5.
+        (0x8090, 4, 0xf, 5),
+        // hdmim0-tx0-scl: bank 4 pin 15, mux 5.
+        (0x808c, 12, 0xf, 5),
+        // hdmim0-tx0-sda: bank 4 pin 16, mux 5.
+        (0x8090, 0, 0xf, 5),
+        // hdmi0-tx-on-h: bank 4 pin 14, mux 0 (GPIO).
+        (0x808c, 8, 0xf, 0),
+    ];
+    for (off, bit, width, val) in writes {
+        let mask = width << bit;
+        ioc.write32(off, wm16(mask, val << bit));
+    }
+    // Disable pulls on the HPD and DDC pins (pcfg-pull-none*).
+    for (off, bit) in [(0x9110, 10), (0xc144, 12), (0xc144, 14), (0xc148, 0), (0xc148, 2)] {
+        ioc.write32(off, wm16(3 << bit, 0));
+    }
+    // DDC SCL/SDA input schmitt enable and drive levels from pinctrl-0.
+    for (off, bit, enable) in [(0xc244, 7, 1), (0xc248, 0, 1)] {
+        ioc.write32(off, wm16(1 << bit, enable << bit));
+    }
+    for (off, bit, strength) in [(0xc08c, 12, 5), (0xc090, 0, 1)] {
+        ioc.write32(off, wm16(0xf << bit, strength << bit));
+    }
+    // Drive hdmi0-tx-on-h (GPIO4_B6) high: Linux requests the same pin as
+    // active-low frl-enable with GPIOD_OUT_LOW, i.e. physical high.
+    GpioV2::new(gpio4).drive(GpioPin::new(4, 1, 6, true), true)
 }
 
 fn now_ns() -> u64 {
@@ -301,10 +422,7 @@ impl Drop for OpiFrameMemory {
 impl FrameMemory for OpiFrameMemory {
     fn write_row(&mut self, phys: u64, offset: usize, bytes: &[u8]) -> Result<()> {
         let target = self.resolve(phys, offset, bytes.len())?;
-        for (index, chunk) in bytes.chunks_exact(4).enumerate() {
-            let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            target.write32(offset + index * 4, word);
-        }
+        target.write_bytes(offset, bytes);
         Ok(())
     }
 
@@ -324,6 +442,16 @@ impl FrameMemory for OpiFrameMemory {
         crate::cache::clean_invalidate_range(va, self.len);
         Ok(())
     }
+
+    fn sync_range(&mut self, phys: u64, offset: usize, len: usize) -> Result<()> {
+        let va = self.base_va(phys)?;
+        let end = offset.checked_add(len).ok_or("orangepi5pro-hdmi: sync range overflow")?;
+        if end > self.len {
+            return Err("orangepi5pro-hdmi: sync range out of bounds");
+        }
+        crate::cache::clean_invalidate_range(va + offset, len);
+        Ok(())
+    }
 }
 
 struct OpiVop2Platform {
@@ -341,8 +469,13 @@ impl Vop2Platform for OpiVop2Platform {
         self.clocks.display_clocks_on()
     }
 
-    fn set_dclk(&mut self, khz: u32) -> Result<()> {
-        self.clocks.set_dclk_khz(khz)
+    fn set_dclk(&mut self, _khz: u32) -> Result<()> {
+        // RK3588 HDMI TMDS modes up to 4K@60 run DCLK_VOP0 from the HDMI
+        // HDPTX PHY pixel clock (clk_hdmiphy_pixel0), so VOP and the PHY
+        // share one PLL.  The PHY PLL must already be configured and
+        // locked before this switch; otherwise VOP's DCLK domain has no
+        // clock and its registers read back at reset defaults.
+        self.clocks.set_dclk_from_hdmiphy()
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -358,10 +491,26 @@ impl Vop2Platform for OpiVop2Platform {
         Ok(())
     }
 
-    fn set_hdmi0_sync_polarity(&mut self, hsync_pos: bool, vsync_pos: bool) -> Result<()> {
-        let val = u32::from(hsync_pos) | (u32::from(vsync_pos) << 1);
-        // rk3588_set_intf_mux HDMI0 branch: vop_grf VOP_CON2 bit1 and
-        // vo1_grf VO1_CON0 bits 6:5 carry the sync polarity.
+    fn set_dclk_hdmiphy(&mut self) -> Result<()> {
+        self.clocks.set_dclk_from_hdmiphy()
+    }
+
+    fn delay_us(&mut self, us: u32) {
+        opi_delay_us(us);
+    }
+
+    fn reset_dclk(&mut self) -> Result<()> {
+        let controller = self.clocks.controller();
+        controller.reset_assert(dispclk::SRST_D_VOP0)?;
+        opi_delay_us(10);
+        controller.reset_deassert(dispclk::SRST_D_VOP0)
+    }
+
+    fn set_hdmi0_sync_polarity(&mut self, _hsync_pos: bool, vsync_pos: bool) -> Result<()> {
+        // Linux's working RK3588 1080p60 dump has VO1_GRF_CON0 = 0x20
+        // (bits 6:5 = 1).  Reproduce mainline rk3588_get_hdmi_pol's
+        // effective field: bit5 follows the mode's +VSYNC flag.
+        let val = u32::from(vsync_pos);
         self.vop_grf.write32(0x08, wm16(1 << 1, 1 << 1));
         self.vo1_grf.write32(0x0000, wm16(0x60, val << 5));
         Ok(())
@@ -411,6 +560,10 @@ impl HdmiLink for OpiHdmiLink<'_> {
     fn disable_link(&mut self) -> Result<()> {
         Ok(())
     }
+
+    fn use_hdmi_phy_clock(&mut self) -> Result<()> {
+        self.vop.use_hdmi_phy_dclk()
+    }
 }
 
 struct LiveHdmi {
@@ -421,9 +574,41 @@ struct LiveHdmi {
     front: BufferConfig,
     back: BufferConfig,
     edid: Vec<u8>,
+    /// Mali display-release protocol: the fence on the current front, the
+    /// fence queued for the next flip, and the bounded released set.
+    mali_front_fence: u64,
+    mali_pending_fence: u64,
+    mali_released: Vec<u64>,
     next_fence: u32,
     vop_irq: u32,
     hpd_irq: u32,
+}
+
+fn mark_mali_released(live: &mut LiveHdmi, fence: u64) {
+    if fence == 0 || live.mali_released.contains(&fence) {
+        return;
+    }
+    if live.mali_released.len() >= MALI_RELEASED_MAX {
+        live.mali_released.remove(0);
+    }
+    live.mali_released.push(fence);
+}
+
+fn release_mali_fences(live: &mut LiveHdmi, event: &drivers::vop2::VblankEvent) {
+    if event.released_phys.is_some() {
+        // A flip completed: the old front is released, and the queued Mali
+        // fence (if this was a Mali direct flip) becomes the new front fence.
+        let old_front = live.mali_front_fence;
+        live.mali_front_fence = live.mali_pending_fence;
+        live.mali_pending_fence = 0;
+        mark_mali_released(live, old_front);
+    } else if live.mali_front_fence != 0 {
+        // No flip was pending: the displayed frame completed its scanout.
+        // Releasing it lets a single-buffer client progress on the next frame.
+        let front = live.mali_front_fence;
+        live.mali_front_fence = 0;
+        mark_mali_released(live, front);
+    }
 }
 
 fn native_scanout(fb: &Framebuffer2D, _dirty: Option<Rect>) -> Result<()> {
@@ -447,10 +632,9 @@ fn native_scanout(fb: &Framebuffer2D, _dirty: Option<Rect>) -> Result<()> {
     };
     let LiveHdmi { vop, mem, next_fence, .. } = live;
     let fence = *next_fence;
-    // Full-frame scanout contract: the devdraw dirty hint is ignored. VOP2
-    // copies the complete frame into the back buffer and coalesces a pending
-    // back-buffer flip until the next vblank release.
-    vop.queue_flip(target_phys, fb, mem, Some(fence), now)?;
+    // VOP2 copies the changed region (plus the previous frame's, for the
+    // double buffer) into the back buffer and coalesces a pending flip.
+    vop.queue_flip_region(target_phys, fb, mem, _dirty, Some(fence), now)?;
     *next_fence = fence.wrapping_add(1);
     Ok(())
 }
@@ -458,25 +642,65 @@ fn native_scanout(fb: &Framebuffer2D, _dirty: Option<Rect>) -> Result<()> {
 /// Present a GPU-rendered buffer directly on VOP2 VP0 (zero-copy).  The
 /// buffer's physical address comes from the Mali blob registry; VOP2 takes
 /// the new base at the next vblank.  No CPU composition or cursor is done.
-pub fn present_direct(phys: u64) -> Result<()> {
+pub fn present_direct(phys: u64, fence: u64) -> Result<()> {
+    if fence == 0 {
+        return Err("orangepi5pro-hdmi: bad Mali present fence");
+    }
     let node = LockNode::new();
     let mut guard = LIVE.lock(&node);
     let Some(live) = guard.as_mut() else {
         return Err("orangepi5pro-hdmi: not initialized");
     };
     // Re-presenting the buffer already being scanned out (or already queued)
-    // needs no new flip: VOP2 continuously scans the same base address.
-    if live.vop.front_phys() == Some(phys) || live.vop.pending_phys() == Some(phys) {
+    // needs no new flip: VOP2 continuously scans the same base address.  The
+    // fence is still display-owned and is released at the next vblank.
+    if live.vop.front_phys() == Some(phys) {
+        let old = live.mali_front_fence;
+        live.mali_front_fence = fence;
+        mark_mali_released(live, old);
+        return Ok(());
+    }
+    if live.vop.pending_phys() == Some(phys) {
+        let old = live.mali_pending_fence;
+        live.mali_pending_fence = fence;
+        mark_mali_released(live, old);
         return Ok(());
     }
     let now = now_ns();
     if live.vop.is_pending() {
         live.vop.poll_flip_timeout(now)?;
-        if live.vop.is_pending() {
-            return Err("orangepi5pro-hdmi: flip still pending");
-        }
     }
-    live.vop.queue_flip_direct(phys, None, now)
+    live.vop.queue_flip_direct(phys, None, now)?;
+    let old = live.mali_pending_fence;
+    live.mali_pending_fence = fence;
+    mark_mali_released(live, old);
+    Ok(())
+}
+
+/// Wait until the display has scanned out the presented buffer carrying
+/// `fence` and released it at a vblank.  Called with `#G/mali`'s device lock
+/// held; vblank IRQ delivery updates `LIVE` without taking that lock.
+pub fn wait_release(fence: u64) -> Result<()> {
+    if fence == 0 {
+        return Ok(());
+    }
+    for _ in 0..200_000 {
+        {
+            let node = LockNode::new();
+            let guard = LIVE.lock(&node);
+            let Some(live) = guard.as_ref() else {
+                return Err("orangepi5pro-hdmi: not initialized");
+            };
+            if live.mali_released.contains(&fence) {
+                return Ok(());
+            }
+            if live.mali_front_fence != fence && live.mali_pending_fence != fence {
+                return Err("orangepi5pro-hdmi: unknown mali display fence");
+            }
+        }
+        opi_delay_us(10);
+    }
+    Err("orangepi5pro-hdmi: display release timeout")
 }
 
 /// Current native HDMI mode as `(width, height, refresh_hz)`, if the link is
@@ -516,7 +740,8 @@ pub fn handle_irq(intid: u32) {
     let now = now_ns();
     if intid == live.vop_irq {
         match live.vop.handle_vblank(now) {
-            Ok(_) => {}
+            Ok(Some(event)) => release_mali_fences(live, &event),
+            Ok(None) => {}
             Err(e) => println!("orangepi5pro: hdmi vblank error: {e}"),
         }
     } else if intid == live.hpd_irq {
@@ -653,6 +878,9 @@ fn probe(dt: &DeviceTree<'_>) -> Result<()> {
         hdmi_reg.len.unwrap_or(0x20000) as usize,
     )?;
     let sys_grf = map_block("sys-grf", SYS_GRF_BASE, SYS_GRF_SIZE)?;
+    let ioc = map_block("ioc", IOC_BASE, IOC_SIZE)?;
+    let gpio4 = map_block("gpio4", GPIO4_BASE, GPIO4_SIZE)?;
+    let vop_mmu = map_block("vop-mmu", VOP_MMU_BASE, VOP_MMU_SIZE)?;
     let vop_grf = map_block("vop-grf", VOP_GRF_BASE, VOP_GRF_SIZE)?;
     let vo1_grf = map_block("vo1-grf", VO1_GRF_BASE, VO1_GRF_SIZE)?;
     let phy_mmio = map_block(
@@ -664,21 +892,48 @@ fn probe(dt: &DeviceTree<'_>) -> Result<()> {
     let clocks = OpiDisplayClocks::new(cru, pmu);
 
     clocks.display_power_on()?;
+    if let Err(e) = clocks.configure_vop_aclk_500m() {
+        let _ = clocks.display_power_off();
+        return Err(e);
+    }
     if let Err(e) = clocks.display_clocks_on() {
         let _ = clocks.display_power_off();
         return Err(e);
     }
+    // U-Boot may leave the VOP IOMMU translating; this driver scans out
+    // physical addresses, so make sure both MMU instances have paging off.
+    for base in [0usize, 0x100] {
+        if vop_mmu.read32(base + 0x04) & 1 != 0 {
+            vop_mmu.write32(base + 0x08, 1);
+            for _ in 0..1000 {
+                if vop_mmu.read32(base + 0x04) & 1 == 0 {
+                    break;
+                }
+                opi_delay_us(1);
+            }
+            vop_mmu.write32(base + 0x00, 0);
+            vop_mmu.write32(base + 0x08, 3);
+        }
+    }
+
     if let Err(e) = clocks.reset_hdmi0() {
         let _ = clocks.display_clocks_off();
         let _ = clocks.display_power_off();
         return Err(e);
     }
-
+    if let Err(e) = clocks.set_hdptx_phy_ref_24m() {
+        let _ = clocks.display_clocks_off();
+        let _ = clocks.display_power_off();
+        return Err(e);
+    }
     let mut published_mode: Option<(u32, u32)> = None;
     let bring_up = (|| -> Result<()> {
-        let mut hdmi = HdmiQp::new(hdmi_mmio, sys_grf, vo1_grf.clone(), 0, REF_CLK_HZ)?;
-        hdmi.init()?;
+        apply_hdmi_pinctrl(&ioc, &gpio4)?;
+        let ref_clk_hz = clocks.hdmi_ref_clk_hz();
+        let mut hdmi = HdmiQp::new(hdmi_mmio, sys_grf, vo1_grf.clone(), 0, ref_clk_hz)?;
         hdmi.io_init()?;
+        hdmi.init()?;
+        hdmi.prepare_tmds_video();
 
         let mut t = now_ns();
         let mut raw = hdmi.read_hpd();
@@ -695,7 +950,28 @@ fn probe(dt: &DeviceTree<'_>) -> Result<()> {
         if !hdmi.stable_hpd() {
             return Err("orangepi5pro-hdmi: no stable HPD sink present");
         }
-        let edid_raw = hdmi.read_edid_raw()?;
+        // Let the sink settle after HPD before its DDC slave answers.
+        opi_delay_us(100_000);
+        let gpio = GpioV2::new(&gpio4);
+        let _ = gpio.drive(GpioPin::new(4, 1, 6, true), true);
+        // The base block is valid; the monitor's extended block currently
+        // NACKs, so bring the link up from the base block alone.
+        let edid_raw = match hdmi.read_edid_base_only() {
+            Ok(raw) => raw,
+            Err(e) => {
+                let (status, iface, iface1, int_status) = hdmi.ddc_debug();
+                let (head, ext) = hdmi.edid_debug();
+                println!(
+                    "orangepi5pro: hdmi ddc base err={e} status={:#x} iface={:#x} iface1={:#x} int={:#x} head={:02x?} ext={}",
+                    status, iface, iface1, int_status, head, ext
+                );
+                return Err(e);
+            }
+        };
+        let (_head, ext) = hdmi.edid_debug();
+        if ext != 0 {
+            println!("orangepi5pro: hdmi edid base block only (sink reports {ext} extension block(s))");
+        }
         let edid = edid::parse(&edid_raw)?;
         let mode = edid::select_initial_mode(&edid)
             .ok_or("orangepi5pro-hdmi: EDID has no supported initial mode")?;
@@ -706,22 +982,29 @@ fn probe(dt: &DeviceTree<'_>) -> Result<()> {
             8,
         )?;
         let (front, back, mut mem) = allocate_scanout_buffers(&mode)?;
-        let platform = OpiVop2Platform {
-            clocks: clocks.clone(),
-            vop_grf,
-            vo1_grf,
-        };
-        let mut vop = Vop2Display::new(vop_mmio, platform);
-        let blank = Framebuffer2D::new(mode.hactive as u32, mode.vactive as u32, 0x0000_00FF);
-        vop.enable(mode, front, back, &blank, &mut mem, now_ns())?;
         let mut phy = HdptxPhy::new(
             phy_mmio,
             phy_grf,
             OpiHdptxPlatform { clocks: clocks.clone() },
         );
+        // Configure and lock the HDMI PHY PLL before touching VOP: DCLK_VOP0
+        // is switched to clk_hdmiphy_pixel0, so the PHY pixel clock must be
+        // live before VOP comes out of reset.
+        let tmds_rate = drivers::rockchip_hdmi::compute_tmds_rate(&mode, 8)?;
+        if let Err(e) = phy.enable_tmds(tmds_rate, 8) {
+            return Err(e);
+        }
+        let platform = OpiVop2Platform {
+            clocks: clocks.clone(),
+            vop_grf,
+            vo1_grf: vo1_grf.clone(),
+        };
+        let mut vop = Vop2Display::new(vop_mmio, platform);
+        let blank = Framebuffer2D::new(mode.hactive as u32, mode.vactive as u32, 0x0000_FFFF);
+        vop.enable(mode, front, back, &blank, &mut mem, now_ns())?;
         let brought_up = {
             let mut link = OpiHdmiLink { vop: &mut vop };
-            hdmi.bring_up(&mode, &edid, 8, &mut phy, &mut link)
+            hdmi.bring_up_with_phy_ready(&mode, &edid, 8, &mut phy, &mut link, true)
         };
         let validated = match brought_up {
             Ok(v) => v,
@@ -753,6 +1036,9 @@ fn probe(dt: &DeviceTree<'_>) -> Result<()> {
                 front,
                 back,
                 edid: edid_raw,
+                mali_front_fence: 0,
+                mali_pending_fence: 0,
+                mali_released: Vec::with_capacity(MALI_RELEASED_MAX),
                 next_fence: 1,
                 vop_irq,
                 hpd_irq,

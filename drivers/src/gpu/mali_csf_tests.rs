@@ -295,8 +295,8 @@ impl MockState {
             self.write_u32_mem(csg_ctrl_pa, 0);
             self.write_u32_mem(csg_ctrl_pa + 0x04, csg_in_va);
             self.write_u32_mem(csg_ctrl_pa + 0x08, csg_out_va);
-            self.write_u32_mem(csg_ctrl_pa + 0x0c, 0);
-            self.write_u32_mem(csg_ctrl_pa + 0x10, 0);
+            self.write_u32_mem(csg_ctrl_pa + 0x0c, 0x1234);
+            self.write_u32_mem(csg_ctrl_pa + 0x10, 0x800);
             self.write_u32_mem(csg_ctrl_pa + 0x14, stream_num);
             self.write_u32_mem(csg_ctrl_pa + 0x18, stream_stride);
             self.csg_in_pa.push(shared_pa + csg_off as u64 + 0x100);
@@ -766,6 +766,7 @@ fn boot_handshake_programs_platform_mmu_and_interfaces() {
         assert!(ack_mask & GLB_IDLE_EN != 0);
         assert!(ack_mask & GLB_STATE_MASK != 0);
         assert!(st.dma_sync_device > 0);
+        assert!(st.dma_sync_cpu > 0, "firmware-written shared memory must be invalidated before reads");
         assert!(st.page_table_syncs > 0);
     }
     assert_eq!(csf.info().unwrap(), MaliInfo { gpu_id: 0xa867, cores: 4, csf_version: 2 });
@@ -899,6 +900,18 @@ fn ring_submission_doorbell_timeline_and_fence_completion() {
     let mut csf = make_csf(&h);
     boot(&h, &mut csf);
     csf.submit(1, 1, &[0x11, 0, 0, 0]).unwrap();
+    {
+        let st = h.dev.st.borrow();
+        let csg_in = st.csg_in_pa[0];
+        let suspend = st.read_u64_mem(csg_in + (CSF_CSG_INPUT_SUSPEND_BUF as u64));
+        let protm = st.read_u64_mem(csg_in + (CSF_CSG_INPUT_PROTM_SUSPEND_BUF as u64));
+        assert_ne!(suspend, 0);
+        assert_ne!(protm, 0);
+        assert_ne!(suspend, protm);
+        let mcu_root = st.reg64(MMU_AS_CONTROL_BASE + AS_TRANSTAB);
+        assert!(st.translate(mcu_root, suspend).is_some());
+        assert!(st.translate(mcu_root, protm).is_some());
+    }
     assert_eq!(csf.stats().submitted, 1);
     assert_eq!(h.dev.st.borrow().last_doorbell, Some(1));
     assert_eq!(h.dev.st.borrow().executed_jobs, 1);

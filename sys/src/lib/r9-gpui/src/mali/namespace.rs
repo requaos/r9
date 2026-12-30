@@ -7,16 +7,13 @@
 //! [`StdMaliIo`]. Blobs are accessed through the namespace's `blob` text
 //! protocol (`alloc`/`free`/`write`/`read` with hex data).
 //!
-//! Production Mali display remains fail-closed: opening requires a readable
-//! `display/mode` line plus a present node, and construction requires a bound
-//! render context. The `#G/mali` protocol exposes no display-release fence, so
-//! [`MaliDevice::wait_display_release`] fails closed with an explicit error:
-//! GPU completion fences alone cannot prove scanout release. Because no
-//! production `MaliDisplayBackend` with release fences is published yet, the
-//! live namespace rejects `display/mode`, so [`NamespaceMaliDevice::open`] and
-//! the window factory return unavailable instead of pretending to present,
-//! and Mali presentation remains disabled until that backend exists. Mock I/O
-//! in tests is protocol-contract evidence only, never hardware proof.
+//! Presentation is fail-closed if the live namespace does not expose the
+//! complete protocol: opening requires readable `display/mode`, a `present`
+//! node, a `release` node, and a bound render context.  The `release` node
+//! accepts `wait <fence>` and returns when the display has released that
+//! presented buffer; a GPU completion fence alone is never treated as
+//! display release.  Host mocks are protocol-contract evidence only, never
+//! hardware proof.
 
 use std::collections::HashMap;
 use std::io;
@@ -50,6 +47,8 @@ pub trait MaliNamespaceIo {
     fn read_fence(&mut self, out: &mut [u8]) -> io::Result<usize>;
     fn read_stats(&mut self, out: &mut [u8]) -> io::Result<usize>;
     fn write_present(&mut self, data: &[u8]) -> io::Result<()>;
+    /// Write `wait <fence>` to `display/release`.
+    fn write_release(&mut self, data: &[u8]) -> io::Result<()>;
 }
 
 /// The real r9 file-backed `#G/mali` I/O.
@@ -65,6 +64,7 @@ pub struct StdMaliIo {
     mode_text: Vec<u8>,
     ctl_text: Vec<u8>,
     present: std::fs::File,
+    release: std::fs::File,
 }
 
 #[cfg(target_os = "r9")]
@@ -123,6 +123,7 @@ impl StdMaliIo {
         let mode_text =
             read_text_from(OpenOptions::new().read(true).open(display.join("mode"))?, MODE_MAX)?;
         let present = OpenOptions::new().write(true).open(display.join("present"))?;
+        let release = OpenOptions::new().write(true).open(display.join("release"))?;
         let ctl_text =
             read_text_from(OpenOptions::new().read(true).open(ctx.join("ctl"))?, CTL_MAX)?;
         Ok(Self {
@@ -136,6 +137,7 @@ impl StdMaliIo {
             mode_text,
             ctl_text,
             present,
+            release,
         })
     }
 }
@@ -199,6 +201,11 @@ impl MaliNamespaceIo for StdMaliIo {
     fn write_present(&mut self, data: &[u8]) -> io::Result<()> {
         use std::io::Write;
         self.present.write_all(data)
+    }
+
+    fn write_release(&mut self, data: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        self.release.write_all(data)
     }
 }
 
@@ -618,11 +625,13 @@ impl<I: MaliNamespaceIo> MaliDevice for NamespaceMaliDevice<I> {
             .map_err(PresenterError::Io)
     }
 
-    /// `#G/mali` has no display-release fence query. Fail closed until a
-    /// production `MaliDisplayBackend` publishes one; never fake release from
-    /// a GPU completion fence.
-    fn wait_display_release(&mut self, _fence: u64) -> Result<(), PresenterError> {
-        Err(ProtocolError::new("mali: display release fences unavailable").into())
+    fn wait_display_release(&mut self, fence: u64) -> Result<(), PresenterError> {
+        if fence == 0 {
+            return Ok(());
+        }
+        self.io
+            .write_release(format!("wait {fence}\n").as_bytes())
+            .map_err(PresenterError::Io)
     }
 
     fn stats(&mut self) -> Result<MaliStats, PresenterError> {

@@ -35,21 +35,26 @@ const REG_VP_HACT_ST_END: usize = 0xC4C;
 const REG_VP_VTOTAL_VS_END: usize = 0xC50;
 const REG_VP_VACT_ST_END: usize = 0xC54;
 const CLUSTER0_BASE: usize = 0x1000;
-const WIN_CTRL0: usize = 0x00;
-const WIN_YRGB_MST: usize = 0x10;
-const WIN_YRGB_VIR: usize = 0x18;
-const WIN_ACT_INFO: usize = 0x20;
-const WIN_DSP_INFO: usize = 0x24;
-const WIN_DSP_ST: usize = 0x28;
 const CLUSTER_CTRL: usize = 0x100;
-
-const YRGB_MST: usize = CLUSTER0_BASE + WIN_YRGB_MST;
-const YRGB_VIR: usize = CLUSTER0_BASE + WIN_YRGB_VIR;
-const ACT_INFO: usize = CLUSTER0_BASE + WIN_ACT_INFO;
-const DSP_INFO: usize = CLUSTER0_BASE + WIN_DSP_INFO;
-const DSP_ST: usize = CLUSTER0_BASE + WIN_DSP_ST;
-const WIN_CTRL0_REG: usize = CLUSTER0_BASE + WIN_CTRL0;
 const CLUSTER_CTRL_REG: usize = CLUSTER0_BASE + CLUSTER_CTRL;
+const ESMART0_BASE: usize = 0x1800;
+const SMART_CTRL0: usize = 0x00;
+const SMART_CTRL1: usize = 0x04;
+const ESMART_REGION0_CTRL: usize = 0x10;
+const ESMART_REGION0_YRGB_MST: usize = 0x14;
+const ESMART_REGION0_VIR: usize = 0x1C;
+const ESMART_REGION0_ACT_INFO: usize = 0x20;
+const ESMART_REGION0_DSP_INFO: usize = 0x24;
+const ESMART_REGION0_DSP_ST: usize = 0x28;
+
+const YRGB_MST: usize = ESMART0_BASE + ESMART_REGION0_YRGB_MST;
+const YRGB_VIR: usize = ESMART0_BASE + ESMART_REGION0_VIR;
+const ACT_INFO: usize = ESMART0_BASE + ESMART_REGION0_ACT_INFO;
+const DSP_INFO: usize = ESMART0_BASE + ESMART_REGION0_DSP_INFO;
+const DSP_ST: usize = ESMART0_BASE + ESMART_REGION0_DSP_ST;
+const SMART_CTRL0_REG: usize = ESMART0_BASE + SMART_CTRL0;
+const SMART_CTRL1_REG: usize = ESMART0_BASE + SMART_CTRL1;
+const ESMART_REGION0_CTRL_REG: usize = ESMART0_BASE + ESMART_REGION0_CTRL;
 
 const FRONT_PA: u64 = 0x1000_0000;
 const BACK_PA: u64 = 0x2000_0000;
@@ -248,7 +253,7 @@ fn xrgb(rgba: u32) -> u32 {
     let r = (rgba >> 24) & 0xFF;
     let g = (rgba >> 16) & 0xFF;
     let b = (rgba >> 8) & 0xFF;
-    (r << 16) | (g << 8) | b
+    0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
 fn small_mode(width: u16, height: u16) -> Mode {
@@ -346,11 +351,11 @@ fn timing_registers_cover_1080p60_1440p60_and_4k_tmds() {
     assert_eq!(t.hact_st_end, (192 << 16) | 2112);
     assert_eq!(t.vtotal_vs_end, (1125 << 16) | 5);
     assert_eq!(t.vact_st_end, (41 << 16) | 1121);
-    assert_eq!(t.vp_clk_ctrl, 2);
+    assert_eq!(t.vp_clk_ctrl, 0x0e);
     assert_eq!(t.dsp_if_ctrl, 0x0006_0000);
     assert_eq!(t.dsp_if_en_bits, 1 << 3);
     assert_eq!(t.dsp_if_pol_bit, 1 << 28);
-    assert_eq!(t.vp_dsp_ctrl, 0x0F);
+    assert_eq!(t.vp_dsp_ctrl, VP_OUT_MODE_AAAA);
     assert_eq!(t.dclk_khz, 148_500);
 
     let t = timing_registers(&Mode::MODE_1440P60).expect("1440p60 timing");
@@ -439,16 +444,18 @@ fn enable_programs_vp0_1080p60_plane_timing_and_full_frame_copy() {
     assert_eq!(mmio.reg(ACT_INFO), (1079 << 16) | 1919);
     assert_eq!(mmio.reg(DSP_INFO), (1079 << 16) | 1919);
     assert_eq!(mmio.reg(DSP_ST), 0);
-    assert_eq!(mmio.reg(WIN_CTRL0_REG), 1, "linear XRGB8888 + enable");
-    assert_eq!(mmio.reg(CLUSTER_CTRL_REG), 1, "Cluster0 enabled, lb_mode=0");
+    assert_eq!(mmio.reg(SMART_CTRL0_REG), 0, "linear ARGB8888, no RB swap");
+    assert_eq!(mmio.reg(SMART_CTRL1_REG), (0x0a << 4) | (0x0b << 12));
+    assert_eq!(mmio.reg(ESMART_REGION0_CTRL_REG), 1, "Esmart0 enabled");
+    assert_eq!(mmio.reg(CLUSTER_CTRL_REG), 0, "Cluster0 disabled");
     assert_eq!(mmio.reg(REG_OVL_PORT_SEL), 0x0000_7880);
-    assert_eq!(mmio.reg(REG_OVL_LAYER_SEL), 0);
+    assert_eq!(mmio.reg(REG_OVL_LAYER_SEL), 2);
     assert_eq!(mmio.reg(REG_VP_HTOTAL_HS_END), (2200 << 16) | 44);
     assert_eq!(mmio.reg(REG_VP_HACT_ST_END), (192 << 16) | 2112);
     assert_eq!(mmio.reg(REG_VP_VTOTAL_VS_END), (1125 << 16) | 5);
     assert_eq!(mmio.reg(REG_VP_VACT_ST_END), (41 << 16) | 1121);
-    assert_eq!(mmio.reg(REG_VP_DSP_CTRL), 0xF);
-    assert_eq!(mmio.reg(REG_VP_CLK_CTRL), 2);
+    assert_eq!(mmio.reg(REG_VP_DSP_CTRL), VP_OUT_MODE_AAAA);
+    assert_eq!(mmio.reg(REG_VP_CLK_CTRL), 0x0e);
     assert_eq!(mmio.reg(REG_DSP_IF_CTRL) & 0x0007_0000, 0x0006_0000);
     assert_eq!(mmio.reg(REG_DSP_IF_EN) & 0x0003_0008, 0x0000_0008);
     assert_eq!(mmio.reg(REG_DSP_IF_POL) & (1 << 28), 1 << 28);
@@ -460,12 +467,12 @@ fn enable_programs_vp0_1080p60_plane_timing_and_full_frame_copy() {
     assert_eq!(mmio.reg(REG_SYS_PD_CTRL) & 0x8F, 0, "VOP2 power domains enabled");
 
     // Full-frame CPU copy: Plan 9 0xRRGGBBAA -> linear XRGB8888 LE.
-    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 0, 0), 0x0011_2233);
+    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 0, 0), 0xFF11_2233);
     assert_eq!(mem.byte(FRONT_PA, 0), 0x33);
     assert_eq!(mem.byte(FRONT_PA, 1), 0x22);
     assert_eq!(mem.byte(FRONT_PA, 2), 0x11);
-    assert_eq!(mem.byte(FRONT_PA, 3), 0x00);
-    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 1919, 1079), 0x0011_2233);
+    assert_eq!(mem.byte(FRONT_PA, 3), 0xFF);
+    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 1919, 1079), 0xFF11_2233);
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 0, 0), 0);
 }
 
@@ -503,8 +510,8 @@ fn enable_programs_1440p_and_4k_modes() {
         assert_eq!(mmio.reg(REG_VP_HACT_ST_END), t.hact_st_end);
         assert_eq!(mmio.reg(REG_VP_VTOTAL_VS_END), t.vtotal_vs_end);
         assert_eq!(mmio.reg(REG_VP_VACT_ST_END), t.vact_st_end);
-        assert_eq!(mmio.reg(REG_VP_DSP_CTRL), 0xF);
-        assert_eq!(mem.raw_pixel(FRONT_PA, stride, 0, 0), 0x00AB_CDEF);
+        assert_eq!(mmio.reg(REG_VP_DSP_CTRL), VP_OUT_MODE_AAAA);
+        assert_eq!(mem.raw_pixel(FRONT_PA, stride, 0, 0), 0xFFAB_CDEF);
     }
 }
 
@@ -733,8 +740,8 @@ fn full_frame_clipping_stride_and_pixel_format() {
     let stride = (64 + 16) * 4;
     let (mut disp, _mmio, _shared, mut mem, _mode) = enable_small(64, 32, stride);
     // Front buffer was fully copied on enable; check padded stride write.
-    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 0, 0), 0x0010_2030);
-    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 63, 31), 0x0010_2030);
+    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 0, 0), 0xFF10_2030);
+    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 63, 31), 0xFF10_2030);
 
     // Back buffer is still zero. Queue a smaller source framebuffer; every
     // flip copies the complete frame clipped to the active mode.
@@ -757,12 +764,12 @@ fn full_frame_clipping_stride_and_pixel_format() {
     // Stride padding and clipped-off source columns remain untouched.
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 64, 5), 0);
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 79, 31), 0);
-    // Raw byte order for 0xA1B2C3FF -> XRGB 0x00A1B2C3 LE [C3,B2,A1,00].
+    // Raw byte order for 0xA1B2C3FF -> ARGB 0xFFA1B2C3 LE [C3,B2,A1,FF].
     let off = (5 * stride + 10 * 4) as usize;
     assert_eq!(mem.byte(BACK_PA, off), 0xC3);
     assert_eq!(mem.byte(BACK_PA, off + 1), 0xB2);
     assert_eq!(mem.byte(BACK_PA, off + 2), 0xA1);
-    assert_eq!(mem.byte(BACK_PA, off + 3), 0x00);
+    assert_eq!(mem.byte(BACK_PA, off + 3), 0xFF);
 
     // Complete the flip, then flip again with the same full-frame copy.
     _mmio.trigger_vblank();
@@ -788,7 +795,7 @@ fn blend_expected(dst_rgb: u32, src_rgba: u32) -> u32 {
     let dg = (dst_rgb >> 8) & 0xFF;
     let db = dst_rgb & 0xFF;
     let blend = |s: u32, d: u32| ((s * a + d * (255 - a) + 127) / 255) & 0xFF;
-    (blend(sr, dr) << 16) | (blend(sg, dg) << 8) | blend(sb, db)
+    0xFF00_0000 | (blend(sr, dr) << 16) | (blend(sg, dg) << 8) | blend(sb, db)
 }
 
 #[test]
@@ -819,12 +826,12 @@ fn software_cursor_compositing_move_blend_and_hide() {
     // Current front doesn't yet have cursor; flip into back with cursor set.
     disp.queue_flip(BACK_PA, &fb, &mut mem, Some(1), 100)
         .unwrap();
-    assert_eq!(mem.raw_pixel(BACK_PA, stride, 10, 5), 0x00FF_0000);
+    assert_eq!(mem.raw_pixel(BACK_PA, stride, 10, 5), 0xFFFF_0000);
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 11, 5), base);
-    assert_eq!(mem.raw_pixel(BACK_PA, stride, 12, 5), 0x0000_FF00);
-    assert_eq!(mem.raw_pixel(BACK_PA, stride, 10, 6), 0x0000_00FF);
+    assert_eq!(mem.raw_pixel(BACK_PA, stride, 12, 5), 0xFF00_FF00);
+    assert_eq!(mem.raw_pixel(BACK_PA, stride, 10, 6), 0xFF00_00FF);
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 11, 6), blend_expected(base, 0xFFFFFF80));
-    assert_eq!(mem.raw_pixel(BACK_PA, stride, 12, 6), 0x00FF_FF00);
+    assert_eq!(mem.raw_pixel(BACK_PA, stride, 12, 6), 0xFFFF_FF00);
     mmio.trigger_vblank();
     disp.handle_vblank(110).unwrap().unwrap();
 
@@ -835,8 +842,8 @@ fn software_cursor_compositing_move_blend_and_hide() {
         .unwrap();
     assert_eq!(mem.raw_pixel(FRONT_PA, stride, 10, 5), base, "old cursor restored");
     assert_eq!(mem.raw_pixel(FRONT_PA, stride, 11, 6), base, "old blended pixel restored");
-    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 20, 10), 0x00FF_0000);
-    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 22, 11), 0x00FF_FF00);
+    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 20, 10), 0xFFFF_0000);
+    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 22, 11), 0xFFFF_FF00);
     mmio.trigger_vblank();
     disp.handle_vblank(210).unwrap().unwrap();
 
@@ -854,7 +861,7 @@ fn software_cursor_compositing_move_blend_and_hide() {
     disp.set_cursor(image, 63, 31, true).unwrap();
     disp.queue_flip(FRONT_PA, &fb, &mut mem, Some(4), 400)
         .unwrap();
-    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 63, 31), 0x00FF_0000);
+    assert_eq!(mem.raw_pixel(FRONT_PA, stride, 63, 31), 0xFFFF_0000);
     assert_eq!(mem.raw_pixel(FRONT_PA, stride, 62, 30), base);
 
     // Invalid cursor image rejected.

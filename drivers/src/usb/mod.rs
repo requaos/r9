@@ -2,6 +2,8 @@
 pub mod xhci;
 #[cfg(any(test, feature = "drv-usb-hid"))]
 pub mod usb_hid;
+#[cfg(any(test, feature = "drv-usb-hid"))]
+pub mod ohci;
 #[cfg(any(test, feature = "drv-dwc2"))]
 pub mod dwc2;
 

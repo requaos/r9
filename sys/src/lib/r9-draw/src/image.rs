@@ -9,7 +9,7 @@ use crate::display::{BIG_COORD, DisplayInner};
 use crate::geom::{Point, Rectangle, ZP};
 use crate::wire;
 
-const MAX_LOAD_PAYLOAD: usize = 4096;
+const MAX_LOAD_PAYLOAD: usize = 64 * 1024;
 
 /// A rectangular raster held by the display server.
 pub struct Image {
