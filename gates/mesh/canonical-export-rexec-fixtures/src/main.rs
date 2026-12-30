@@ -555,10 +555,16 @@ fn build_snapshots(fixture: &Fixture, work: &Path) -> Result<Vec<(&'static str, 
         Snapshot { policy: quota_policy, crl: crl_initial.clone(), receipt },
     ));
 
+    // Read-only on a leased export keeps LEASE_READ: the server takes a shared
+    // lease on every read, so a read needs both (exportfs.rs's demote test
+    // uses this same mask).  The guest must still read base.txt after this.
     let demote_policy = sign_policy(
         fixture,
         3,
-        PermMask::WALK.union(PermMask::READ).union(PermMask::STAT),
+        PermMask::WALK
+            .union(PermMask::READ)
+            .union(PermMask::STAT)
+            .union(PermMask::LEASE_READ),
         quota_tight(),
     )?;
     base.store

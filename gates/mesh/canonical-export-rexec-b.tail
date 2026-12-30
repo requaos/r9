@@ -23,7 +23,11 @@ proc tail_main {boot} {
     ce_b_run export-initial {ce-b: EXPORT-OK}
     ce_a_phase mutate
     ce_b_run export-after-mutate {ce-b: ISOLATION-OK}
-    ce_b_run clients-rebind-ok {ce-b: CLIENTS-REBIND-OK}
+    ce_b_run clients-ok {ce-b: CLIENTS-OK}
+    # A rebind resumes a detached session (a live one is refused, as checked
+    # above): A ends the link, then each mount resumes its own session.
+    ce_a_phase drop-link
+    ce_b_run rebind-resume {ce-b: REBIND-OK}
     ce_b_run rexec-io {ce-b: REXEC-IO-OK}
     ce_b_run rexec-concurrent {ce-b: REXEC-CONCURRENT-OK}
     ce_b_run rexec-unauthorized {ce-b: UNAUTH-OK}

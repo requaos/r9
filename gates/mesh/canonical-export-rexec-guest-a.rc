@@ -11,6 +11,9 @@ tag=ce-a
 fn fail {
 	echo $tag: FAIL $1
 	echo $tag: FAIL $1 >[1=2]
+	# What the rexec server said of its calls: listen1 keeps a log only because the
+	# setup asks for one (otherwise a call's stderr goes to a sink).
+	cat /tmp/rexec-calls.log >[2]/dev/null
 	exit $1
 }
 
@@ -52,12 +55,13 @@ fn copy_pub {
 }
 
 fn publish {
-	name=$1
+	# Not `name`: the caller's marker names the phase it asked for.
+	pub=$1
 	for(f in users users.sig policy current.crl node.cred){
-		cp /is4/publication/$name/base/$f /tmp/pub-server/$f.new || fail pub-$f
+		cp /is4/publication/$pub/base/$f /tmp/pub-server/$f.new || fail pub-$f
 		mv /tmp/pub-server/$f.new /tmp/pub-server/$f || fail pubmv-$f
 	}
-	cp /is4/receipts/$name.ack /tmp/current.new || fail pub-ack
+	cp /is4/receipts/$pub.ack /tmp/current.new || fail pub-ack
 	mv /tmp/current.new /tmp/current || fail pubmv-ack
 }
 
@@ -65,8 +69,17 @@ if(~ $1 setup){
 	echo -n ada > /dev/hostowner || fail hostowner
 	uname=`{cat /dev/user}
 	~ $uname $user || fail user-$uname
+	# The rexec server starts each command in the user's home, as a login shell.
+	mkdir -p /usr/^$user || fail mkdir-home
+	# Each command gets a fresh namespace and its own attach to /tmp as the user:
+	# the directory the launch base attached as its first user must let that one
+	# write too (a shared /tmp is 0777).
+	chmod 777 /tmp || fail chmod-tmp
 
 	mkdir -p /tmp/export-root/sub/union /tmp/export-root/sub/mem /tmp/export-root/union-a /tmp/export-root/union-b /tmp/export-root/union-late || fail mkdir-export
+	# /tmp was mounted before this script named the host owner, so everything made
+	# through it is the launch base's first user's (0775); the export's user is ada.
+	chmod 777 /tmp/export-root || fail chmod-export-root
 	echo -n base-file > /tmp/export-root/base.txt || fail write-base
 	echo -n nested-file > /tmp/export-root/sub/inner.txt || fail write-inner
 	echo -n union-a > /tmp/export-root/union-a/from-a || fail write-union-a
@@ -74,7 +87,9 @@ if(~ $1 setup){
 	echo -n late > /tmp/export-root/union-late/from-late || fail write-union-late
 	bind /tmp/export-root/union-a /tmp/export-root/sub/union || fail bind-union-a
 	bind -a /tmp/export-root/union-b /tmp/export-root/sub/union || fail bind-union-b
-	ramfs -m /tmp/export-root/sub/mem || fail ramfs-nested
+	# Posted, as the launch base posts /tmp: an export replays a mount of a posted
+	# service, and can never reattach one a process holds over its own pipe.
+	ramfs -S ce-mem -m /tmp/export-root/sub/mem || fail ramfs-nested
 	echo -n nested-mem > /tmp/export-root/sub/mem/mem.txt || fail write-mem
 
 	copy_pub /is4/publication/initial/base /tmp/pub-server
@@ -98,7 +113,8 @@ if(~ $1 setup){
 	sleep 1
 	waitport 17011 60
 
-	/amd64/bin/listen1 -t tcp!*!17009 /amd64/bin/rexexec 'dom='^$domain 'service=rexec' 'user='^$user 'uid='^$uid 'profile=cpu' 'rpc=/mnt/factotum/rpc' 'publication=/tmp/pub-server' 'receipt=/tmp/current' 'witness='^$witness 'node_digest='^$nodedigest 'epoch_floor=1' >/tmp/rexec-listen.log >[2=1] &
+	# listen1 sends a rexec call's stderr to a sink unless asked for a log.
+	R9_LISTEN_CALL_STDERR_LOG=/tmp/rexec-calls.log /amd64/bin/listen1 -t tcp!*!17009 /amd64/bin/rexexec 'dom='^$domain 'service=rexec' 'user='^$user 'uid='^$uid 'profile=cpu' 'rpc=/mnt/factotum/rpc' 'publication=/tmp/pub-server' 'receipt=/tmp/current' 'witness='^$witness 'node_digest='^$nodedigest 'epoch_floor=1' >/tmp/rexec-listen.log >[2=1] &
 	waitport 17009 60
 	echo $tag: SETUP-OK
 	exit 0
@@ -113,6 +129,16 @@ if(~ $1 phase){
 	}
 	if(~ $name publish){
 		publish $3 || fail publish-$3
+		echo $tag: PHASE-$name-OK
+		exit 0
+	}
+	if(~ $name drop-link){
+		# A lost link ends every client's connection at once, and only a detached
+		# session can be resumed: the exporter's address leaves the interface and
+		# comes back, as the discovery gate's roam has it.
+		echo remove 169.254.9.1 255.255.0.0 > /net/ipifc/0/ctl || fail remove-link
+		sleep 3
+		echo add 169.254.9.1 255.255.0.0 > /net/ipifc/0/ctl || fail add-link
 		echo $tag: PHASE-$name-OK
 		exit 0
 	}

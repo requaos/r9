@@ -59,6 +59,14 @@ fn expect_file {
 	cmp $1 /tmp/expect.val || fail content-$1
 }
 
+fn put {
+	# $1 text, $2 a file on the export.  cat, not a builtin: a builtin's failed
+	# redirect abandons the block it is in, and the `|| fail` after it never runs
+	# (the phase then ends as `FAIL usage`).
+	echo -n $1 > /tmp/put.src || fail put-source
+	cat /tmp/put.src > $2
+}
+
 fn mount_export {
 	echo mount $1 $2 $3 $user $4 $5 >'#m/ctl' || fail mount-$5
 }
@@ -103,10 +111,10 @@ if(~ $1 export-initial){
 	expect_file $exp/sub/union/from-a union-a
 	expect_file $exp/sub/union/from-b union-b
 	expect_file $exp/sub/mem/mem.txt nested-mem
-	echo -n created > $exp/new.txt || fail create
+	put created $exp/new.txt || fail create
 	expect_file $exp/new.txt created
 	mkdir $exp/dir1 || fail mkdir-remote
-	echo -n inside > $exp/dir1/inside || fail write-inside
+	put inside $exp/dir1/inside || fail write-inside
 	mv $exp/dir1/inside $exp/dir1/renamed || fail rename
 	expect_file $exp/dir1/renamed inside
 	chmod 600 $exp/new.txt || fail chmod
@@ -128,20 +136,39 @@ if(~ $1 export-after-mutate){
 	exit 0
 }
 
-if(~ $1 clients-rebind-ok){
+if(~ $1 clients-ok){
 	mount_export 17011 cpu /tmp/f-parent/factotum/rpc 169.254.9.1 /tmp/n/exp2
 	sleep 1
 	expect_file $exp2/base.txt base-file
-	echo -n two > $exp2/two.txt || fail client2-write
+	put two $exp2/two.txt || fail client2-write
 	expect_file $exp/two.txt two
-	echo -n one > $exp/one.txt || fail client1-write
+	put one $exp/one.txt || fail client1-write
 	expect_file $exp2/one.txt one
-	echo rebind 1 169.254.9.1 17011 >'#m/ctl' || fail rebind
+	# A rebind of a live mount is a live swap: the contract rejects it, and the
+	# mount stays on its connection.
+	if(echo rebind 1 169.254.9.1 17011 >'#m/ctl' >[2]/tmp/live-rebind.err)
+		fail live-rebind-accepted
+	put live $exp/live.txt || fail client1-after-live
+	expect_file $exp2/live.txt live
+	echo $tag: CLIENTS-OK
+	exit 0
+}
+
+if(~ $1 rebind-resume){
+	# The server's link has ended (its phase drop-link): a mount keeps its fids and
+	# its name space, and refuses I/O until it is resumed.
+	if(cat $exp/base.txt >/dev/null >[2]/dev/null)
+		fail detached-mount-served
+	# The mount ids are handed out from 1 in mount order: 1 is the first mount, 2 the
+	# second.  Each resumes its own session.
+	echo rebind 1 169.254.9.1 17011 >'#m/ctl' || fail rebind-1
+	echo rebind 2 169.254.9.1 17011 >'#m/ctl' || fail rebind-2
 	sleep 1
 	expect_file $exp2/base.txt base-file
-	echo -n rebound > $exp/rebound.txt || fail rebind-write
+	expect_file $exp/two.txt two
+	put rebound $exp/rebound.txt || fail rebind-write
 	expect_file $exp2/rebound.txt rebound
-	echo $tag: CLIENTS-REBIND-OK
+	echo $tag: REBIND-OK
 	exit 0
 }
 
@@ -169,7 +196,10 @@ if(~ $1 rexec-io){
 	expect_file /tmp/rx.out stdin-data
 	if(grep -s . /tmp/rx.err)
 		fail rx-cat-stderr
-	/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo out; /amd64/bin/echo err >[2=1]; exit 7' > /tmp/rx2.out >[2]/tmp/rx2.err
+	# A command runs in a fresh namespace (the tree's /lib/namespace): the tree's
+	# own tools by absolute path, /dev/null as the stdin of a call that forwards
+	# none (otherwise it reads the console the driver types into).
+	/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo -n out; /amd64/bin/echo -n err >[1=2]; exit 7' </dev/null > /tmp/rx2.out >[2]/tmp/rx2.err
 	if(! ~ $status 7)
 		fail rx-exit-status-$status
 	expect_file /tmp/rx2.out out
@@ -179,8 +209,8 @@ if(~ $1 rexec-io){
 }
 
 if(~ $1 rexec-concurrent){
-	/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo -n one > /tmp/rexec-conc-one; sleep 2; /amd64/bin/cat /tmp/rexec-conc-one' > /tmp/rx-c1.out >[2]/tmp/rx-c1.err &
-	/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo -n two > /tmp/rexec-conc-two; sleep 2; /amd64/bin/cat /tmp/rexec-conc-two' > /tmp/rx-c2.out >[2]/tmp/rx-c2.err &
+	/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo -n one > /tmp/rexec-conc-one; /bin/hsleep 2; /amd64/bin/cat /tmp/rexec-conc-one' </dev/null > /tmp/rx-c1.out >[2]/tmp/rx-c1.err &
+	/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo -n two > /tmp/rexec-conc-two; /bin/hsleep 2; /amd64/bin/cat /tmp/rexec-conc-two' </dev/null > /tmp/rx-c2.out >[2]/tmp/rx-c2.err &
 	sleep 4
 	expect_file /tmp/rx-c1.out one
 	expect_file /tmp/rx-c2.out two
@@ -190,7 +220,7 @@ if(~ $1 rexec-concurrent){
 
 if(~ $1 rexec-unauthorized){
 	start_profile ada-import.conf ada-import.keyblob
-	if(/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo -n spawned > /tmp/rexec-unauthorized-spawned' > /tmp/unauth.out >[2]/tmp/unauth.err)
+	if(/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo -n spawned > /tmp/rexec-unauthorized-spawned' </dev/null > /tmp/unauth.out >[2]/tmp/unauth.err)
 		fail unauthorized-allowed
 	echo $tag: UNAUTH-OK
 	exit 0
@@ -200,7 +230,7 @@ if(~ $1 start-leaf-active){
 	start_profile ada.conf ada.keyblob
 	expect_file $exp/base.txt base-file
 	{
-		/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo started > /tmp/rexec-leaf-active; while(true){ /amd64/bin/echo tick >> /tmp/rexec-leaf-active; sleep 1 }; /amd64/bin/echo done > /tmp/rexec-leaf-active.done' > /tmp/leaf-rx.out >[2]/tmp/leaf-rx.err
+		/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo started > /tmp/rexec-leaf-active; while(){ /amd64/bin/echo tick >> /tmp/rexec-leaf-active; /bin/hsleep 1 }; /amd64/bin/echo done > /tmp/rexec-leaf-active.done' </dev/null > /tmp/leaf-rx.out >[2]/tmp/leaf-rx.err
 		if(~ $status '')
 			echo ZERO > /tmp/leaf-rx.status
 		if not
@@ -224,7 +254,7 @@ if(~ $1 check-leaf-revoked){
 if(~ $1 start-parent-active){
 	start_profile parent.conf parent.keyblob
 	{
-		/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo started > /tmp/rexec-parent-active; while(true){ /amd64/bin/echo tick >> /tmp/rexec-parent-active; sleep 1 }; /amd64/bin/echo done > /tmp/rexec-parent-active.done' > /tmp/parent-rx.out >[2]/tmp/parent-rx.err
+		/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo started > /tmp/rexec-parent-active; while(){ /amd64/bin/echo tick >> /tmp/rexec-parent-active; /bin/hsleep 1 }; /amd64/bin/echo done > /tmp/rexec-parent-active.done' </dev/null > /tmp/parent-rx.out >[2]/tmp/parent-rx.err
 		if(~ $status '')
 			echo ZERO > /tmp/parent-rx.status
 		if not
@@ -244,14 +274,14 @@ if(~ $1 check-parent-revoked){
 }
 
 if(~ $1 check-uid-revoked){
-	if(/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo -n spawned > /tmp/rexec-uid-spawned' > /tmp/uid.out >[2]/tmp/uid.err)
+	if(/amd64/bin/rx -l $user -k 'profile=cpu' net!169.254.9.1!17009 '/amd64/bin/echo -n spawned > /tmp/rexec-uid-spawned' </dev/null > /tmp/uid.out >[2]/tmp/uid.err)
 		fail uid-revoked-allowed
 	echo $tag: REV-UID-OK
 	exit 0
 }
 
 if(~ $1 negative-legacy){
-	if(/amd64/bin/rx -e -l $user -k 'profile=cpu' net!169.254.9.1!17009 /amd64/bin/echo legacy >/dev/null >[2]/dev/null)
+	if(/amd64/bin/rx -e -l $user -k 'profile=cpu' net!169.254.9.1!17009 /amd64/bin/echo legacy </dev/null >/dev/null >[2]/dev/null)
 		fail rx-legacy-accepted
 	if(/amd64/bin/rexexec 'dom='^$domain 'service=rexec' 'user='^$user 'uid='^$uid 'profile=cpu' 'rpc=/mnt/factotum/rpc' 'publication=/tmp/pub-server' 'receipt=/tmp/current' 'witness='^$witness 'node_digest='^$nodedigest 'epoch_floor=1' 'crl=/tmp/legacy' </dev/null >/dev/null >[2]/dev/null)
 		fail rexexec-crl-accepted
