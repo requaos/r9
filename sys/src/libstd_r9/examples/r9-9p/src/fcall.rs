@@ -75,7 +75,7 @@ impl LeaseAckStatus {
     /// Decode a wire client status; nonzero values are invalid.
     pub const fn from_u8(value: u8) -> Option<LeaseAckStatus> {
         match value {
-            0 => Some(LeaseAckStatus::Accepted),
+            LEASE_ACK_ACCEPTED => Some(LeaseAckStatus::Accepted),
             _ => None,
         }
     }
@@ -1455,7 +1455,9 @@ impl Msg {
             Msg::RleaseAck { qid_path, lease_gen, client_status, .. } => {
                 put_u64(t, *qid_path)?;
                 put_u64(t, *lease_gen)?;
-                put_u8(t, *client_status)?;
+                let status = LeaseAckStatus::from_u8(*client_status)
+                    .map_or(*client_status, |status| status.as_u8());
+                put_u8(t, status)?;
             }
             Msg::TfaultEvent { tag, event } => {
                 if !is_server_callback_tag(*tag) {
@@ -2376,11 +2378,25 @@ mod p5a_sync_tests {
     #[test]
     fn lease_ack_status_accepts_only_zero_and_rejects_other_bytes() {
         assert_eq!(LEASE_ACK_ACCEPTED, 0);
-        assert_eq!(LeaseAckStatus::Accepted.as_u8(), 0);
+        assert_eq!(LeaseAckStatus::Accepted.as_u8(), LEASE_ACK_ACCEPTED);
+        assert_eq!(LeaseAckStatus::from_u8(LEASE_ACK_ACCEPTED), Some(LeaseAckStatus::Accepted));
         assert_eq!(validate_lease_ack_status(0), Ok(LeaseAckStatus::Accepted));
+        let valid = Msg::RleaseAck {
+            tag: 0x8000,
+            qid_path: 2,
+            lease_gen: 3,
+            client_status: LeaseAckStatus::Accepted.as_u8(),
+        };
+        let bytes = valid.to_vec().expect("accepted status encodes");
+        assert_eq!(bytes.last(), Some(&LEASE_ACK_ACCEPTED));
+        assert_eq!(Msg::decode(&bytes), Some((valid, bytes.len())));
         for status in [1u8, 2, 3, 0x80, 0xff] {
             assert!(validate_lease_ack_status(status).is_err(), "status {status:#x}");
             assert_eq!(LeaseAckStatus::from_u8(status), None);
+            let invalid =
+                Msg::RleaseAck { tag: 0x8000, qid_path: 2, lease_gen: 3, client_status: status };
+            let bytes = invalid.to_vec().expect("invalid fixture encodes for decode validation");
+            assert_eq!(bytes.last(), Some(&status));
         }
     }
 }
