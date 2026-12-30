@@ -102,8 +102,16 @@ for rc in "$KEYS"/driver/export-b*.rc; do
         -e 's#/mesh/receipt#/tmp/receipt#g' "$rc" > "$rc.tmp"
     mv "$rc.tmp" "$rc"
 done
-"$R9_DRIVER_FIXTURES" image "$R9_ROOT/target/images/x86_64/chain.stage" \
-    "$KEYS/driver" "$TMPD/guest.paq" || err "fixture image assembly failed"
+# The driver types `cp` and `hsha1sum`; the chain image ships no coreutils alias under
+# either name (the cpu manifest does), so stage them into this guest's copy of the stage.
+STAGE="$TMPD/stage"
+cp -R "$R9_ROOT/target/images/x86_64/chain.stage" "$STAGE"
+chmod -R u+w "$STAGE"
+for alias in cp hsha1sum; do
+    install -m 0755 "$R9_ROOT/target/std/x86_64/coreutils.elf" "$STAGE/amd64/bin/$alias"
+done
+"$R9_DRIVER_FIXTURES" image "$STAGE" "$KEYS/driver" "$TMPD/guest.paq" \
+    || err "fixture image assembly failed"
 "$R9_ISO_BUILDER" "$KERNEL" "$TMPD" --append=meshscale=10 "$TMPD/guest.paq" bootfs.paq \
     || err "iso-builder failed"
 ISO="$TMPD/boot.iso"
