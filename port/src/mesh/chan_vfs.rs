@@ -2066,6 +2066,21 @@ impl ExportVfs for ChanVfs {
         self.attach_fid_state(fid)
     }
 
+    /// A 9P clone — the walk with no name.  The session records `new_fid`
+    /// and asks the backend for it here.  The trait's default only answers
+    /// the qid, which is right for a backend that knows objects by qid;
+    /// this one knows fids, so a clone it did not make is refused as
+    /// `mesh: bad fid` by the next request that names it.
+    fn clone_fid(
+        &mut self,
+        from_fid: u32,
+        new_fid: u32,
+        qid: &Qid,
+    ) -> core::result::Result<Qid, &'static str> {
+        self.check_fid_qid(from_fid, qid)?;
+        self.clone_fid(from_fid, new_fid)
+    }
+
     fn walk_fid(
         &mut self,
         fid: u32,
@@ -3265,6 +3280,18 @@ impl ExportVfs for MeshNamespaceVfs {
             return Err("mesh: reserved synthetic qid collision");
         }
         Ok(qid)
+    }
+
+    /// The session's clone reaches the projection here: a backend fid
+    /// clones to a backend fid, a synthetic one to a synthetic one.
+    fn clone_fid(
+        &mut self,
+        from_fid: u32,
+        new_fid: u32,
+        qid: &Qid,
+    ) -> core::result::Result<Qid, &'static str> {
+        self.check_fid_qid(from_fid, qid)?;
+        self.clone_fid(from_fid, new_fid)
     }
 
     fn walk_fid(
@@ -5460,6 +5487,93 @@ mod tests {
                 close: ops.close,
             }
         }
+    }
+
+    /// The canonical gate's red (2026-12-30): the kernel client creates
+    /// through a clone of its directory's fid — a walk with no name — and
+    /// the next request names the clone.  The session clones through the
+    /// trait's three-argument `clone_fid`; the backend's own clone was not
+    /// reached through it, so the session knew the fid and the backend did
+    /// not, and the create was refused `mesh: bad fid`.
+    #[test]
+    fn a_clone_through_the_trait_is_a_fid_the_backend_can_create_through() {
+        use crate::dat::*;
+        let root = test_export_device::attach(b"").expect("test root");
+        let slash = root.dup();
+        let dot = root.dup();
+        let pg = StdArc::new(Lock::new("chan-vfs-clone", Pgrp::new()));
+        let mut vfs = ChanVfs::from_parts(root, slash, dot, StdArc::clone(&pg), Vec::new(), true);
+        let root_qid = vfs.attach_fid(1, b"").expect("root fid");
+        let cloned = ExportVfs::clone_fid(&mut vfs, 1, 2, &root_qid).expect("the clone");
+        assert_eq!(cloned.path, root_qid.path);
+        assert!(vfs.contains_fid(2), "the backend holds the clone");
+        let made = vfs
+            .create_fid(2, &root_qid, b"made", 0o600, ORDWR as u8, OpenFormat::Ascii)
+            .expect("create through the clone");
+        assert_eq!(made.typ & QTDIR, 0, "a file, not a directory");
+        // A clone is independent of its source: the directory's fid walks on.
+        let walked = vfs.walk_fid(1, &root_qid, 3, b"made").expect("the directory walks on");
+        assert_eq!(walked.path, made.path);
+        // An unknown source, or a fid in use, is refused as every operation is.
+        assert_eq!(
+            ExportVfs::clone_fid(&mut vfs, 9, 4, &root_qid).err(),
+            Some("mesh: bad fid")
+        );
+        assert_eq!(
+            ExportVfs::clone_fid(&mut vfs, 1, 3, &root_qid).err(),
+            Some("mesh: fid already in use")
+        );
+        assert!(!vfs.contains_fid(4));
+    }
+
+    /// The same clone through the projection: a backend fid clones to a
+    /// backend fid the next request can name, a synthetic one to a
+    /// synthetic one.
+    #[test]
+    fn telemetry_clone_keeps_a_backend_fid_a_backend_fid_and_a_synthetic_one_synthetic() {
+        use crate::dat::*;
+        let (mnt, mutations) = mock_mnt();
+        let mut root_chan =
+            crate::devmnt::attach_as(&mnt, b"alice", b"").expect("attach mock root");
+        root_chan.dev = DEV_SD;
+        root_chan.path = b"#S/test-export".to_vec();
+        let inner = ChanVfs::standalone(root_chan, true).expect("inner");
+        let caller = MeshStatsCaller::verified(VerifiedIdentity::domain_member(
+            0,
+            Uid::new(1001).unwrap(),
+            Uid::new(1001).unwrap(),
+            9,
+        ));
+        let mut vfs = MeshNamespaceVfs::new(inner, caller, Some(mesh_policy(9)));
+        let root = vfs.attach_fid(1, b"").expect("root");
+        let net = vfs.walk_fid(1, &root, 2, b"net").expect("real net");
+        let mesh_dir = vfs.walk_fid(2, &net, 3, b"mesh").expect("synthetic mesh");
+
+        let net_clone = ExportVfs::clone_fid(&mut vfs, 2, 6, &net).expect("clone of a backend fid");
+        assert_eq!(net_clone.path, net.path);
+        assert!(!vfs.is_synthetic_fid(6));
+        assert!(vfs.inner().contains_fid(6), "the backend holds the clone");
+        let mesh_again = vfs.walk_fid(6, &net_clone, 7, b"mesh").expect("walk from the clone");
+        assert!(vfs.is_synthetic_fid(7));
+        assert!(mesh_again.path == VNET_MESH);
+
+        let mesh_clone = ExportVfs::clone_fid(&mut vfs, 3, 8, &mesh_dir).expect("clone of a synthetic fid");
+        assert!(mesh_clone.path == VNET_MESH);
+        assert!(vfs.is_synthetic_fid(8));
+        let stats = vfs.walk_fid(8, &mesh_clone, 9, b"stats").expect("walk from the synthetic clone");
+        vfs.open_fid(9, &stats, OREAD as u8, OpenFormat::BINARY_V1).expect("open stats");
+        assert_eq!(
+            ExportVfs::clone_fid(&mut vfs, 2, 7, &net).err(),
+            Some("mesh: fid already in use")
+        );
+        assert_eq!(mutations.load(AtomicOrdering::SeqCst), 0);
+        vfs.clunk_fid(9, &stats);
+        vfs.clunk_fid(8, &mesh_clone);
+        vfs.clunk_fid(7, &mesh_again);
+        vfs.clunk_fid(6, &net_clone);
+        vfs.clunk_fid(3, &mesh_dir);
+        vfs.clunk_fid(2, &net);
+        vfs.clunk_fid(1, &root);
     }
 
     #[test]
