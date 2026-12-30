@@ -138,7 +138,15 @@ use drivers::simplefb::SimpleFbConfig;
 use drivers::usb_hid::{MouseSample, XhciHidHost};
 #[cfg(any(test, feature = "drv-usb-hid"))]
 use drivers::ohci::OhciHidHost;
-#[cfg(any(test, feature = "drv-usb-hid"))]
+// The USB host bring-up below (PHY, EHCI/OHCI companions, xHCI) programs
+// the CRU/PMU through `drivers::rk3588_display_clk`, which `drivers`
+// provides only with the display features.  The cluster is therefore
+// gated on `drv-usb-hid` AND a display feature: without the latter none
+// of it compiles or runs (the plain orangepi5pro configs).
+#[cfg(any(
+    test,
+    all(feature = "drv-usb-hid", any(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))
+))]
 use drivers::rk3588_display_clk as dispclk;
 
 #[cfg(any(
@@ -1262,7 +1270,10 @@ fn usb_wait_us(us: u32) {
     let _ = us;
 }
 
-#[cfg(any(test, feature = "drv-usb-hid"))]
+#[cfg(any(
+    test,
+    all(feature = "drv-usb-hid", any(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))
+))]
 fn usb_cru_gate_on(cru: &Mmio, con: usize, bit: u32) {
     let reg = dispclk::cru_clkgate_con(con);
     let mask = 1u32 << bit;
@@ -1278,7 +1289,10 @@ fn usb_cru_gate_on(cru: &Mmio, con: usize, bit: u32) {
     }
 }
 
-#[cfg(any(test, feature = "drv-usb-hid"))]
+#[cfg(any(
+    test,
+    all(feature = "drv-usb-hid", any(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))
+))]
 fn usb_pmu1_gate_on(cru: &Mmio, con: usize, bit: u32) {
     let reg = dispclk::PMU1_CRU_OFFSET + 0x800 + con * 4;
     let mask = 1u32 << bit;
@@ -1294,7 +1308,10 @@ fn usb_pmu1_gate_on(cru: &Mmio, con: usize, bit: u32) {
     }
 }
 
-#[cfg(any(test, feature = "drv-usb-hid"))]
+#[cfg(any(
+    test,
+    all(feature = "drv-usb-hid", any(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))
+))]
 fn usb_reset_ctl(cru: &Mmio, reg: usize, bit: u32, assert: bool) {
     let mask = 1u32 << bit;
     let val = if assert { mask } else { 0 };
@@ -1331,7 +1348,10 @@ const USBDP_24M_SEQ: &[(u32, u32)] = &[
     (0x0a64, 0xa8), (0x1a3c, 0xd0), (0x1a44, 0xd0), (0x1a48, 0x01), (0x1a4c, 0x0d), (0x1a54, 0xe0), (0x1a5c, 0xe0), (0x1a64, 0xa8),
 ];
 
-#[cfg(any(test, feature = "drv-usb-hid"))]
+#[cfg(any(
+    test,
+    all(feature = "drv-usb-hid", any(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))
+))]
 fn init_usb2_host_phy(cru: &Mmio, grf: &Mmio, rst_reg: usize, rst_bit: u32) {
     grf.write32(0x0008, dispclk::hiword_update(0, 1 << 13, 0));
     usb_reset_ctl(cru, rst_reg, rst_bit, true);
@@ -1347,7 +1367,10 @@ fn init_usb2_host_phy(cru: &Mmio, grf: &Mmio, rst_reg: usize, rst_bit: u32) {
     usb_wait_us(2_000);
 }
 
-#[cfg(any(test, feature = "drv-usb-hid"))]
+#[cfg(any(
+    test,
+    all(feature = "drv-usb-hid", any(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))
+))]
 fn init_usb_host_phy() {
     let Ok(cru) = map_block("cru-usb", dispclk::CRU_BASE, dispclk::CRU_SIZE) else {
         println!("orangepi5pro: usb phy: cru map failed");
@@ -1807,7 +1830,10 @@ pub fn usb_kbd_pending() -> bool {
     false
 }
 
-#[cfg(any(test, feature = "drv-usb-hid"))]
+#[cfg(any(
+    test,
+    all(feature = "drv-usb-hid", any(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))
+))]
 fn init_ohci_hosts() {
     if OHCI_INITIALIZED.swap(true, Ordering::AcqRel) {
         return;
@@ -1938,7 +1964,8 @@ fn init_dwc3_host(mmio: &Mmio) {
     all(
         feature = "drv-xhci",
         feature = "drv-usb-hid",
-        feature = "drv-rk3588-soc"
+        feature = "drv-rk3588-soc",
+        any(feature = "drv-vop2", feature = "drv-rockchip-hdmi")
     )
 ))]
 fn init_xhci(dt: &DeviceTree) {
@@ -2792,7 +2819,8 @@ fn probe_sdio_wifi_prep(_ctx: &mut (), dt: &DeviceTree<'_>, _node: usize) -> por
     all(
         feature = "drv-xhci",
         feature = "drv-usb-hid",
-        feature = "drv-rk3588-soc"
+        feature = "drv-rk3588-soc",
+        any(feature = "drv-vop2", feature = "drv-rockchip-hdmi")
     )
 ))]
 fn probe_xhci(_ctx: &mut (), dt: &DeviceTree<'_>, _node: usize) -> port::Result<()> {
@@ -2879,7 +2907,8 @@ const FDT_DRIVERS: &[FdtDriver<()>] = &[
         all(
             feature = "drv-xhci",
             feature = "drv-usb-hid",
-            feature = "drv-rk3588-soc"
+            feature = "drv-rk3588-soc",
+            any(feature = "drv-vop2", feature = "drv-rockchip-hdmi")
         )
     ))]
     FdtDriver {
