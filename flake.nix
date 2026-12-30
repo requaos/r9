@@ -1817,14 +1817,15 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-cpu-session-x64";
           };
-          # Canonical export/rexec two-guest fixture gate (x86_64 QEMU
-          # stream venue); fresh fixture material is staged per run and no
+          # Canonical export/rexec two-guest fixture gate on Fossil roots
+          # (x86_64 QEMU stream venue, through the launch base): the cpu
+          # manifest's tree no longer fits the kernel's boot-module stash as
+          # an ISO module.  Fresh fixture material is staged per run; no
           # legacy CPU-session script is reused.
           boot-r9-canonical-export-rexec-x64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-canonical-export-rexec-x64" ./nix/gates/canonical-export-rexec-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_VM="${self.packages.${system}.r9-vm}/bin/r9-vm"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-canonical-export-rexec-x64";
           };
         }

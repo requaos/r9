@@ -1,53 +1,38 @@
-# Shared expect helpers for the canonical export/rexec two-guest fixture.
-# Driver text enters only public paths and markers; secrets live in the
-# per-run guest image staged from the private fixture directory.
+# Shared procs for the canonical export/rexec tails (the two guests' launch-base
+# drivers).  Driver text enters only public paths and markers; secrets live in
+# the per-run root image, staged from the private fixture directory.
 
-proc ce_qemu_args {tag mac server} {
-    global env
-    set name $tag
-    if {[info exists env(R9_RUN_TAG)]} {
-        set name "$tag-$env(R9_RUN_TAG)"
-    }
-    set args [list -M $env(R9_MACHINE) -cpu $env(R9_CPU) -smp 2 -m 1024M \
-        -accel $env(R9_ACCEL)]
-    lappend args -netdev "stream,id=mesh0,server=$server,addr.type=unix,addr.path=$env(R9_MESH_SOCK)"
-    lappend args -device "virtio-net-pci-non-transitional,netdev=mesh0,mac=$mac"
-    lappend args -cdrom $env(R9_ISO) -nographic -name $name
-    return $args
-}
-
-proc ce_stage {who name pattern} {
-    global expect_out
-    expect {
-        -re $pattern { puts stderr "$who: ok $name" }
-        -re {ce-[ab]: FAIL [^\r\n]+} {
-            puts stderr "$who: guest refusal $expect_out(0,string)"
-            exit 1
-        }
-        -re {panic|Unhandled interrupt|uart16550: WARNING: RX byte loss} {
-            puts stderr "$who: panic or UART RX loss"
-            exit 1
-        }
-        timeout {
-            puts stderr "$who: TIMEOUT $name"
-            exit 1
-        }
-        eof {
-            puts stderr "$who: EOF $name"
-            exit 1
-        }
+# The legacy fields no capture may show (the ISO gate's evidence check).
+proc ce_capture_clean {who path} {
+    set fh [open $path r]
+    set data [read $fh]
+    close $fh
+    if {[regexp {capuse|factotum_rpc=|required_groups=} $data]} {
+        fail "$who-capture" "a legacy field or capuse appears in $path"
     }
 }
 
-proc ce_wait_file {who path limit} {
-    set waited 0
-    while {![file exists $path]} {
-        after 500
-        catch { expect -timeout 0 -re {.+} }
-        incr waited
-        if {$waited > $limit} {
-            puts stderr "$who: TIMEOUT waiting for $path"
-            exit 1
-        }
+# Run one mode of the guest's rc script and wait for its marker.
+proc ce_b_run {mode marker} {
+    send "/amd64/bin/rc /is4/canonical-export-rexec-guest-b.rc $mode\r"
+    mesh_stage B $mode $marker
+}
+
+# Ask node A for a phase (the phase's argument is the request file's text) and
+# wait until A has answered it.
+proc ce_a_phase {name {arg ""}} {
+    global env phase_seq
+    incr phase_seq
+    set dir $env(R9_PHASE_DIR)
+    set key "${name}--${phase_seq}"
+    set req "$dir/request-$key"
+    set fh [open "$req.tmp" w]
+    if {$arg ne ""} {
+        puts -nonewline $fh $arg
+    }
+    close $fh
+    file rename -force "$req.tmp" $req
+    if {![wait_file "$dir/done-$key"]} {
+        fail "phase-$name" "stopped while waiting for node a's phase $name"
     }
 }

@@ -1,0 +1,50 @@
+# Node A of the canonical export/rexec fixture: the exporting guest.  Setup,
+# then every phase node B asks for through the run directory, until stop.
+# (The ISO gate's canonical-export-rexec-a.expect as a launch-base tail: the
+# prelude boots the Fossil root; the procedure is /is4/canonical-export-rexec-
+# guest-a.rc's.)
+source [file join [file dirname [info script]] l2-common.tcl]
+source [file join [file dirname [info script]] canonical-export-rexec-common.tcl]
+fail_on {panic}
+fail_on {uart16550: WARNING: RX byte loss}
+fail_on {ce-a: FAIL [^\r\n]+}
+
+proc tail_main {boot} {
+    global env
+    start_progress A "$env(R9_A_LOG).stages"
+
+    fresh_prompt prompt
+    puts stderr "A: ok prompt"
+    send "/amd64/bin/rc /is4/canonical-export-rexec-guest-a.rc setup\r"
+    mesh_stage A setup {ce-a: SETUP-OK}
+    exec touch $env(R9_A_READY)
+
+    # B drops request-<phase>[--<n>] here, the phase's argument as the file's
+    # text; each is answered in turn and renamed done-.
+    set phase_dir $env(R9_PHASE_DIR)
+    file mkdir $phase_dir
+    while {![file exists $env(R9_STOP)]} {
+        foreach req [glob -nocomplain -directory $phase_dir request-*] {
+            set key [string range [file tail $req] 8 end]
+            set name $key
+            set mark [string first "--" $key]
+            if {$mark >= 0} {
+                set name [string range $key 0 [expr {$mark - 1}]]
+            }
+            set fh [open $req r]
+            set arg [string trim [read $fh]]
+            close $fh
+            if {$arg eq ""} {
+                send "/amd64/bin/rc /is4/canonical-export-rexec-guest-a.rc phase $name\r"
+            } else {
+                send "/amd64/bin/rc /is4/canonical-export-rexec-guest-a.rc phase $name $arg\r"
+            }
+            mesh_stage A phase-$name "ce-a: PHASE-$name-OK"
+            file rename -force $req "$phase_dir/done-$key"
+        }
+        after 300
+        catch { expect -timeout 0 -re {.+} }
+    }
+    drain_until_stop 1
+    ce_capture_clean A $env(R9_A_LOG)
+}

@@ -1,0 +1,52 @@
+# Node B of the canonical export/rexec fixture: the importing guest.  Mounts
+# A's export, then checks the writable export, live namespace isolation, the
+# multi-client rebind, rexec (stdio, concurrent, unauthorized) and the
+# revocation ladder, asking A for a phase between the steps; the last stage
+# is the negative check.  (The ISO gate's canonical-export-rexec-b.expect as
+# a launch-base tail; A is the background node, so this guest boots once A's
+# setup has answered.)
+source [file join [file dirname [info script]] l2-common.tcl]
+source [file join [file dirname [info script]] canonical-export-rexec-common.tcl]
+fail_on {panic}
+fail_on {uart16550: WARNING: RX byte loss}
+fail_on {ce-b: FAIL [^\r\n]+}
+
+proc tail_main {boot} {
+    global env phase_seq
+    set phase_seq 0
+    start_progress B "$env(R9_B_LOG).stages"
+    file mkdir $env(R9_PHASE_DIR)
+
+    fresh_prompt prompt
+    puts stderr "B: ok prompt"
+    ce_b_run setup {ce-b: SETUP-OK}
+    ce_b_run export-initial {ce-b: EXPORT-OK}
+    ce_a_phase mutate
+    ce_b_run export-after-mutate {ce-b: ISOLATION-OK}
+    ce_b_run clients-rebind-ok {ce-b: CLIENTS-REBIND-OK}
+    ce_b_run rexec-io {ce-b: REXEC-IO-OK}
+    ce_b_run rexec-concurrent {ce-b: REXEC-CONCURRENT-OK}
+    ce_b_run rexec-unauthorized {ce-b: UNAUTH-OK}
+    ce_a_phase check-absent /tmp/rexec-unauthorized-spawned
+    ce_b_run start-parent-active {ce-b: PARENT-ACTIVE-OK}
+    ce_b_run start-leaf-active {ce-b: LEAF-ACTIVE-OK}
+    ce_a_phase publish successor-quota
+    ce_b_run quota {ce-b: QUOTA-OK}
+    ce_a_phase publish successor-demote
+    ce_b_run demote {ce-b: DEMOTE-OK}
+    ce_a_phase publish revocation-leaf
+    ce_b_run check-leaf-revoked {ce-b: REV-LEAF-OK}
+    ce_a_phase check-kill /tmp/rexec-leaf-active
+    ce_a_phase publish revocation-parent
+    ce_b_run check-parent-revoked {ce-b: REV-PARENT-OK}
+    ce_a_phase check-kill /tmp/rexec-parent-active
+    ce_a_phase publish revocation-uid
+    ce_b_run check-uid-revoked {ce-b: REV-UID-OK}
+    ce_a_phase check-absent /tmp/rexec-uid-spawned
+    ce_b_run negative-legacy {ce-b: NEGATIVE-OK}
+    send "exit\r"
+    after 1000
+    ce_capture_clean B $env(R9_B_LOG)
+    ce_capture_clean B $env(R9_A_LOG)
+    puts stderr "CANONICAL-EXPORT-REXEC-PASS"
+}
