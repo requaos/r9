@@ -33,7 +33,10 @@ const GPIO_PUP_PDN_CNTRL_REG0: u32 = GPIO + 0xe4;
 // UARTEN clear; qemu pre-configures the PL011).
 // Orange Pi 5 Pro: nothing -- U-Boot already set uart2 to 1.5 Mbps; the
 // early putc writes its THR directly.
-#[cfg(any(platform = "raspi3b", platform = "raspi4b"))]
+// Any build without a platform cfg (the crate's default features, which
+// `cargo xtask check` compiles) takes the raspi variants, as it did before
+// the Orange Pi split them off.
+#[cfg(not(any(platform = "virt", platform = "orangepi5pro")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn init_early_uart() {
     // Calculate the baudrate to be inserted into AUX_MU_BAUD
@@ -101,7 +104,9 @@ pub extern "C" fn init_early_uart() {}
 // DR (offset 0x00).
 // Orange Pi 5 Pro: DW-APB uart2 at 0xFEB50000 (reg-shift 2) -- poll LSR
 // bit5 (THRE), then write THR.  U-Boot left uart2 running at 1.5 Mbps.
-#[cfg(any(platform = "raspi3b", platform = "raspi4b"))]
+// The raspi variants also serve a build with no platform cfg (see
+// `init_early_uart` above).
+#[cfg(not(any(platform = "virt", platform = "orangepi5pro")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn init_early_uart_putc(b: u8) {
     // SAFETY: the raspi miniuart's fixed MMIO addresses, identity-mapped
