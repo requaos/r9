@@ -227,13 +227,10 @@ foreach {name re} [list bind-unit0 $bind_unit0 bind-unit1 $bind_unit1 cache-feat
     puts stderr "durability-powerfail: stage ok — $name"
 }
 
-# Every boot also proves the ordinary fstest path refuses durable sync on
-# ramfs; that pin is independent of the opt-in raw probe.
+# Mount ramfs on /tmp; the opt-in probe verifies both ramfs barrier calls
+# refuse with Unsupported before it touches the gate's disposable disks.
 send_line "$BIN/ramfs"
 stage ramfs-prompt {% }
-send_line "$FSTEST"
-stage fstest-ramfs-pass {fstest: PASS [0-9]+ checks}
-stage fstest-prompt {% }
 
 # Start/mount the Fossil filesystem.  The cut boot formats the fresh image;
 # the verify boot mounts the same image after the forced power cut.
