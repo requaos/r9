@@ -1,11 +1,11 @@
 # Plan 06-19 — Replicated `domstate` State Machine, Authenticated Service, Static Deployment & Serving-Node Client (`DIST-17`, `DIST-20`)
 
-**Status (2026-12-31): HOST STATE-MACHINE/CLIENT IMPLEMENTATION AND AARCH64 HVF FOUR-VM LIVE GATE IMPLEMENTED; HOST/BUILD VERIFICATION AND LIVE A64 GATE GREEN TWICE CONSECUTIVELY. x86_64 KVM VENUE DEFERRED TO OWNER. `DIST-17`/`DIST-20` remain unticked for 06-24 closure; no push; owner review required before dependent work.**
+**Status (2026-12-31): HOST STATE-MACHINE/CLIENT IMPLEMENTATION AND AARCH64 HVF FOUR-VM LIVE GATE IMPLEMENTED; HOST/BUILD VERIFICATION AND LIVE A64 GATE GREEN TWICE CONSECUTIVELY; x86_64 KVM FOUR-VM GATE PASSED TWICE ON THE OWNER'S VENUE (see `06-X64-KVM-HANDOFF.md` Results). `DIST-17`/`DIST-20` remain unticked for 06-24 closure; no push; owner review required before dependent work.**
 
 - **Baseline:** `06-18` consensus core (`9cb61b68`/`f7f3107b`); branch `planning/phase-6-decisions-d17-d27` (local only, not pushed).
 - **Verified code head:** `7baa84fd` (host feature `76faa384`, backup-retention/leader-endpoint fix `75d43ca0`, live four-VM a64 gate `7baa84fd`) after rebase onto `origin/main` `d9db2a35`, absorbing completed `06-15` work; docs commit follows.
 - **Plan/contract:** `06-19-PLAN.md`, `06-19-RED.log`.
-- **Evidence tier:** host tests/builds plus live aarch64 HVF QEMU four-guest gate (three replica guests + serving-node client guest over vde L2, Noise-authenticated framed TCP, signed static membership/credentials/CRL, per-replica virtio-blk durable disks). x86_64 live gate is skipped on this `aarch64-darwin` venue (owner KVM run later).
+- **Evidence tier:** host tests/builds plus live aarch64 HVF and x86_64 KVM QEMU four-guest gates (three replica guests + serving-node client guest over vde L2, Noise-authenticated framed TCP, signed static membership/credentials/CRL, per-replica virtio-blk durable disks). The x86_64 KVM gate passed twice on 2026-12-31 (`06-X64-KVM-HANDOFF.md` Results).
 
 ## Delivered artifacts
 
@@ -59,14 +59,14 @@ Additional host checks at the same source state:
 ## Live gate results
 
 - **a64 four-VM gate:** **PASSED twice consecutively at `7baa84fd`** — `nix run .#boot-r9-domstate-a64` exited 0 in both runs (`.../opencode/domstate-live-a64-final-{1,2}.log`; captures retained under `target/gates/domstate-a64/`). The gate booted three replica guests + one serving-node client guest over vde L2 with each replica on its own virtio-blk disk. Markers observed in the client live log: `discovery-outage persisted-endpoints ok`, `follower-redirect ok`, `forbidden-scope refused ok`, `leader <idx>`, `probe ok`, `quorum-write ok`, `fill ok`, `compaction-triggered ok`, `snapshot-catchup ok`, `noquorum-refusal ok`, `idempotent-retry ok`, `new-leader-write ok`, `detached-adoption ok`, `migration-retry ok`, `PASS`. It exercised a service-family stop/restart in the guest (reopen of the same durable raw disk; the VM and network stayed up), snapshot catch-up after 1,025 committed commands triggered compaction, leader-change retry returning the byte-identical stored reply, one-replica no-quorum refusal, detached low-HWM refusal/backup/adoption, and migration prepare/commit/abort retry and precondition refusal. No LIVE_SWAP acceptance or `migd` wiring is claimed.
-- **x64 four-VM gate:** **SKIPPED on this host** — `boot-r9-domstate-x64` is exposed only on `x86_64-linux`; this host is `aarch64-darwin`. The x64 four-VM gate is now implemented over the q35 chain ISO and wired in the flake; the owner will run it on the x86_64 KVM host. Log: `.../opencode/wave8-gate-x64-unavailable.log`.
+- **x64 four-VM gate:** **PASSED twice on the x86_64 Linux KVM venue (2026-12-31, `e3810548`, `R9_ACCEL=kvm`)** with all live markers through `PASS`. Captures: `target/gates/ds-x64/run{1,2}/` (short `R9_GATE_OUT`; the vde socket path limit is noted in `06-X64-KVM-HANDOFF.md`). The gate fix (`e3810548`) stages the `rm` alias the replica-restart stop-file cleanup needs; details in `06-X64-KVM-HANDOFF.md` Results.
 
 ## Deviations, limitations and remaining work
 
-- **x64 live gate awaiting venue:** `nix/gates/domstate-x64.sh` is implemented with the shared four-VM expect driver and q35 ISO build, but cannot run on this `aarch64-darwin` host; validate it twice on the owner's x86_64 KVM venue.
+- **x64 live gate:** `nix/gates/domstate-x64.sh` (shared four-VM expect driver, q35 ISO build) passed twice on the x86_64 KVM venue on 2026-12-31 (`e3810548`); the `rm` staging fix and the vde socket-path length limit are recorded in `06-X64-KVM-HANDOFF.md`.
 - **a64 gate venue note:** the four replica/client VMs run under HVF; kill/restart is a service-family stop/restart in the guest with durable raw-disk reopen (not a QEMU power-cut; QEMU power-cut durability is Wave 6 evidence). CI wiring for the new live gate is still optional/remaining; `.github/workflows/gates.yml` was not changed in this stop.
 - **`xtask/src/test9p.rs` unchanged:** no new port integration test file was assigned to `06-19`; the `port` checkpoint seam has a unit test run by `cargo xtask test`. `06-20` explicitly owns registering `domain_quota` in `PORT_TESTS`. `test-9p` remains 976 passed.
-- **x64 venue:** unavailable on this `aarch64-darwin` host; `boot-r9-domstate-x64` is wired and ready for the owner's x86_64 KVM run.
+- **x64 venue:** the x86_64 KVM venue results are in `06-X64-KVM-HANDOFF.md`; `boot-r9-domstate-x64` passed twice there.
 - **Contract closure:** `DIST-17` and `DIST-20` remain unticked until `06-24`; stop for owner review.
 
 No AI/Claude co-author trailer; branch is not pushed.

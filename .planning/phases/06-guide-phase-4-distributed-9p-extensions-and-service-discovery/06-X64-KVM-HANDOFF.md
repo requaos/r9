@@ -33,3 +33,40 @@
 - `boot-r9-domstate-x64` uses the same `gates/mesh/four-vm-domstate.expect` driver as the a64 gate with `/amd64/bin/domstate`, q35 ISO boot, vde L2, and three per-replica raw virtio-blk disks.
 - The a64 gate (`boot-r9-domstate-a64`) was proven twice under HVF on the `aarch64-darwin` host; the x64 script has not been run on this host because the flake exposes `boot-r9-domstate-x64` only on `x86_64-linux`.
 - Report results/log paths; keep `DIST-17`/`DIST-20` unticked until `06-24` closure.
+
+## Results (2026-12-31, native x86_64 Linux KVM venue)
+
+All four gates passed twice consecutively from the clean branch checkout
+(`e3810548`; apps built from the committed tree, `R9_ACCEL=kvm`):
+
+- **06-17 `boot-r9-durability-powerfail-x64`:** PASS twice, 16 data rows per run
+  (`writeback`/`writethrough` × 8 cutpoints). Captures:
+  `target/gates/x64-kvm-final-2026-12-31/durability-powerfail-x64/run{1,2}/`.
+- **06-23 `boot-r9-mesh-multipath-x64`:** PASS twice with every required marker
+  (`offer=0x27 routes=2` on both nodes, round-robin, affinity, failover
+  `route=1->0 inner=identical`, metadata-control primary, `BYTES-OK`, `MP-OK`).
+  Captures: `target/gates/x64-kvm-final-2026-12-31/mesh-multipath-x64/run{1,2}/`.
+- **06-19 `boot-r9-domstate-x64`:** PASS twice with all live markers through
+  `PASS`. Captures: `target/gates/ds-x64/run{1,2}/`.
+- **Optional `boot-r9-mesh-two-vm-x64`:** PASS twice.
+  Captures: `target/gates/x64-kvm-final-2026-12-31/mesh-two-vm-x64/run{1,2}/`.
+
+Fixes committed on the branch before the final runs:
+
+- `59a124fc` `fix(devmnt): adopt the post-write lease revoke when a fenced sync races it` — the
+  durability gate hit `durability FAIL stale lease generation` at the `before-intent` cutpoint
+  when `Tsync` reached the server ahead of the `Tlease_revoke` that follows a leased write's
+  reply. The barrier now waits for/adopts the revoke and retries at its generation; a host test
+  with a scripted server pins the race.
+- `e3810548` `fix(gates): run the x64 multipath and domstate gates on the chain image` — the
+  domstate gate stages `rm` for the replica-restart stop file; the multipath gate invites the
+  fixture client with `cpu_access,compute,import` (the projected policy groups) and stages
+  `cp`/`hcmp`; the shared multipath driver uses `R9_IMAGE_ARCH` instead of hard-coded `/arm64`
+  paths.
+
+Venue note: the domstate gate's vde socket path must stay short. With a nested
+`R9_GATE_OUT` (`target/gates/x64-kvm-final-2026-12-31/domstate-x64/run1/run.XXXXXX/vde.ctl`,
+99 bytes) QEMU 11.1.2 aborted all replicas at boot with `*** buffer overflow detected ***`;
+the same gate passes from `target/gates/ds-x64/run{1,2}/` (68-byte socket path).
+
+`DIST-17`/`DIST-20` remain unticked until `06-24` closure.

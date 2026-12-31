@@ -1,6 +1,6 @@
 # Plan 06-23 — Certified BulkPage Multipath over Existing `mesh_route` (`DIST-21`)
 
-**Status (2026-12-31): HOST/BUILD VERIFICATION GREEN TWICE AND a64 MULTIPATH LIVE GATE GREEN TWICE CONSECUTIVELY AT REBASED HEAD; x64 MULTIPATH LIVE GATE SKIPPED ON THIS HOST. `DIST-21` remains unticked for 06-24 closure. No push; owner review required.**
+**Status (2026-12-31): HOST/BUILD VERIFICATION GREEN TWICE AND a64 MULTIPATH LIVE GATE GREEN TWICE CONSECUTIVELY AT REBASED HEAD; x64 MULTIPATH LIVE GATE PASSED TWICE ON THE x86_64 KVM VENUE (see `06-X64-KVM-HANDOFF.md` Results). `DIST-21` remains unticked for 06-24 closure. No push; owner review required.**
 
 - **Baseline:** `58289e55` (owner-approved 06-16 contract freeze); branch now also carries `origin/main` through `9d477937` (CI/gate, refusal-log, and loopback-user fixes).
 - **Verified head:** `a0babd26` on `planning/phase-6-decisions-d17-d27` (rebased onto `9d477937`; not pushed).
@@ -57,13 +57,13 @@ nix run .#boot-r9-mesh-two-vm-stream-a64
 
 Two consecutive passes at `a0babd26` (`.../opencode/mesh-stream-a64-rebased-final-{1,2}.log`; captures under `target/gates/mesh-two-vm-stream-a64/`). This gate exercises the existing single-path certified mount/exec path over the L2 stream venue; it does not negotiate/claim certified BulkPage multipath and is not evidence for `DIST-21`.
 
-### Multipath x64 — SKIPPED / UNRUN on this host
+### Multipath x64 — PASSED twice on the KVM venue (2026-12-31)
 
 ```sh
 nix run .#boot-r9-mesh-multipath-x64
 ```
 
-Not run: this host is `aarch64-darwin` and the x64 gate/ISO-builder app is defined only in the `x86_64-linux` flake section. Run twice on an x86_64-linux/KVM host before closure; no x64 multipath result is claimed. `nix run .#boot-r9-mesh-two-vm-x64` is likewise SKIPPED on this host.
+Passed twice consecutively from the clean branch checkout (`e3810548`, `R9_ACCEL=kvm`) with all five required markers on the client and the server offer line, `STREAM-DONE`, `BYTES-OK` and `MP-OK` (captures: `target/gates/x64-kvm-final-2026-12-31/mesh-multipath-x64/run{1,2}/`). The gate fixes are in `e3810548`: the fixture client is invited with the projected policy groups (`cpu_access,compute,import`; a gid-0-only credential failed `bind_certified`), `cp`/`hcmp` are staged into the chain image, and the shared driver uses `R9_IMAGE_ARCH`. The optional `boot-r9-mesh-two-vm-x64` also passed twice. Details in `06-X64-KVM-HANDOFF.md` Results.
 
 No physical-hardware, minimega, or external-network evidence is claimed. Host `MeshPeer`/`RouteTable` tests are host evidence only; reliable ordered TCP was never reported as multipath.
 
@@ -71,6 +71,6 @@ No physical-hardware, minimega, or external-network evidence is claimed. Host `M
 
 - Host/build invariants proved: exact `0x27` offer/closure, required-mount fail-closed on missing features/datagram/routes, round-robin/affinity/failover over authenticated routes, identical sealed inner packets with fresh outer shim, shared replay/retention limits, duplicate-inner rejection, and Metadata/Control staying on the primary route.
 - Live a64 evidence proves the production UDP carrier/mount path negotiates two authenticated endpoints, keeps Metadata/Control primary, fails over `route=1->0` on secondary drop, completes the mid-transfer stream, and preserves application bytes. It does not claim physical-hardware or x64 venues.
-- Remaining before `DIST-21` closure: run the x64 multipath gate twice on an x86_64-linux host (if required by the matrix), then `06-24` closes `DIST-21` after owner review. Wave 7 (`06-18`) has not been started; do not self-approve.
+- Remaining before `DIST-21` closure: the x64 multipath gate has passed twice on the x86_64 KVM venue (2026-12-31); `06-24` closes `DIST-21` after owner review. Wave 7 (`06-18`) has not been started; do not self-approve.
 
 No AI/Claude co-author trailer; branch is not pushed.

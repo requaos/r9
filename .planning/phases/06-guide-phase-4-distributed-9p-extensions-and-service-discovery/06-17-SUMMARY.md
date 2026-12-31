@@ -1,6 +1,6 @@
 # Plan 06-17 — Real File/Block Durability Barrier & Power-Fail Proof (`DIST-17`, `DIST-18`)
 
-**Status (2026-12-31): IMPLEMENTATION COMPLETE; host/build verification green twice; a64 forced QEMU power-cut gate green twice; x64 live gate SKIPPED on this aarch64-darwin host (x86_64-linux venue only). `DIST-17`/`DIST-18` remain unticked for 06-24 closure. No push; owner review required before Wave 7.**
+**Status (2026-12-31): IMPLEMENTATION COMPLETE; host/build verification green twice; a64 forced QEMU power-cut gate green twice; x64 live gate PASSED twice on the x86_64 Linux KVM venue (see `06-X64-KVM-HANDOFF.md` Results). `DIST-17`/`DIST-18` remain unticked for 06-24 closure. No push; owner review required before Wave 7.**
 
 - **Baseline:** `58289e55` (owner-approved 06-16 contract freeze).
 - **Verified head:** `a0babd26` on `planning/phase-6-decisions-d17-d27`, rebased onto `origin/main` `9d477937` (not pushed).
@@ -57,13 +57,13 @@ nix run .#boot-r9-durability-powerfail-a64
 - Cut matrix: `before-temp-data-flush`, `after-temp-flush-before-rename`, `after-rename-before-parent-sync`, `after-parent-sync`, `before-intent`, `after-intent-before-effect`, `after-effect-before-reply`, `after-reply-before-response` on both legs; every cut boot was SIGKILLed at its named cutpoint and every fresh verify boot printed `fstest: durability-recover PASS` and exited 0.
 - Raw image SHA before/after every row: `3b6a07d0d404fab4e23b6d34bc6696a6a312dd92821332385e5af7c01c421351` → `8e8b26ccd71af467e812bc0d0b3e407471ee9fa744a70f1c38410cea01e458ad` (identical across both runs).
 
-### x86_64 — SKIPPED (venue unavailable on this host)
+### x86_64 — PASSED twice on the KVM venue (2026-12-31)
 
 ```sh
 nix run .#boot-r9-durability-powerfail-x64
 ```
 
-Not run: the host is `aarch64-darwin` and the x64 flake app / ISO-builder machinery exists only under `x86_64-linux` (`flake.nix` x86_64-linux section), matching the plan's venue rule. No x86_64 QEMU power-cut result is claimed; run twice on an x86_64-linux/KVM host before closure.
+Passed twice consecutively from the clean branch checkout (`e3810548`, `R9_ACCEL=kvm`), 16 data rows per run (`writeback`/`writethrough` × 8 cutpoints). Captures: `target/gates/x64-kvm-final-2026-12-31/durability-powerfail-x64/run{1,2}/`. The first attempt hit a `durability FAIL stale lease generation` race at the `before-intent` cutpoint; fixed in `59a124fc` (devmnt adopts the post-write `Tlease_revoke` before retrying `Tsync`). Details in `06-X64-KVM-HANDOFF.md` Results.
 
 ### Evidence boundary and limitations
 
