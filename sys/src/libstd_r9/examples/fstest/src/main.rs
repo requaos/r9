@@ -145,11 +145,27 @@ fn open_no_access() -> R {
     )
 }
 
-/// `File::create` is `create(2)`; the write advances the offset.
+/// A volatile backend has no durable sync: it must refuse with Unsupported.
+fn ramfs_sync_refused(label: &str, r: io::Result<()>) -> R {
+    let err = match r {
+        Err(err) => err,
+        Ok(()) => return Err(format!("{label} on ramfs succeeded, want Unsupported")),
+    };
+    let kind = err.kind();
+    println!("fstest: {label} on ramfs: {kind:?}");
+    want(
+        kind == io::ErrorKind::Unsupported,
+        format!("{label} kind {kind:?}, want Unsupported (error: {err})"),
+    )
+}
+
+/// `File::create` is `create(2)`; the write advances the offset, and ramfs
+/// refuses both durability barriers explicitly.
 fn create_write() -> R {
     let mut file = go(File::create(FILE))?;
     go(file.write_all(TEXT.as_bytes()))?;
-    go(file.sync_all())?;
+    ramfs_sync_refused("sync_all", file.sync_all())?;
+    ramfs_sync_refused("sync_data", file.sync_data())?;
     let at = go(file.stream_position())?;
     drop(file);
     want(
@@ -669,7 +685,318 @@ fn temp_dir() -> R {
     want(dir == Path::new(ROOT), format!("{} came back, want {ROOT}", dir.display()))
 }
 
+/// A checksummed durability fixture: magic, sequence, kind, payload, FNV-1a.
+fn durability_checksum(bytes: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    for &b in bytes {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+fn durability_record(seq: u32, kind: &str, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"R9DURv1");
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&(kind.len() as u32).to_le_bytes());
+    out.extend_from_slice(kind.as_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    let sum = durability_checksum(&out);
+    out.extend_from_slice(&sum.to_le_bytes());
+    out
+}
+
+fn durability_verify(got: &[u8], expected: &[u8], what: &str) -> R {
+    want(got == expected, format!("{what}: readback differs from the written fixture"))?;
+    want(got.len() >= 4, format!("{what}: record too short"))?;
+    let body = &got[..got.len() - 4];
+    let tail = &got[got.len() - 4..];
+    let stored = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
+    want(durability_checksum(body) == stored, format!("{what}: checksum mismatch"))
+}
+
+fn durability_verify_file(path: &Path, expected: &[u8], what: &str) -> R {
+    let got = fs::read(path).map_err(|err| format!("{what}: {err}"))?;
+    durability_verify(&got, expected, what)
+}
+
+/// The opt-in durability probe: raw block WAL/record sync and Fossil-backed
+/// atomic replacement plus WAL record barriers.  Markers appear only after
+/// the preceding operation or barrier succeeded.
+struct DurabilityProbe {
+    checks: usize,
+}
+
+impl DurabilityProbe {
+    fn mark(&mut self, phase: &str) {
+        self.checks += 1;
+        println!("fstest: durability-barrier {phase}");
+    }
+
+    fn cutpoint(&self, cut: &str) {
+        println!("fstest: durability-cutpoint {cut}");
+    }
+
+    fn finish(&self) {
+        println!("fstest: durability PASS {}", self.checks);
+    }
+}
+
+const RAW_INTENT_PAYLOAD: &[u8] = b"fstest raw durability intent";
+const RAW_REPLY_PAYLOAD: &[u8] = b"fstest raw durability reply";
+const ATOMIC_PAYLOAD: &[u8] = b"fstest atomic replacement payload";
+const WAL_INTENT_PAYLOAD: &[u8] = b"fstest wal intent";
+const WAL_EFFECT_PAYLOAD: &[u8] = b"fstest wal effect";
+const WAL_REPLY_PAYLOAD: &[u8] = b"fstest wal reply";
+
+fn raw_intent_record() -> Vec<u8> {
+    durability_record(1, "raw-intent", RAW_INTENT_PAYLOAD)
+}
+
+fn raw_reply_record() -> Vec<u8> {
+    durability_record(2, "raw-reply", RAW_REPLY_PAYLOAD)
+}
+
+fn atomic_record() -> Vec<u8> {
+    durability_record(1, "atomic-temp", ATOMIC_PAYLOAD)
+}
+
+fn wal_records() -> [Vec<u8>; 3] {
+    [
+        durability_record(1, "wal-intent", WAL_INTENT_PAYLOAD),
+        durability_record(2, "wal-effect", WAL_EFFECT_PAYLOAD),
+        durability_record(3, "wal-reply", WAL_REPLY_PAYLOAD),
+    ]
+}
+
+fn read_u32_le(bytes: &[u8], at: &mut usize) -> Result<u32, String> {
+    if bytes.len() - *at < 4 {
+        return Err(format!("truncated u32 at byte {}", *at));
+    }
+    let v = u32::from_le_bytes([bytes[*at], bytes[*at + 1], bytes[*at + 2], bytes[*at + 3]]);
+    *at += 4;
+    Ok(v)
+}
+
+/// Parse one or more checksummed records; trailing or torn bytes fail closed.
+fn durability_parse(bytes: &[u8]) -> Result<Vec<(u32, String, Vec<u8>)>, String> {
+    let mut at = 0usize;
+    let mut records = Vec::new();
+    while at < bytes.len() {
+        let start = at;
+        if bytes.len() - at < 8 {
+            return Err(format!("truncated record header at byte {at}"));
+        }
+        if &bytes[at..at + 8] != b"R9DURv1" {
+            return Err(format!("bad record magic at byte {at}"));
+        }
+        at += 8;
+        let seq = read_u32_le(bytes, &mut at)?;
+        let kind_len = read_u32_le(bytes, &mut at)? as usize;
+        if kind_len > bytes.len() - at {
+            return Err(format!("truncated record kind at byte {at}"));
+        }
+        let kind = String::from_utf8(bytes[at..at + kind_len].to_vec())
+            .map_err(|_| "record kind is not UTF-8".to_string())?;
+        at += kind_len;
+        let payload_len = read_u32_le(bytes, &mut at)? as usize;
+        if payload_len > bytes.len() - at {
+            return Err(format!("truncated record payload at byte {at}"));
+        }
+        let payload = bytes[at..at + payload_len].to_vec();
+        at += payload_len;
+        let stored = read_u32_le(bytes, &mut at)?;
+        let computed = durability_checksum(&bytes[start..at - 4]);
+        if computed != stored {
+            return Err(format!(
+                "record checksum mismatch at byte {}: stored {stored:#x}, computed {computed:#x}",
+                at - 4
+            ));
+        }
+        records.push((seq, kind, payload));
+    }
+    Ok(records)
+}
+
+fn durability_expect_unsupported(label: &str, r: io::Result<()>) -> R {
+    let err = match r {
+        Err(err) => err,
+        Ok(()) => return Err(format!("{label} succeeded, want Unsupported")),
+    };
+    let kind = err.kind();
+    println!("fstest: durability {label}: {kind:?}");
+    want(
+        kind == io::ErrorKind::Unsupported,
+        format!("{label} kind {kind:?}, want Unsupported (error: {err})"),
+    )
+}
+
+fn durability_probe(raw: &str, fossil: &str) -> R {
+    let mut probe = DurabilityProbe { checks: 0 };
+
+    // (a) ramfs /tmp is volatile: both barrier methods must refuse.
+    let ramfs_path = "/tmp/fstest.durability.ramfs";
+    {
+        let mut file = go(File::create(ramfs_path))?;
+        go(file.write_all(b"fstest ramfs volatile fixture\n"))?;
+        durability_expect_unsupported("ramfs sync_all", file.sync_all())?;
+        durability_expect_unsupported("ramfs sync_data", file.sync_data())?;
+    }
+    let _ = fs::remove_file(ramfs_path);
+    probe.mark("ramfs-unsupported");
+
+    // (b) raw block path: two checksummed records, sync_all then sync_data.
+    let raw_record_1 = raw_intent_record();
+    let raw_record_2 = raw_reply_record();
+    let mut raw_all = raw_record_1.clone();
+    raw_all.extend_from_slice(&raw_record_2);
+    let mut raw_file = go(OpenOptions::new().read(true).write(true).open(raw))?;
+    go(raw_file.write_all(&raw_record_1))?;
+    go(raw_file.sync_all())?;
+    let mut got = vec![0u8; raw_record_1.len()];
+    go(raw_file.seek(SeekFrom::Start(0)))?;
+    go(raw_file.read_exact(&mut got))?;
+    durability_verify(&got, &raw_record_1, "raw sync_all readback")?;
+    probe.mark("raw-sync-all");
+    go(raw_file.seek(SeekFrom::Start(raw_record_1.len() as u64)))?;
+    go(raw_file.write_all(&raw_record_2))?;
+    go(raw_file.sync_data())?;
+    let mut got_all = vec![0u8; raw_all.len()];
+    go(raw_file.seek(SeekFrom::Start(0)))?;
+    go(raw_file.read_exact(&mut got_all))?;
+    durability_verify(&got_all, &raw_all, "raw sync_data readback")?;
+    probe.mark("raw-sync-data");
+    drop(raw_file);
+
+    // (c) Fossil-backed mount: atomic temp -> temp barrier -> rename -> parent barrier.
+    let mount = Path::new(fossil);
+    let temp = mount.join("fstest.durability.atomic.tmp");
+    let final_path = mount.join("fstest.durability.atomic");
+    let atomic_bytes = atomic_record();
+    {
+        let mut file = go(File::create(&temp))?;
+        go(file.write_all(&atomic_bytes))?;
+        probe.cutpoint("before-temp-data-flush");
+        go(file.sync_all())?;
+    }
+    durability_verify_file(&temp, &atomic_bytes, "atomic temp readback")?;
+    probe.mark("temp-data");
+    go(fs::rename(&temp, &final_path))?;
+    probe.cutpoint("after-rename-before-parent-sync");
+    {
+        let parent = go(File::open(mount))?;
+        go(parent.sync_all())?;
+    }
+    durability_verify_file(&final_path, &atomic_bytes, "atomic final readback")?;
+    probe.mark("rename-parent");
+    probe.cutpoint("before-intent");
+
+    // (d) Fossil-backed WAL: intent barrier -> effect -> reply barrier.
+    let wal_path = mount.join("fstest.durability.wal");
+    let [intent, effect, reply] = wal_records();
+    let mut wal_file = go(File::create(&wal_path))?;
+    go(wal_file.write_all(&intent))?;
+    go(wal_file.sync_all())?;
+    durability_verify_file(&wal_path, &intent, "wal intent readback")?;
+    probe.mark("intent");
+    go(wal_file.write_all(&effect))?;
+    go(wal_file.sync_all())?;
+    let mut prefix = intent.clone();
+    prefix.extend_from_slice(&effect);
+    durability_verify_file(&wal_path, &prefix, "wal effect readback")?;
+    probe.mark("effect");
+    probe.cutpoint("after-effect-before-reply");
+    go(wal_file.write_all(&reply))?;
+    go(wal_file.sync_data())?;
+    let mut whole = prefix;
+    whole.extend_from_slice(&reply);
+    durability_verify_file(&wal_path, &whole, "wal reply readback")?;
+    probe.mark("reply");
+    drop(wal_file);
+
+    probe.finish();
+    Ok(())
+}
+
+/// Independent recovery reader: validate the durable raw records and the
+/// crashed Fossil namespace/WAL fixture.  Complete old or new atomic state
+/// is valid; WAL must be a valid committed/recoverable prefix with no torn,
+/// duplicate, corrupt, or trailing record.
+fn durability_verify_fixtures(raw: &str, fossil: &str) -> R {
+    let mut checks = 0usize;
+
+    let raw_record_1 = raw_intent_record();
+    let raw_record_2 = raw_reply_record();
+    let mut raw_file = go(File::open(raw))?;
+    let mut got = vec![0u8; raw_record_1.len()];
+    go(raw_file.read_exact(&mut got))?;
+    durability_verify(&got, &raw_record_1, "recover raw intent record")?;
+    let mut got_reply = vec![0u8; raw_record_2.len()];
+    go(raw_file.read_exact(&mut got_reply))?;
+    durability_verify(&got_reply, &raw_record_2, "recover raw reply record")?;
+    checks += 2;
+
+    let mount = Path::new(fossil);
+    let final_path = mount.join("fstest.durability.atomic");
+    match fs::read(&final_path) {
+        Ok(got) => durability_verify(&got, &atomic_record(), "recover atomic final")?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("recover atomic final: {err}")),
+    }
+    checks += 1;
+
+    let wal_path = mount.join("fstest.durability.wal");
+    let wal_bytes = match fs::read(&wal_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(format!("recover wal: {err}")),
+    };
+    let parsed = durability_parse(&wal_bytes)?;
+    want(parsed.len() <= 3, format!("recover wal: {} records, want at most 3", parsed.len()))?;
+    let expected = [
+        (1u32, "wal-intent", WAL_INTENT_PAYLOAD),
+        (2u32, "wal-effect", WAL_EFFECT_PAYLOAD),
+        (3u32, "wal-reply", WAL_REPLY_PAYLOAD),
+    ];
+    for (i, (seq, kind, payload)) in parsed.iter().enumerate() {
+        let (want_seq, want_kind, want_payload) = expected[i];
+        want(
+            *seq == want_seq && kind.as_str() == want_kind && payload.as_slice() == want_payload,
+            format!("recover wal: record {i} differs from expected {want_kind}"),
+        )?;
+    }
+    checks += 1;
+    println!("fstest: durability-recover PASS {checks}");
+    Ok(())
+}
+
+fn durability_fail(what: &str) -> ! {
+    println!("fstest: durability FAIL {what}");
+    println!("fstest: FAIL durability: {what}");
+    std::process::exit(1);
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = args.first() {
+        if first == "--durability-probe" && args.len() == 3 {
+            if let Err(what) = durability_probe(&args[1], &args[2]) {
+                durability_fail(&what);
+            }
+            return;
+        }
+        if first == "--durability-verify" && args.len() == 3 {
+            if let Err(what) = durability_verify_fixtures(&args[1], &args[2]) {
+                durability_fail(&what);
+            }
+            return;
+        }
+        durability_fail(
+            "usage: fstest [--durability-probe|--durability-verify] <raw-block-path> <fossil-mount-path>",
+        );
+    }
     let checks: [(&str, fn() -> R); 32] = [
         ("open-missing", open_missing),
         ("nul-in-name", nul_in_name),
