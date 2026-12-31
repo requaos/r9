@@ -70,6 +70,43 @@ pub fn debug_spin_lock(cpu: usize) -> Option<&'static str> {
     core::str::from_utf8(bytes).ok()
 }
 
+/// Per-pid contention-park note for the wedge dump: the message a process
+/// parked on when it last called `devmnt::contention_park`.  Indexed by pid
+/// modulo the table size (a collision can only confuse a diagnostic).
+const PARK_NOTES: usize = 128;
+static PARK_PTR: [core::sync::atomic::AtomicUsize; PARK_NOTES] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; PARK_NOTES];
+static PARK_LEN: [core::sync::atomic::AtomicUsize; PARK_NOTES] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; PARK_NOTES];
+
+/// Record the contention message `pid` is parking on (empty clears it).
+pub fn set_park_note(pid: u64, note: &'static str) {
+    let i = (pid as usize) % PARK_NOTES;
+    if note.is_empty() {
+        PARK_LEN[i].store(0, Ordering::Release);
+        return;
+    }
+    let bytes = note.as_bytes();
+    PARK_PTR[i].store(bytes.as_ptr() as usize, Ordering::Relaxed);
+    PARK_LEN[i].store(bytes.len(), Ordering::Release);
+}
+
+/// The contention message `pid` is parked on right now, if any.
+pub fn debug_park_note(pid: u64) -> Option<&'static str> {
+    let i = (pid as usize) % PARK_NOTES;
+    let len = PARK_LEN[i].load(Ordering::Acquire);
+    if len == 0 {
+        return None;
+    }
+    let ptr = PARK_PTR[i].load(Ordering::Acquire) as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the pointer and length were stored from a `&'static str`.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    core::str::from_utf8(bytes).ok()
+}
+
 fn record_spin(name: &'static str) {
     let cpu = crate::smp::current_cpu_id();
     if cpu < crate::smp::MAX_CPUS {
@@ -612,6 +649,11 @@ impl<T> BusyCell<T> {
             return None;
         }
         Some(BusyGuard { cell: self })
+    }
+
+    /// Whether a guard currently holds the cell (diagnostics only).
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
     }
 }
 

@@ -620,6 +620,10 @@ pub struct MntDebugSnapshot {
     pub queue: Vec<MntQueueEntry>,
     pub abandoned: Vec<MntAbandonedEntry>,
     pub pipe: Option<devpipe::PipeDebugSnapshot>,
+    pub reader_busy: bool,
+    pub writer_busy: bool,
+    pub callback_pump_busy: bool,
+    pub tx_pending: usize,
 }
 
 /// Progress through one frame read from a byte-stream transport.  A blocking
@@ -2172,7 +2176,10 @@ pub(crate) fn contention_park(loud: &'static str) -> Result<()> {
     };
     match f {
         Some(f) => {
+            let pid = crate::kproc::current_pid().unwrap_or(0);
+            crate::mcslock::set_park_note(pid, loud);
             f();
+            crate::mcslock::set_park_note(pid, "");
             Ok(())
         }
         None => Err(loud),
@@ -4164,6 +4171,10 @@ impl Mnt {
             let node = LockNode::new();
             self.debug_pipe.lock(&node).clone()
         };
+        let tx_pending = {
+            let node = LockNode::new();
+            self.tx.lock(&node).pending.iter().map(VecDeque::len).sum()
+        };
         MntDebugSnapshot {
             id: self.id,
             mount_points,
@@ -4171,6 +4182,10 @@ impl Mnt {
             queue,
             abandoned,
             pipe: pipe.as_ref().map(devpipe::debug_snapshot),
+            reader_busy: self.io_r.is_busy(),
+            writer_busy: self.io_w.is_busy(),
+            callback_pump_busy: self.callback_pump.is_busy(),
+            tx_pending,
         }
     }
 

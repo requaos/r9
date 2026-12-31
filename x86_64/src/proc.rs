@@ -4238,14 +4238,21 @@ pub(crate) fn dump_proc_states() {
                 p.rendez_wait_tag
             );
         }
+        if let Some(note) = port::mcslock::debug_park_note(p.pid) {
+            println!("wedgedbg: park pid={} note={note}", p.pid);
+        }
     }
     for mnt in &mounts {
         println!(
-            "wedgedbg: mnt id={} mount_count={} read_timeout_ms={} queued={}",
+            "wedgedbg: mnt id={} mount_count={} read_timeout_ms={} queued={} reader_busy={} writer_busy={} callback_pump_busy={} tx_pending={}",
             mnt.id,
             mnt.mount_points.len(),
             mnt.read_timeout_ms,
-            mnt.queue.len()
+            mnt.queue.len(),
+            mnt.reader_busy,
+            mnt.writer_busy,
+            mnt.callback_pump_busy,
+            mnt.tx_pending
         );
         for point in &mnt.mount_points {
             println!(
