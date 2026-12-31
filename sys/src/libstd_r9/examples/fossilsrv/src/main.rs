@@ -327,6 +327,8 @@ fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
 }
 
 /// One conversation: the handler takes the filesystem and gives it back.
+const FEAT_BURST_FENCED_WRITES: u32 = 1 << 5;
+
 fn converse<S: Read + Write>(
     fs: FileFs,
     options: FsOptions,
@@ -335,7 +337,7 @@ fn converse<S: Read + Write>(
     conn: &mut S,
 ) -> (Option<FileFs>, std::result::Result<Stats, String>) {
     let mut handler = FossilHandler::new(fs, options, ctl, trust_key);
-    let outcome = r9_9p::serve(conn, &mut handler);
+    let outcome = r9_9p::serve_with_features(conn, &mut handler, FEAT_BURST_FENCED_WRITES);
     let stats = handler.stats();
     let fs = handler.into_fs();
     match outcome {

@@ -42,7 +42,7 @@ pub use frame::{BAD_LENGTH, read_message, write_message};
 pub use serve::{
     COMPOUND_EINVAL, COMPOUND_ENOENT, COMPOUND_EIO, COMPOUND_OK, CallbackQueue, Fid, Handler,
     MAX_COMPOUND_OPS, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, Result, Server,
-    STREAM_DEFAULT_CREDIT, STREAM_TIER_BULK, serve, serve_with_msize,
+    STREAM_DEFAULT_CREDIT, STREAM_TIER_BULK, serve, serve_with_features, serve_with_msize,
 };
 pub use stat::{
     DMAPPEND, DMDIR, DMEXCL, DMEXEC, DMREAD, DMTMP, DMWRITE, STAT_FIXED_LEN, Stat, stat_check,
