@@ -20,6 +20,7 @@ use port::devmnt::{
 };
 use port::exportfs::{
     DialectDecision, ExportSession, ExportVfs, ServerBootstrapDriver, SessionControl, SimpleVfs,
+    COMPOUND_EACCES, COMPOUND_EINVAL, COMPOUND_OK,
 };
 use port::features::{
     FeatureMask, FeaturePolicy, ServerFeaturePolicy, FEAT_BURST_FENCED_WRITES, FEAT_RAS_CALLBACKS,
@@ -1374,4 +1375,143 @@ fn aead_lease_revoke_timeout_never_emits_false_success() {
         assert_eq!(st.requests[ack_at].tag, 0x8155);
     }
     assert_eq!(mnt2.dirty_ranges(f2).len(), 0, "successful revoke clears drained dirty ranges");
+}
+
+/// A compound's write meets the two lease checks its plain `Twrite` meets:
+/// the fence rides on the compound's own frame (the inner frames are plain),
+/// and a read or write on a lease the holder has released is refused.
+#[test]
+fn compound_twrite_requires_lease_fence() {
+    let _serial = serial();
+    let policy = ServerFeaturePolicy { supported: FEAT_BURST_FENCED_WRITES };
+    let (mut server, mut client) = feature_exchange(policy, FEAT_BURST_FENCED_WRITES, 8192);
+    let hub = Arc::new(Hub::new(Table::new(64).expect("lease table")));
+    server.set_lease(hub.clone(), 1, test_clock);
+    let mut vfs = leased_vfs();
+    let root = attach(&mut client, &mut server, &mut vfs, 1_000);
+    let handle = walk_file(&mut client, &mut server, &mut vfs, root, 2, 2, 1_000);
+    let open = open_file(&mut client, &mut server, &mut vfs, 2, handle, 1, 3, 1_000);
+    let lease = open.volatility.expect("grant");
+    assert_eq!(lease.granted_mode, LEASE_MODE_WRITE);
+    let content =
+        |vfs: &mut SimpleVfs| vfs.read(&Qid { path: FILE_PATH, vers: 0, typ: 0 }, 0, 3).unwrap();
+    let fenced = |lease_generation: u64, client_id: u32| Exts {
+        lease_fence: Some(LeaseFence { client_id, lease_generation }),
+        ..Exts::default()
+    };
+    let outcome = |reply: &Reply| match &reply.msg {
+        Msg::Rcompound { num_completed, status, .. } => (*num_completed, *status),
+        other => panic!("expected Rcompound, got {other:?}"),
+    };
+
+    // One script holding the write.
+    let write = Msg::Twrite { fid: 2, offset: 0, data: b"bad".to_vec() };
+    let compound =
+        Msg::Tcompound { num_ops: 1, op_stream: plain_frame(wire::TWRITE, 1, &body(&write)) };
+    let plain = rpc_on(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TWRITE,
+        10,
+        handle,
+        &Exts::default(),
+        &write,
+        1_000,
+    );
+    assert!(matches!(plain.msg, Msg::Rerror { .. }), "plain unfenced write must be refused");
+
+    let unfenced = rpc_on(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TCOMPOUND,
+        11,
+        handle,
+        &Exts::default(),
+        &compound,
+        1_000,
+    );
+    assert_eq!(outcome(&unfenced), (0, COMPOUND_EINVAL), "unfenced compound write accepted");
+    let stale = rpc_on(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TCOMPOUND,
+        12,
+        handle,
+        &fenced(0, 1),
+        &compound,
+        1_000,
+    );
+    assert_eq!(outcome(&stale), (0, COMPOUND_EACCES), "stale fence accepted");
+    let foreign = rpc_on(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TCOMPOUND,
+        13,
+        handle,
+        &fenced(lease.lease_gen, 99),
+        &compound,
+        1_000,
+    );
+    assert_eq!(outcome(&foreign), (0, COMPOUND_EACCES), "another client's fence accepted");
+    assert_ne!(content(&mut vfs), b"bad", "file was modified without a valid fence");
+
+    let valid = rpc_on(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TCOMPOUND,
+        14,
+        handle,
+        &fenced(lease.lease_gen, 1),
+        &compound,
+        1_000,
+    );
+    assert_eq!(outcome(&valid), (1, COMPOUND_OK), "fenced compound write refused");
+    assert_eq!(content(&mut vfs), b"bad");
+
+    // The holder released its lease: plain reads and writes go stale, and a
+    // compound's write does too, whatever fence it carries.  (A compound can
+    // read only `FID_CURRENT`, which never holds a lease: its inner frames are
+    // plain and cannot ask for one.)
+    hub.release(FILE_PATH, 1).expect("release");
+    let read = Msg::Tread { fid: 2, offset: 0, count: 3 };
+    for (typ, tag, message) in [(wire::TWRITE, 20, &write), (wire::TREAD, 21, &read)] {
+        let reply = rpc_on(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            typ,
+            tag,
+            handle,
+            &fenced(lease.lease_gen, 1),
+            message,
+            1_000,
+        );
+        assert!(
+            matches!(reply.msg, Msg::Rerror { .. }),
+            "plain {} on a released lease must be refused",
+            wire::opcode_name(typ).unwrap_or("?")
+        );
+    }
+    let released = rpc_on(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TCOMPOUND,
+        22,
+        handle,
+        &fenced(lease.lease_gen, 1),
+        &compound,
+        1_000,
+    );
+    assert_eq!(
+        outcome(&released),
+        (0, COMPOUND_EACCES),
+        "compound write on a released lease accepted"
+    );
+    assert_eq!(content(&mut vfs), b"bad", "the file moved after the lease was released");
 }

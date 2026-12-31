@@ -612,6 +612,9 @@ pub const COMPOUND_OK: u16 = 0;
 pub const COMPOUND_EINVAL: u16 = 22;
 pub const COMPOUND_ENOENT: u16 = 2;
 pub const COMPOUND_EIO: u16 = 5;
+/// An op's write fence or open lease was refused (RFC §4.4's words, as the
+/// plain `Twrite` and `Tread` answer them).
+pub const COMPOUND_EACCES: u16 = 13;
 
 /// The current boot stage.
 pub fn boot_stage() -> u8 {
@@ -4930,10 +4933,13 @@ impl ExportSession {
         vfs: &mut dyn ExportVfs,
     ) -> (u16, u16, Vec<u8>) {
         let outcome =
-            self.handle_compound_at(num_ops, op_stream, vfs, 0, OpenFormat::Ascii);
+            self.handle_compound_at(num_ops, op_stream, vfs, 0, OpenFormat::Ascii, None);
         (outcome.num_completed, outcome.status, outcome.result_stream)
     }
 
+    /// `lease_fence` is the `EXT_LEASE_FENCE` of the compound's own frame: the
+    /// inner frames are plain, so the one write a script may hold carries its
+    /// fence there, and is refused without one on a fenced-write session.
     fn handle_compound_at(
         &mut self,
         num_ops: u16,
@@ -4941,6 +4947,7 @@ impl ExportSession {
         vfs: &mut dyn ExportVfs,
         now: u64,
         open_format: OpenFormat,
+        lease_fence: Option<LeaseFence>,
     ) -> CompoundOutcome {
         let fail = |completed: u16, status: u16, results: Vec<u8>| CompoundOutcome {
             num_completed: completed,
@@ -5015,6 +5022,14 @@ impl ExportSession {
                 return fail(0, COMPOUND_EINVAL, Vec::new());
             }
         }
+        if self.negotiated_features & FEAT_BURST_FENCED_WRITES != 0
+            && lease_fence.is_none()
+            && ops.iter().any(|(_, op)| matches!(op, Msg::Twrite { .. }))
+        {
+            // A script that writes is stillborn without its fence: refuse it
+            // here, before the prefix has changed any fid.
+            return fail(0, COMPOUND_EINVAL, Vec::new());
+        }
         if self.certified.is_some() && self.check_certified_current().is_err() {
             return fail(0, COMPOUND_EIO, Vec::new());
         }
@@ -5080,10 +5095,33 @@ impl ExportSession {
                         {
                             self.abandon_remove_fid(*fid, vfs);
                         }
-                        self.clunk_current(vfs);
-                        return fail(completed, COMPOUND_EIO, results);
-                    }
-                };
+                    self.clunk_current(vfs);
+                    return fail(completed, COMPOUND_EIO, results);
+                }
+            };
+            // The plain path's two lease checks, on the op they read.  A
+            // compound's write is fenced by the compound's own frame, and a
+            // read or write against a lease this holder no longer has is
+            // refused here as `Tread` and `Twrite` are refused above.
+            let refused = match &message {
+                Msg::Twrite { fid, .. } => {
+                    let fence = if self.negotiated_features & FEAT_BURST_FENCED_WRITES != 0 {
+                        self.validate_write_fence(*fid, &Exts { lease_fence, ..Exts::default() })
+                    } else {
+                        Ok(())
+                    };
+                    fence.err().or_else(|| self.check_open_lease(&message).err())
+                }
+                Msg::Tread { .. } => self.check_open_lease(&message).err(),
+                _ => None,
+            };
+            if let Some(_ename) = refused {
+                if let Some(receipt) = quota_charge {
+                    self.rollback_receipt(receipt, quota_now_ns);
+                }
+                self.clunk_current(vfs);
+                return fail(completed, COMPOUND_EACCES, results);
+            }
             let handle_producing = matches!(
                 message,
                 Msg::Twalk { .. } | Msg::Tattach { .. } | Msg::Topen { .. } | Msg::Tcreate { .. }
@@ -5103,7 +5141,7 @@ impl ExportSession {
                 &message,
                 action,
                 open_format,
-                None,
+                if matches!(message, Msg::Twrite { .. }) { lease_fence } else { None },
                 vfs,
                 now,
             ) {
@@ -5777,14 +5815,20 @@ impl ExportSession {
             _ => false,
         };
         if let Msg::Tcompound { num_ops, op_stream } = &message {
-            let deadline_ns = if ext_mask == 0 {
-                None
+            // The inner frames are plain: the deadline and the fence a script
+            // that writes needs both ride on this frame, and the compound asks
+            // for the fence itself, of such a script.
+            let frame_exts = if ext_mask == 0 {
+                Exts::default()
             } else {
-                tlv::parse(ext_mask, &tlvs).ok().and_then(|exts| exts.deadline)
+                tlv::parse(ext_mask, &tlvs).unwrap_or_default()
             };
-            vfs.set_request_deadline(deadline_ns, now);
+            vfs.set_request_deadline(frame_exts.deadline, now);
+            let lease_fence = (self.negotiated_features & FEAT_BURST_FENCED_WRITES != 0)
+                .then_some(frame_exts.lease_fence)
+                .flatten();
             let outcome =
-                self.handle_compound_at(*num_ops, op_stream, vfs, now, request_format);
+                self.handle_compound_at(*num_ops, op_stream, vfs, now, request_format, lease_fence);
             let volatile = outcome.volatile;
             let reply = Msg::Rcompound {
                 num_completed: outcome.num_completed,
