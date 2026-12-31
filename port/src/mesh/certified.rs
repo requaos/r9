@@ -3812,7 +3812,7 @@ impl ExportInstance {
         let guard = session.lock(&node);
         let ready_ns = guard.as_ref()?.next_ready_ns()?;
         let now_ns = crate::clock::ms_to_ns_checked(now_ms).unwrap_or(u64::MAX);
-        Some((ready_ns.saturating_sub(now_ns) + 999_999) / 1_000_000)
+        Some(ready_ns.saturating_sub(now_ns).div_ceil(1_000_000))
     }
 
     /// Drive paced deferred replies for one connection without requiring a
