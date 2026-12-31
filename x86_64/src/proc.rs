@@ -4181,6 +4181,18 @@ pub(crate) fn sched_loop() -> ! {
 pub(crate) fn dump_proc_states() {
     let mounts = port::devmnt::debug_mount_snapshots();
     let run_queued = RUN_QUEUES.queued_pids(port::smp::num_online_cpus());
+    let online = port::smp::num_online_cpus();
+    println!(
+        "wedgedbg: ticks={} cpus={} dump_cpu={}",
+        port::smp::ticks(),
+        online,
+        port::smp::current_cpu_id()
+    );
+    for cpu in 0..online.min(port::smp::MAX_CPUS) {
+        if let Some(name) = port::mcslock::debug_spin_lock(cpu) {
+            println!("wedgedbg: spin cpu={cpu} lock={name}");
+        }
+    }
     let node = LockNode::new();
     let table = PROC_TABLE.lock(&node);
     for p in table.procs.iter().flatten() {
@@ -4196,11 +4208,18 @@ pub(crate) fn dump_proc_states() {
         let parent = p.parent.map_or((0, 0), |id| (id.pid, usize::from(id.slot)));
         let argv_str = core::str::from_utf8(&p.argv).unwrap_or("?");
         let run_queued = run_queued.contains(&p.pid);
+        let mut on_cpu_id = None;
+        for cpu in 0..online.min(port::smp::MAX_CPUS) {
+            if crate::smp::cur_kstack_of(cpu) == Some(kstack_id(p)) {
+                on_cpu_id = Some(cpu);
+            }
+        }
         println!(
-            "wedgedbg: pid={} state={} on_cpu={} run_queued={} cons_wait={} blocked_in_kernel={} sleep_until={} name={} parent={} (slot {}) argv={}",
+            "wedgedbg: pid={} state={} on_cpu={} cpu={:?} run_queued={} cons_wait={} blocked_in_kernel={} sleep_until={} name={} parent={} (slot {}) argv={}",
             p.pid,
             state_name(p.state),
             p.on_cpu.load(Ordering::Acquire),
+            on_cpu_id,
             run_queued,
             p.cons_waiting,
             p.blocked_in_kernel,

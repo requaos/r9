@@ -45,6 +45,47 @@ pub struct MCSLock {
     queue: AtomicPtr<LockNode>,
 }
 
+/// Per-cpu spin probe for the wedge autopsy: the lock name a cpu is
+/// spinning on right now (zero length when it is not spinning).  An MCS
+/// spin runs with IRQs masked; a cpu stuck here never takes its timer or
+/// device interrupts, so the dump must be able to name the lock.
+static SPIN_NAMES: [core::sync::atomic::AtomicUsize; crate::smp::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; crate::smp::MAX_CPUS];
+static SPIN_LENS: [core::sync::atomic::AtomicUsize; crate::smp::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; crate::smp::MAX_CPUS];
+
+/// The lock `cpu` is spinning on, if it is spinning in an MCS acquire.
+pub fn debug_spin_lock(cpu: usize) -> Option<&'static str> {
+    let len = SPIN_LENS.get(cpu)?.load(Ordering::Acquire);
+    if len == 0 {
+        return None;
+    }
+    let ptr = SPIN_NAMES.get(cpu)?.load(Ordering::Acquire) as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the pointer and length were stored from the `&'static str`
+    // the lock was built with; those bytes outlive every process.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    core::str::from_utf8(bytes).ok()
+}
+
+fn record_spin(name: &'static str) {
+    let cpu = crate::smp::current_cpu_id();
+    if cpu < crate::smp::MAX_CPUS {
+        let bytes = name.as_bytes();
+        SPIN_NAMES[cpu].store(bytes.as_ptr() as usize, Ordering::Relaxed);
+        SPIN_LENS[cpu].store(bytes.len(), Ordering::Release);
+    }
+}
+
+fn clear_spin() {
+    let cpu = crate::smp::current_cpu_id();
+    if cpu < crate::smp::MAX_CPUS {
+        SPIN_LENS[cpu].store(0, Ordering::Release);
+    }
+}
+
 impl MCSLock {
     pub const fn new(name: &'static str) -> MCSLock {
         MCSLock { _name: name, queue: AtomicPtr::new(ptr::null_mut()) }
@@ -62,6 +103,7 @@ impl MCSLock {
             let predecessor = unsafe { &*predecessor };
             node.locked.store(true, Ordering::Release);
             predecessor.next.store(p, Ordering::Release);
+            record_spin(self._name);
             while node.locked.load(Ordering::Acquire) {
                 // SMP-07 (Pitfall 1): a cpu spinning here may have IRQs
                 // masked; service any pending TLB shootdown inline so a
@@ -69,6 +111,7 @@ impl MCSLock {
                 crate::smp::poll_shootdown_if_pending();
                 hint::spin_loop();
             }
+            clear_spin();
         }
         node
     }
