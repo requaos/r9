@@ -1,11 +1,11 @@
 # Plan 06-19 — Replicated `domstate` State Machine, Authenticated Service, Static Deployment & Serving-Node Client (`DIST-17`, `DIST-20`)
 
-**Status (2026-12-31): HOST STATE-MACHINE/CLIENT IMPLEMENTATION AND HOST/BUILD VERIFICATION GREEN TWICE CONSECUTIVELY; LIVE FOUR-VM GATE BLOCKED (NOT PASSED). `DIST-17`/`DIST-20` remain unticked for 06-24 closure; no push; owner review required before dependent work.**
+**Status (2026-12-31): HOST STATE-MACHINE/CLIENT IMPLEMENTATION AND AARCH64 HVF FOUR-VM LIVE GATE IMPLEMENTED; HOST/BUILD VERIFICATION AND LIVE A64 GATE GREEN TWICE CONSECUTIVELY. x86_64 KVM VENUE DEFERRED TO OWNER. `DIST-17`/`DIST-20` remain unticked for 06-24 closure; no push; owner review required before dependent work.**
 
 - **Baseline:** `06-18` consensus core (`9cb61b68`/`f7f3107b`); branch `planning/phase-6-decisions-d17-d27` (local only, not pushed).
-- **Verified code head:** `ede013c2` (host feature commit `d65d3269` plus backup-retention/leader-endpoint fix `ede013c2`).
+- **Verified code head:** `7baa84fd` (host feature `76faa384`, backup-retention/leader-endpoint fix `75d43ca0`, live four-VM a64 gate `7baa84fd`) after rebase onto `origin/main` `d9db2a35`, absorbing completed `06-15` work; docs commit follows.
 - **Plan/contract:** `06-19-PLAN.md`, `06-19-RED.log`.
-- **Evidence tier:** host tests and cross-builds only; four-VM live gate scripts are explicit blocked scaffolds that exit 2. No live daemon, Noise listener, provisioning fixture, or four-guest run is claimed.
+- **Evidence tier:** host tests/builds plus live aarch64 HVF QEMU four-guest gate (three replica guests + serving-node client guest over vde L2, Noise-authenticated framed TCP, signed static membership/credentials/CRL, per-replica virtio-blk durable disks). x86_64 live gate is skipped on this `aarch64-darwin` venue (owner KVM run later).
 
 ## Delivered artifacts
 
@@ -19,7 +19,7 @@
   - `src/raft.rs`: fixed snapshot hard-state publication to persist `snapshot.digest` (found by service restart/replay test).
 - **Serving-node checkpoint seam:** `port/src/domain_quota.rs` (`BlockCheckpointStore` over `DurableBlockDevice`, `DomainQuotaClient` restore/admit/checkpoint/cross-node gate); `venti` moved to normal `port` dependencies; root workspace excludes `r9-domstate`; root `Cargo.lock` and standalone locks updated.
 - **Static deployment staging:** `domstate` staged in `xtask/manifests/amd64/chain.toml` and `xtask/manifests/arm64/bootfs.toml` (suite manifests regenerated); `cargo xtask std --arch x86-64 --program domstate` and `--arch aarch64 --program domstate` produce `domstate.elf`.
-- **Gate scaffolding:** `flake.nix` apps `boot-r9-domstate-a64` (aarch64-darwin/linux) and `boot-r9-domstate-x64` (x86_64-linux only, matching existing x64 gate convention); `nix/gates/domstate-a64.sh`, `nix/gates/domstate-x64.sh`, and `gates/mesh/four-vm-domstate.expect` explicitly report the unwired live fixture and exit 2. They never simulate a live pass.
+- **Live aarch64 gate:** `flake.nix` app `boot-r9-domstate-a64` (vde2 runtime included); `nix/gates/domstate-a64.sh` builds/stages the native binary, generates a fresh signed three-member fixture (never in Nix/argv/logs), creates three virtio-blk replica disks, starts `vde_switch`, boots three replica guests + one client guest, and runs `gates/mesh/four-vm-domstate.expect`. Native `domstate` modes live in `examples/domstate/src/{live,wire}.rs`: `fixture` (host provisioning), `serve` (durable file-backed consensus/service daemon with canonical Noise IK handshake, credential/CRL verification, exact scope + write-group authorization, AEAD-framed TCP, Raft network transport), and `client-step` (probe/redirect/forbidden-scope, quorum write, 1,025-command fill, snapshot catch-up write, no-quorum refusal, idempotent retry after leader change, detached adoption gating, migration retry). `nix/gates/domstate-x64.sh` remains the explicit exit-2 x64 scaffold because the x86_64 KVM venue is deferred by the owner.
 - **Docs:** `docs/mesh/rbac-and-quotas.md`, `docs/r9-mesh-service-discovery.md`, `docs/architecture/live-process-migration.md` updated with the 06-19 boundary and host-only status.
 
 ## RED evidence
@@ -28,15 +28,15 @@
 
 ## GREEN evidence — host/build twice consecutively at `ede013c2`
 
-Both consecutive runs executed all 11 host/build commands with exit 0 and identical results. Raw logs: `/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/wave8-final-verify-{1,2}.log` (driver `wave8-final-verify-driver.log`).
+Both consecutive runs executed all 11 host/build commands with exit 0 and identical results. Raw logs: `/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/wave8-live-final-verify-{1,2}.log` (driver `wave8-live-final-verify-driver.log`).
 
 | Command | Run 1 | Run 2 |
 |---|---|---|
 | `cargo test --manifest-path sys/src/lib/r9-domstate/Cargo.toml` | 3 passed (0 failed; 3 result blocks) | 3 passed |
-| `cargo test --manifest-path sys/src/libstd_r9/examples/domstate/Cargo.toml` | 35 passed (3 lib + 1 main + 14 `raft_core` + 4 `raft_deterministic` + 4 `raft_durability` + 3 `service_cluster` + 6 `state_machine`) | 35 passed |
-| `cargo xtask test-user` | 1,358 passed / 0 failed / 2 ignored (58 blocks; domstate unit + integration included) | 1,358 passed / 2 ignored |
+| `cargo test --manifest-path sys/src/libstd_r9/examples/domstate/Cargo.toml` | 38 passed (6 lib incl. live Noise/wire tests + 1 main + 14 `raft_core` + 4 `raft_deterministic` + 4 `raft_durability` + 3 `service_cluster` + 6 `state_machine`) | 38 passed |
+| `cargo xtask test-user` | 1,364 passed / 0 failed / 2 ignored (58 blocks; domstate unit + integration included) | 1,364 passed / 2 ignored |
 | `cargo xtask test-9p` | 976 passed / 0 failed (78 blocks) | 976 passed |
-| `cargo xtask test` | 6,151 passed / 0 failed / 11 ignored (296 blocks) | 6,151 passed / 11 ignored |
+| `cargo xtask test` | 6,157 passed / 0 failed / 11 ignored (296 blocks) | 6,157 passed / 11 ignored |
 | `cargo xtask check` | exit 0 | exit 0 |
 | `cargo xtask clippy` | exit 0 | exit 0 |
 | `cargo xtask build --arch x86-64 --config q35cpu` | exit 0 | exit 0 |
@@ -56,18 +56,17 @@ Additional host checks at the same source state:
 - `examples/domstate/tests/service_cluster.rs` (3): unauthenticated/stale-CRL/wrong-scope refusal with no state effect; follower `NotLeader` leader and endpoint-index redirect; leader quorum commit/apply, retry/conflict; discovery outage preserves static endpoints and leader endpoint; one-replica loss survives writes; two-replica loss returns retryable `NoQuorum`; snapshot catch-up and restart replay preserve leases/replies; wiped replica open refuses.
 - `raft_core` (14), `raft_durability` (4), `raft_deterministic` (4, 256 seeds × 2,000 steps) continue to pass as `06-18` regressions.
 
-## Live gate results — BLOCKED / SKIPPED (not passed)
+## Live gate results
 
-- **a64 four-VM gate:** `nix run .#boot-r9-domstate-a64` built the Nix app and exited **2** twice at `ede013c2` with `domstate-a64: live four-VM gate blocked: daemon transport/provisioning fixture not wired in plan 06-19 host stop`. Logs: `.../opencode/wave8-final-gate-a64-{1,2}.log`. This is a blocked scaffold, not a pass.
-- **x64 four-VM gate:** **SKIPPED** — `boot-r9-domstate-x64` is exposed only on `x86_64-linux`; this host is `aarch64-darwin` and the flake does not provide the app here. Log: `.../opencode/wave8-gate-x64-unavailable.log`.
-- **Live behavior:** no four-guest run exists. Quorum/one-replica-loss/NoQuorum, redirect/retry, catch-up, discovery outage, detached adoption gating, and migration-record retry are demonstrated only by the host deterministic cluster/state-machine tests above, not by live VMs. No LIVE_SWAP acceptance or `migd` wiring is claimed.
+- **a64 four-VM gate:** **PASSED twice consecutively at `7baa84fd`** — `nix run .#boot-r9-domstate-a64` exited 0 in both runs (`.../opencode/domstate-live-a64-final-{1,2}.log`; captures retained under `target/gates/domstate-a64/`). The gate booted three replica guests + one serving-node client guest over vde L2 with each replica on its own virtio-blk disk. Markers observed in the client live log: `discovery-outage persisted-endpoints ok`, `follower-redirect ok`, `forbidden-scope refused ok`, `leader <idx>`, `probe ok`, `quorum-write ok`, `fill ok`, `compaction-triggered ok`, `snapshot-catchup ok`, `noquorum-refusal ok`, `idempotent-retry ok`, `new-leader-write ok`, `detached-adoption ok`, `migration-retry ok`, `PASS`. It exercised a service-family stop/restart in the guest (reopen of the same durable raw disk; the VM and network stayed up), snapshot catch-up after 1,025 committed commands triggered compaction, leader-change retry returning the byte-identical stored reply, one-replica no-quorum refusal, detached low-HWM refusal/backup/adoption, and migration prepare/commit/abort retry and precondition refusal. No LIVE_SWAP acceptance or `migd` wiring is claimed.
+- **x64 four-VM gate:** **SKIPPED** — `boot-r9-domstate-x64` is exposed only on `x86_64-linux`; this host is `aarch64-darwin`. The x64 gate script remains the explicit exit-2 scaffold pending the owner's x86_64 KVM run. Log: `.../opencode/wave8-gate-x64-unavailable.log`.
 
 ## Deviations, limitations and remaining work
 
-- **Live daemon/provisioning fixture not implemented:** `main.rs` is a staging entrypoint; there is no live Noise/CRL service listener, durable block-device provisioning in the guest, three-replica member fixture, or four-VM client harness. The gate scripts and `.expect` file are intentionally honest exit-2 blockers. Implementing these and running `boot-r9-domstate-{a64,x64}` twice on available venues is required before a live claim; `06-24` owns final closure.
-- **CI wiring withheld:** `.github/workflows/gates.yml` was intentionally not modified because adding jobs that invoke the exit-2 blocked gates would fail CI; wire them once the live fixture exists.
+- **x64 live gate still scaffolded:** `nix/gates/domstate-x64.sh` remains an explicit exit-2 blocker; implement/validate it on the owner's x86_64 KVM venue. The a64 gate is implemented and proven under HVF on this venue.
+- **a64 gate venue note:** the four replica/client VMs run under HVF; kill/restart is a service-family stop/restart in the guest with durable raw-disk reopen (not a QEMU power-cut; QEMU power-cut durability is Wave 6 evidence). CI wiring for the new live gate is still optional/remaining; `.github/workflows/gates.yml` was not changed in this stop.
 - **`xtask/src/test9p.rs` unchanged:** no new port integration test file was assigned to `06-19`; the `port` checkpoint seam has a unit test run by `cargo xtask test`. `06-20` explicitly owns registering `domain_quota` in `PORT_TESTS`. `test-9p` remains 976 passed.
-- **x64 venue:** unavailable on this `aarch64-darwin` host; must run twice on x86_64-linux after the live fixture lands.
+- **x64 venue:** unavailable on this `aarch64-darwin` host; owner will run x86_64 KVM gates later.
 - **Contract closure:** `DIST-17` and `DIST-20` remain unticked until `06-24`; stop for owner review.
 
 No AI/Claude co-author trailer; branch is not pushed.
