@@ -84,8 +84,8 @@ use drivers::bcm_genet::{
 };
 #[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
 use port::devsd::{
-    BlkReq, SdData, SdDriverOps, VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN,
-    VIRTIO_BLK_T_OUT,
+    BlkReq, SdData, SdDriverOps, SdDurability, VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH,
+    VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
 };
 #[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
 use port::devether::EtherDriverOps;
@@ -474,6 +474,12 @@ fn init_framebuffer() {
 mod fb_scanout_tests {
     use super::*;
 
+    #[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
+    #[test]
+    fn raspi4b_publishes_no_durable_barrier() {
+        assert_eq!(sd_durability(0), SdDurability::Unsupported);
+    }
+
     #[repr(align(8))]
     struct AlignedBytes([u8; 512]);
 
@@ -833,7 +839,10 @@ fn sd_post(unit: usize, req: BlkReq, data: SdData<'_>) -> Result<()> {
             }
             err
         }
-        (VIRTIO_BLK_T_FLUSH, _) | (VIRTIO_BLK_T_DISCARD, _) => Ok(()),
+        (VIRTIO_BLK_T_FLUSH, _) => return Err(port::devsd::EUNSUP),
+        (VIRTIO_BLK_T_DISCARD, _) => {
+            return Err("sd: discard unsupported: not implemented");
+        }
         _ => Err("sd: unsupported request"),
     };
     if let Err(e) = &res {
@@ -863,6 +872,13 @@ fn sd_flush_after_write(_unit: usize) -> bool {
     false
 }
 
+/// The EMMC2 path has no proven SD cache flush yet: an explicit barrier
+/// fails closed instead of pretending a FLUSH completed.
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
+fn sd_durability(_unit: usize) -> SdDurability {
+    SdDurability::Unsupported
+}
+
 #[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
 fn sd_queue_state(unit: usize) -> (bool, u16) {
     if unit != 0 {
@@ -876,7 +892,7 @@ fn sd_queue_state(unit: usize) -> (bool, u16) {
 }
 
 #[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
-fn sd_poll(unit: usize) -> Option<bool> {
+fn sd_poll(unit: usize) -> Option<port::Result<()>> {
     if unit != 0 {
         return None;
     }
@@ -885,7 +901,7 @@ fn sd_poll(unit: usize) -> Option<bool> {
     let sd = guard.as_mut()?;
     let ok = sd.pending_ok.take()?;
     sd.drain_seq = sd.drain_seq.wrapping_add(1);
-    Some(ok)
+    Some(if ok { Ok(()) } else { Err(port::devsd::EIO) })
 }
 
 #[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
@@ -1003,6 +1019,7 @@ fn init_emmc2(dt: &DeviceTree) {
         post: sd_post,
         take: sd_take,
         flush_after_write: sd_flush_after_write,
+        durability: sd_durability,
         queue_state: sd_queue_state,
         poll: sd_poll,
     });

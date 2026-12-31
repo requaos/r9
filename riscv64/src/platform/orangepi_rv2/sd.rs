@@ -225,8 +225,8 @@ pub fn request_policy(typ: u32) -> Result<()> {
     match typ {
         port::devsd::VIRTIO_BLK_T_IN => Ok(()),
         port::devsd::VIRTIO_BLK_T_OUT => Err("sd: writes disabled during RV2 bring-up"),
-        port::devsd::VIRTIO_BLK_T_FLUSH => Err("sd: flush unsupported in read-only bring-up"),
-        port::devsd::VIRTIO_BLK_T_DISCARD => Err("sd: discard unsupported in read-only bring-up"),
+        port::devsd::VIRTIO_BLK_T_FLUSH => Err("sd: flush unsupported: not implemented"),
+        port::devsd::VIRTIO_BLK_T_DISCARD => Err("sd: discard unsupported: not implemented"),
         _ => Err("sd: unsupported request"),
     }
 }
@@ -281,6 +281,10 @@ fn sd_flush_after_write(_unit: usize) -> bool {
     false
 }
 
+fn sd_durability(_unit: usize) -> port::devsd::SdDurability {
+    port::devsd::SdDurability::Unsupported
+}
+
 fn sd_queue_state(unit: usize) -> (bool, u16) {
     if unit != 0 {
         return (false, 0);
@@ -292,7 +296,7 @@ fn sd_queue_state(unit: usize) -> (bool, u16) {
     }
 }
 
-fn sd_poll(unit: usize) -> Option<bool> {
+fn sd_poll(unit: usize) -> Option<port::Result<()>> {
     if unit != 0 {
         return None;
     }
@@ -301,7 +305,7 @@ fn sd_poll(unit: usize) -> Option<bool> {
     let sd = guard.as_mut()?;
     let ok = sd.pending_ok.take()?;
     sd.drain_seq = sd.drain_seq.wrapping_add(1);
-    Some(ok)
+    Some(if ok { Ok(()) } else { Err(port::devsd::EIO) })
 }
 
 fn sdhci0_base(dt: &DeviceTree) -> u64 {
@@ -360,6 +364,7 @@ pub fn init(dt: &DeviceTree) {
         post: sd_post,
         take: sd_take,
         flush_after_write: sd_flush_after_write,
+        durability: sd_durability,
         queue_state: sd_queue_state,
         poll: sd_poll,
     });
@@ -419,5 +424,10 @@ mod tests {
         assert!(request_policy(port::devsd::VIRTIO_BLK_T_FLUSH).is_err());
         assert!(request_policy(port::devsd::VIRTIO_BLK_T_DISCARD).is_err());
         assert!(request_policy(1234).is_err());
+        assert_eq!(
+            sd_durability(0),
+            port::devsd::SdDurability::Unsupported,
+            "the read-only RV2 SD path publishes no durability barrier"
+        );
     }
 }
