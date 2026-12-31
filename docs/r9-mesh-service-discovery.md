@@ -1,8 +1,8 @@
 # r9 mesh service discovery specification
 
-> **Status:** Current implementation specification for the canonical `MeshBeacon` and discovery stack. Host suites and fixture generation are implemented; live multi-node gates remain pending as described under [Verification and venue boundaries](#verification-and-venue-boundaries).
-> **Verified against:** 2026-12-28 canonical mesh/RBAC cutover source.
-> **Scope:** Canonical signed discovery beacons, verifier trust, admission pre-filtering, relay and health behavior, `/srv` and `/n/dom` projection, and the descriptor consumed by `migctl`. Identity envelopes are in [Identity and credential formats](mesh/identity-and-credential-formats.md); operator workflows are in [Discovery and enrollment](mesh/discovery-and-enrollment.md).
+> **Status:** Current implementation specification for the canonical `MeshBeacon` and discovery stack, plus the frozen 06-16 `domstate` discovery contract (contract only; no `domstate` implementation or test evidence exists yet). Host suites and fixture generation are implemented; live multi-node gates remain pending as described under [Verification and venue boundaries](#verification-and-venue-boundaries).
+> **Verified against:** 2026-12-28 canonical mesh/RBAC cutover source for the current discovery implementation; `domstate` resource/instance and endpoint-only boundaries frozen by the 06-16 contract freeze.
+> **Scope:** Canonical signed discovery beacons, verifier trust, admission pre-filtering, relay and health behavior, `/srv` and `/n/dom` projection, the descriptor consumed by `migctl`, and the frozen discovery contract for the replicated `domstate` service (resource class/instance, RBAC scope, and endpoint-only relation to membership and quorum). Identity envelopes are in [Identity and credential formats](mesh/identity-and-credential-formats.md); operator workflows are in [Discovery and enrollment](mesh/discovery-and-enrollment.md); the service contract is in [`domstate`](mesh/domstate.md).
 
 ## 1. Purpose and boundaries
 
@@ -15,7 +15,9 @@ The discovery stack has four layers:
 3. **Authenticated service dial:** after discovery, canonical Noise (`Noise_IKpsk2` pattern notation) and a canonical `R9GRANT\0` capability exchange authenticate the service channel and carry the full verified identity; discovery admission is never service authorization.
 4. **Health and namespace projection:** a staged 30-second/330-second health machine controls `/srv` descriptors, `/n/dom` metadata, replica health, roaming rebind, and revocation pruning.
 
-Discovery beacon, identity certificate/credential/CRL, authorization policy, membership/effective-group views, CPU clone reply (`R9CPU1`), Roads activation notification (`R9-ROADS-01`), migration identity restoration, and telemetry are independent protocol namespaces. They are not versions of one general mesh protocol. Older fixed-size beacons, masks, narrow serials, and handshake records are rejected; there is no dual decoder or fallback path.
+The discovery contract for the replicated domain-state service (`domstate`) is frozen by the 06-16 contract only: the service is advertised as `res_class="domstate"` with `res_instance` equal to the first 16 lowercase hex characters of `cluster_id`, and its commands authenticate under RBAC scope `svc://domstate/<32-lowercase-domain-hex>/<32-lowercase-cluster-hex>`. Discovery supplies endpoints only; it does not establish membership or quorum. Membership comes solely from the authority-signed static `R9DSMBR\0` record, and Raft health is independent of the 30-second/330-second beacon lifecycle. Replicas and serving nodes keep membership and persisted endpoints (last-known endpoints) so a discovery outage cannot prevent quorum formation. No `domstate` implementation or host/live evidence exists yet; see [§2.4](#24-domstate-service-specifier) and [`domstate`](mesh/domstate.md).
+
+Discovery beacon, identity certificate/credential/CRL, authorization policy, membership/effective-group views, the `domstate` static membership record and Raft service state, CPU clone reply (`R9CPU1`), Roads activation notification (`R9-ROADS-01`), migration identity restoration, and telemetry are independent protocol namespaces. They are not versions of one general mesh protocol. Older fixed-size beacons, masks, narrow serials, and handshake records are rejected; there is no dual decoder or fallback path.
 
 Implementation owners:
 
@@ -49,7 +51,7 @@ A leaf certificate's canonical 256-byte `R9MC` object binds its domain, issuer I
 
 A service's resource specifier is carried in the beacon as two 16-byte NUL-padded printable-ASCII fields:
 
-- **Class (`res_class`):** resource family, for example `gpu`, `fossil`, `venti`, `cpu`, `terminal`, or `audio`.
+- **Class (`res_class`):** resource family, for example `gpu`, `fossil`, `venti`, `cpu`, `terminal`, `audio`, or `domstate`.
 - **Instance (`res_instance`):** unit or operational role, for example `0`, `1`, `compute`, `main`, `display`, or `desk`.
 
 Each field is 1..16 bytes of printable ASCII, NUL-padded, with no trailing data after the NUL padding, and rejects empty, `.`, `..`, `/`, control characters, and whitespace. The service port is separate; there is no attributes field and no group bitmask in the beacon. The only group metadata is the canonical `req_groups` set.
@@ -80,6 +82,15 @@ status=<healthy|unhealthy|dead>
 ```
 
 The sibling `.status` file contains `healthy route=direct\n` or `unhealthy silence=<n>s\n`. Health changes also send `health <replica> up|down` to `/dev/mnt/ctl` or `#m/ctl`. `devsrv` accepts only file descriptors, so status text cannot live under `/srv`.
+
+### 2.4 `domstate` service specifier
+
+The frozen 06-16 contract defines discovery for the replicated domain-state service; no `domstate` implementation, replica deployment, or host/live test evidence exists yet. The service specification is in [`domstate`](mesh/domstate.md).
+
+- **Resource specifier:** `res_class="domstate"`; `res_instance` is exactly the first 16 lowercase hex characters of the 16-byte `cluster_id` (the lowercase hex of `cluster_id[0..8]`). Both fields obey the §2.2 beacon text limits.
+- **RBAC scope:** service commands authenticate under `svc://domstate/<32-lowercase-domain-hex>/<32-lowercase-cluster-hex>`, with full-width lowercase hex domain and cluster IDs. `READ` covers status and leader lookup; `WRITE` covers allowance, meter, detached-session, journal-backup, and migration commands; `DELEGATE` is reserved for offline administrative provisioning or replacement and never grants runtime membership mutation.
+- **Endpoint-only boundary:** discovery supplies endpoints only; it does not establish membership or quorum. Membership comes solely from the authority-signed static three-voter `R9DSMBR\0` record (signer KID, nonzero membership sequence, domain, cluster ID, issuer ID, sorted unique voter `NodeId`s, and one canonical initial endpoint per voter). Raft health is independent of the 30-second/330-second beacon lifecycle. Replicas keep membership and **persisted endpoints** (last-known endpoints) so a discovery outage cannot prevent quorum formation. No signing secret enters discovery, Nix, or argv.
+- **Replacement and unchanged discovery rules:** offline replica replacement uses the signed higher-sequence membership record plus an authenticated snapshot/log copy, not discovery; a wiped replica never rejoins as an empty voter. All other discovery beacon, dial, and admission rules in this document remain unchanged.
 
 ## 3. `MeshBeacon` wire protocol
 
@@ -238,6 +249,8 @@ Host suites cover the canonical implementation:
 - `discover` unit/main tests (20 lib + 5 main in the cutover record) covering golden frames, bit-flip rejection, full-width subset admission with boundary GIDs, relay cache and exact-byte forwarding, overlay shim validation/decrement, health/unhealthy/dead transitions, roaming rebind, revocation pruning, and canonical CRL reload.
 - Factotum sign/verify tests (canonical credential binding, `!sign` ownership and no `!priv` fallback, PoP, fresh CRL/root/domain fail-closed, key rotation/revocation behavior) and `migctl` descriptor/selector tests.
 
+The `domstate` discovery contract in §2.4 is frozen by the 06-16 contract only. No `domstate` service, Raft core, replica deployment, discovery fixture, or host test for `domstate` exists yet, so no host evidence exists for the `domstate` resource class/instance, RBAC scope, persisted endpoints, membership, or quorum behavior. The host suites and fixtures below cover only the current beacon/dial/admission stack.
+
 The fixture generator is `gates/mesh/discovery-fixtures.sh` (calling `migctl` example `mesh_fixture init`), producing the canonical artifacts under `gates/mesh/discovery-fixtures/`: `ca.line`, `dom.psk`, node IDs, `R9CRL\0\0\0` revocation lists, `R9CRED\0\0` leaf credentials, full-width `mig/*` descriptors, `srv/*.status` files, and golden beacon files (`golden-signer.hex`, `golden-req-groups.hex`, `golden-tbs.hex`, `golden-beacon.hex`). These fixtures exercise the canonical 984-byte set / 1,184-byte frame bounds.
 
 ### 7.2 Live and other venues
@@ -246,7 +259,8 @@ The fixture generator is `gates/mesh/discovery-fixtures.sh` (calling `migctl` ex
 
 Accordingly:
 
-- **Host evidence:** present for codecs and state machines as listed above.
+- **Host evidence:** present for codecs and state machines of the current discovery stack as listed above; none exists for `domstate`.
+- **`domstate` service:** contract frozen by the 06-16 contract only; no host, QEMU, minimega, or physical implementation or venue evidence exists. `domstate` venue rows remain unrun/skipped and are not promoted from discovery host results.
 - **Composed/QEMU:** fixture generation and gate scripts are implemented, but live canonical success remains pending. Direct two-guest evidence from earlier implementations is historical and does not transfer.
 - **Minimega:** the discovery suite in the minimega experiment catalog is a planned oracle, not a recorded canonical run.
 - **Physical:** no physical radio or hardware discovery evidence is claimed.
