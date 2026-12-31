@@ -221,6 +221,7 @@ pub fn entry(_number: u64, frame: &mut Ureg) {
 /// current-proc fetch — the module's host-test seam: tests substitute
 /// a table-resident proc for the global).
 pub(crate) fn dispatch_proc(n: u64, frame: &mut Ureg, proc: &mut Proc) -> bool {
+    proc.syscall_nr = n;
     let result = match DISPATCH.get(n as usize) {
         Some(Some(handler)) => handler(frame, proc),
         _ => {
@@ -253,6 +254,50 @@ pub(crate) fn dispatch_proc(n: u64, frame: &mut Ureg, proc: &mut Proc) -> bool {
     // handler's result rides frame.ax back to user AX.
     frame.ax = result;
     false
+}
+
+pub(crate) fn syscall_name(n: u64) -> &'static str {
+    match n {
+        BIND => "bind",
+        CHDIR => "chdir",
+        CLOSE => "close",
+        DUP => "dup",
+        ALARM => "alarm",
+        EXEC => "exec",
+        EXITS => "exits",
+        OPEN => "open",
+        SLEEP => "sleep",
+        RFORK => "rfork",
+        PIPE => "pipe",
+        CREATE => "create",
+        FD2PATH => "fd2path",
+        BRK_ => "brk",
+        REMOVE => "remove",
+        WSTAT_ => "wstat",
+        FWSTAT_ => "fwstat",
+        NOTIFY => "notify",
+        NOTED => "noted",
+        SEGATTACH => "segattach",
+        SEGDETACH => "segdetach",
+        SEGFREE => "segfree",
+        RENDEZVOUS => "rendezvous",
+        UNMOUNT => "unmount",
+        SEMACQUIRE => "semacquire",
+        SEMRELEASE => "semrelease",
+        SEEK => "seek",
+        FVERSION => "fversion",
+        ERRSTR => "errstr",
+        STAT => "stat",
+        FSTAT => "fstat",
+        WSTAT => "wstat",
+        FWSTAT => "fwstat",
+        MOUNT => "mount",
+        AWAIT => "await",
+        PREAD => "pread",
+        PWRITE => "pwrite",
+        NSEC => "nsec",
+        _ => "unknown",
+    }
 }
 
 /// Read the argument slots from user memory at SP+8 (the frozen ABI
@@ -1083,6 +1128,7 @@ fn finish_mount(
     };
     mnt_chan.path = tgt.path.clone();
     let replay_source = port::devsrv::replay_source(&mnt_chan, source, aname);
+    let session = mnt_chan.mnt_session();
     let pg = proc.pgrp.clone();
     let node = LockNode::new();
     let mut guard = pg.lock(&node);
@@ -1096,6 +1142,9 @@ fn finish_mount(
     port::namec::close_chan(&tgt);
     match result {
         Ok((_, evicted)) => {
+            if let Some(mnt) = session {
+                mnt.set_mount_point(old);
+            }
             for ch in &evicted {
                 port::namec::close_chan(ch);
             }
@@ -2546,6 +2595,7 @@ fn sys_rendezvous(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         return err(proc, "rendezvous: bad argument block");
     };
     let (tag, value) = (args[0], args[1]);
+    proc.rendez_wait_tag = Some(tag);
     let rgrp = proc.rgrp.clone();
     let sleeper = {
         let node = LockNode::new();
@@ -2560,6 +2610,7 @@ fn sys_rendezvous(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     };
     match sleeper {
         Some(s) => {
+            proc.rendez_wait_tag = None;
             proc::rendez_wake(s.pid, value);
             s.value
         }
@@ -2583,10 +2634,12 @@ fn sys_rendezvous(frame: &mut Ureg, proc: &mut Proc) -> u64 {
                 if !proc.note_queue.is_empty() {
                     let node = LockNode::new();
                     rgrp.lock(&node).remove_pid(proc.pid);
+                    proc.rendez_wait_tag = None;
                     return err(proc, "rendezvous: interrupted");
                 }
                 proc::sched();
             }
+            proc.rendez_wait_tag = None;
             proc.rendval
         }
     }
