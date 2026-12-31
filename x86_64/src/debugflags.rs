@@ -48,6 +48,10 @@ pub(crate) fn proc_trace() -> bool {
     PROC.load(Ordering::Relaxed)
 }
 
+pub(crate) fn wedge_enabled() -> bool {
+    WEDGE.load(Ordering::Relaxed)
+}
+
 /// Whether this idle-threshold crossing dumps: armed, and once per boot across all CPUs.
 pub(crate) fn take_wedge_dump() -> bool {
     WEDGE.load(Ordering::Relaxed) && !WEDGE_DUMPED.swap(true, Ordering::Relaxed)

@@ -249,6 +249,7 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     let debug = debugflags::parse(facts.cmdline());
     proc::fault::set_trace(debug.fault || boot_token(facts.cmdline(), b"faulttrace"));
     debugflags::arm(debug);
+    port::devmnt::set_wedge_debug(debugflags::wedge_enabled());
 
     // Select the FP save format before self-test and AP startup. Each AP applies
     // the BSP's XSAVE/XCR0 selection, with FXSAVE as the fallback.

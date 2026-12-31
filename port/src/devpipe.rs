@@ -77,6 +77,22 @@ const PIPE_IOUNIT: u32 = 64 * 1024;
 
 /// One direction's byte queue: the buffered bytes, the hangup/close
 /// flags (donor qhangup/qclose), and the pids blocked reading it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipeQueueDebugSnapshot {
+    pub queued: usize,
+    pub hungup: bool,
+    pub closed: bool,
+    pub waiters: Vec<u64>,
+    pub writers: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipeDebugSnapshot {
+    pub id: u64,
+    pub qref: [usize; 2],
+    pub queues: [PipeQueueDebugSnapshot; 2],
+}
+
 pub struct PipeQueue {
     buf: VecDeque<u8>,
     /// The write side is fully closed (last writer-end close) — readers
@@ -196,6 +212,21 @@ fn next_pipe_id() -> u64 {
 }
 
 impl Pipe {
+    pub fn debug_snapshot(&self) -> PipeDebugSnapshot {
+        let queue = |q: &PipeQueue| PipeQueueDebugSnapshot {
+            queued: q.buf.len(),
+            hungup: q.hungup,
+            closed: q.closed,
+            waiters: q.waiters.clone(),
+            writers: q.wwaiters.clone(),
+        };
+        PipeDebugSnapshot {
+            id: self.id,
+            qref: self.qref,
+            queues: [queue(&self.q[0]), queue(&self.q[1])],
+        }
+    }
+
     /// The two queues' unread bytes and whether each end's read side is
     /// closed, without draining or mutating the live pipe.
     pub fn snapshot_queues(&self) -> (Vec<u8>, Vec<u8>, bool, bool) {
@@ -231,6 +262,11 @@ impl Pipe {
         pipe.q[1].hungup = end0_closed;
         Ok(pipe)
     }
+}
+
+pub fn debug_snapshot(pipe: &Arc<Lock<Pipe>>) -> PipeDebugSnapshot {
+    let node = LockNode::new();
+    pipe.lock(&node).debug_snapshot()
 }
 
 /// Snapshot a pipe chan's shared queues and closed-end flags.

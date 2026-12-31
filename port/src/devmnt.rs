@@ -36,7 +36,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crypto::lane::{LaneKeys, MeshLane};
 
@@ -569,6 +569,59 @@ impl MntIo for ChanIo {
 /// primitive in mcslock.rs — devmnt itself is forbid(unsafe_code)).
 pub(crate) struct MntIoBox(pub(crate) Box<dyn MntIo>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MntSlotExit {
+    Interrupted,
+    ReadTimeout,
+    SendFailed,
+    ReadFailed,
+    ReaderContentionFailed,
+}
+
+impl MntSlotExit {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Interrupted => "interrupted",
+            Self::ReadTimeout => "read-timeout",
+            Self::SendFailed => "send-failed",
+            Self::ReadFailed => "read-failed",
+            Self::ReaderContentionFailed => "reader-contention-failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MntQueueEntry {
+    pub tag: u16,
+    pub request_type: u8,
+    pub owner_pid: u64,
+    pub age_ms: u64,
+    pub effective_timeout_ms: u64,
+    pub send_complete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MntAbandonedEntry {
+    pub tag: u16,
+    pub request_type: u8,
+    pub owner_pid: u64,
+    pub age_ms: u64,
+    pub effective_timeout_ms: u64,
+    pub send_complete: bool,
+    pub exit: MntSlotExit,
+    pub error: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct MntDebugSnapshot {
+    pub id: u32,
+    pub mount_points: Vec<Vec<u8>>,
+    pub read_timeout_ms: u64,
+    pub queue: Vec<MntQueueEntry>,
+    pub abandoned: Vec<MntAbandonedEntry>,
+    pub pipe: Option<devpipe::PipeDebugSnapshot>,
+}
+
 /// The outstanding-rpc registry entry (the donor's queued Mntrpc's
 /// completed half): the tag awaited and the slot the routed reply
 /// lands in.  `Some` in `reply` IS the done flag (the donor's
@@ -577,13 +630,62 @@ pub(crate) struct MntIoBox(pub(crate) Box<dyn MntIo>);
 /// the wire.
 struct MntSlot {
     tag: u16,
+    request_type: u8,
+    owner_pid: u64,
+    queued_ms: u64,
+    effective_timeout_ms: u64,
+    send_complete: AtomicBool,
     reply: Lock<Option<AuthenticatedFrame>>,
 }
 
 impl MntSlot {
-    fn new(tag: u16) -> MntSlot {
-        MntSlot { tag, reply: Lock::new("mntslot", None) }
+    fn new(
+        tag: u16,
+        request_type: u8,
+        owner_pid: u64,
+        queued_ms: u64,
+        effective_timeout_ms: u64,
+    ) -> MntSlot {
+        MntSlot {
+            tag,
+            request_type,
+            owner_pid,
+            queued_ms,
+            effective_timeout_ms,
+            send_complete: AtomicBool::new(false),
+            reply: Lock::new("mntslot", None),
+        }
     }
+
+    fn queue_entry(&self, now_ms: u64) -> MntQueueEntry {
+        MntQueueEntry {
+            tag: self.tag,
+            request_type: self.request_type,
+            owner_pid: self.owner_pid,
+            age_ms: now_ms.saturating_sub(self.queued_ms),
+            effective_timeout_ms: self.effective_timeout_ms,
+            send_complete: self.send_complete.load(Ordering::Acquire),
+        }
+    }
+
+    fn abandoned_entry(
+        &self,
+        now_ms: u64,
+        exit: MntSlotExit,
+        error: &'static str,
+    ) -> MntAbandonedEntry {
+        MntAbandonedEntry {
+            tag: self.tag,
+            request_type: self.request_type,
+            owner_pid: self.owner_pid,
+            age_ms: now_ms.saturating_sub(self.queued_ms),
+            effective_timeout_ms: self.effective_timeout_ms,
+            send_complete: self.send_complete.load(Ordering::Acquire),
+            exit,
+            error,
+        }
+    }
+
     /// Route a framed reply to its owner (reader side).  The whole
     /// reply message lands here; the owner's check_reply re-validates
     /// it end-to-end (untrusted input, same as ever).
@@ -1745,6 +1847,9 @@ pub struct Mnt {
     alloc: Lock<MntAlloc>,
     /// The outstanding-rpc registry (the donor's mnt->queue).
     queue: Lock<VecDeque<Arc<MntSlot>>>,
+    abandoned: Lock<VecDeque<MntAbandonedEntry>>,
+    mount_points: Lock<Vec<Vec<u8>>>,
+    debug_pipe: Lock<Option<Arc<Lock<devpipe::Pipe>>>>,
     /// Server-pushed callbacks (tags 0x8000..=0xFFFE), in arrival order.
     callbacks: Lock<VecDeque<AuthenticatedFrame>>,
     /// Authenticated extensions of ordinary replies, keyed by reply tag.
@@ -1902,6 +2007,16 @@ impl BurstDrainTarget for MntDrainTarget {
             None => Err("devmnt: burst drain target is gone"),
         }
     }
+}
+
+static WEDGE_DEBUG: AtomicBool = AtomicBool::new(false);
+
+pub fn set_wedge_debug(enabled: bool) {
+    WEDGE_DEBUG.store(enabled, Ordering::Relaxed);
+}
+
+fn wedge_debug() -> bool {
+    WEDGE_DEBUG.load(Ordering::Relaxed)
 }
 
 /// The arch-side contention-wait hook (the devpipe set_hooks idiom —
@@ -2181,9 +2296,64 @@ impl Mnt {
     /// Remove `slot` from the registry (error exits — a LATE reply to
     /// an abandoned rpc must hit the unexpected-tag arm, never a
     /// phantom owner).  Tolerant of an already-routed (removed) slot.
-    fn dequeue(&self, slot: &Arc<MntSlot>) {
+    fn dequeue(&self, slot: &Arc<MntSlot>, exit: MntSlotExit, error: &'static str) {
+        let removed = {
+            let node = LockNode::new();
+            let mut queue = self.queue.lock(&node);
+            let index = queue.iter().position(|candidate| Arc::ptr_eq(candidate, slot));
+            index.and_then(|index| queue.remove(index)).is_some()
+        };
+        if !removed || !wedge_debug() {
+            return;
+        }
+        let entry = slot.abandoned_entry(crate::clock::now_ms(), exit, error);
         let node = LockNode::new();
-        self.queue.lock(&node).retain(|s| !Arc::ptr_eq(s, slot));
+        let mut abandoned = self.abandoned.lock(&node);
+        if abandoned.len() == 8 {
+            abandoned.pop_front();
+        }
+        abandoned.push_back(entry);
+    }
+
+    fn unexpected_reply(&self, frame_type: u8, tag: u16) {
+        println!("devmnt: unexpected reply tag {tag} (dropped)");
+        if !wedge_debug() {
+            return;
+        }
+        let mount_points = {
+            let node = LockNode::new();
+            self.mount_points.lock(&node).clone()
+        };
+        let abandoned = {
+            let node = LockNode::new();
+            self.abandoned.lock(&node).clone()
+        };
+        let mount_names: Vec<&str> = mount_points
+            .iter()
+            .map(|point| core::str::from_utf8(point).unwrap_or("?"))
+            .collect();
+        println!(
+            "devmnt: wedge reply mnt={} mounts={:?} read_timeout_ms={} frame_type={} tag={} abandoned={}",
+            self.id,
+            mount_names,
+            self.read_timeout(),
+            frame_type,
+            tag,
+            abandoned.len()
+        );
+        for entry in abandoned.iter().rev() {
+            println!(
+                "devmnt: wedge abandoned tag={} request_type={} owner_pid={} age_ms={} effective_timeout_ms={} send_complete={} exit={} error={}",
+                entry.tag,
+                entry.request_type,
+                entry.owner_pid,
+                entry.age_ms,
+                entry.effective_timeout_ms,
+                entry.send_complete,
+                entry.exit.as_str(),
+                entry.error
+            );
+        }
     }
 
     /// The per-RPC read deadline: the session's default and the call's own
@@ -2214,10 +2384,11 @@ impl Mnt {
                 return Ok(r);
             }
             let frame = Self::frame_one(io, self.msize, deadline)?;
+            let frame_type = frame.frame[4];
             let rtag = u16::from_le_bytes(frame.frame[5..7].try_into().unwrap());
             if !self.route_frame(frame, rtag) {
                 // A late reply must not fail an unrelated RPC.
-                println!("devmnt: unexpected reply tag {rtag} (dropped)");
+                self.unexpected_reply(frame_type, rtag);
             }
         }
     }
@@ -2296,10 +2467,11 @@ impl Mnt {
                 continue;
             };
             return pump.pump(self.msize, &mut |plain| {
+                let frame_type = plain[4];
                 let tag = u16::from_le_bytes([plain[5], plain[6]]);
                 let extensions = pump.take_extensions().unwrap_or_default();
                 if !self.route_frame(AuthenticatedFrame { frame: plain, extensions }, tag) {
-                    println!("devmnt: unexpected reply tag {tag} (dropped)");
+                    self.unexpected_reply(frame_type, tag);
                 }
             });
         }
@@ -2601,11 +2773,6 @@ impl Mnt {
         if allow_callbacks {
             self.service_callbacks()?;
         }
-        let slot = Arc::new(MntSlot::new(expect_tag));
-        {
-            let node = LockNode::new();
-            self.queue.lock(&node).push_back(slot.clone());
-        }
         let deadline_ns = if deadline_ms == 0 {
             None
         } else {
@@ -2614,6 +2781,19 @@ impl Mnt {
                     .ok_or("devmnt: request deadline overflow")?,
             )
         };
+        let effective_timeout_ms = Self::effective_deadline(self.read_timeout(), deadline_ms);
+        let owner_pid = crate::kproc::current_pid().unwrap_or(0);
+        let slot = Arc::new(MntSlot::new(
+            expect_tag,
+            msg[4],
+            owner_pid,
+            crate::clock::now_ms(),
+            effective_timeout_ms,
+        ));
+        {
+            let node = LockNode::new();
+            self.queue.lock(&node).push_back(slot.clone());
+        }
         let opts = MntWriteOpts { deadline_ns, soft_mount: request_soft_mount, resume_selector };
         let send = if request_obinary
             || request_soft_mount
@@ -2625,9 +2805,11 @@ impl Mnt {
             self.send(msg)
         };
         if let Err(e) = send {
-            self.dequeue(&slot);
+            let exit = if e == "interrupted" { MntSlotExit::Interrupted } else { MntSlotExit::SendFailed };
+            self.dequeue(&slot, exit, e);
             return Err(e);
         }
+        slot.send_complete.store(true, Ordering::Release);
         loop {
             if let Some(r) = slot.take() {
                 return Ok(r);
@@ -2639,12 +2821,24 @@ impl Mnt {
                     match out {
                         Ok(r) => return Ok(r),
                         Err(e) => {
-                            self.dequeue(&slot);
+                            let exit = match e {
+                                "interrupted" => MntSlotExit::Interrupted,
+                                "devmnt: read deadline expired" | "connection timed out" => {
+                                    MntSlotExit::ReadTimeout
+                                }
+                                _ => MntSlotExit::ReadFailed,
+                            };
+                            self.dequeue(&slot, exit, e);
                             return Err(e);
                         }
                     }
                 }
-                None => contention_wait()?,
+                None => {
+                    if let Err(e) = contention_wait() {
+                        self.dequeue(&slot, MntSlotExit::ReaderContentionFailed, e);
+                        return Err(e);
+                    }
+                }
             }
         }
     }
@@ -2817,6 +3011,9 @@ impl Mnt {
             io_w: BusyCell::new(io_w),
             alloc: Lock::new("mntalloc", MntAlloc { next_fid: 1, next_tag: 1 }),
             queue: Lock::new("mntqueue", VecDeque::new()),
+            abandoned: Lock::new("mnt-abandoned", VecDeque::new()),
+            mount_points: Lock::new("mnt-points", Vec::new()),
+            debug_pipe: Lock::new("mnt-debug-pipe", None),
             callbacks: Lock::new("mntcallback", VecDeque::new()),
             reply_extensions: Lock::new("mnt-reply-exts", BTreeMap::new()),
             pending_callbacks: Lock::new("mnt-pending-callbacks", PendingCallbacks::new(64)),
@@ -3746,6 +3943,47 @@ impl Mnt {
     /// The current read deadline.
     pub fn read_timeout(&self) -> u64 {
         self.read_timeout.load(Ordering::Relaxed)
+    }
+
+    pub fn set_mount_point(&self, mount_point: &[u8]) {
+        let node = LockNode::new();
+        let mut points = self.mount_points.lock(&node);
+        if !points.iter().any(|point| point == mount_point) {
+            points.push(mount_point.to_vec());
+        }
+    }
+
+    fn set_debug_pipe(&self, pipe: &Arc<Lock<devpipe::Pipe>>) {
+        let node = LockNode::new();
+        *self.debug_pipe.lock(&node) = Some(Arc::clone(pipe));
+    }
+
+    pub fn debug_snapshot(&self) -> MntDebugSnapshot {
+        let now_ms = crate::clock::now_ms();
+        let queue = {
+            let node = LockNode::new();
+            self.queue.lock(&node).iter().map(|slot| slot.queue_entry(now_ms)).collect()
+        };
+        let abandoned = {
+            let node = LockNode::new();
+            self.abandoned.lock(&node).iter().cloned().collect()
+        };
+        let mount_points = {
+            let node = LockNode::new();
+            self.mount_points.lock(&node).clone()
+        };
+        let pipe = {
+            let node = LockNode::new();
+            self.debug_pipe.lock(&node).clone()
+        };
+        MntDebugSnapshot {
+            id: self.id,
+            mount_points,
+            read_timeout_ms: self.read_timeout(),
+            queue,
+            abandoned,
+            pipe: pipe.as_ref().map(devpipe::debug_snapshot),
+        }
     }
 
     /// Replay one `Treclaim` for `fid` and adopt the server's new-epoch
@@ -5389,6 +5627,7 @@ pub fn fversion(chan: &mut Chan, offer: u32, out: &mut [u8]) -> Result<u64> {
     #[cfg(not(test))]
     register_idle_mnt(&mnt);
     if let Some(pipe) = &chan.pipe {
+        mnt.set_debug_pipe(pipe);
         crate::devpipe::set_shared_mnt_session(pipe, chan.qid.path, mnt.clone());
     }
     let version = mnt.version();
@@ -5628,6 +5867,14 @@ pub fn register_idle_mnt(mnt: &Arc<Mnt>) -> bool {
     }
     list.push(Arc::downgrade(mnt));
     true
+}
+
+pub fn debug_mount_snapshots() -> Vec<MntDebugSnapshot> {
+    let clients: Vec<Arc<Mnt>> = {
+        let node = LockNode::new();
+        IDLE_CLIENTS.lock(&node).iter().filter_map(Weak::upgrade).collect()
+    };
+    clients.iter().map(|mnt| mnt.debug_snapshot()).collect()
 }
 
 /// Register a session poller; `false` when it is already registered.
@@ -6700,7 +6947,7 @@ mod push_tests {
         mnt.set_mount_point(b"/");
         assert_eq!(mnt.read(9, 0, 1), Err("interrupted"));
         let snapshot = mnt.debug_snapshot();
-        assert_eq!(snapshot.mount_point, b"/");
+        assert_eq!(snapshot.mount_points, [b"/".to_vec()]);
         assert_eq!(snapshot.read_timeout_ms, 0);
         assert!(snapshot.queue.is_empty());
         assert_eq!(snapshot.abandoned.len(), 1);
@@ -6708,17 +6955,25 @@ mod push_tests {
         assert_eq!(abandoned.tag, 1);
         assert_eq!(abandoned.request_type, TREAD);
         assert_eq!(abandoned.age_ms, 25);
+        assert_eq!(abandoned.effective_timeout_ms, 0);
+        assert!(abandoned.send_complete);
         assert_eq!(abandoned.exit, MntSlotExit::Interrupted);
+        assert_eq!(abandoned.error, "interrupted");
         assert!(!mnt.route(tmsg(RREAD, 1, &[]), 1), "the late reply stays unowned");
 
-        let slot = Arc::new(MntSlot::new(9, TWRITE, 77, crate::clock::now_ms()));
+        let slot = Arc::new(MntSlot::new(9, TWRITE, 77, crate::clock::now_ms(), 0));
         mnt.queue.lock(&LockNode::new()).push_back(Arc::clone(&slot));
+        let queued = mnt.debug_snapshot();
+        assert_eq!(queued.queue.len(), 1);
+        assert_eq!(queued.queue[0].owner_pid, 77);
+        assert!(!queued.queue[0].send_complete);
         crate::smp::test_hooks::advance_ticks(5);
-        mnt.dequeue(&slot, MntSlotExit::SendFailed);
+        mnt.dequeue(&slot, MntSlotExit::SendFailed, "injected send failure");
         let snapshot = mnt.debug_snapshot();
         assert_eq!(snapshot.abandoned[1].owner_pid, 77);
         assert_eq!(snapshot.abandoned[1].request_type, TWRITE);
         assert_eq!(snapshot.abandoned[1].age_ms, 5);
+        assert!(!snapshot.abandoned[1].send_complete);
         assert_eq!(snapshot.abandoned[1].exit, MntSlotExit::SendFailed);
         set_wedge_debug(false);
     }
@@ -6870,7 +7125,7 @@ mod push_tests {
     #[test]
     fn a_client_tag_at_the_top_routes_and_a_callback_tag_queues() {
         let mnt = session();
-        let slot = Arc::new(MntSlot::new(0x7FFF));
+        let slot = Arc::new(MntSlot::new(0x7FFF, TREAD, 0, 0, 0));
         mnt.queue.lock(&LockNode::new()).push_back(Arc::clone(&slot));
         let mut reply = vec![0u8; 7];
         reply[4] = RREAD;
@@ -6998,6 +7253,59 @@ mod push_tests {
         mnt.send_lane(MeshLane::Metadata, &next).expect("subsequent send");
         let tags: Vec<u8> = sent.lock().unwrap().iter().map(|f| f[5]).collect();
         assert_eq!(tags, vec![7], "failed contention send must not linger as an orphan frame");
+    }
+
+    #[test]
+    fn reader_contention_error_after_send_dequeues_the_rpc() {
+        let _serial = CONTENTION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_wedge_debug(true);
+        {
+            let node = LockNode::new();
+            *CONTENTION_WAIT.lock(&node) = None;
+        }
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mnt = Mnt::plain_session(
+            MntIoBox(Box::new(NullIo)),
+            MntIoBox(Box::new(RecordIo(Arc::clone(&sent)))),
+            8192,
+            VERSION9P.to_vec(),
+        );
+        let reader = mnt.io_r.enter().expect("hold the reader token");
+        let request = tmsg(TREAD, 7, &[]);
+        assert_eq!(
+            mnt.transact_raw(&request, 7),
+            Err("devmnt: concurrent rpc this era")
+        );
+        assert_eq!(sent.lock().unwrap().len(), 1, "the complete request reached the wire");
+        let queued = mnt.queue.lock(&LockNode::new()).len();
+        drop(reader);
+        let late_routed = mnt.route(tmsg(RREAD, 7, &[]), 7);
+        let snapshot = mnt.debug_snapshot();
+        set_contention_hook_for_test(std::thread::yield_now);
+        set_wedge_debug(false);
+        assert_eq!(queued, 0, "an owner that returned must not leave a live slot");
+        assert!(!late_routed, "a late reply must not route into an orphaned slot");
+        assert_eq!(snapshot.abandoned.len(), 1);
+        assert!(snapshot.abandoned[0].send_complete);
+        assert_eq!(snapshot.abandoned[0].exit, MntSlotExit::ReaderContentionFailed);
+    }
+
+    #[test]
+    fn request_deadline_overflow_never_queues_or_sends() {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mnt = Mnt::plain_session(
+            MntIoBox(Box::new(NullIo)),
+            MntIoBox(Box::new(RecordIo(Arc::clone(&sent)))),
+            8192,
+            VERSION9P.to_vec(),
+        );
+        let request = tmsg(TREAD, 9, &[]);
+        assert_eq!(
+            mnt.transact_raw_with_deadline(&request, 9, u64::MAX),
+            Err("devmnt: request deadline overflow")
+        );
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(mnt.queue.lock(&LockNode::new()).is_empty());
     }
 
     #[test]

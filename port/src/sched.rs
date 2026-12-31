@@ -29,6 +29,7 @@
 //! `RunQueues<4>`.
 
 use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::mcslock::{IrqSpinLock, LockNode};
@@ -217,6 +218,25 @@ impl<const MAX_CPUS: usize> RunQueues<MAX_CPUS> {
         self.queues[cpu].q.lock(&node).len()
     }
 
+    pub fn contains_pid(&self, pid: u64, num_cpus: usize) -> bool {
+        for cpu in 0..num_cpus.min(MAX_CPUS) {
+            let node = LockNode::new();
+            if self.queues[cpu].q.lock(&node).contains(&pid) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn queued_pids(&self, num_cpus: usize) -> Vec<u64> {
+        let mut pids = Vec::new();
+        for cpu in 0..num_cpus.min(MAX_CPUS) {
+            let node = LockNode::new();
+            pids.extend(self.queues[cpu].q.lock(&node).iter().copied());
+        }
+        pids
+    }
+
     /// The number of pids queued for `cpu`, LOCK-FREE (SMP-14): the
     /// tick's load sample reads it, and the tick path takes no lock.
     /// Approximate by a moment under a concurrent push or pop — a
@@ -276,6 +296,7 @@ mod tests {
         assert_eq!(rq.len_for_cpu(0), 3);
         assert_eq!(rq.total_len(), 3);
         assert!(rq.contains_pid(8, 2));
+        assert_eq!(rq.queued_pids(2), [7, 8, 9]);
         assert!(!rq.contains_pid(10, 2));
         assert_eq!(rq.pop_or_steal(0, 2), Some(7));
         assert_eq!(rq.pop_or_steal(0, 2), Some(8));

@@ -2348,6 +2348,8 @@ pub struct Proc {
     /// via swtch; every other Ready proc resumes via trap_return on
     /// `frame`.
     pub blocked_in_kernel: bool,
+    pub syscall_nr: u64,
+    pub rendez_wait_tag: Option<u64>,
     /// True for a kernel-only process created via [`kproc_create`] (MEM-20,
     /// D-05/D-16): no user mappings, no fds, no segments, never enters ring 3.
     pub is_kproc: bool,
@@ -2550,6 +2552,8 @@ impl Proc {
             last_note: [0; ERRMAX],
             last_note_len: 0,
             blocked_in_kernel: false,
+            syscall_nr: 0,
+            rendez_wait_tag: None,
             is_kproc: false,
             fpsave: crate::fpu::FpState::DEFAULT,
             note_fpsave: crate::fpu::FpState::DEFAULT,
@@ -4175,6 +4179,8 @@ pub(crate) fn sched_loop() -> ! {
 /// PROC_TABLE while printing (PROC_TABLE -> Console is the documented
 /// nesting order; reschedule's switch print is the precedent).
 pub(crate) fn dump_proc_states() {
+    let mounts = port::devmnt::debug_mount_snapshots();
+    let run_queued = RUN_QUEUES.queued_pids(port::smp::num_online_cpus());
     let node = LockNode::new();
     let table = PROC_TABLE.lock(&node);
     for p in table.procs.iter().flatten() {
@@ -4189,10 +4195,13 @@ pub(crate) fn dump_proc_states() {
         // one cannot take the dump down with it.
         let parent = p.parent.map_or((0, 0), |id| (id.pid, usize::from(id.slot)));
         let argv_str = core::str::from_utf8(&p.argv).unwrap_or("?");
+        let run_queued = run_queued.contains(&p.pid);
         println!(
-            "wedgedbg: pid={} state={} cons_wait={} blocked_in_kernel={} sleep_until={} name={} parent={} (slot {}) argv={}",
+            "wedgedbg: pid={} state={} on_cpu={} run_queued={} cons_wait={} blocked_in_kernel={} sleep_until={} name={} parent={} (slot {}) argv={}",
             p.pid,
             state_name(p.state),
+            p.on_cpu.load(Ordering::Acquire),
+            run_queued,
             p.cons_waiting,
             p.blocked_in_kernel,
             p.sleep_until,
@@ -4201,6 +4210,56 @@ pub(crate) fn dump_proc_states() {
             parent.1,
             argv_str
         );
+        if p.blocked_in_kernel {
+            println!(
+                "wedgedbg: wait pid={} syscall={}({}) rendez_tag={:?}",
+                p.pid,
+                crate::syscall::syscall_name(p.syscall_nr),
+                p.syscall_nr,
+                p.rendez_wait_tag
+            );
+        }
+    }
+    for mnt in mounts {
+        println!(
+            "wedgedbg: mnt id={} mount_count={} read_timeout_ms={} queued={}",
+            mnt.id,
+            mnt.mount_points.len(),
+            mnt.read_timeout_ms,
+            mnt.queue.len()
+        );
+        for point in &mnt.mount_points {
+            println!(
+                "wedgedbg: mnt-mount id={} point={}",
+                mnt.id,
+                core::str::from_utf8(point).unwrap_or("?")
+            );
+        }
+        for slot in mnt.queue {
+            println!(
+                "wedgedbg: mnt-rpc tag={} request_type={} owner_pid={} age_ms={} effective_timeout_ms={} send_complete={}",
+                slot.tag,
+                slot.request_type,
+                slot.owner_pid,
+                slot.age_ms,
+                slot.effective_timeout_ms,
+                slot.send_complete
+            );
+        }
+        if let Some(pipe) = mnt.pipe {
+            println!("wedgedbg: pipe id={} qref={:?}", pipe.id, pipe.qref);
+            for (side, queue) in pipe.queues.iter().enumerate() {
+                println!(
+                    "wedgedbg: pipe-queue side={} queued={} hungup={} closed={} waiters={:?} writers={:?}",
+                    side,
+                    queue.queued,
+                    queue.hungup,
+                    queue.closed,
+                    queue.waiters,
+                    queue.writers
+                );
+            }
+        }
     }
 }
 

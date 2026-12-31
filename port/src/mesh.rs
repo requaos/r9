@@ -2690,6 +2690,7 @@ fn bind_root(mut root: Chan, at: &[u8]) -> Result<()> {
             .map_err(|_| "mesh: bad mount target")?,
     );
     root.path = tgt.get().path.clone();
+    let session = root.mnt_session();
 
     let node = LockNode::new();
     let mut guard = pg.lock(&node);
@@ -2697,6 +2698,9 @@ fn bind_root(mut root: Chan, at: &[u8]) -> Result<()> {
     drop(guard);
     match result {
         Ok((_, evicted)) => {
+            if let Some(mnt) = session {
+                mnt.set_mount_point(at);
+            }
             for ch in &evicted {
                 crate::namec::close_chan(ch);
             }
