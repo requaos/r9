@@ -42,7 +42,8 @@ use crypto::lane::{LaneKeys, MeshLane};
 
 use crate::features::{
     FeatureMask, FeaturePolicy, FeaturePolicyError, FEAT_BURST_FENCED_WRITES,
-    FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK,
+    FEAT_DATAGRAM_WINDOW, FEAT_MULTIPATH, FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS,
+    FEAT_SACK_NACK,
 };
 use crate::callback::{CallbackKind, PendingCallbacks};
 use crate::burst::{
@@ -53,7 +54,7 @@ use crate::burst::{
 pub use crate::burst::MNT_BURST_BUFFER;
 use crate::fid::VolatilityClass;
 use crate::lease::{self, DirtyRange, LeaseCache, LEASE_MODE_NONE, LEASE_MODE_WRITE};
-use crate::mesh_route::{Endpoint, RouteInfo};
+use crate::mesh_route::{Endpoint, RouteCounters, RouteHealth, RouteInfo};
 use crate::ras::{
     OpenFormat, RAS_RING_DEFAULT_CAPACITY, RasAck, RasAckStatus, RasDedup, RasEvent,
     RasEventRing, RasIngest, validate_source_node,
@@ -1937,6 +1938,16 @@ pub trait SealedTransport: Send + Sync {
         false
     }
 
+    /// Drop any installed multipath route state after a failed validation or
+    /// empty reinstall; adapters without routes keep the default no-op.
+    fn disable_multipath_routes(&self) {}
+
+    /// Whether the sealed session explicitly selected datagram transport
+    /// semantics.  `None` means the adapter does not expose the distinction.
+    fn datagram_mesh(&self) -> Option<bool> {
+        None
+    }
+
     /// Whether BulkPage multipath route tracking is configured.
     fn multipath_enabled(&self) -> bool {
         false
@@ -2046,6 +2057,14 @@ pub struct Mnt {
     session_user: Lock<Option<Vec<u8>>>,
     /// Latest server-issued detached-session resume selector.
     resume_selector: Lock<Option<[u8; 32]>>,
+    /// Authenticated multipath route inputs installed on this mount.
+    multipath_routes: Lock<Option<MultipathRouteConfig>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MultipathRouteConfig {
+    pub local_node: [u8; 16],
+    pub endpoints: Vec<Endpoint>,
 }
 
 struct TxEntry {
@@ -3052,6 +3071,7 @@ impl Mnt {
         let Some(transport) = &self.sealed_transport else {
             return Err("devmnt: sealed pages on a plain mount");
         };
+        self.require_multipath_route_if_negotiated()?;
         if self.volatility.as_ref().is_some_and(|v| !v.page_aligned(fid)) {
             return Err("devmnt: volatile reads cannot be staged");
         }
@@ -3240,6 +3260,7 @@ impl Mnt {
             burst_target: Lock::new("mnt-burst-target", None),
             session_user: Lock::new("mnt-session-user", None),
             resume_selector: Lock::new("mnt-resume-selector", None),
+            multipath_routes: Lock::new("mnt-multipath-routes", None),
         }
     }
 
@@ -3318,6 +3339,14 @@ impl Mnt {
         let (transport, session, raw_r, raw_w, extra) = prepare()?;
         if session.msize() != self.msize {
             return Err("devmnt: rebind changed negotiated msize");
+        }
+        let fresh_features = session.features();
+        let fresh_multipath = fresh_features & FEAT_MULTIPATH != 0
+            && fresh_features & (FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK)
+                == FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK
+            && crate::features::prerequisites_satisfied(fresh_features);
+        if (self.multipath_negotiated() || self.multipath_enabled()) && !fresh_multipath {
+            return Err("devmnt: rebind dropped multipath features");
         }
         transport.fence()?;
         transport.swap_transport(session, Arc::clone(&raw_r), Arc::clone(&raw_w))?;
@@ -4309,38 +4338,149 @@ impl Mnt {
         self.sealed_transport.clone()
     }
 
-    /// Enable BulkPage multipath route tracking on a sealed mount.
+    /// Whether the negotiated feature closure enables BulkPage multipath.
+    pub fn multipath_negotiated(&self) -> bool {
+        self.features & FEAT_MULTIPATH != 0
+            && self.features & (FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK)
+                == FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK
+            && crate::features::prerequisites_satisfied(self.features)
+    }
+
+    /// Enable BulkPage multipath route tracking on a sealed mount with an
+    /// authenticated non-empty endpoint set.  Invalid or empty route inputs
+    /// clear prior route state and fail closed.
     pub fn enable_multipath_routes(
         &self,
         local_node: [u8; 16],
         peer_node: [u8; 16],
         endpoints: &[Endpoint],
     ) -> bool {
-        self.sealed_transport
-            .as_ref()
-            .is_some_and(|transport| transport.enable_multipath_routes(local_node, peer_node, endpoints))
+        let Some(transport) = self.sealed_transport.as_ref() else {
+            return false;
+        };
+        let endpoints_ok = !endpoints.is_empty()
+            && local_node != [0u8; 16]
+            && peer_node != [0u8; 16]
+            && endpoints
+                .iter()
+                .take(crate::mesh_route::MAX_ROUTES)
+                .all(|ep| ep.port != 0 && ep.addr != [0u8; 16]);
+        if !endpoints_ok {
+            transport.disable_multipath_routes();
+            let _ = transport.enable_multipath_routes([0u8; 16], [0u8; 16], &[]);
+            let node = LockNode::new();
+            *self.multipath_routes.lock(&node) = None;
+            return false;
+        }
+        let active = transport.enable_multipath_routes(local_node, peer_node, endpoints);
+        let node = LockNode::new();
+        if active {
+            let kept: Vec<Endpoint> = endpoints
+                .iter()
+                .take(crate::mesh_route::MAX_ROUTES)
+                .copied()
+                .collect();
+            *self.multipath_routes.lock(&node) = Some(MultipathRouteConfig {
+                local_node,
+                endpoints: kept,
+            });
+        } else {
+            transport.disable_multipath_routes();
+            let _ = transport.enable_multipath_routes([0u8; 16], [0u8; 16], &[]);
+            *self.multipath_routes.lock(&node) = None;
+        }
+        active
+    }
+
+    pub(crate) fn multipath_route_config(&self) -> Option<MultipathRouteConfig> {
+        let node = LockNode::new();
+        self.multipath_routes.lock(&node).clone()
     }
 
     /// Whether BulkPage multipath route tracking is configured.
     pub fn multipath_enabled(&self) -> bool {
-        self.sealed_transport
+        self.multipath_route_config().is_some()
+            || self
+                .sealed_transport
+                .as_ref()
+                .is_some_and(|transport| transport.multipath_enabled())
+    }
+
+    /// Fail closed unless multipath closure, explicit datagram transport, and
+    /// authenticated route state are all present.
+    pub fn require_multipath_routes(&self) -> Result<()> {
+        if !self.multipath_negotiated() {
+            return Err("devmnt: multipath required but not negotiated");
+        }
+        if self
+            .sealed_transport
             .as_ref()
-            .is_some_and(|transport| transport.multipath_enabled())
+            .is_some_and(|transport| transport.datagram_mesh() == Some(false))
+        {
+            return Err("devmnt: multipath requires datagram transport");
+        }
+        if !self.multipath_enabled() {
+            return Err("devmnt: multipath requires authenticated routes");
+        }
+        Ok(())
+    }
+
+    /// Fail closed before BulkPage use when multipath was negotiated without
+    /// installed authenticated routes.
+    fn require_multipath_route_if_negotiated(&self) -> Result<()> {
+        if self.multipath_negotiated() && !self.multipath_enabled() {
+            return Err("devmnt: multipath negotiated without authenticated routes");
+        }
+        Ok(())
     }
 
     /// Route health/statistics snapshots for a multipath mount.
     pub fn route_infos(&self) -> Vec<RouteInfo> {
-        self.sealed_transport
+        let infos = self
+            .sealed_transport
             .as_ref()
             .map(|transport| transport.route_infos())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if !infos.is_empty() {
+            return infos;
+        }
+        let Some(config) = self.multipath_route_config() else {
+            return Vec::new();
+        };
+        let route_epoch = 1u16.saturating_add(config.endpoints.len() as u16);
+        config
+            .endpoints
+            .iter()
+            .enumerate()
+            .map(|(id, endpoint)| RouteInfo {
+                id: id as u8,
+                endpoint: *endpoint,
+                health: RouteHealth::Healthy,
+                route_epoch,
+                rtt_ms: None,
+                rttvar_ms: 0,
+                base_rto_ms: 100,
+                rtt_samples: 0,
+                consecutive_failures: 0,
+                counters: RouteCounters::default(),
+                last_rx_ms: 0,
+                last_tx_ms: 0,
+            })
+            .collect()
     }
 
     /// Local route/health/failover epoch for a multipath mount.
     pub fn route_epoch(&self) -> u16 {
-        self.sealed_transport
+        let epoch = self
+            .sealed_transport
             .as_ref()
             .map(|transport| transport.route_epoch())
+            .unwrap_or(0);
+        if epoch != 0 {
+            return epoch;
+        }
+        self.multipath_route_config()
+            .map(|config| 1u16.saturating_add(config.endpoints.len() as u16))
             .unwrap_or(0)
     }
 
@@ -5361,6 +5501,7 @@ impl Mnt {
         flags: u16,
         offset: u64,
     ) -> Result<u32> {
+        self.require_multipath_route_if_negotiated()?;
         let open = flags & (crate::chan::msg::STREAM_OPEN_READ | crate::chan::msg::STREAM_OPEN_WRITE);
         if open == 0 {
             return Err("devmnt: a stream open names read or write");
@@ -5442,6 +5583,7 @@ impl Mnt {
 
     /// One DATA reply per call. A short nonempty read is progress, not EOF.
     pub fn stream_read(&self, fid: u32, stream_id: u32, offset: u64, count: u32) -> Result<Vec<u8>> {
+        self.require_multipath_route_if_negotiated()?;
         let key = (fid, stream_id);
         let state = self.stream_state(key)?;
         if state.flags & msg::STREAM_OPEN_READ == 0 {
@@ -5490,6 +5632,7 @@ impl Mnt {
 
     /// Close one stream (`FIN`).
     pub fn stream_fin(&self, fid: u32, stream_id: u32) -> Result<()> {
+        self.require_multipath_route_if_negotiated()?;
         self.stream_control(fid, stream_id, crate::chan::msg::STREAM_FIN, 0, 0)?;
         let node = LockNode::new();
         self.streams.lock(&node).remove(&(fid, stream_id));
@@ -5542,6 +5685,7 @@ impl Mnt {
         offset: u64,
         count: u32,
     ) -> Result<(u64, u32)> {
+        self.require_multipath_route_if_negotiated()?;
         let tag = self.alloc_tag();
         let body = stream_body(fid, stream_id, flags, offset, count, &[]);
         let reply = self.rpc(&tmsg(TSTREAM, tag, &body), RSTREAM, tag)?;
@@ -5562,6 +5706,7 @@ impl Mnt {
         count: u32,
         data: &[u8],
     ) -> Result<(Vec<u8>, u64)> {
+        self.require_multipath_route_if_negotiated()?;
         self.stream_data_opts(fid, stream_id, offset, count, data, true)
     }
 
@@ -5574,6 +5719,7 @@ impl Mnt {
         data: &[u8],
         allow_services: bool,
     ) -> Result<(Vec<u8>, u64)> {
+        self.require_multipath_route_if_negotiated()?;
         if !data.is_empty() && data.len() as u32 != count {
             return Err("devmnt: stream write count does not match the payload");
         }

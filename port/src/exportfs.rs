@@ -46,9 +46,8 @@ use crate::chan::transport::{
 };
 use crate::devmnt::{FactotumExchange, FactotumRpcChan, MntAuthError, MntIo};
 use crate::features::{
-    FeatureMask, ServerFeaturePolicy, FEAT_BURST_FENCED_WRITES, FEAT_MULTIPATH,
-    FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS,
-    FEAT_SACK_NACK,
+    FeatureMask, ServerFeaturePolicy, FEAT_BURST_FENCED_WRITES, FEAT_DATAGRAM_WINDOW,
+    FEAT_MULTIPATH, FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK,
 };
 use crate::ras::{OpenFormat, RasEvent};
 use crate::lease::{LeaseBroker, LeaseControl, LeaseError, LeaseObjectId};
@@ -1611,6 +1610,7 @@ pub struct ServerBootstrapDriver {
     msize: u32,
     feature_policy: ServerFeaturePolicy,
     negotiated_features: FeatureMask,
+    datagram_mesh: bool,
     session: Option<Session>,
     server_exchange: Vec<u8>,
 }
@@ -1626,6 +1626,7 @@ impl ServerBootstrapDriver {
             msize: config.msize,
             feature_policy: ServerFeaturePolicy::current(),
             negotiated_features: 0,
+            datagram_mesh: config.datagram_mesh,
             session: None,
             server_exchange: Vec::new(),
         }
@@ -1641,7 +1642,13 @@ impl ServerBootstrapDriver {
     }
 
     pub fn certified(epoch: u16, config: TransportConfig) -> Self {
-        Self { require_certified: true, ..Self::new(epoch, config) }
+        Self {
+            require_certified: true,
+            feature_policy: ServerFeaturePolicy {
+                supported: crate::features::CERTIFIED_SERVER_FEATURES,
+            },
+            ..Self::new(epoch, config)
+        }
     }
 
     pub fn segmented(epoch: u16, config: TransportConfig, user: &[u8]) -> Self {
@@ -1779,6 +1786,15 @@ impl ServerBootstrapDriver {
                 let reply = plain_frame(wire::RREAD, tag, &msg_body(&Msg::Rread { data: exchange })?);
                 self.handshake.absorb_plain(frame);
                 self.handshake.absorb_plain(&reply);
+                if self.negotiated_features & FEAT_MULTIPATH != 0
+                    && (!self.datagram_mesh
+                        || !crate::features::prerequisites_satisfied(self.negotiated_features)
+                        || self.negotiated_features
+                            & (FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK)
+                            != FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK)
+                {
+                    return Err(MntAuthError::Protocol);
+                }
                 let secret = factotum.session_secret()?;
                 let peer = factotum.peer_node();
                 let cap = factotum.cap_token().unwrap_or([0u8; 32]);
@@ -1824,6 +1840,7 @@ impl ServerBootstrapDriver {
                         reclaim_epoch: self.epoch,
                         reclaim_handoff_key: [0u8; 32],
                         negotiated_features: self.negotiated_features,
+                        datagram_mesh: self.datagram_mesh,
                         open_formats: BTreeMap::new(),
                         pending_callbacks: PendingCallbacks::new(64),
                         peer_node: peer,
@@ -1959,6 +1976,8 @@ pub struct ExportSession {
     reclaim_epoch: u16,
     reclaim_handoff_key: [u8; 32],
     negotiated_features: FeatureMask,
+    /// Whether the session transport explicitly selected datagram semantics.
+    datagram_mesh: bool,
     /// Per-open format latched at `Topen`/`Tcreate` (never renegotiated per read).
     open_formats: BTreeMap<u32, OpenFormat>,
     pending_callbacks: PendingCallbacks,
@@ -1991,6 +2010,20 @@ impl ExportSession {
     /// Alias for [`Self::feature_mask`].
     pub fn negotiated_features(&self) -> FeatureMask {
         self.negotiated_features
+    }
+
+    /// Whether this session's transport explicitly selected datagram semantics.
+    pub fn datagram_mesh(&self) -> bool {
+        self.datagram_mesh
+    }
+
+    /// Whether BulkPage multipath is negotiated over datagram transport.
+    pub fn multipath_negotiated(&self) -> bool {
+        self.datagram_mesh
+            && self.negotiated_features & FEAT_MULTIPATH != 0
+            && self.negotiated_features & (FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK)
+                == FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK
+            && crate::features::prerequisites_satisfied(self.negotiated_features)
     }
 
     /// Whether this session negotiated the RAS callback subscription.
@@ -2058,17 +2091,35 @@ impl ExportSession {
     }
 
     /// Enable BulkPage multipath route tracking on this server session with
-    /// a fixed four-route table of authenticated peer endpoints.
+    /// a fixed four-route table of authenticated peer endpoints.  A session
+    /// without the negotiated multipath closure, explicit datagram transport,
+    /// or a non-empty validated route set clears any prior route state and
+    /// fails closed.
     pub fn enable_multipath_routes(
         &mut self,
         local_node: [u8; 16],
         peer_node: [u8; 16],
         endpoints: &[Endpoint],
     ) -> bool {
+        let endpoints_ok = !endpoints.is_empty()
+            && local_node != [0u8; 16]
+            && peer_node != [0u8; 16]
+            && endpoints
+                .iter()
+                .take(crate::mesh_route::MAX_ROUTES)
+                .all(|ep| ep.port != 0 && ep.addr != [0u8; 16]);
+        if !self.multipath_negotiated() || !endpoints_ok {
+            self.multipath = None;
+            self.bulk_routes.clear();
+            return false;
+        }
         let table = RouteTable::new(local_node, peer_node, endpoints);
         let active = table.route_count() > 0;
         if active {
             self.multipath = Some(table);
+            self.bulk_routes.clear();
+        } else {
+            self.multipath = None;
             self.bulk_routes.clear();
         }
         active
@@ -2161,7 +2212,15 @@ impl ExportSession {
                 .or_else(|| table.sent_route(header.seq))
                 .unwrap_or(primary);
             (rid, MeshLane::BulkPage)
-        } else if matches!(header.typ, wire::TACK | wire::RACK) {
+        } else if matches!(
+            header.typ,
+            wire::TACK
+                | wire::RACK
+                | wire::TCOMPOUND
+                | wire::RCOMPOUND
+                | wire::TSYNC
+                | wire::RSYNC
+        ) {
             (primary, MeshLane::Metadata)
         } else {
             (primary, MeshLane::Control)
@@ -2195,10 +2254,15 @@ impl ExportSession {
         if self.certified.is_some() || other.certified.is_some() {
             return Err("exportfs: certified export requires a fresh authenticated attach");
         }
+        if self.multipath_negotiated() && !other.multipath_negotiated() {
+            return Err("exportfs: multipath downgrade refused");
+        }
+        let old_routes = self.multipath_routes();
         let ExportSession {
             mut session,
             msize,
             negotiated_features,
+            datagram_mesh,
             peer_node,
             cap_token,
             principal_uid,
@@ -2210,15 +2274,38 @@ impl ExportSession {
         self.session = session;
         self.msize = msize;
         self.negotiated_features = negotiated_features;
+        self.datagram_mesh = datagram_mesh;
         self.peer_node = peer_node;
         self.cap_token = cap_token;
         self.principal_uid = principal_uid;
         self.verified_identity = verified_identity;
+        self.install_adopted_multipath(old_routes);
         self.streams.ceiling = msize.min(self.streams.base_ceiling);
         self.generation = 0;
         self.note_state_change();
         self.cancel_all_deferred(Self::quota_now_ns(crate::clock::now_ms()));
         Ok(())
+    }
+
+    fn multipath_routes(&self) -> Option<([u8; 16], [u8; 16], Vec<Endpoint>)> {
+        self.multipath
+            .as_ref()
+            .map(|table| (table.local_node(), table.peer_node(), table.endpoints()))
+    }
+
+    fn install_adopted_multipath(
+        &mut self,
+        routes: Option<([u8; 16], [u8; 16], Vec<Endpoint>)>,
+    ) {
+        self.bulk_routes.clear();
+        if !self.multipath_negotiated() {
+            self.multipath = None;
+            return;
+        }
+        self.multipath = routes.and_then(|(local_node, peer_node, endpoints)| {
+            let table = RouteTable::new(local_node, peer_node, &endpoints);
+            (table.route_count() > 0).then_some(table)
+        });
     }
 
     /// Adopt a fresh certified transport into a detached session while
@@ -2244,10 +2331,15 @@ impl ExportSession {
         {
             return Err("certified identity mismatch");
         }
+        if self.multipath_negotiated() && !fresh.multipath_negotiated() {
+            return Err("exportfs: multipath downgrade refused");
+        }
+        let old_routes = self.multipath_routes();
         let ExportSession {
             mut session,
             msize,
             negotiated_features,
+            datagram_mesh,
             peer_node,
             cap_token,
             certified,
@@ -2261,6 +2353,7 @@ impl ExportSession {
         self.session = session;
         self.msize = msize;
         self.negotiated_features = negotiated_features;
+        self.datagram_mesh = datagram_mesh;
         self.peer_node = peer_node;
         self.cap_token = cap_token;
         self.certified = certified;
@@ -2272,6 +2365,7 @@ impl ExportSession {
         if self.quota_table.is_none() {
             self.quota_table = quota_table;
         }
+        self.install_adopted_multipath(old_routes);
         self.streams.ceiling = msize.min(self.streams.base_ceiling);
         self.generation = 0;
         self.note_state_change();
@@ -2298,6 +2392,12 @@ impl ExportSession {
         {
             return Err("certified identity mismatch");
         }
+        if detached.multipath_negotiated() && !self.multipath_negotiated() {
+            return Err("exportfs: multipath downgrade refused");
+        }
+        if detached.multipath.is_some() && !self.multipath_negotiated() {
+            return Err("exportfs: multipath route state refused");
+        }
         if !self.fids.is_empty()
             || !self.fid_meta.is_empty()
             || !self.fid_generations.is_empty()
@@ -2308,9 +2408,11 @@ impl ExportSession {
         {
             return Err("exportfs: session state already populated");
         }
+        let old_routes = detached.multipath_routes();
         // Validation is complete: from here the empty fresh session takes the
         // detached state. Its fresh binding epoch/sequence/authority stay.
         detached.cancel_all_deferred(Self::quota_now_ns(crate::clock::now_ms()));
+        self.install_adopted_multipath(old_routes);
         self.fids = detached.fids;
         self.fid_meta = detached.fid_meta;
         self.fid_generations = detached.fid_generations;
@@ -5429,6 +5531,9 @@ impl ExportSession {
         now: u64,
         factotum: &mut dyn FactotumRpcChan,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        if self.multipath.is_some() {
+            return Err(MntAuthError::Protocol);
+        }
         let mut adopted = self.adopted_vfs.take();
         let result = match adopted.as_mut() {
             Some(target) => {
@@ -5474,13 +5579,19 @@ impl ExportSession {
         now: u64,
         factotum: &mut dyn FactotumRpcChan,
     ) -> core::result::Result<Vec<RoutedDatagram>, MntAuthError> {
-        {
-            let table = self.multipath.as_ref().ok_or(MntAuthError::Protocol)?;
-            let _ = table
-                .validate_header(datagram)
-                .map_err(|_| MntAuthError::Protocol)?;
+        if !self.multipath_negotiated() {
+            return Err(MntAuthError::Protocol);
         }
+        let route = {
+            let table = self.multipath.as_ref().ok_or(MntAuthError::Protocol)?;
+            table.validate_header(datagram).map_err(|_| MntAuthError::Protocol)?
+        };
         let inner = &mut datagram[MESH_ROUTE_HDR_LEN..];
+        if let Some(typ) = inner.get(4).copied()
+            && route.lane != request_lane(typ) as u8
+        {
+            return Err(MntAuthError::Protocol);
+        }
         let mut adopted = self.adopted_vfs.take();
         let result = match adopted.as_mut() {
             Some(target) => {
@@ -5602,21 +5713,31 @@ impl ExportSession {
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
         let typ = packet.get(4).copied();
         let lane = match typ {
-            Some(wire::TSTREAM) => MeshLane::BulkPage,
-            Some(wire::TCOMPOUND)
-            | Some(wire::TACK)
-            | Some(wire::RACK)
-            | Some(wire::TSYNC)
-            | Some(wire::RSYNC) => MeshLane::Metadata,
-            _ => MeshLane::Control,
+            Some(typ) => request_lane(typ),
+            None => MeshLane::Control,
         };
+        if routed_src.is_none()
+            && lane == MeshLane::BulkPage
+            && self.multipath_negotiated()
+            && self.multipath.is_none()
+            && (self.certified.is_some() || self.peer_node.is_some())
+        {
+            return Err(MntAuthError::Protocol);
+        }
         let features = self.session.features();
         let verified = {
             let unverified = Unverified::new(packet, self.msize).map_err(|_| MntAuthError::Protocol)?;
             if features & FEAT_SACK_NACK != 0 && lane == MeshLane::BulkPage {
                 match self.session.open_lane_lossy_detailed(lane, unverified, now, true) {
                     Ok(verified) => verified,
-                    Err(_) => return Ok(Vec::new()),
+                    Err(reject) => {
+                        if reject.stage == crate::chan::IngressStage::PayloadMac
+                            && let (Some(src), Some(table)) = (routed_src, self.multipath.as_mut())
+                        {
+                            let _ = table.note_payload_failure_at(src, now);
+                        }
+                        return Ok(Vec::new());
+                    }
                 }
             } else {
                 self.session
@@ -6438,6 +6559,16 @@ impl ExportSession {
 fn inner_header(inner: &[u8]) -> Option<Header> {
     let bytes: &[u8; HEADER_LEN] = inner.get(..HEADER_LEN)?.try_into().ok()?;
     Some(Header::decode(bytes))
+}
+
+fn request_lane(typ: u8) -> MeshLane {
+    match typ {
+        wire::TSTREAM => MeshLane::BulkPage,
+        wire::TCOMPOUND | wire::TACK | wire::RACK | wire::TSYNC | wire::RSYNC => {
+            MeshLane::Metadata
+        }
+        _ => MeshLane::Control,
+    }
 }
 
 /// The `EXT_QID_VOLATILITY` record an R-message carries, when it names a
