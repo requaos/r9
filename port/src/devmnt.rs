@@ -732,6 +732,28 @@ impl Volatility {
         }
     }
 
+    /// Adopt a newer lease generation delivered by a server `Tlease_revoke`.
+    pub fn update_lease_generation(&self, qid_path: u64, lease_gen: u64) {
+        let node = LockNode::new();
+        let fids = self.fids.lock(&node);
+        let mut classes = self.classes.lock(&node);
+        let mut adopted: Vec<(u64, VolatilityClass)> = Vec::new();
+        for (fid, qid) in fids.iter() {
+            if *qid == qid_path
+                && let Some(info) = classes.get_mut(fid)
+                && lease_gen > info.lease_generation
+            {
+                info.lease_generation = lease_gen;
+                adopted.push((qid_path, info.class));
+            }
+        }
+        drop(classes);
+        drop(fids);
+        for (qid, class) in adopted {
+            self.cache.lock(&node).set_class(qid, class, lease_gen);
+        }
+    }
+
     /// The tracked lease metadata for `fid`.
     pub fn fid_lease(&self, fid: u32) -> Option<FidLeaseInfo> {
         let node = LockNode::new();
@@ -1174,7 +1196,6 @@ impl LocalExtShared {
                 self.volatility.note_fid(fid, qid.path);
             }
             if let Some(value) = exts.qid_volatility {
-                println!("devmnt: lease reply typ={typ} fid={fid} class={} gen={} mode={}", value.class, value.lease_gen, value.granted_mode);
                 self.volatility.set_fid_lease(
                     fid,
                     value.class,
@@ -1292,7 +1313,6 @@ impl MntIo for LocalExtWriteIo {
                 .volatility
                 .take_pending_fence(tag)
                 .unwrap_or_else(|| self.shared.volatility.fence_for_fid(fid));
-            println!("devmnt: fence typ={typ} fid={fid} client={} gen={}", fence.client_id, fence.lease_generation);
             exts.lease_fence = Some(fence);
         }
         let mut tlvs = Vec::new();
@@ -2256,13 +2276,7 @@ impl Mnt {
         let rtag = u16::from_le_bytes(reply[5..7].try_into().unwrap());
         if rtype == RERROR {
             let mut cur = RepCur::new(&reply[7..]);
-            return Err(cur.string().map_or(ESERVER, |ename| {
-                let mapped = server_words(&ename);
-                if mapped == ESERVER {
-                    println!("devmnt: unknown Rerror: {}", core::str::from_utf8(&ename).unwrap_or("<non-utf8>"));
-                }
-                mapped
-            }));
+            return Err(cur.string().map_or(ESERVER, |ename| server_words(&ename)));
         }
         if rtag != expect_tag {
             println!("devmnt: reply tag {rtag} is not the outstanding tag {expect_tag}");
@@ -2450,6 +2464,9 @@ impl Mnt {
             )
             .map_err(|_| "devmnt: malformed RleaseAck")?;
             self.send_lane(MeshLane::Control, &tmsg(RLEASE_ACK, tag, &body))?;
+            if let Some(volatility) = &self.volatility {
+                volatility.update_lease_generation(qid_path, lease_gen);
+            }
             served += 1;
         }
         if !deferred.is_empty() {
@@ -3610,6 +3627,9 @@ impl Mnt {
         if self.features & FEAT_BURST_FENCED_WRITES == 0 {
             return Err("devmnt: sync unsupported: Tsync requires FEAT_BURST_FENCED_WRITES");
         }
+        if revoke_lease_gen.is_none() {
+            self.service_callbacks()?;
+        }
         let volatility = self.volatility.as_ref();
         if let Err(err) = self.maybe_rekey() {
             if let Some(volatility) = volatility {
@@ -3626,10 +3646,12 @@ impl Mnt {
             }
         }
         let qid_opt = volatility.and_then(|v| v.qid_of(fid));
-        let generation = volatility
-            .and_then(|v| v.lease_generation(fid))
-            .filter(|generation| *generation != 0)
-            .or(revoke_lease_gen)
+        let generation = revoke_lease_gen
+            .or_else(|| {
+                volatility
+                    .and_then(|v| v.lease_generation(fid))
+                    .filter(|generation| *generation != 0)
+            })
             .unwrap_or(0);
         let burst = self.burst_buffer();
         if let (Some(buffer), Some(qid)) = (&burst, qid_opt)
@@ -3648,7 +3670,6 @@ impl Mnt {
             }
             _ => Ok(()),
         };
-        println!("devmnt: tsync fid={fid} gen={generation}");
         let outcome = match drain_result {
             Ok(()) => self.send_tsync(fid, generation),
             Err(err) => Err(err),
