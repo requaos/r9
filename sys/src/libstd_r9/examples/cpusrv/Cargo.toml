@@ -15,6 +15,7 @@ meshsession = { path = "../meshsession" }
 r9-identity-store = { path = "../../../lib/r9-identity-store", default-features = false }
 r9-cmdlib = { path = "../cmdlib", features = ["live"] }
 crypto = { path = "../../../../../crypto" }
+factotum = { path = "../factotum" }
 r9term-proto = { path = "../../../../../tools/r9term/crates/r9term-proto" }
 zeroize = { version = "1", features = ["alloc"] }
 

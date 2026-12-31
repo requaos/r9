@@ -140,6 +140,7 @@ name = "cpusrv"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "factotum",
  "meshsession",
  "r9-9p",
  "r9-cmdlib",

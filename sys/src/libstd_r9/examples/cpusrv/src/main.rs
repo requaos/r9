@@ -45,6 +45,7 @@ fn main() -> ExitCode {
     let result = match (args.first().map(String::as_str), cpusrv::program(&name)) {
         (Some("serve"), _) => serve(&invoked, &args[1..]),
         (Some("session"), _) => certified::session(&args[1..]),
+        (Some("seat"), _) => seat(&args[1..]),
         (_, Some(cpusrv::Program::Client)) => client(&args),
         (_, Some(cpusrv::Program::Import)) => import(&invoked, &args),
         _ => {
@@ -59,6 +60,60 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// `cpusrv seat <user> <program> [args...]`: become `<user>` and run the
+/// program.  The certified server refuses the hostowner account, so a node's
+/// activation seats it as the domain's service account first: the hostowner
+/// mints a capability from itself to `<user>` (`#¤/caphash`, `#¤/capuse`), the
+/// same exchange `auth_chuid` performs, then the program runs as that user.
+#[cfg(target_os = "r9")]
+fn seat(args: &[String]) -> Result<i32, String> {
+    use std::io::{Read, Write};
+    let (user, program, rest) = match args {
+        [user, program, rest @ ..] => (user.as_str(), program.as_str(), rest),
+        _ => return Err("usage: seat <user> <program> [args...]".into()),
+    };
+    if user.is_empty()
+        || matches!(user, "none" | "root" | "." | "..")
+        || user.contains('/')
+        || user.contains('\0')
+    {
+        return Err("seat: invalid user".into());
+    }
+    let current = std::fs::read_to_string("#c/user").map_err(|e| format!("#c/user: {e}"))?;
+    let current = current.trim().to_string();
+    if current != user {
+        let mut rand = [0u8; 20];
+        let mut rng = std::fs::File::open("#c/urandom")
+            .or_else(|_| std::fs::File::open("/dev/urandom"))
+            .map_err(|e| format!("urandom: {e}"))?;
+        rng.read_exact(&mut rand).map_err(|e| format!("urandom: {e}"))?;
+        let (cap, hash) = factotum::cap::mkcap_with_random(&current, user, &rand);
+        let write = |path: &str, data: &[u8]| -> Result<(), String> {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|mut f| f.write_all(data))
+                .map_err(|e| format!("{path}: {e}"))
+        };
+        write("#¤/caphash", &hash)?;
+        write("#¤/capuse", cap.as_bytes())?;
+        let after = std::fs::read_to_string("#c/user").map_err(|e| format!("#c/user: {e}"))?;
+        if after.trim() != user {
+            return Err(format!("seat: became {:?}, not {user}", after.trim()));
+        }
+    }
+    let status = std::process::Command::new(program)
+        .args(rest)
+        .status()
+        .map_err(|e| format!("seat: {program}: {e}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+#[cfg(not(target_os = "r9"))]
+fn seat(_args: &[String]) -> Result<i32, String> {
+    Err("seat runs on r9".into())
 }
 
 #[cfg(target_os = "r9")]
