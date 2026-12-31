@@ -6671,6 +6671,76 @@ mod push_tests {
         assert_eq!(Mnt::effective_deadline(0, 0), 0);
     }
 
+    struct InterruptIo;
+
+    impl MntIo for InterruptIo {
+        fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+            Ok(buf.len() as u64)
+        }
+        fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
+            Ok(0)
+        }
+        fn read_deadline(&mut self, _buf: &mut [u8], _timeout_ms: u64) -> Result<u64> {
+            crate::smp::test_hooks::advance_ticks(25);
+            Err("interrupted")
+        }
+    }
+
+    #[test]
+    fn wedge_debug_correlates_a_late_reply_with_its_interrupted_request() {
+        let _serial = CONTENTION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_wedge_debug(true);
+        crate::smp::test_hooks::set_ticks(100);
+        let mnt = Mnt::plain_session(
+            MntIoBox(Box::new(InterruptIo)),
+            MntIoBox(Box::new(InterruptIo)),
+            8192,
+            VERSION9P.to_vec(),
+        );
+        mnt.set_mount_point(b"/");
+        assert_eq!(mnt.read(9, 0, 1), Err("interrupted"));
+        let snapshot = mnt.debug_snapshot();
+        assert_eq!(snapshot.mount_point, b"/");
+        assert_eq!(snapshot.read_timeout_ms, 0);
+        assert!(snapshot.queue.is_empty());
+        assert_eq!(snapshot.abandoned.len(), 1);
+        let abandoned = &snapshot.abandoned[0];
+        assert_eq!(abandoned.tag, 1);
+        assert_eq!(abandoned.request_type, TREAD);
+        assert_eq!(abandoned.age_ms, 25);
+        assert_eq!(abandoned.exit, MntSlotExit::Interrupted);
+        assert!(!mnt.route(tmsg(RREAD, 1, &[]), 1), "the late reply stays unowned");
+
+        let slot = Arc::new(MntSlot::new(9, TWRITE, 77, crate::clock::now_ms()));
+        mnt.queue.lock(&LockNode::new()).push_back(Arc::clone(&slot));
+        crate::smp::test_hooks::advance_ticks(5);
+        mnt.dequeue(&slot, MntSlotExit::SendFailed);
+        let snapshot = mnt.debug_snapshot();
+        assert_eq!(snapshot.abandoned[1].owner_pid, 77);
+        assert_eq!(snapshot.abandoned[1].request_type, TWRITE);
+        assert_eq!(snapshot.abandoned[1].age_ms, 5);
+        assert_eq!(snapshot.abandoned[1].exit, MntSlotExit::SendFailed);
+        set_wedge_debug(false);
+    }
+
+    #[test]
+    fn wedge_debug_distinguishes_a_read_timeout_from_an_interrupt() {
+        let _serial = CONTENTION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_wedge_debug(true);
+        let mnt = Mnt::plain_session(
+            MntIoBox(Box::new(TimeoutIo)),
+            MntIoBox(Box::new(TimeoutIo)),
+            8192,
+            VERSION9P.to_vec(),
+        );
+        mnt.set_read_timeout(50);
+        assert_eq!(mnt.read(1, 0, 4096), Err("devmnt: read deadline expired"));
+        let snapshot = mnt.debug_snapshot();
+        assert_eq!(snapshot.abandoned.len(), 1);
+        assert_eq!(snapshot.abandoned[0].exit, MntSlotExit::ReadTimeout);
+        set_wedge_debug(false);
+    }
+
     #[test]
     fn a_per_call_walk_deadline_tightens_without_mutating_the_session() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
