@@ -5568,15 +5568,16 @@ fn run_connection_job(
     let factotum = match instance.factotum().and_then(|factory| factory.open().ok()) {
         Some(rpc) => Box::new(rpc) as Box<dyn FactotumRpcChan>,
         None => {
+            crate::println!(
+                "mesh: certified session accept failed: factotum rpc unavailable"
+            );
             instance.abort_accept(connection_id);
             return;
         }
     };
     let now_unix = unix_seconds().unwrap_or(0);
-    if instance
-        .accept_with_id(connection_id, r, w, factotum, now_unix)
-        .is_err()
-    {
+    if let Err(e) = instance.accept_with_id(connection_id, r, w, factotum, now_unix) {
+        crate::println!("mesh: certified session accept failed: {e}");
         return;
     }
     run_connection_loop(&instance, connection_id);
