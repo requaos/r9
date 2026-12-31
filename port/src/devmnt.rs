@@ -231,6 +231,8 @@ pub const SERVER_WORDS: &[&str] = &[
     "invalid lease generation",
     "lease fence required",
     "durable sync failed",
+    "sync unsupported",
+    "mesh: sync unsupported",
     "exportfs: sync unsupported",
 ];
 

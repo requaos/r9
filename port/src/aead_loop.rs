@@ -480,12 +480,11 @@ struct Opened {
 struct LoopVfs {
     overlay: BTreeMap<u64, Vec<u8>>,
     reads: alloc::sync::Arc<core::sync::atomic::AtomicU64>,
-    syncs: u64,
 }
 
 impl LoopVfs {
     fn new(reads: alloc::sync::Arc<core::sync::atomic::AtomicU64>) -> LoopVfs {
-        LoopVfs { overlay: BTreeMap::new(), reads, syncs: 0 }
+        LoopVfs { overlay: BTreeMap::new(), reads }
     }
 
     fn bytes(&self, path: u64, offset: u64, count: u32) -> Vec<u8> {
@@ -553,8 +552,7 @@ impl ExportVfs for LoopVfs {
     }
 
     fn sync(&mut self, _qid: &Qid) -> core::result::Result<(), &'static str> {
-        self.syncs = self.syncs.saturating_add(1);
-        Ok(())
+        Err("aeadloop: sync unsupported: not implemented")
     }
 }
 

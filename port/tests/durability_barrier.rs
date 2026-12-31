@@ -427,6 +427,7 @@ fn file_block_device_preserves_unsupported_flush() {
         <TestDurableDev as DurableBlockDevice>::flush(&mut unsupported),
         Err(DevError::Unsupported)
     );
+    unsupported.order.clear();
     assert_eq!(
         <TestDurableDev as DurableBlockDevice>::write_fua(&mut unsupported, 0, b"abc"),
         Err(DevError::Unsupported),
