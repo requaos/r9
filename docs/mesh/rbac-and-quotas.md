@@ -329,7 +329,7 @@ An actual rate change calls `rebase_debt`, rescaling outstanding time debt inste
 - finite old and new rates: `new_debt = ceil(old_debt * old_rate / new_rate)`;
 - an unlimited rate adds nothing to a meter and rebases nothing: the debt stays in the terms of the last finite rate and is rebased from that rate when a finite one is charged again, so a scope nothing limits cannot forget what a limited one is owed;
 - a zero old or new rate leaves the time debt unchanged;
-- idle slot reclamation requires elapsed debt and zero open FIDs.
+- idle slot reclamation requires elapsed debt and zero open FIDs, and a hole it leaves is never claimed ahead of a principal still on the chain: a meter is looked for through the whole chain before a slot is taken.
 
 Reservations have exact-once commit/cancel ownership. Successful dispatch commits; failed precharge, short-read reconciliation, `Tflush`, clunk/remove, rekey, teardown, policy demotion, and deadline expiry roll back or cancel the appropriate charge. Dropping a reservation without commit/cancel deliberately leaves debt charged. Control operations such as clunk, flush, rekey, and lease control remain exempt and can progress while data meters are saturated. Deferred paced requests are bounded to 64 per session and expire or cancel exactly once.
 

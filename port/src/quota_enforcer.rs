@@ -716,9 +716,14 @@ impl PrincipalMeterTable {
         now_ms: u64,
         mut f: impl FnMut(&MeterSlot) -> R,
     ) -> Result<R, QuotaRejectReason> {
-        for attempt in 0..2 {
+        let mut reclaimed = false;
+        for _scan in 0..4 {
             let (shard_idx, start) = hash_shard(key);
             let shard = self.shard(shard_idx);
+            // The whole chain is searched for the key before a hole is taken:
+            // idle reclamation leaves holes ahead of a principal that still
+            // holds a slot, and a claim there would give it a second meter.
+            let mut hole = None;
             for offset in 0..SLOTS_PER_SHARD {
                 let slot = &shard[(start + offset) & (SLOTS_PER_SHARD - 1)];
                 let _guard = slot.lock_slot();
@@ -726,19 +731,37 @@ impl PrincipalMeterTable {
                 if owner == key {
                     return Ok(f(slot));
                 }
-                if owner == MeterKey::Empty {
+                if owner == MeterKey::Empty && hole.is_none() {
+                    hole = Some(slot);
+                }
+            }
+            if let Some(slot) = hole {
+                let _guard = slot.lock_slot();
+                if slot.load_key() == MeterKey::Empty {
                     slot.clear_metadata(now_ms);
                     let _ = slot.byte_meter.reset_if_idle(now_ns);
                     let _ = slot.iops_meter.reset_if_idle(now_ns);
                     slot.store_key(key);
                     return Ok(f(slot));
                 }
+                // Claimed while the chain was searched: look again, since it
+                // may well have been claimed for this very key.
+                continue;
             }
-            if attempt == 0 {
-                self.reclaim_idle(now_ns, now_ms);
+            if reclaimed {
+                break;
             }
+            reclaimed = true;
+            self.reclaim_idle(now_ns, now_ms);
         }
         Err(QuotaRejectReason::TableFull)
+    }
+
+    /// Where a principal's meter probes first: its key's shard and slot.  A
+    /// test puts two principals on one chain with it.
+    #[doc(hidden)]
+    pub fn home_of(identity: &VerifiedIdentity) -> Option<(usize, usize)> {
+        identity.meter_key().map(hash_shard)
     }
 
     fn with_anon_slots<R>(

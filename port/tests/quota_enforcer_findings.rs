@@ -83,3 +83,24 @@ fn anon_64k_after_burst_should_pace() {
     let v = go(&t, &a, &p, data(65536));
     assert!(matches!(v, QuotaVerdict::Pace { .. }), "got {v:?}");
 }
+
+/// A hole that idle reclamation leaves ahead of a principal is not a second
+/// meter for it: its FID count and its debt stay the first slot's.
+#[test]
+fn reclaim_must_not_duplicate_a_principal() {
+    let t = PrincipalMeterTable::new();
+    let a = id(1);
+    let b = (2u64..)
+        .map(id)
+        .find(|b| PrincipalMeterTable::home_of(b) == PrincipalMeterTable::home_of(&a))
+        .expect("a second principal on the same chain");
+    let p = prof(1_000_000, 100_000, 1);
+    let open = RequestKind::Metadata { mints_stateful_fid: true };
+    assert!(go(&t, &a, &p, data(1)).receipt().is_some());
+    assert!(go(&t, &b, &p, open).receipt().is_some());
+    assert!(go(&t, &b, &p, open).receipt().is_none());
+    assert_eq!(t.active_slots(), 2);
+    assert_eq!(t.reclaim_idle(T * 100, 100_000), 1, "only the idle principal's slot goes");
+    assert!(go(&t, &b, &p, open).receipt().is_none(), "FID limit reset by a second slot");
+    assert_eq!(t.active_slots(), 1, "the principal that stayed keeps the one meter");
+}
