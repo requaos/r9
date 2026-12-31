@@ -587,17 +587,25 @@ impl MeterSlot {
         self.last_activity_ms.store(now_ms, Ordering::Relaxed);
     }
 
+    /// Debt is kept in the terms of the last finite rate.  An unlimited rate
+    /// adds nothing to a meter and so rewrites nothing: the debt a limited
+    /// profile left is whole when one is charged again, not forgiven by a
+    /// touch of an unlimited scope.
     fn prepare_rates(&self, quota_id: Option<QuotaProfileId>, byte_rate: u64, iops_rate: u64, now_ns: u64) {
         let old_byte = self.last_byte_rate.load(Ordering::Relaxed);
-        if old_byte != 0 && old_byte != byte_rate {
-            self.byte_meter.rebase_debt(now_ns, old_byte, byte_rate);
+        if byte_rate != u64::MAX {
+            if old_byte != 0 && old_byte != byte_rate {
+                self.byte_meter.rebase_debt(now_ns, old_byte, byte_rate);
+            }
+            self.last_byte_rate.store(byte_rate, Ordering::Relaxed);
         }
         let old_iops = decode_iops_rate(self.last_iops_rate.load(Ordering::Relaxed));
-        if old_iops != 0 && old_iops != iops_rate {
-            self.iops_meter.rebase_debt(now_ns, old_iops, iops_rate);
+        if iops_rate != u64::MAX {
+            if old_iops != 0 && old_iops != iops_rate {
+                self.iops_meter.rebase_debt(now_ns, old_iops, iops_rate);
+            }
+            self.last_iops_rate.store(encode_iops_rate(iops_rate), Ordering::Relaxed);
         }
-        self.last_byte_rate.store(byte_rate, Ordering::Relaxed);
-        self.last_iops_rate.store(encode_iops_rate(iops_rate), Ordering::Relaxed);
         self.quota_id.store(encode_quota_id(quota_id), Ordering::Relaxed);
     }
 

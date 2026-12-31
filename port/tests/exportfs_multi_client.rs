@@ -4275,6 +4275,12 @@ fn deferred_pacing_cancel_commit_short_io_reconciles() {
     assert!(matches!(ww.msg, Msg::Rwalk { .. }));
     let wo = open_fid(&w_rig, wconn, &mut wclient, 3, 2, ww.handle, OWRITE as u8);
     assert!(matches!(wo.msg, Msg::Ropen { .. }));
+    // Both clients of this rig charge one principal's meter, and nothing has
+    // moved the clock since the short read: its 1 µs is still owed when the
+    // write is reserved, and the attach before it, on a scope no quota binds,
+    // forgives none of it.
+    let owed = w_rig.quota.snapshot(&w_rig.identity(), &scales, 0).unwrap().byte_tat_ns;
+    assert_eq!(owed, 1_000, "the short read's charge outlives an unlimited scope's op");
     let wr = rpc(
         &w_rig,
         wconn,
@@ -4288,7 +4294,7 @@ fn deferred_pacing_cancel_commit_short_io_reconciles() {
     );
     assert!(matches!(wr.msg, Msg::Rwrite { count: 32 }), "short write: {:?}", wr.msg);
     assert_eq!(
-        w_rig.quota.snapshot(&w_rig.identity(), &scales, 0).unwrap().byte_tat_ns,
+        w_rig.quota.snapshot(&w_rig.identity(), &scales, 0).unwrap().byte_tat_ns - owed,
         3_200,
         "short write reconciles to the backend's 32 bytes"
     );

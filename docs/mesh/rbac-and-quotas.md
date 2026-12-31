@@ -327,7 +327,7 @@ Anonymous traffic is one aggregate parent with at most 32 bounded fairness child
 An actual rate change calls `rebase_debt`, rescaling outstanding time debt instead of forgiving it:
 
 - finite old and new rates: `new_debt = ceil(old_debt * old_rate / new_rate)`;
-- a transition to or from unlimited clamps outstanding time debt to the present;
+- an unlimited rate adds nothing to a meter and rebases nothing: the debt stays in the terms of the last finite rate and is rebased from that rate when a finite one is charged again, so a scope nothing limits cannot forget what a limited one is owed;
 - a zero old or new rate leaves the time debt unchanged;
 - idle slot reclamation requires elapsed debt and zero open FIDs.
 
