@@ -1174,6 +1174,7 @@ impl LocalExtShared {
                 self.volatility.note_fid(fid, qid.path);
             }
             if let Some(value) = exts.qid_volatility {
+                println!("devmnt: lease reply typ={typ} fid={fid} class={} gen={} mode={}", value.class, value.lease_gen, value.granted_mode);
                 self.volatility.set_fid_lease(
                     fid,
                     value.class,
@@ -1291,6 +1292,7 @@ impl MntIo for LocalExtWriteIo {
                 .volatility
                 .take_pending_fence(tag)
                 .unwrap_or_else(|| self.shared.volatility.fence_for_fid(fid));
+            println!("devmnt: fence typ={typ} fid={fid} client={} gen={}", fence.client_id, fence.lease_generation);
             exts.lease_fence = Some(fence);
         }
         let mut tlvs = Vec::new();
@@ -3646,6 +3648,7 @@ impl Mnt {
             }
             _ => Ok(()),
         };
+        println!("devmnt: tsync fid={fid} gen={generation}");
         let outcome = match drain_result {
             Ok(()) => self.send_tsync(fid, generation),
             Err(err) => Err(err),
