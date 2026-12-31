@@ -42,6 +42,7 @@ use port::lease::{
     LeaseWait,
 };
 use port::mcslock::{Lock, LockNode};
+use port::quota_enforcer::PrincipalMeterTable;
 use port::mesh::certified::{
     ExportConfig, ExportMode, NamespaceBlueprint, NamespaceMount, TelemetryMode,
     parse_export_control, validate_export_root,
@@ -2582,6 +2583,7 @@ fn create_uses_full_perm_and_child_scope_permissions() {
     ];
     let policy = build_policy(7, 1001, &scopes);
     let (mut srv, mut cli) = new_session();
+    srv.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     srv.set_rbac_policy(policy);
     srv.set_verified_identity(policy_identity(1001, 7)).unwrap();
     let mut vfs = RecordingVfs::new(SimpleVfs::new());
@@ -2646,6 +2648,7 @@ fn create_uses_full_perm_and_child_scope_permissions() {
     // Full DMDIR permission word is carried through.
     let (mut srv2, mut cli2) = new_session();
     let scopes2 = [("/", PermMask::ALL_V1), ("/madedir", PermMask::ALL_V1)];
+    srv2.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     srv2.set_rbac_policy(build_policy(8, 1001, &scopes2));
     srv2.set_verified_identity(policy_identity(1001, 8)).unwrap();
     let mut vfs2 = RecordingVfs::new(SimpleVfs::new());
@@ -2669,6 +2672,7 @@ fn create_uses_full_perm_and_child_scope_permissions() {
 
     // Parent CREATE denial stops before any backend create.
     let (mut srv3, mut cli3) = new_session();
+    srv3.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     srv3.set_rbac_policy(build_policy(9, 1001, &[("/", PermMask::WALK)]));
     srv3.set_verified_identity(policy_identity(1001, 9)).unwrap();
     let mut vfs3 = RecordingVfs::new(SimpleVfs::new());
@@ -3115,6 +3119,7 @@ fn tstat_requires_stat_exec_open_requires_exec_only() {
         ("/readonly", PermMask::WALK.union(PermMask::READ)),
     ];
     let (mut srv, mut cli) = new_session();
+    srv.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     srv.set_rbac_policy(build_policy(7, 1001, &scopes));
     srv.set_verified_identity(policy_identity(1001, 7)).unwrap();
     let mut svfs = SimpleVfs::new();
@@ -3283,6 +3288,7 @@ fn mutation_permissions_write_create_remove_wstat_and_denials() {
         ("/trunc", PermMask::WALK.union(PermMask::READ)),
     ];
     let (mut srv, mut cli) = new_session();
+    srv.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     srv.set_rbac_policy(build_policy(7, 1001, &scopes));
     srv.set_verified_identity(policy_identity(1001, 7)).unwrap();
     let mut svfs = SimpleVfs::new();
@@ -3409,6 +3415,7 @@ fn mutation_permissions_write_create_remove_wstat_and_denials() {
         ("/rmno", PermMask::WALK),
     ];
     let (mut srv, mut cli) = new_session();
+    srv.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     srv.set_rbac_policy(build_policy(8, 1001, &scopes));
     srv.set_verified_identity(policy_identity(1001, 8)).unwrap();
     let mut svfs = SimpleVfs::new();
@@ -3456,6 +3463,7 @@ fn mutation_permissions_write_create_remove_wstat_and_denials() {
         ("/trunc2", PermMask::WALK.union(PermMask::WSTAT)),
     ];
     let (mut srv, mut cli) = new_session();
+    srv.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     srv.set_rbac_policy(build_policy(9, 1001, &scopes));
     srv.set_verified_identity(policy_identity(1001, 9)).unwrap();
     let mut svfs = SimpleVfs::new();
@@ -3552,6 +3560,7 @@ fn mutation_permissions_write_create_remove_wstat_and_denials() {
         ("/dest2", PermMask::WALK.union(PermMask::WSTAT)),
     ];
     let (mut srv, mut cli) = new_session();
+    srv.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     srv.set_rbac_policy(build_policy(10, 1001, &scopes));
     srv.set_verified_identity(policy_identity(1001, 10)).unwrap();
     let mut svfs = SimpleVfs::new();
@@ -3580,6 +3589,7 @@ fn leases_require_shared_and_exclusive_bits() {
     let (mut srv, mut cli) = new_session();
     let lease = Arc::new(FakeLease::new());
     srv.set_lease(lease.clone(), 1, test_clock);
+    srv.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     srv.set_rbac_policy(build_policy(
         7,
         1001,
@@ -3636,6 +3646,7 @@ fn leases_require_shared_and_exclusive_bits() {
     let (mut srv2, mut cli2) = new_session();
     let lease2 = Arc::new(FakeLease::new());
     srv2.set_lease(lease2.clone(), 1, test_clock);
+    srv2.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     srv2.set_rbac_policy(build_policy(8, 1001, &scopes));
     srv2.set_verified_identity(policy_identity(1001, 8)).unwrap();
     let mut svfs2 = SimpleVfs::new();
@@ -3701,6 +3712,7 @@ fn sync_requires_write_and_fenced_sync_requires_current_lease_write() {
             ("/file", PermMask::WALK | PermMask::READ | PermMask::WRITE | PermMask::LEASE_WRITE),
         ],
     );
+    srv.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     srv.set_rbac_policy(Arc::clone(&policy));
     srv.set_verified_identity(policy_identity(1001, 7)).unwrap();
     let mut svfs = SimpleVfs::new();
@@ -3799,6 +3811,7 @@ fn sync_requires_write_and_fenced_sync_requires_current_lease_write() {
     let (mut rsrv, mut rcli) = new_feature_session(FEAT_BURST_FENCED_WRITES);
     let rlease = Arc::new(FakeLease::new());
     rsrv.set_lease(rlease, 1, test_clock);
+    rsrv.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     rsrv.set_rbac_policy(build_policy(
         11,
         1001,
@@ -3878,6 +3891,7 @@ fn stream_requires_directional_permission_and_stream() {
     let _serial = serial();
     let check = |scopes: Vec<(&'static str, PermMask)>| -> (ExportSession, Session, RecordingVfs<SimpleVfs>, [u8; 8]) {
         let (mut srv, mut cli) = new_session();
+        srv.set_quota_table(Arc::new(PrincipalMeterTable::new()));
         srv.set_rbac_policy(build_policy(7, 1001, &scopes));
         srv.set_verified_identity(policy_identity(1001, 7)).unwrap();
         let mut svfs = SimpleVfs::new();
@@ -4439,6 +4453,7 @@ fn certified_session(
     grant.extend_from_slice(&frame);
     let policy = build_policy_domain(7, WIDE, domain.0, &[("/", PermMask::ALL_V1)]);
     let (mut server, client) = if offer == 0 { new_session() } else { new_feature_session(offer) };
+    server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     server.set_peer(Some(fields.node_id().0), Some(token));
     let authority = Arc::new(CertifiedAuthority {
         alive: AtomicBool::new(true),

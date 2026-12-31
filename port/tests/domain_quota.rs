@@ -1,0 +1,748 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use ds::gcra::{ClassFeedbackScales, CongestionRegime};
+use port::domain_quota::{
+    AllowanceRequest, DomainQuotaClient, MAX_ANONYMOUS_CHILDREN,
+};
+use port::mesh::ServingFeedbackPublisher;
+use port::quota_enforcer::{
+    PrincipalMeterTable, QuotaRejectReason, QuotaVerdict, RequestKind, VerifiedIdentity,
+};
+use r9_domstate::client::{MemoryCheckpointStore, ServiceTransport};
+use r9_domstate::record::{
+    Id, LeaseRecord, LeaseState, Owner, ReplyStatus, ServiceCommand, ServiceReply, ServiceRequest,
+    ZERO_HASH, ZERO_ID,
+};
+use r9_domstate::Error as DomError;
+use r9_rbac::quota::QuotaProfile;
+
+fn id(n: u8) -> Id {
+    [n; 16]
+}
+fn node_id(n: u8) -> Id {
+    [0xA0 + n; 16]
+}
+fn mk_owner(uid: u64) -> Owner {
+    Owner { kind: 1, provider_slot: 0, uid }
+}
+fn anon_owner() -> Owner {
+    Owner { kind: 0, provider_slot: 0, uid: 0 }
+}
+
+#[derive(Clone, Copy)]
+struct Limits {
+    bytes: u64,
+    ops: u64,
+    fids: u64,
+}
+
+impl Limits {
+    fn new(bytes: u64, ops: u64, fids: u64) -> Self {
+        Self { bytes, ops, fids }
+    }
+}
+
+struct Ledger {
+    limits: Limits,
+    leases: BTreeMap<Id, LeaseRecord>,
+    owner_active: BTreeMap<(Owner, Id), Id>,
+    replies: BTreeMap<Id, (Vec<u8>, ServiceReply)>,
+    available: bool,
+    calls: usize,
+}
+
+impl Ledger {
+    fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            leases: BTreeMap::new(),
+            owner_active: BTreeMap::new(),
+            replies: BTreeMap::new(),
+            available: true,
+            calls: 0,
+        }
+    }
+
+    fn active_totals_except(&self, skip: Option<Id>) -> (u64, u64, u64) {
+        let mut bytes = 0u64;
+        let mut ops = 0u64;
+        let mut fids = 0u64;
+        for (lease_id, lease) in &self.leases {
+            if Some(*lease_id) == skip {
+                continue;
+            }
+            if !matches!(lease.state, LeaseState::Expired | LeaseState::Revoked) {
+                bytes = bytes.saturating_add(lease.byte_headroom_grant);
+                ops = ops.saturating_add(lease.op_headroom_grant);
+                fids = fids.saturating_add(lease.fid_headroom_grant);
+            }
+        }
+        (bytes, ops, fids)
+    }
+
+    fn reply(request_id: Id, status: ReplyStatus, payload: Vec<u8>) -> ServiceReply {
+        ServiceReply {
+            request_id,
+            status,
+            current_term: 1,
+            leader: None,
+            leader_endpoint_index: None,
+            payload,
+        }
+    }
+
+    fn apply(&mut self, request: &ServiceRequest) -> ServiceReply {
+        let encoded = request.encode();
+        if let Some((previous, cached)) = self.replies.get(&request.request_id) {
+            if previous == &encoded {
+                return cached.clone();
+            }
+            return Self::reply(
+                request.request_id,
+                ReplyStatus::Conflict,
+                b"conflict".to_vec(),
+            );
+        }
+        if request.command.kind().needs_write() && request.now_unix_ms == 0 {
+            return Self::reply(request.request_id, ReplyStatus::Invalid, b"clock".to_vec());
+        }
+        let reply = match &request.command {
+            ServiceCommand::AllowanceAcquire {
+                lease_id,
+                owner,
+                serving_node_id,
+                node_incarnation,
+                policy_seq,
+                meter_generation,
+                byte_headroom_grant,
+                op_headroom_grant,
+                fid_headroom_grant,
+                issue_unix_ms,
+                expiry_unix_ms,
+                remaining_monotonic_budget_ns,
+            } => {
+                if owner.validate().is_err() || *lease_id == ZERO_ID || *serving_node_id == ZERO_ID {
+                    Self::reply(request.request_id, ReplyStatus::Invalid, b"invalid".to_vec())
+                } else if self.owner_active.contains_key(&(*owner, *serving_node_id)) {
+                    Self::reply(request.request_id, ReplyStatus::Conflict, b"outstanding".to_vec())
+                } else {
+                    let (bytes, ops, fids) = self.active_totals_except(None);
+                    if bytes.saturating_add(*byte_headroom_grant) > self.limits.bytes
+                        || ops.saturating_add(*op_headroom_grant) > self.limits.ops
+                        || fids.saturating_add(*fid_headroom_grant) > self.limits.fids
+                    {
+                        Self::reply(
+                            request.request_id,
+                            ReplyStatus::BoundExceeded,
+                            b"oversubscribed".to_vec(),
+                        )
+                    } else {
+                        let lease = LeaseRecord {
+                            domain: id(0x31),
+                            issuer_id: id(0x11),
+                            owner: *owner,
+                            serving_node_id: *serving_node_id,
+                            node_incarnation: *node_incarnation,
+                            lease_id: *lease_id,
+                            commit_term: 1,
+                            commit_index: 1,
+                            policy_seq: *policy_seq,
+                            meter_generation: *meter_generation,
+                            gcra_cursor_rel_ns: 0,
+                            gcra_debt_rel_ns: 0,
+                            byte_headroom_grant: *byte_headroom_grant,
+                            op_headroom_grant: *op_headroom_grant,
+                            fid_headroom_grant: *fid_headroom_grant,
+                            issue_unix_ms: *issue_unix_ms,
+                            expiry_unix_ms: *expiry_unix_ms,
+                            remaining_monotonic_budget_ns: *remaining_monotonic_budget_ns,
+                            state: LeaseState::Active,
+                            acquire_request_id: request.request_id,
+                            renew_request_id: ZERO_ID,
+                            return_request_id: ZERO_ID,
+                            digest: ZERO_HASH,
+                        }
+                        .finish();
+                        self.owner_active.insert((*owner, *serving_node_id), *lease_id);
+                        self.leases.insert(*lease_id, lease.clone());
+                        Self::reply(request.request_id, ReplyStatus::Ok, lease.encode())
+                    }
+                }
+            }
+            ServiceCommand::AllowanceRenew {
+                lease_id,
+                serving_node_id,
+                node_incarnation,
+                policy_seq,
+                meter_generation,
+                byte_headroom_grant,
+                op_headroom_grant,
+                fid_headroom_grant,
+                issue_unix_ms,
+                expiry_unix_ms,
+                remaining_monotonic_budget_ns,
+            } => {
+                match self.leases.get(lease_id).cloned() {
+                    None => Self::reply(
+                        request.request_id,
+                        ReplyStatus::Conflict,
+                        b"missing".to_vec(),
+                    ),
+                    Some(lease)
+                        if lease.serving_node_id != *serving_node_id
+                            || lease.node_incarnation != *node_incarnation =>
+                    {
+                        Self::reply(
+                            request.request_id,
+                            ReplyStatus::Conflict,
+                            b"identity".to_vec(),
+                        )
+                    }
+                    Some(lease)
+                        if matches!(lease.state, LeaseState::Expired | LeaseState::Revoked) =>
+                    {
+                        Self::reply(
+                            request.request_id,
+                            ReplyStatus::Conflict,
+                            b"terminal".to_vec(),
+                        )
+                    }
+                    Some(mut lease) => {
+                        let (bytes, ops, fids) = self.active_totals_except(Some(*lease_id));
+                        if bytes.saturating_add(*byte_headroom_grant) > self.limits.bytes
+                            || ops.saturating_add(*op_headroom_grant) > self.limits.ops
+                            || fids.saturating_add(*fid_headroom_grant) > self.limits.fids
+                        {
+                            Self::reply(
+                                request.request_id,
+                                ReplyStatus::BoundExceeded,
+                                b"oversubscribed".to_vec(),
+                            )
+                        } else {
+                            lease.policy_seq = *policy_seq;
+                            lease.meter_generation = *meter_generation;
+                            lease.byte_headroom_grant = *byte_headroom_grant;
+                            lease.op_headroom_grant = *op_headroom_grant;
+                            lease.fid_headroom_grant = *fid_headroom_grant;
+                            lease.issue_unix_ms = *issue_unix_ms;
+                            lease.expiry_unix_ms = *expiry_unix_ms;
+                            lease.remaining_monotonic_budget_ns =
+                                *remaining_monotonic_budget_ns;
+                            lease.state = LeaseState::Active;
+                            lease.renew_request_id = request.request_id;
+                            let lease = lease.finish();
+                            self.leases.insert(*lease_id, lease.clone());
+                            Self::reply(request.request_id, ReplyStatus::Ok, lease.encode())
+                        }
+                    }
+                }
+            }
+            ServiceCommand::AllowanceReturn { lease_id, serving_node_id, node_incarnation } => {
+                match self.leases.get(lease_id).cloned() {
+                    None => Self::reply(
+                        request.request_id,
+                        ReplyStatus::Conflict,
+                        b"missing".to_vec(),
+                    ),
+                    Some(lease)
+                        if lease.serving_node_id != *serving_node_id
+                            || lease.node_incarnation != *node_incarnation =>
+                    {
+                        Self::reply(
+                            request.request_id,
+                            ReplyStatus::Conflict,
+                            b"identity".to_vec(),
+                        )
+                    }
+                    Some(mut lease) => {
+                        if !matches!(lease.state, LeaseState::Expired | LeaseState::Revoked) {
+                            lease.state = LeaseState::Expired;
+                            lease.return_request_id = request.request_id;
+                        }
+                        let lease = lease.finish();
+                        self.leases.insert(*lease_id, lease.clone());
+                        self.owner_active.remove(&(lease.owner, lease.serving_node_id));
+                        Self::reply(request.request_id, ReplyStatus::Ok, lease.encode())
+                    }
+                }
+            }
+            ServiceCommand::MeterSnapshot { .. } => {
+                Self::reply(request.request_id, ReplyStatus::Ok, b"meter-ok".to_vec())
+            }
+            _ => Self::reply(request.request_id, ReplyStatus::Conflict, b"unsupported".to_vec()),
+        };
+        self.replies.insert(request.request_id, (encoded, reply.clone()));
+        reply
+    }
+}
+
+#[derive(Clone)]
+struct FixtureTransport {
+    ledger: Arc<Mutex<Ledger>>,
+}
+
+impl FixtureTransport {
+    fn new(ledger: Arc<Mutex<Ledger>>) -> Self {
+        Self { ledger }
+    }
+}
+
+impl ServiceTransport for FixtureTransport {
+    fn call(
+        &mut self,
+        _endpoint_hint: Option<u16>,
+        request: &[u8],
+    ) -> Result<Vec<u8>, &'static str> {
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger.calls += 1;
+        if !ledger.available {
+            return Err("service unavailable");
+        }
+        let request = ServiceRequest::decode(request).map_err(|_| "bad request")?;
+        let reply = ledger.apply(&request);
+        Ok(reply.encode())
+    }
+}
+
+fn fixture(limits: Limits) -> (Arc<Mutex<Ledger>>, FixtureTransport) {
+    let ledger = Arc::new(Mutex::new(Ledger::new(limits)));
+    let transport = FixtureTransport::new(Arc::clone(&ledger));
+    (ledger, transport)
+}
+
+fn acquire(
+    client: &DomainQuotaClient,
+    transport: &mut FixtureTransport,
+    request_id: Id,
+    lease_id: Id,
+    owner: Owner,
+    issue: u64,
+    bytes: u64,
+    ops: u64,
+    fids: u64,
+) -> Result<LeaseRecord, DomError> {
+    client.acquire_from_service(
+        transport,
+        request_id,
+        lease_id,
+        owner,
+        bytes,
+        ops,
+        fids,
+        issue,
+        issue,
+    )
+}
+
+#[test]
+fn two_nodes_share_aggregate_grants_and_local_charges_do_not_call_service() {
+    let (ledger, mut tx_a) = fixture(Limits::new(1000, 100, 4));
+    let mut tx_b = FixtureTransport::new(Arc::clone(&ledger));
+    let client_a = DomainQuotaClient::with_node(id(0x31), node_id(0), 1);
+    let client_b = DomainQuotaClient::with_node(id(0x31), node_id(1), 1);
+    let owner = mk_owner(42);
+
+    let lease_a = acquire(
+        &client_a,
+        &mut tx_a,
+        id(1),
+        id(0x81),
+        owner,
+        1_000,
+        600,
+        60,
+        2,
+    )
+    .expect("acquire A");
+    assert_eq!(lease_a.byte_headroom_grant, 600);
+    let calls_after_acquire = ledger.lock().unwrap().calls;
+    // Duplicate acquire retry returns the same committed lease, no second grant.
+    let duplicate = acquire(
+        &client_a,
+        &mut tx_a,
+        id(1),
+        id(0x81),
+        owner,
+        1_000,
+        600,
+        60,
+        2,
+    )
+    .expect("duplicate acquire");
+    assert_eq!(duplicate, lease_a);
+    assert_eq!(client_a.lease_view(owner, 1_000).unwrap().byte_remaining, 600);
+
+    // One outstanding lease per owner/node: a new lease id or a new incarnation
+    // cannot double-grant while the old one is outstanding.
+    assert!(acquire(&client_a, &mut tx_a, id(2), id(0x82), owner, 1_000, 100, 10, 1).is_err());
+    let client_a2 = DomainQuotaClient::with_node(id(0x31), node_id(0), 2);
+    let mut tx_a2 = FixtureTransport::new(Arc::clone(&ledger));
+    assert!(acquire(&client_a2, &mut tx_a2, id(3), id(0x83), owner, 1_000, 100, 10, 1).is_err());
+
+    // Second serving node takes the remaining aggregate headroom.
+    let lease_b = acquire(
+        &client_b,
+        &mut tx_b,
+        id(4),
+        id(0x91),
+        owner,
+        1_000,
+        400,
+        40,
+        2,
+    )
+    .expect("acquire B");
+    assert_eq!(lease_b.serving_node_id, node_id(1));
+    // Oversubscription is refused before effect on either node.
+    assert!(acquire(&client_a, &mut tx_a, id(5), id(0x84), mk_owner(43), 1_000, 1, 1, 1).is_err());
+
+    // Interleaved local charges spend each node's lease locally; service call
+    // count is unchanged after the acquire round-trips.
+    let before_charges = ledger.lock().unwrap().calls;
+    client_a.charge(owner, 300, 30, 1_000).unwrap();
+    client_b.charge(owner, 200, 20, 1_000).unwrap();
+    let view_a = client_a.lease_view(owner, 1_000).unwrap();
+    let view_b = client_b.lease_view(owner, 1_000).unwrap();
+    assert_eq!((view_a.byte_remaining, view_a.op_remaining), (300, 30));
+    assert_eq!((view_b.byte_remaining, view_b.op_remaining), (200, 20));
+    assert_eq!(ledger.lock().unwrap().calls, before_charges);
+    let _ = calls_after_acquire;
+
+    // Return releases unused headroom for a new acquisition.
+    client_b.return_to_service(&mut tx_b, id(6), id(0x91), owner, 1_000).unwrap();
+    assert!(client_b.lease_view(owner, 1_000).is_none());
+    let lease_c = acquire(
+        &client_b,
+        &mut tx_b,
+        id(7),
+        id(0x92),
+        mk_owner(43),
+        1_000,
+        400,
+        40,
+        2,
+    )
+    .expect("post-return acquire");
+    assert_eq!(lease_c.byte_headroom_grant, 400);
+}
+
+#[test]
+fn outage_expiry_control_exemption_and_quorum_renewal_resume() {
+    let (ledger, mut tx) = fixture(Limits::new(1000, 100, 4));
+    let client = DomainQuotaClient::with_node(id(0x31), node_id(0), 1);
+    let owner = mk_owner(42);
+    acquire(&client, &mut tx, id(1), id(0x81), owner, 1_000, 100, 10, 1).unwrap();
+    client.charge(owner, 60, 6, 1_000).unwrap();
+
+    // Service isolation: existing allowance continues locally.
+    ledger.lock().unwrap().available = false;
+    client.charge(owner, 40, 4, 1_000).unwrap();
+    assert!(client.charge(owner, 1, 0, 1_000).is_err());
+    assert!(matches!(
+        client.admit_allowance(owner, AllowanceRequest::Control, 1_000),
+        Ok(())
+    ));
+    // No private local meter fallback: a destroyed/new client has nothing.
+    let isolated = DomainQuotaClient::with_node(id(0x31), node_id(0), 1);
+    assert!(isolated.charge(owner, 1, 0, 1_000).is_err());
+
+    // Expired lease refuses data; control still progresses.
+    assert!(client.charge(owner, 1, 0, 31_000).is_err());
+    assert!(client.admit_allowance(owner, AllowanceRequest::Control, 31_000).is_ok());
+
+    // Quorum renewal resumes service and restores a bounded grant.
+    ledger.lock().unwrap().available = true;
+    let renewed = client
+        .renew_from_service(&mut tx, id(2), id(0x81), owner, 200, 20, 1, 31_000, 31_000)
+        .expect("renew resumes");
+    assert_eq!(renewed.state, LeaseState::Active);
+    assert_eq_charge(&client, owner, 150, 15, 31_000);
+}
+
+fn assert_eq_charge(client: &DomainQuotaClient, owner: Owner, bytes: u64, ops: u64, now: u64) {
+    client.charge(owner, bytes, ops, now).unwrap();
+}
+
+#[test]
+fn fid_headroom_open_count_policy_narrowing_and_migration_move() {
+    let (ledger, mut tx) = fixture(Limits::new(1000, 100, 2));
+    let mut tx_b = FixtureTransport::new(Arc::clone(&ledger));
+    let client = DomainQuotaClient::with_node(id(0x31), node_id(0), 1);
+    let client_b = DomainQuotaClient::with_node(id(0x31), node_id(1), 1);
+    let owner = mk_owner(42);
+    acquire(&client, &mut tx, id(1), id(0x81), owner, 1_000, 500, 10, 2).unwrap();
+
+    let first = client.mint_fid(owner, 1_000, None).unwrap();
+    let second = client.mint_fid(owner, 1_000, None).unwrap();
+    assert_eq!(client.open_fids(owner), 2);
+    // Another serving node cannot exceed the aggregate FID grant.
+    assert!(acquire(&client_b, &mut tx_b, id(2), id(0x91), owner, 1_000, 1, 1, 1).is_err());
+
+    // Detach/expiry does not release used slots or restore used headroom.
+    client.detach_owner(owner).unwrap();
+    client.expire_lease_local(id(0x81), 40_000).unwrap();
+    assert_eq!(client.open_fids(owner), 2);
+    assert!(client.mint_fid(owner, 40_000, None).is_err());
+    assert!(client.charge(owner, 1, 0, 40_000).is_err());
+    assert!(matches!(
+        client.admit_allowance(owner, AllowanceRequest::Control, 40_000),
+        Ok(())
+    ));
+
+    // Clunk releases exactly once; double clunk refused.
+    client.clunk_fid(first).unwrap();
+    assert!(client.clunk_fid(first).is_err());
+    assert_eq!(client.open_fids(owner), 1);
+    // Policy narrowing blocks only new opens; existing open FID survives.
+    assert!(client.mint_fid(owner, 40_000, Some(1)).is_err());
+    assert_eq!(client.open_fids(owner), 1);
+    client.clunk_fid(second).unwrap();
+    assert_eq!(client.open_fids(owner), 0);
+
+    // Renewal restores FID headroom; migration transfers used accounting
+    // atomically without a release/reacquire window.
+    client
+        .renew_from_service(&mut tx, id(3), id(0x81), owner, 500, 10, 2, 41_000, 41_000)
+        .unwrap();
+    let moved_token = client.mint_fid(owner, 41_000, None).unwrap();
+    assert_eq!(client.open_fids(owner), 1);
+    let dst = mk_owner(43);
+    let moved = client.migration_move_fid(moved_token, dst).unwrap();
+    assert_eq!(client.open_fids(owner), 0);
+    assert_eq!(client.open_fids(dst), 1);
+    assert_eq!(client.session_expiry_fids(dst), 1);
+    assert_eq!(client.open_fids(dst), 0);
+    assert!(client.clunk_fid(moved).is_err());
+}
+
+#[test]
+fn crash_checkpoint_charges_full_liability_window_and_refuses_stale_replay() {
+    let (ledger, mut tx) = fixture(Limits::new(10_000, 1000, 16));
+    let mut client = DomainQuotaClient::with_node(id(0x31), node_id(0), 1);
+    let owner = mk_owner(42);
+    let lease = acquire(&client, &mut tx, id(1), id(0x81), owner, 1_000, 1000, 100, 1).unwrap();
+    client.charge(owner, 100, 10, 1_000).unwrap();
+
+    let mut store = MemoryCheckpointStore::default();
+    let snapshot = client
+        .checkpoint_lease(&mut store, owner, id(0x12), 0, 0, true, 1_000)
+        .unwrap();
+    let cp = r9_domstate::client::LocalCheckpoint::decode(&snapshot).unwrap();
+    assert_eq!(cp.max_further_bytes, 900);
+    assert_eq!(cp.max_further_ops, 64);
+
+    // Recovery from the same durable checkpoint charges the entire liability
+    // window before any new admission is possible.
+    let mut recovered = DomainQuotaClient::with_node(id(0x31), node_id(0), 1);
+    recovered.install_lease(&lease).unwrap();
+    let mut recovery_store = MemoryCheckpointStore::default();
+    recovered
+        .restore_checkpoint(&mut recovery_store, &snapshot, 1_000)
+        .unwrap();
+    let view = recovered.lease_view(owner, 1_000).unwrap();
+    assert_eq!(view.byte_remaining, 100);
+    assert_eq!(view.op_remaining, 36);
+    assert!(recovered.charge(owner, 101, 0, 1_000).is_err());
+    recovered.charge(owner, 100, 36, 1_000).unwrap();
+    // Replaying the same stale checkpoint cannot respend credit.
+    let mut replay_store = MemoryCheckpointStore::default();
+    assert!(recovered.restore_checkpoint(&mut replay_store, &snapshot, 1_000).is_err());
+    assert!(recovered.charge(owner, 1, 0, 1_000).is_err());
+
+    // Every admission/checkpoint boundary keeps the liability conservative.
+    for boundary in 0..4u64 {
+        let mut boundary_client = DomainQuotaClient::with_node(id(0x31), node_id(0), 1);
+        let lease = acquire(
+            &boundary_client,
+            &mut tx,
+            id(10 + boundary as u8),
+            id(0x90 + boundary as u8),
+            mk_owner(100 + boundary),
+            2_000,
+            1000,
+            100,
+            1,
+        )
+        .unwrap();
+        if boundary > 0 {
+            boundary_client.charge(mk_owner(100 + boundary), 100 * boundary, 10 * boundary, 2_000).unwrap();
+        }
+        let mut boundary_store = MemoryCheckpointStore::default();
+        let snapshot = boundary_client
+            .checkpoint_lease(
+                &mut boundary_store,
+                mk_owner(100 + boundary),
+                id(0x12),
+                0,
+                0,
+                true,
+                2_000,
+            )
+            .unwrap();
+        let cp = r9_domstate::client::LocalCheckpoint::decode(&snapshot).unwrap();
+        let mut restored = DomainQuotaClient::with_node(id(0x31), node_id(0), 1);
+        restored.install_lease(&lease).unwrap();
+        let mut store = MemoryCheckpointStore::default();
+        restored.restore_checkpoint(&mut store, &snapshot, 2_000).unwrap();
+        let view = restored.lease_view(mk_owner(100 + boundary), 2_000).unwrap();
+        assert!(view.byte_remaining <= 1000 - cp.max_further_bytes);
+        assert!(restored.charge(mk_owner(100 + boundary), cp.max_further_bytes + 1, 0, 2_000).is_err());
+    }
+    let _ = ledger;
+}
+
+#[test]
+fn anonymous_children_bind_rebind_exhaust_and_bound_parent() {
+    let client = DomainQuotaClient::with_node(id(0x31), node_id(0), 1);
+    let mut assigned = Vec::new();
+    for i in 0..MAX_ANONYMOUS_CHILDREN {
+        let child = client.bind_anonymous_session(id(0x40 + i)).unwrap();
+        assert_eq!(child, i);
+        assert_eq!(client.anonymous_child_of(id(0x40 + i)), Some(child));
+        // Rebind returns the same child and does not consume another slot.
+        assert_eq!(client.bind_anonymous_session(id(0x40 + i)).unwrap(), child);
+        assigned.push(child);
+    }
+    assert_eq!(assigned.len(), 32);
+    assert!(client.bind_anonymous_session(id(0x7F)).is_err());
+    client.release_anonymous_session(id(0x40)).unwrap();
+    assert_eq!(client.bind_anonymous_session(id(0x7F)).unwrap(), 0);
+    let mut seen = std::collections::BTreeSet::new();
+    for child in assigned {
+        seen.insert(child);
+    }
+    assert_eq!(seen.len(), 32);
+
+    // Parent aggregate bounds total anonymous spend even when each child has
+    // its own lease headroom.
+    let (ledger, mut tx) = fixture(Limits::new(10_000, 1000, 16));
+    let anon = DomainQuotaClient::with_node(id(0x31), node_id(0), 1);
+    anon.set_anonymous_parent_budget(100, 10);
+    acquire(&anon, &mut tx, id(1), id(0x81), anon_owner(), 1_000, 1000, 100, 1).unwrap();
+    anon.charge_anonymous(anon_owner(), 80, 8, 1_000).unwrap();
+    assert!(anon.charge_anonymous(anon_owner(), 30, 3, 1_000).is_err());
+    let view = anon.lease_view(anon_owner(), 1_000).unwrap();
+    assert_eq!((view.byte_remaining, view.op_remaining), (920, 92));
+    assert_eq!(anon.anonymous_parent_spent(), (80, 8));
+    let _ = ledger;
+}
+
+#[test]
+fn heavy_congestion_defers_anonymous_bulk_then_refuses_and_control_progresses() {
+    let table = PrincipalMeterTable::new();
+    let anon = VerifiedIdentity::anonymous(0, 1);
+    let profile = QuotaProfile::default_anon();
+    let heavy = ClassFeedbackScales {
+        base_fp10: [1024, 665, 256, 51],
+        elastic_fp10: [1024, 665, 256, 51],
+        heavy_congestion: true,
+        regime: CongestionRegime::HeavyCongestion,
+    };
+    match table.charge_request(
+        &anon,
+        &profile,
+        None,
+        &heavy,
+        RequestKind::Data { bytes: 4096, is_bulk_stream_open: true },
+        1_000_000_000,
+        1_000,
+        false,
+        Some(1_200_000_000),
+    ) {
+        QuotaVerdict::Pace { wait_ns, .. } => {
+            assert!(wait_ns > 0 && wait_ns <= port::quota_enforcer::MAX_SERVER_PACE_NS);
+        }
+        other => panic!("expected bounded deferral, got {other:?}"),
+    }
+    // Expired deadline refuses; hard-reject profile refuses; soft mount refuses.
+    assert_eq!(
+        table.charge_request(
+            &anon,
+            &profile,
+            None,
+            &heavy,
+            RequestKind::Data { bytes: 1, is_bulk_stream_open: true },
+            0,
+            0,
+            false,
+            Some(0),
+        ),
+        QuotaVerdict::Reject { reason: QuotaRejectReason::BulkDeniedOnCongestion }
+    );
+    assert!(matches!(
+        table.charge_request(
+            &anon,
+            &profile,
+            None,
+            &heavy,
+            RequestKind::Data { bytes: 1, is_bulk_stream_open: true },
+            0,
+            0,
+            true,
+            None,
+        ),
+        QuotaVerdict::Reject { reason: QuotaRejectReason::BulkDeniedOnCongestion }
+    ));
+    assert!(matches!(
+        table.charge_request(
+            &anon,
+            &profile,
+            None,
+            &heavy,
+            RequestKind::ExemptControl,
+            0,
+            0,
+            false,
+            Some(0),
+        ),
+        QuotaVerdict::Allow { .. }
+    ));
+
+    // Four QoS classes and elastic borrow scale independently.
+    let scales = ClassFeedbackScales {
+        base_fp10: [1024, 768, 512, 256],
+        elastic_fp10: [1024, 1536, 1280, 1024],
+        heavy_congestion: false,
+        regime: CongestionRegime::Nominal,
+    };
+    assert_eq!(scales.scale_rate(1024, 0, false), 1024);
+    assert_eq!(scales.scale_rate(1024, 1, false), 768);
+    assert_eq!(scales.scale_rate(1024, 2, false), 512);
+    assert_eq!(scales.scale_rate(1024, 3, false), 256);
+    assert_eq!(scales.scale_rate(1024, 1, true), 1536);
+
+    // Serving-node publisher produces one coherent generation for every
+    // registered reader, and heavy congestion follows node-local drops.
+    let ring = Arc::new(ds::rate_ring::RateAccumulatorRing::new());
+    ring.record_auth_drop(0);
+    let publisher = ServingFeedbackPublisher::new(ring);
+    let cell_a = publisher.cell();
+    let cell_b = publisher.cell();
+    let first = publisher.publish(0);
+    assert!(first.heavy_congestion);
+    assert_eq!(publisher.published_generation(), 1);
+    assert_eq!(cell_a.published_generation(), cell_b.published_generation());
+    assert_eq!(cell_a.read_current(), cell_b.read_current());
+    let second = publisher.publish(0);
+    assert_eq!(second, cell_a.read_current());
+    assert_eq!(publisher.published_generation(), 1);
+}
+
+#[test]
+fn registry_shares_one_domain_client_per_authority() {
+    let key = port::quota_enforcer::ServingAuthorityKey::new(id(0x31), id(0x11));
+    let d1 = port::quota_enforcer::try_registry_domain_for_key(key).expect("domain client");
+    let d2 = port::quota_enforcer::try_registry_domain_for_key(key).expect("domain client");
+    assert!(Arc::ptr_eq(&d1, &d2));
+    let table = port::quota_enforcer::try_registry_table_for_key(key).expect("table");
+    let other = port::quota_enforcer::ServingAuthorityKey::new(id(0x31), id(0x12));
+    assert!(port::quota_enforcer::try_registry_domain_for_key(other).is_some());
+    assert!(!Arc::ptr_eq(
+        &d1,
+        &port::quota_enforcer::try_registry_domain_for_key(other).unwrap()
+    ));
+    let _ = table;
+}

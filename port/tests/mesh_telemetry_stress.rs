@@ -303,3 +303,23 @@ fn codec_and_snapshot_p50_p95_p99_measurements() {
     report("rate_ring_snapshot", &mut snapshot_samples);
     assert!(percentile(&snapshot_samples, 99) < 50_000_000, "p99 bounded");
 }
+
+
+/// D-25: the serving-node publisher samples its own ring and produces one
+/// coherent generation observed by every registered session reader.
+#[test]
+fn serving_feedback_publisher_publishes_coherent_generation() {
+    let ring = Arc::new(RateAccumulatorRing::new());
+    ring.record_auth_drop(0);
+    let publisher = port::mesh::ServingFeedbackPublisher::new(Arc::clone(&ring));
+    let a = publisher.cell();
+    let b = publisher.cell();
+    let first = publisher.publish(0);
+    assert!(first.heavy_congestion);
+    assert_eq!(publisher.published_generation(), 1);
+    assert_eq!(a.published_generation(), b.published_generation());
+    assert_eq!(a.read_current(), b.read_current());
+    let second = publisher.publish(0);
+    assert_eq!(first, second);
+    assert_eq!(publisher.published_generation(), 1);
+}

@@ -426,15 +426,33 @@ fn metadata_member_immunity_and_annotated_scaling() {
     // Roads iops = 1000 * 256 / 1024 = 250 -> 4 ms increment.
     assert_eq!(t2.snapshot(&roads, &heavy(), 0).unwrap().iops_tat_ns, 4_000_000);
 
-    // Anon bulk stream open is rejected under heavy congestion when profile
-    // carries DENY_BULK_ON_CONGESTION.
+    // Anon bulk stream open is deferred under heavy congestion when profile
+    // carries DENY_BULK_ON_CONGESTION, within the one-second bound.
     let anon = VerifiedIdentity::anonymous(0, 1);
     let t3 = PrincipalMeterTable::new();
+    match t3.charge_request(
+        &anon,
+        &QuotaProfile::default_anon(),
+        Some(QuotaProfileId::DEFAULT_ANON),
+        &heavy(),
+        RequestKind::Data { bytes: 1, is_bulk_stream_open: true },
+        0,
+        0,
+        false,
+        None,
+    ) {
+        QuotaVerdict::Pace { wait_ns, .. } => {
+            assert!(wait_ns > 0 && wait_ns <= port::quota_enforcer::MAX_SERVER_PACE_NS);
+        }
+        other => panic!("expected bounded Pace deferral, got {other:?}"),
+    }
+    // A hard-reject or soft-mount profile refuses immediately under heavy congestion.
+    let hard = profile(1_000_000, 1024, 10, 0, 3, 0x02 | 0x04);
     assert_eq!(
         t3.charge_request(
             &anon,
-            &QuotaProfile::default_anon(),
-            Some(QuotaProfileId::DEFAULT_ANON),
+            &hard,
+            None,
             &heavy(),
             RequestKind::Data { bytes: 1, is_bulk_stream_open: true },
             0,
@@ -444,6 +462,37 @@ fn metadata_member_immunity_and_annotated_scaling() {
         ),
         QuotaVerdict::Reject { reason: QuotaRejectReason::BulkDeniedOnCongestion }
     );
+    assert!(matches!(
+        t3.charge_request(
+            &anon,
+            &QuotaProfile::default_anon(),
+            None,
+            &heavy(),
+            RequestKind::Data { bytes: 1, is_bulk_stream_open: true },
+            0,
+            0,
+            true,
+            None,
+        ),
+        QuotaVerdict::Reject { reason: QuotaRejectReason::BulkDeniedOnCongestion }
+    ));
+    // Non-anonymous bulk without deny flag is not rejected by heavy congestion.
+    let member = VerifiedIdentity::domain_member(0, uid(1000), uid(1000), 1);
+    let member_profile = profile(1_000_000, 100_000, 100, 4, 1, 0);
+    assert!(matches!(
+        t3.charge_request(
+            &member,
+            &member_profile,
+            None,
+            &heavy(),
+            RequestKind::Data { bytes: 1, is_bulk_stream_open: true },
+            0,
+            0,
+            false,
+            None,
+        ),
+        QuotaVerdict::Allow { .. } | QuotaVerdict::Pace { .. }
+    ));
     assert!(matches!(
         t3.charge_request(
             &anon,

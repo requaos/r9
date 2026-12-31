@@ -1,0 +1,128 @@
+=== Plan 06-20 RED capture: 2026-12-31T22:42:24Z ===
+=== cargo test -p port --test domain_quota -- --nocapture
+warning: unused imports: `ExportSession` and `ServerBootstrapDriver`
+  --> port/src/mesh.rs:31:23
+   |
+31 | use crate::exportfs::{ExportSession, RbacPolicyHandle, ServerBootstrapDriver};
+   |                       ^^^^^^^^^^^^^                    ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> port/src/aead_loop.rs:2642:9
+     |
+2642 |     let mut client = ClientSealed::new(
+     |         ----^^^^^^
+     |         |
+     |         help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `wrap_sealed` is never used
+    --> port/src/aead_loop.rs:2618:4
+     |
+2618 | fn wrap_sealed(
+     |    ^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `complete_certified` is never used
+   --> port/src/aead_loop/certified.rs:203:15
+    |
+203 | pub(crate) fn complete_certified(
+    |               ^^^^^^^^^^^^^^^^^^
+
+warning: function `attach_path` is never used
+   --> port/src/exportfs.rs:420:4
+    |
+420 | fn attach_path(aname: &[u8]) -> Vec<u8> {
+    |    ^^^^^^^^^^^
+
+warning: methods `child_scope` and `scope_quota` are never used
+    --> port/src/exportfs.rs:3797:8
+     |
+2001 | impl ExportSession {
+     | ------------------ methods in this implementation
+...
+3797 |     fn child_scope(&self, parent: u16, name: &[u8]) -> u16 {
+     |        ^^^^^^^^^^^
+...
+3805 |     fn scope_quota(
+     |        ^^^^^^^^^^^
+
+warning: function `reply_volatility` is never used
+    --> port/src/exportfs.rs:6599:15
+     |
+6599 | pub(crate) fn reply_volatility<'a>(
+     |               ^^^^^^^^^^^^^^^^
+
+warning: static `STATS_QUOTA_TABLE` is never used
+   --> port/src/mesh.rs:470:8
+    |
+470 | static STATS_QUOTA_TABLE: Lock<Option<Arc<PrincipalMeterTable>>> =
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: function `stats_quota_table` is never used
+   --> port/src/mesh.rs:473:4
+    |
+473 | fn stats_quota_table() -> Arc<PrincipalMeterTable> {
+    |    ^^^^^^^^^^^^^^^^^
+
+warning: function `stats_register_from_session` is never used
+   --> port/src/mesh.rs:484:4
+    |
+484 | fn stats_register_from_session(
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `StatsRowGuard` is never constructed
+   --> port/src/mesh.rs:506:8
+    |
+506 | struct StatsRowGuard {
+    |        ^^^^^^^^^^^^^
+
+warning: static `NEXT_CLIENT_ID` is never used
+    --> port/src/mesh.rs:2030:8
+     |
+2030 | static NEXT_CLIENT_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+     |        ^^^^^^^^^^^^^^
+
+warning: function `read_frame` is never used
+    --> port/src/mesh.rs:2312:4
+     |
+2312 | fn read_frame(io: &mut dyn MntIo, msize: u32) -> Result<Vec<u8>> {
+     |    ^^^^^^^^^^
+
+warning: function `read_exact` is never used
+    --> port/src/mesh.rs:2325:4
+     |
+2325 | fn read_exact(io: &mut dyn MntIo, buf: &mut [u8]) -> Result<()> {
+     |    ^^^^^^^^^^
+
+warning: function `write_frame` is never used
+    --> port/src/mesh.rs:2337:4
+     |
+2337 | fn write_frame(io: &mut dyn MntIo, frame: &[u8]) -> Result<()> {
+     |    ^^^^^^^^^^^
+
+warning: `port` (lib) generated 15 warnings (run `cargo fix --lib -p port` to apply 2 suggestions)
+   Compiling port v0.1.0 (/Users/neilskinner/code/r9/port)
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.88s
+     Running tests/domain_quota.rs (target/debug/deps/domain_quota-0f202035f6064421)
+
+running 1 test
+
+thread 'domain_quota_red_pin' (4780738) panicked at port/tests/domain_quota.rs:31:13:
+assertion `left != right` failed
+  left: BulkDeniedOnCongestion
+ right: BulkDeniedOnCongestion
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test domain_quota_red_pin ... FAILED
+
+failures:
+
+failures:
+    domain_quota_red_pin
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p port --test domain_quota`

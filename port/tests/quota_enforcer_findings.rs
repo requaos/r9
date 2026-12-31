@@ -135,3 +135,32 @@ fn reclaim_must_not_duplicate_a_principal() {
     assert!(go(&t, &b, &p, open).receipt().is_none(), "FID limit reset by a second slot");
     assert_eq!(t.active_slots(), 1, "the principal that stayed keeps the one meter");
 }
+
+
+/// D-25: heavy congestion defers anonymous bulk within the one-second bound
+/// instead of rejecting immediately, and still refuses at an expired deadline.
+#[test]
+fn heavy_congestion_anonymous_bulk_defers_within_bound_then_refuses() {
+    use ds::gcra::CongestionRegime;
+    let t = PrincipalMeterTable::new();
+    let a = VerifiedIdentity::anonymous(0, 1);
+    let p = QuotaProfile::default_anon();
+    let heavy = ClassFeedbackScales {
+        base_fp10: [1024, 665, 256, 51],
+        elastic_fp10: [1024, 665, 256, 51],
+        heavy_congestion: true,
+        regime: CongestionRegime::HeavyCongestion,
+    };
+    let open = RequestKind::Data { bytes: 4096, is_bulk_stream_open: true };
+    match t.charge_request(&a, &p, None, &heavy, open, T, 1000, false, Some(1_200_000_000)) {
+        QuotaVerdict::Pace { wait_ns, .. } => {
+            assert!(wait_ns > 0);
+            assert!(wait_ns <= port::quota_enforcer::MAX_SERVER_PACE_NS);
+        }
+        other => panic!("expected bounded deferral, got {other:?}"),
+    }
+    assert_eq!(
+        t.charge_request(&a, &p, None, &heavy, open, T, 1000, false, Some(0)),
+        QuotaVerdict::Reject { reason: QuotaRejectReason::BulkDeniedOnCongestion }
+    );
+}

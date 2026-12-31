@@ -2423,6 +2423,7 @@ struct Agent<F: FactotumRpcChan> {
     secret: Option<Key>,
     policy: RbacPolicyHandle,
     quota_table: Arc<PrincipalMeterTable>,
+    quota_domain: Option<Arc<crate::domain_quota::DomainQuotaClient>>,
 }
 
 impl<F: FactotumRpcChan> Agent<F> {
@@ -2536,6 +2537,9 @@ impl<F: FactotumRpcChan> FactotumRpcChan for Agent<F> {
             self.owner.arm(grant.credential);
             export.set_rbac_policy(Arc::clone(&self.policy));
             export.set_quota_table(Arc::clone(&self.quota_table));
+            if let Some(domain) = &self.quota_domain {
+                export.set_quota_domain(Arc::clone(domain));
+            }
             export
                 .bind_certified(&verified, &groups, grant.grant, self.owner.clone())
                 .map_err(|_| Protocol)?;
@@ -2873,6 +2877,8 @@ pub struct ExportInstance {
     factotum: Lock<Option<Arc<FactotumRpcFactory>>>,
     publication: Arc<PublicationState>,
     quota_table: Arc<PrincipalMeterTable>,
+    quota_domain: Option<Arc<crate::domain_quota::DomainQuotaClient>>,
+    feedback_publisher: Arc<ServingFeedbackPublisher>,
     lease: Option<Arc<dyn LeaseBroker>>,
     index: Lock<NamespaceIndex>,
     rename_gate: RenameGate,
@@ -2900,6 +2906,17 @@ impl ExportInstance {
         quota_table: Arc<PrincipalMeterTable>,
         lease: Option<Arc<dyn LeaseBroker>>,
     ) -> Result<Arc<ExportInstance>> {
+        Self::from_components_with_domain(config, blueprint, publication, quota_table, None, lease)
+    }
+
+    fn from_components_with_domain(
+        config: ExportConfig,
+        blueprint: NamespaceBlueprint,
+        publication: Arc<PublicationState>,
+        quota_table: Arc<PrincipalMeterTable>,
+        quota_domain: Option<Arc<crate::domain_quota::DomainQuotaClient>>,
+        lease: Option<Arc<dyn LeaseBroker>>,
+    ) -> Result<Arc<ExportInstance>> {
         chan_vfs::validate_blueprint(&blueprint)?;
         validate_export_root(&config.root)?;
         Ok(Arc::new(ExportInstance {
@@ -2909,6 +2926,10 @@ impl ExportInstance {
             factotum: Lock::new("mesh-cert-factotum-rpc", None),
             publication,
             quota_table,
+            quota_domain,
+            feedback_publisher: Arc::new(ServingFeedbackPublisher::new(Arc::new(
+                ds::rate_ring::RateAccumulatorRing::new(),
+            ))),
             lease,
             index: Lock::new("mesh-cert-index", NamespaceIndex::new()),
             rename_gate: RenameGate::new(),
@@ -2942,8 +2963,16 @@ impl ExportInstance {
         let key = publication.serving_authority_key()?;
         let quota_table = crate::quota_enforcer::try_registry_table_for_key(key)
             .ok_or(DENIED)?;
+        let quota_domain = crate::quota_enforcer::try_registry_domain_for_key(key);
         let lease = crate::lease::retain_domain_hub(key, || super::lease_hub())?;
-        ExportInstance::from_components(config, blueprint, publication, quota_table, Some(lease))
+        ExportInstance::from_components_with_domain(
+            config,
+            blueprint,
+            publication,
+            quota_table,
+            quota_domain,
+            Some(lease),
+        )
     }
 
     pub fn set_vfs_builder(&self, builder: VfsBuilder) {
@@ -2980,6 +3009,14 @@ impl ExportInstance {
 
     pub fn quota_table(&self) -> Arc<PrincipalMeterTable> {
         Arc::clone(&self.quota_table)
+    }
+
+    pub fn quota_domain(&self) -> Option<Arc<crate::domain_quota::DomainQuotaClient>> {
+        self.quota_domain.clone()
+    }
+
+    pub fn feedback_publisher(&self) -> Arc<ServingFeedbackPublisher> {
+        Arc::clone(&self.feedback_publisher)
     }
 
     pub fn rename_gate(&self) -> &RenameGate {
@@ -3337,6 +3374,7 @@ impl ExportInstance {
             self.unregister_selector(&rotated);
             return Err("mesh: resume identity mismatch");
         }
+        self.feedback_publisher.register_session(session);
         // C2 unconditionally preserves the detached lease/client id. Attach
         // the listener lease only when the detached session had none.
         if session.lease.is_none()
@@ -3520,6 +3558,7 @@ impl ExportInstance {
             secret: None,
             policy,
             quota_table,
+            quota_domain: self.quota_domain.clone(),
         };
         let mut driver = ServerBootstrapDriver::segmented_with_feature_policy(
             epoch,
@@ -3646,6 +3685,7 @@ impl ExportInstance {
         session.set_rename_coordinator(Arc::new(InstanceRenameCoordinator {
             instance: Arc::downgrade(self),
         }));
+        self.feedback_publisher.register_session(&mut session);
         let datagram = io_r.as_ref().is_some_and(|io| {
             let node = LockNode::new();
             io.lock(&node).is_datagram()
@@ -4316,6 +4356,7 @@ impl ExportInstance {
             self.cleanup_detached_payload(&payload, now_ms);
             return Err(SelectorRejection::WrongIdentity);
         }
+        self.feedback_publisher.register_session(&mut fresh_session);
         if fresh_session.lease.is_none()
             && let Some(lease) = &self.lease
         {
@@ -4526,6 +4567,7 @@ impl ExportInstance {
         now_unix: u64,
         now_ms: u64,
     ) -> core::result::Result<SuccessorOutcome, &'static str> {
+        let _ = self.feedback_publisher.publish(now_ms);
         self.poll_publication(now_unix, now_ms)
     }
 
@@ -4537,6 +4579,7 @@ impl ExportInstance {
         now_unix: u64,
         now_ms: u64,
     ) -> core::result::Result<SuccessorOutcome, &'static str> {
+        let _ = self.feedback_publisher.publish(now_ms);
         let _poll_guard = self.poll_gate.acquire();
         self.apply_staged(staged, now_unix, now_ms)
     }
@@ -7343,6 +7386,7 @@ mod tests {
     static READ_ENTRY: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
     static READ_GO: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
     static READ_WAIT: std::sync::Condvar = std::sync::Condvar::new();
+    static READ_GO_WAIT: std::sync::Condvar = std::sync::Condvar::new();
     static READ_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     fn blocking_read_hook(_path: &str) {
@@ -7353,7 +7397,7 @@ mod tests {
         READ_WAIT.notify_all();
         let mut go = READ_GO.lock().unwrap();
         while !*go {
-            go = READ_WAIT.wait(go).unwrap();
+            go = READ_GO_WAIT.wait(go).unwrap();
         }
     }
 
@@ -7407,7 +7451,7 @@ mod tests {
         {
             let mut go = READ_GO.lock().unwrap();
             *go = true;
-            READ_WAIT.notify_all();
+            READ_GO_WAIT.notify_all();
         }
         let _ = a.join().expect("first poller");
         let _ = b.join().expect("second poller");

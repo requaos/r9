@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use crypto::key::Key;
 use crypto::lane::MeshLane;
 use ds::clientset::ClientSet;
-use ds::gcra::ClassFeedbackScales;
+use ds::gcra::{CachedFeedbackCell, ClassFeedbackScales};
 use crypto::identity::{
     Certificate, CertificateRef, CrlError, CrlState, CredentialError, FreshCrl, Revocations,
     RootPin, Serial, Subject, Uid, VerifiedCrl,
@@ -269,6 +269,7 @@ struct FidMeta {
     opened: bool,
     principal_uid: Option<Uid>,
     verified_identity: Option<VerifiedIdentity>,
+    anonymous_child: Option<u8>,
     owner_client_id: u32,
     qid: Qid,
     object_id: ExportObjectId,
@@ -277,6 +278,7 @@ struct FidMeta {
     lease_generation: u64,
     handle: StatefulHandle,
     quota_fid_token: Option<FidToken>,
+    quota_domain_fid: Option<crate::domain_quota::FidToken>,
 }
 
 struct SessionLease {
@@ -1831,6 +1833,7 @@ impl ServerBootstrapDriver {
                         rbac: None,
                         principal_uid: None,
                         verified_identity: None,
+                        anonymous_child: None,
                         certified: None,
                         leases: BTreeMap::new(),
                         state_generation: 0,
@@ -1849,7 +1852,9 @@ impl ServerBootstrapDriver {
                         multipath_offer_logged: false,
                         bulk_routes: BTreeMap::new(),
                         quota_table: None,
+                        quota_domain: None,
                         quota_scales: ClassFeedbackScales::nominal(),
+                        quota_scales_cell: None,
                         deferred: BTreeMap::new(),
                         resume_selector: None,
                         resume_adopter: None,
@@ -1884,6 +1889,7 @@ fn quota_reason_ename(reason: QuotaRejectReason) -> &'static str {
         QuotaRejectReason::BulkDeniedOnCongestion => {
             "link congested: scavenger bulk stream deferred"
         }
+        QuotaRejectReason::AllowanceUnavailable => "quota allowance unavailable",
     }
 }
 
@@ -1938,6 +1944,7 @@ struct DeferredRequest {
     deadline_ns: Option<u64>,
     policy_seq: u64,
     stream_bulk_layout: Option<ds::bulk::Layout>,
+    congestion: bool,
 }
 
 enum QuotaAdmission {
@@ -1969,6 +1976,7 @@ pub struct ExportSession {
     rbac: Option<RbacPolicyHandle>,
     principal_uid: Option<Uid>,
     verified_identity: Option<VerifiedIdentity>,
+    anonymous_child: Option<u8>,
     leases: BTreeMap<ExportObjectId, SessionLease>,
     state_generation: u64,
     reclaim_caller: Option<ReclaimCallerCtx>,
@@ -1988,7 +1996,9 @@ pub struct ExportSession {
     multipath_offer_logged: bool,
     bulk_routes: BTreeMap<u64, RouteId>,
     quota_table: Option<Arc<PrincipalMeterTable>>,
+    quota_domain: Option<Arc<crate::domain_quota::DomainQuotaClient>>,
     quota_scales: ClassFeedbackScales,
+    quota_scales_cell: Option<Arc<CachedFeedbackCell>>,
     deferred: BTreeMap<u16, DeferredRequest>,
     resume_selector: Option<[u8; 32]>,
     resume_adopter: Option<Arc<dyn ResumeAdopter>>,
@@ -2283,6 +2293,8 @@ impl ExportSession {
             cap_token,
             principal_uid,
             verified_identity,
+            anonymous_child,
+            quota_domain,
             ..
         } = other;
         // Non-certified transport adoption intentionally ignores certified/adopter hooks.
@@ -2295,6 +2307,12 @@ impl ExportSession {
         self.cap_token = cap_token;
         self.principal_uid = principal_uid;
         self.verified_identity = verified_identity;
+        if self.anonymous_child.is_none() {
+            self.anonymous_child = anonymous_child;
+        }
+        if self.quota_domain.is_none() {
+            self.quota_domain = quota_domain;
+        }
         self.install_adopted_multipath(old_routes);
         self.streams.ceiling = msize.min(self.streams.base_ceiling);
         self.generation = 0;
@@ -2361,8 +2379,10 @@ impl ExportSession {
             certified,
             principal_uid,
             verified_identity,
+            anonymous_child,
             rbac,
             quota_table,
+            quota_domain,
             ..
         } = fresh;
         session.set_features(negotiated_features);
@@ -2375,11 +2395,17 @@ impl ExportSession {
         self.certified = certified;
         self.principal_uid = principal_uid;
         self.verified_identity = verified_identity;
+        if self.anonymous_child.is_none() {
+            self.anonymous_child = anonymous_child;
+        }
         if self.rbac.is_none() {
             self.rbac = rbac;
         }
         if self.quota_table.is_none() {
             self.quota_table = quota_table;
+        }
+        if self.quota_domain.is_none() {
+            self.quota_domain = quota_domain;
         }
         self.install_adopted_multipath(old_routes);
         self.streams.ceiling = msize.min(self.streams.base_ceiling);
@@ -2439,7 +2465,16 @@ impl ExportSession {
         if detached.quota_table.is_some() {
             self.quota_table = detached.quota_table;
         }
+        if detached.quota_domain.is_some() {
+            self.quota_domain = detached.quota_domain;
+        }
         self.quota_scales = detached.quota_scales;
+        if detached.quota_scales_cell.is_some() {
+            self.quota_scales_cell = detached.quota_scales_cell;
+        }
+        if self.anonymous_child.is_none() {
+            self.anonymous_child = detached.anonymous_child;
+        }
         if self.rbac.is_none() {
             self.rbac = detached.rbac;
         }
@@ -2486,6 +2521,9 @@ impl ExportSession {
         }
         self.streams.clear();
         self.fid_generations.clear();
+        if let (Some(domain), Some(child)) = (&self.quota_domain, self.anonymous_child.take()) {
+            let _ = domain.release_anonymous_child(child);
+        }
         self.note_state_change();
     }
 
@@ -3354,9 +3392,6 @@ impl ExportSession {
     #[doc(hidden)]
     pub fn set_rbac_policy(&mut self, policy: RbacPolicyHandle) {
         self.rbac = Some(policy);
-        if self.quota_table.is_none() {
-            self.quota_table = Some(Arc::new(PrincipalMeterTable::new()));
-        }
         let now_ns = Self::quota_now_ns(crate::clock::now_ms());
         self.cancel_all_deferred(now_ns);
     }
@@ -3372,10 +3407,67 @@ impl ExportSession {
         self.quota_table = Some(table);
     }
 
+    /// Share the serving authority's local domain allowance client.
+    #[doc(hidden)]
+    pub fn set_quota_domain(&mut self, domain: Arc<crate::domain_quota::DomainQuotaClient>) {
+        self.quota_domain = Some(domain);
+    }
+
+    /// The shared local domain allowance client, when attached.
+    #[doc(hidden)]
+    pub fn quota_domain(&self) -> Option<Arc<crate::domain_quota::DomainQuotaClient>> {
+        self.quota_domain.clone()
+    }
+
     /// Install the current server feedback scales used for quota shaping.
     #[doc(hidden)]
     pub fn set_quota_scales(&mut self, scales: ClassFeedbackScales) {
         self.quota_scales = scales;
+    }
+
+    /// Attach the serving-node coherent feedback publication cell.
+    #[doc(hidden)]
+    pub fn set_quota_scales_cell(&mut self, cell: Arc<CachedFeedbackCell>) {
+        self.quota_scales_cell = Some(cell);
+    }
+
+    /// Current feedback scales: the coherent node publication when attached,
+    /// otherwise the locally installed copy.
+    #[doc(hidden)]
+    pub fn quota_scales_now(&self) -> ClassFeedbackScales {
+        self.quota_scales_cell
+            .as_ref()
+            .map(|cell| cell.read_current())
+            .unwrap_or(self.quota_scales)
+    }
+
+    /// Bind the domain-allocated anonymous fairness child for this connection.
+    #[doc(hidden)]
+    pub fn set_anonymous_child(&mut self, child: u8) -> core::result::Result<(), &'static str> {
+        if child >= crate::domain_quota::MAX_ANONYMOUS_CHILDREN {
+            return Err("bad anonymous child");
+        }
+        self.anonymous_child = Some(child);
+        Ok(())
+    }
+
+    /// Current anonymous child, if this connection is anonymous and allocated.
+    #[doc(hidden)]
+    pub fn anonymous_child(&self) -> Option<u8> {
+        self.anonymous_child
+    }
+
+    /// Allocate and bind this connection's domain-coordinated anonymous child.
+    #[doc(hidden)]
+    pub fn allocate_anonymous_child(
+        &mut self,
+        client: &crate::domain_quota::DomainQuotaClient,
+    ) -> core::result::Result<u8, &'static str> {
+        let child = client
+            .allocate_anonymous_child()
+            .map_err(|_| "anonymous quota unavailable")?;
+        self.anonymous_child = Some(child);
+        Ok(child)
     }
 
     /// Number of deferred paced requests awaiting their due timer.
@@ -3405,6 +3497,104 @@ impl ExportSession {
         crate::clock::ms_to_ns_checked(now_ms).unwrap_or(u64::MAX)
     }
 
+    fn attach_domain_receipt(
+        &self,
+        identity: &VerifiedIdentity,
+        profile: &QuotaProfile,
+        kind: RequestKind,
+        receipt: ChargeReceipt,
+        now_ms: u64,
+    ) -> core::result::Result<ChargeReceipt, QuotaRejectReason> {
+        let Some(domain) = &self.quota_domain else { return Ok(receipt) };
+        if matches!(kind, RequestKind::ExemptControl) {
+            return Ok(receipt);
+        }
+        let owner = identity.domain_owner().ok_or(QuotaRejectReason::InvalidIdentity)?;
+        let (bytes, ops, mints_fid) = match kind {
+            RequestKind::Metadata { mints_stateful_fid } => (0u64, 1u64, mints_stateful_fid),
+            RequestKind::Data { bytes, .. } => (bytes as u64, 0u64, false),
+            RequestKind::ExemptControl => return Ok(receipt),
+        };
+        let mut out = receipt;
+        if bytes > 0 || ops > 0 {
+            let reservation = domain
+                .reserve_allowance(
+                    owner,
+                    crate::domain_quota::AllowanceRequest::Data { bytes, ops },
+                    now_ms,
+                )
+                .map_err(|_| QuotaRejectReason::AllowanceUnavailable)?;
+            out = out.with_domain_reservation(reservation);
+        }
+        if mints_fid {
+            match domain.mint_fid(owner, now_ms, Some(u64::from(profile.max_stateful_fids))) {
+                Ok(token) => out = out.with_domain_fid(token),
+                Err(err) => {
+                    if let Some(reservation) = out.domain_reservation() {
+                        let _ = domain.cancel_reservation(reservation);
+                    }
+                    return Err(if err.0.starts_with("domain quota: fid")
+                        || err.0.starts_with("domain quota: allowance")
+                    {
+                        QuotaRejectReason::StatefulFidLimitExceeded
+                    } else {
+                        QuotaRejectReason::AllowanceUnavailable
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn settle_receipt(
+        &mut self,
+        mut receipt: ChargeReceipt,
+        actual_bytes: Option<u32>,
+        actual_ops: Option<u32>,
+        open_target: Option<u32>,
+        now_ns: u64,
+    ) {
+        if let Some(table) = &self.quota_table {
+            if let Some(actual) = actual_bytes {
+                receipt = table.reconcile_short_read(receipt, now_ns, actual);
+            }
+            if let Some(token) = table.commit_charge(receipt) {
+                if let Some(fid) = open_target {
+                    if let Some(meta) = self.fid_meta.get_mut(&fid) {
+                        if let Some(old) = meta.quota_fid_token.replace(token) {
+                            table.release_fid(old);
+                        }
+                    } else {
+                        table.release_fid(token);
+                    }
+                } else {
+                    table.release_fid(token);
+                }
+            }
+        }
+        if let Some(domain) = &self.quota_domain {
+            if let Some(reservation) = receipt.domain_reservation() {
+                let actual_b = actual_bytes.map(u64::from).unwrap_or(reservation.bytes);
+                let actual_o = actual_ops.map(u64::from).unwrap_or(reservation.ops);
+                let _ = domain.reconcile_reservation(reservation, actual_b, actual_o);
+                let _ = domain.commit_reservation(reservation);
+            }
+            if let Some(token) = receipt.domain_fid() {
+                if let Some(fid) = open_target {
+                    if let Some(meta) = self.fid_meta.get_mut(&fid) {
+                        if let Some(old) = meta.quota_domain_fid.replace(token) {
+                            let _ = domain.clunk_fid(old);
+                        }
+                    } else {
+                        let _ = domain.clunk_fid(token);
+                    }
+                } else {
+                    let _ = domain.clunk_fid(token);
+                }
+            }
+        }
+    }
+
     fn quota_admit(
         &self,
         message: &Msg,
@@ -3427,7 +3617,10 @@ impl ExportSession {
             }
             identity.with_policy_seq(policy.header.policy_seq)
         } else if base.principal_uid.is_none() {
-            VerifiedIdentity::anonymous(0, policy.header.policy_seq)
+            let Some(child) = base.anonymous_child else {
+                return QuotaAdmission::Rejected("permission denied");
+            };
+            VerifiedIdentity::anonymous(child as u32, policy.header.policy_seq)
         } else {
             return QuotaAdmission::Rejected("permission denied");
         };
@@ -3445,25 +3638,52 @@ impl ExportSession {
             return QuotaAdmission::Rejected("quota table unavailable");
         };
         let now_ns = Self::quota_now_ns(now_ms);
+        let scales = self.quota_scales_now();
         match table.charge_request(
             &identity,
             &profile,
             quota_id,
-            &self.quota_scales,
+            &scales,
             kind,
             now_ns,
             now_ms,
             soft_mount,
             deadline_ns,
         ) {
-            QuotaVerdict::Allow { receipt } => QuotaAdmission::Allowed { receipt },
-            QuotaVerdict::Pace { wait_ns, receipt } => QuotaAdmission::Paced {
-                receipt,
-                now_ns,
-                wait_ns,
-                deadline_ns: deadline_ns.map(|d| now_ns.saturating_add(d)),
-                policy_seq,
+            QuotaVerdict::Allow { receipt } => match self.attach_domain_receipt(
+                &identity, &profile, kind, receipt, now_ms,
+            ) {
+                Ok(receipt) => QuotaAdmission::Allowed { receipt },
+                Err(reason) => {
+                    table.rollback_charge(receipt, now_ns);
+                    QuotaAdmission::Rejected(quota_reason_ename(reason))
+                }
             },
+            QuotaVerdict::Pace { wait_ns, receipt } => {
+                let congestion = receipt.byte_delta_ns() == 0
+                    && receipt.iops_delta_ns() == 0
+                    && receipt.charged_bytes() == 0;
+                let receipt = if congestion {
+                    receipt
+                } else {
+                    match self.attach_domain_receipt(
+                        &identity, &profile, kind, receipt, now_ms,
+                    ) {
+                        Ok(receipt) => receipt,
+                        Err(reason) => {
+                            table.rollback_charge(receipt, now_ns);
+                            return QuotaAdmission::Rejected(quota_reason_ename(reason));
+                        }
+                    }
+                };
+                QuotaAdmission::Paced {
+                    receipt,
+                    now_ns,
+                    wait_ns,
+                    deadline_ns: deadline_ns.map(|d| now_ns.saturating_add(d)),
+                    policy_seq,
+                }
+            }
             QuotaVerdict::Reject { reason } => QuotaAdmission::Rejected(quota_reason_ename(reason)),
         }
     }
@@ -3484,7 +3704,10 @@ impl ExportSession {
             }
             identity.with_policy_seq(policy.header.policy_seq)
         } else if meta.principal_uid.is_none() {
-            VerifiedIdentity::anonymous(0, policy.header.policy_seq)
+            let Some(child) = meta.anonymous_child else {
+                return Err("permission denied");
+            };
+            VerifiedIdentity::anonymous(child as u32, policy.header.policy_seq)
         } else {
             return Err("permission denied");
         };
@@ -3516,6 +3739,14 @@ impl ExportSession {
     fn rollback_receipt(&self, receipt: ChargeReceipt, now_ns: u64) {
         if let Some(table) = &self.quota_table {
             table.rollback_charge(receipt, now_ns);
+        }
+        if let Some(domain) = &self.quota_domain {
+            if let Some(reservation) = receipt.domain_reservation() {
+                let _ = domain.cancel_reservation(reservation);
+            }
+            if let Some(token) = receipt.domain_fid() {
+                let _ = domain.clunk_fid(token);
+            }
         }
     }
 
@@ -3706,6 +3937,7 @@ impl ExportSession {
             opened: false,
             principal_uid: self.principal_uid,
             verified_identity: self.verified_identity.clone(),
+            anonymous_child: self.anonymous_child,
             owner_client_id: self.client_id,
             qid,
             object_id: ExportObjectId::from_qid(&qid),
@@ -3714,6 +3946,7 @@ impl ExportSession {
             lease_generation: 0,
             handle: self.peek_handle(fid),
             quota_fid_token: None,
+            quota_domain_fid: None,
         }
     }
 
@@ -4334,6 +4567,7 @@ impl ExportSession {
                     opened: false,
                     principal_uid: self.principal_uid,
                     verified_identity: self.verified_identity.clone(),
+                    anonymous_child: self.anonymous_child,
                     owner_client_id: self.client_id,
                     qid,
                     object_id: ExportObjectId::from_qid(&qid),
@@ -4342,6 +4576,7 @@ impl ExportSession {
                     lease_generation: 0,
                     handle: self.peek_handle(fid),
                     quota_fid_token: None,
+            quota_domain_fid: None,
                 };
                 self.fid_meta.insert(fid, meta);
                 self.note_state_change();
@@ -4369,6 +4604,7 @@ impl ExportSession {
                     principal,
                     verified,
                     previous_quota_token,
+                    previous_domain_token,
                 ) = match &previous {
                     Some(meta) => {
                         opened = meta.opened;
@@ -4380,6 +4616,7 @@ impl ExportSession {
                             meta.principal_uid,
                             meta.verified_identity.clone(),
                             meta.quota_fid_token,
+                            meta.quota_domain_fid,
                         )
                     }
                     None => (
@@ -4389,6 +4626,7 @@ impl ExportSession {
                         0,
                         principal_uid,
                         verified_identity,
+                        None,
                         None,
                     ),
                 };
@@ -4404,6 +4642,7 @@ impl ExportSession {
                         opened,
                         principal_uid: principal,
                         verified_identity: verified,
+                        anonymous_child: self.anonymous_child,
                         owner_client_id,
                         qid,
                         object_id: ExportObjectId::from_qid(&qid),
@@ -4412,6 +4651,7 @@ impl ExportSession {
                         lease_generation,
                         handle,
                         quota_fid_token: previous_quota_token,
+                        quota_domain_fid: previous_domain_token,
                     },
                 );
                 self.note_state_change();
@@ -4454,6 +4694,7 @@ impl ExportSession {
                         opened: true,
                         principal_uid,
                         verified_identity,
+                        anonymous_child: self.anonymous_child,
                         owner_client_id: self.client_id,
                         qid,
                         object_id: ExportObjectId::from_qid(&qid),
@@ -4462,6 +4703,7 @@ impl ExportSession {
                         lease_generation: 0,
                         handle,
                         quota_fid_token: None,
+            quota_domain_fid: None,
                     },
                 );
                 self.note_state_change();
@@ -4536,6 +4778,9 @@ impl ExportSession {
         self.fid_generations.insert(key, next);
         if let (Some(table), Some(token)) = (&self.quota_table, meta.quota_fid_token) {
             table.release_fid(token);
+        }
+        if let (Some(domain), Some(token)) = (&self.quota_domain, meta.quota_domain_fid) {
+            let _ = domain.clunk_fid(token);
         }
         if meta.lease_mode != 0
             && let Some(lease) = &self.lease
@@ -4882,19 +5127,55 @@ impl ExportSession {
                             let Some(table) = &self.quota_table else {
                                 return self.stream_error(tag, "quota table unavailable", now);
                             };
+                            let scales = self.quota_scales_now();
                             match table.charge_request(
                                 &identity,
                                 &profile,
                                 quota_id,
-                                &self.quota_scales,
+                                &scales,
                                 kind,
                                 quota_now_ns,
                                 now,
                                 soft_mount,
                                 exts.deadline,
                             ) {
-                                QuotaVerdict::Allow { receipt } => quota_charge = Some(receipt),
+                                QuotaVerdict::Allow { receipt } => {
+                                    match self.attach_domain_receipt(
+                                        &identity, &profile, kind, receipt, now,
+                                    ) {
+                                        Ok(receipt) => quota_charge = Some(receipt),
+                                        Err(reason) => {
+                                            table.rollback_charge(receipt, quota_now_ns);
+                                            return self.stream_error(
+                                                tag,
+                                                quota_reason_ename(reason),
+                                                now,
+                                            );
+                                        }
+                                    }
+                                }
                                 QuotaVerdict::Pace { receipt, wait_ns } => {
+                                    let congestion = receipt.byte_delta_ns() == 0
+                                        && receipt.iops_delta_ns() == 0
+                                        && receipt.charged_bytes() == 0
+                                        && scales.heavy_congestion;
+                                    let receipt = if congestion {
+                                        receipt
+                                    } else {
+                                        match self.attach_domain_receipt(
+                                            &identity, &profile, kind, receipt, now,
+                                        ) {
+                                            Ok(receipt) => receipt,
+                                            Err(reason) => {
+                                                table.rollback_charge(receipt, quota_now_ns);
+                                                return self.stream_error(
+                                                    tag,
+                                                    quota_reason_ename(reason),
+                                                    now,
+                                                );
+                                            }
+                                        }
+                                    };
                                     let entry = DeferredRequest {
                                         tag,
                                         handle: header_handle,
@@ -4911,6 +5192,7 @@ impl ExportSession {
                                             .map(|deadline| quota_now_ns.saturating_add(deadline)),
                                         policy_seq,
                                         stream_bulk_layout: exts.bulk_layout,
+                                        congestion,
                                     };
                                     if !self.defer_request(entry) {
                                         self.rollback_receipt(receipt, quota_now_ns);
@@ -4986,13 +5268,8 @@ impl ExportSession {
                         return Err(err);
                     }
                 };
-                if let Some(receipt) = quota_charge
-                    && let Some(table) = &self.quota_table
-                {
-                    let receipt = table.reconcile_short_read(receipt, quota_now_ns, actual);
-                    if let Some(token) = table.commit_charge(receipt) {
-                        table.release_fid(token);
-                    }
+                if let Some(receipt) = quota_charge {
+                    self.settle_receipt(receipt, Some(actual), None, None, quota_now_ns);
                 }
                 Ok(frames)
             }
@@ -5281,32 +5558,11 @@ impl ExportSession {
                             Msg::Rwrite { count } => Some(*count),
                             _ => None,
                         };
-                        if let Some(table) = &self.quota_table {
-                            let receipt = if let Some(actual) = actual {
-                                table.reconcile_short_read(receipt, quota_now_ns, actual)
-                            } else {
-                                receipt
-                            };
-                            let token = table.commit_charge(receipt);
-                            if let Some(token) = token {
-                                let target = match &reply {
-                                    Msg::Ropen { .. } => reply_target,
-                                    Msg::Rcreate { .. } => reply_target,
-                                    _ => None,
-                                };
-                                if let Some(fid) = target {
-                                    if let Some(meta) = self.fid_meta.get_mut(&fid) {
-                                        if let Some(old) = meta.quota_fid_token.replace(token) {
-                                            table.release_fid(old);
-                                        }
-                                    } else {
-                                        table.release_fid(token);
-                                    }
-                                } else {
-                                    table.release_fid(token);
-                                }
-                            }
-                        }
+                        let target = match &reply {
+                            Msg::Ropen { .. } | Msg::Rcreate { .. } => reply_target,
+                            _ => None,
+                        };
+                        self.settle_receipt(receipt, actual, None, target, quota_now_ns);
                     }
                     if handle_producing {
                         if let Some(fid) = reply_target {
@@ -6228,6 +6484,7 @@ impl ExportSession {
                         deadline_ns: deadline_abs,
                         policy_seq,
                         stream_bulk_layout: None,
+                        congestion: false,
                     };
                     if !self.defer_request(entry) {
                         self.rollback_receipt(receipt, now_ns);
@@ -6377,9 +6634,7 @@ impl ExportSession {
                 return Err(err);
             }
         };
-        if let Some(receipt) = quota_charge
-            && let Some(table) = &self.quota_table
-        {
+        if let Some(receipt) = quota_charge {
             let actual = if was_tread {
                 match &reply {
                     Msg::Rread { data } => Some(data.len() as u32),
@@ -6393,34 +6648,31 @@ impl ExportSession {
             } else {
                 None
             };
-            let receipt = if let Some(actual) = actual {
-                table.reconcile_short_read(receipt, quota_now_ns, actual)
-            } else {
-                receipt
+            let target = match &reply {
+                Msg::Ropen { .. } => open_fid,
+                Msg::Rcreate { .. } => new_fid,
+                _ => None,
             };
-            let token = table.commit_charge(receipt);
-            if let Some(token) = token {
-                let target = match &reply {
-                    Msg::Ropen { .. } => open_fid,
-                    Msg::Rcreate { .. } => new_fid,
-                    _ => None,
-                };
-                if let Some(fid) = target {
-                    if let Some(meta) = self.fid_meta.get_mut(&fid) {
-                        if let Some(old) = meta.quota_fid_token.replace(token) {
-                            table.release_fid(old);
-                        }
-                    } else {
-                        table.release_fid(token);
-                    }
-                } else {
-                    table.release_fid(token);
-                }
-            }
+            self.settle_receipt(receipt, actual, None, target, quota_now_ns);
         }
         Ok(alloc::vec![frame])
     }
 
+
+    fn stream_congestion_refuses(&self, entry: &DeferredRequest) -> bool {
+        let Msg::Tstream { flags, .. } = &entry.message else { return false };
+        if *flags & (msg::STREAM_OPEN_READ | msg::STREAM_OPEN_WRITE) == 0 {
+            return false;
+        }
+        let Some(fid) = entry.fid else { return false };
+        let Some(meta) = self.fid_meta.get(&fid) else { return false };
+        match self.quota_meta_eval(meta) {
+            Ok(Some((_, _, profile, _))) => {
+                profile.deny_bulk_on_congestion() || profile.is_hard_reject()
+            }
+            _ => false,
+        }
+    }
 
     /// Advance deferred paced requests at `now`, emitting each reply exactly
     /// once or canceling on deadline/policy change.  Never sleeps.
@@ -6437,6 +6689,7 @@ impl ExportSession {
             let ready = self.deferred.get(&tag).is_some_and(|entry| {
                 entry.deadline_ns.is_some_and(|deadline| now_ns >= deadline)
                     || now_ns >= entry.due_ns
+                    || (entry.congestion && !self.quota_scales_now().heavy_congestion)
             });
             if !ready {
                 continue;
@@ -6453,6 +6706,20 @@ impl ExportSession {
                 self.rollback_receipt(entry.receipt, now_ns);
                 replies.push(self.seal_error(entry.tag, entry.handle, "permission denied", now)?);
                 continue;
+            }
+            if entry.congestion && self.quota_scales_now().heavy_congestion {
+                if now_ns < entry.due_ns {
+                    self.deferred.insert(tag, entry);
+                    continue;
+                }
+                if self.stream_congestion_refuses(&entry) {
+                    replies.extend(self.stream_error(
+                        entry.tag,
+                        quota_reason_ename(QuotaRejectReason::BulkDeniedOnCongestion),
+                        now,
+                    )?);
+                    continue;
+                }
             }
             if let Some(deadline) = entry.deadline_ns
                 && now_ns >= deadline
@@ -6473,7 +6740,7 @@ impl ExportSession {
                     entry.tag,
                     entry.handle,
                     false,
-                    Some(entry.receipt),
+                    if entry.congestion { None } else { Some(entry.receipt) },
                     vfs,
                     now,
                 )?
@@ -7328,6 +7595,7 @@ mod tests {
             opened: true,
             principal_uid: None,
             verified_identity: None,
+            anonymous_child: None,
             owner_client_id: 1,
             qid: Qid { path: qid_path, vers: 0, typ: 0 },
             object_id: ExportObjectId::new(0, 0, qid_path),
@@ -7336,6 +7604,7 @@ mod tests {
             lease_generation: 0,
             handle,
             quota_fid_token: None,
+            quota_domain_fid: None,
         }
     }
 
@@ -7637,6 +7906,7 @@ mod successor_resume_tests {
                 uid(1001),
                 7,
             )),
+            anonymous_child: None,
             owner_client_id: 1,
             qid,
             object_id: ExportObjectId::new(0, 0, qid.path),
@@ -7645,6 +7915,7 @@ mod successor_resume_tests {
             lease_generation: 0,
             handle,
             quota_fid_token: None,
+            quota_domain_fid: None,
         }
     }
 
@@ -8017,7 +8288,7 @@ mod successor_resume_tests {
         )
         .unwrap()
         .0;
-        assert!(matches!(reply, Msg::Rattach { .. }));
+        assert!(matches!(reply, Msg::Rattach { .. }), "attach reply: {reply:?}");
         let reply = rpc(
             client,
             server,
@@ -8084,6 +8355,7 @@ mod successor_resume_tests {
         let policy_arc = policy_handle(policy(7, PermMask::ALL_V1));
         let (mut server, mut client) = new_session([0; 32]);
         server.set_rbac_policy(Arc::clone(&policy_arc));
+        server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
         server
             .set_verified_identity(VerifiedIdentity::domain_member(
                 0,
@@ -8284,6 +8556,7 @@ mod successor_resume_tests {
         let (mut silent_server, mut silent_client) = new_session([0; 32]);
         let silent_policy = policy_handle(policy(7, old_allow));
         silent_server.set_rbac_policy(Arc::clone(&silent_policy));
+        silent_server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
         silent_server
             .set_verified_identity(VerifiedIdentity::domain_member(
                 0,

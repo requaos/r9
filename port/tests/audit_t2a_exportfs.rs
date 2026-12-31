@@ -22,6 +22,7 @@ use port::exportfs::{
 };
 use port::lease::{LeaseBroker, LeaseControl, LeaseError, LeaseWait};
 use port::mcslock::Lock;
+use port::quota_enforcer::PrincipalMeterTable;
 use r9_rbac::wire::scope_path_hash64;
 use r9_rbac::{
     DecodedPolicy, DecodedRbacHeader, DirectoryLabels, PermMask, PrincipalRecord, ProviderRecord,
@@ -379,6 +380,7 @@ fn exportfs_failed_open_and_failed_remove_clean_up_fid_and_lease_state() {
             1,
         ))
         .unwrap();
+    server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     server.set_rbac_policy(Arc::new(Lock::new("rbac-test", full_policy())));
 
     let mut inner = SimpleVfs::new();

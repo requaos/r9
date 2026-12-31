@@ -30,6 +30,9 @@ use port::exportfs::{
 use port::fid::{StatefulHandle, VolatilityClass};
 use port::lease::{LeaseBroker, LeaseControl, LeaseError, LeaseHub, LeaseTable, LeaseWait};
 use port::mcslock::{Lock, LockNode};
+use port::quota_enforcer::PrincipalMeterTable;
+use port::domain_quota::DomainQuotaClient;
+use r9_domstate::record::{LeaseRecord, LeaseState, Owner as DomainOwner, ZERO_HASH, ZERO_ID};
 use port::migration_wire::{
     RECLAIM_FLAG_ATOMIC_2PL, RECLAIM_FLAG_LIVE_SWAP, RECLAIM_STATUS_ABORTED_CRL,
     RECLAIM_STATUS_ABORTED_VALIDATION, RECLAIM_STATUS_COMMITTED, ReclaimSwapEntry,
@@ -226,6 +229,7 @@ mod certified {
         grant[112..].copy_from_slice(&token);
         grant.extend_from_slice(&frame);
         let (mut server,mut client)=new_session();
+        server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
         server.set_peer(Some(fields.node_id().0),Some(token));
         let guard=Arc::new(Guard{alive:AtomicBool::new(true),policy:Some(Arc::clone(&policy_handle))});
         let mut old_magic=grant.clone();
@@ -408,7 +412,7 @@ fn attach(client: &mut Session, server: &mut ExportSession, vfs: &mut dyn Export
         1,
         &Msg::Tattach { fid: 1, afid: 0, uname: b"glenda".to_vec(), aname: Vec::new() },
     );
-    assert!(matches!(reply, Msg::Rattach { .. }));
+    assert!(matches!(reply, Msg::Rattach { .. }), "attach reply: {reply:?}");
 }
 
 fn walk(
@@ -615,6 +619,7 @@ fn policy_handle(policy: DecodedPolicy) -> RbacPolicyHandle {
 #[test]
 fn rbac_native_user_walks_opens_reads_and_writes_over_the_sealed_session() {
     let (mut server, mut client) = new_session();
+    server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     server.set_rbac_policy(policy_handle(rbac_policy(7, false)));
     server.set_verified_identity(local_identity(1001, 7)).unwrap();
     let mut vfs = SimpleVfs::new();
@@ -650,6 +655,7 @@ fn rbac_native_user_walks_opens_reads_and_writes_over_the_sealed_session() {
 #[test]
 fn rbac_unauthorized_and_anonymous_principals_get_permission_denied() {
     let (mut server, mut client) = new_session();
+    server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     server.set_rbac_policy(policy_handle(rbac_policy(7, false)));
     server.set_verified_identity(local_identity(1002, 7)).unwrap();
     let mut vfs = SimpleVfs::new();
@@ -658,8 +664,10 @@ fn rbac_unauthorized_and_anonymous_principals_get_permission_denied() {
     assert_permission_denied(walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"hello"));
 
     let (mut anon_server, mut anon_client) = new_session();
+    anon_server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     anon_server.set_rbac_policy(policy_handle(rbac_policy(7, false)));
     anon_server.set_principal_uid(None);
+    anon_server.set_anonymous_child(0).expect("anonymous child fixture");
     let mut anon_vfs = SimpleVfs::new();
     anon_vfs.add_file(b"hello", b"secret");
     attach(&mut anon_client, &mut anon_server, &mut anon_vfs);
@@ -671,6 +679,7 @@ fn rbac_full_u64_policy_sequence_does_not_alias_across_2_pow_32() {
     for (old_seq, new_seq) in [(0u64, 1u64 << 32), (1u64, (1u64 << 32) + 1)] {
         let (mut server, mut client) = new_session();
         let policy = policy_handle(rbac_policy(old_seq, false));
+        server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
         server.set_rbac_policy(Arc::clone(&policy));
         server.set_verified_identity(local_identity(1001, 7)).unwrap();
         let mut vfs = SimpleVfs::new();
@@ -702,6 +711,7 @@ fn rbac_full_u64_policy_sequence_does_not_alias_across_2_pow_32() {
 #[test]
 fn rbac_federated_principal_is_read_only() {
     let (mut server, mut client) = new_session();
+    server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     server.set_rbac_policy(policy_handle(rbac_policy(7, false)));
     server
         .set_verified_identity(port::quota_enforcer::VerifiedIdentity::federated(
@@ -735,6 +745,7 @@ fn rbac_federated_principal_is_read_only() {
 fn rbac_hot_reload_demotes_an_open_fid_without_a_reconnect() {
     let (mut server, mut client) = new_session();
     let policy = policy_handle(rbac_policy(7, false));
+    server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     server.set_rbac_policy(Arc::clone(&policy));
     server.set_verified_identity(local_identity(1001, 7)).unwrap();
     let mut vfs = SimpleVfs::new();
@@ -781,6 +792,7 @@ fn rbac_hot_reload_demotes_an_open_fid_without_a_reconnect() {
 #[test]
 fn rbac_create_and_remove_require_their_masks() {
     let (mut server, mut client) = new_session();
+    server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     server.set_rbac_policy(policy_handle(rbac_policy(7, false)));
     server.set_verified_identity(local_identity(1001, 7)).unwrap();
     let mut vfs = SimpleVfs::new();
@@ -809,6 +821,7 @@ fn rbac_create_and_remove_require_their_masks() {
     ));
 
     let (mut server, mut client) = new_session();
+    server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     server.set_rbac_policy(policy_handle(rbac_policy(7, false)));
     server.set_verified_identity(local_identity(1002, 7)).unwrap();
     let mut vfs = SimpleVfs::new();
@@ -821,6 +834,105 @@ fn rbac_create_and_remove_require_their_masks() {
         4,
         &create,
     ));
+}
+
+#[test]
+fn domain_allowance_exhaustion_refuses_data_exempts_control_and_tracks_fids() {
+    let policy = quota_policy_with_profile(
+        7,
+        quota_profile(1_000_000, 100_000, 1000, 4),
+    );
+    let node = [0xA1; 16];
+    let authority = [0x31; 16];
+    let client = Arc::new(DomainQuotaClient::with_node(authority, node, 1));
+    let owner = DomainOwner { kind: 1, provider_slot: 0, uid: 1001 };
+    let lease = LeaseRecord {
+        domain: authority,
+        issuer_id: [0x11; 16],
+        owner,
+        serving_node_id: node,
+        node_incarnation: 1,
+        lease_id: [0x81; 16],
+        commit_term: 1,
+        commit_index: 1,
+        policy_seq: 7,
+        meter_generation: 1,
+        gcra_cursor_rel_ns: 0,
+        gcra_debt_rel_ns: 0,
+        byte_headroom_grant: 10,
+        op_headroom_grant: 4,
+        fid_headroom_grant: 1,
+        issue_unix_ms: 1,
+        expiry_unix_ms: 30_001,
+        remaining_monotonic_budget_ns: 30_000_000_000,
+        state: LeaseState::Active,
+        acquire_request_id: [0x01; 16],
+        renew_request_id: ZERO_ID,
+        return_request_id: ZERO_ID,
+        digest: ZERO_HASH,
+    }
+    .finish();
+    client.install_lease(&lease).expect("lease installs");
+
+    let (mut server, mut client_session) = new_session();
+    server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
+    server.set_quota_domain(Arc::clone(&client));
+    server.set_rbac_policy(policy);
+    server.set_verified_identity(local_identity(1001, 7)).expect("verified");
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"hello", b"0123456789abcdef");
+    attach(&mut client_session, &mut server, &mut vfs);
+    assert!(matches!(
+        walk(&mut client_session, &mut server, &mut vfs, 2, 1, 2, b"hello"),
+        Msg::Rwalk { .. }
+    ));
+    assert!(matches!(
+        open(&mut client_session, &mut server, &mut vfs, 3, 2, OREAD as u8),
+        Msg::Ropen { .. }
+    ));
+    assert_eq!(client.open_fids(owner), 1);
+    // attach+walk+open each charged one op; four op lease leaves one op and
+    // ten bytes; the read spends eight bytes locally without an RPC.
+    match one_rpc(
+        &mut client_session,
+        &mut server,
+        &mut vfs,
+        wire::TREAD,
+        4,
+        &Msg::Tread { fid: 2, offset: 0, count: 8 },
+    ) {
+        Msg::Rread { data } => assert_eq!(data, &b"01234567"[..]),
+        other => panic!("expected Rread, got {other:?}"),
+    }
+    let spent = client.lease_view(owner, 0).expect("lease view");
+    assert_eq!(spent.byte_remaining, 2);
+    assert_eq!(spent.op_remaining, 1);
+    // Exhausting the byte allowance refuses data before the backend.
+    match one_rpc(
+        &mut client_session,
+        &mut server,
+        &mut vfs,
+        wire::TREAD,
+        5,
+        &Msg::Tread { fid: 2, offset: 0, count: 8 },
+    ) {
+        Msg::Rerror { ename } => assert_eq!(ename, b"quota allowance unavailable"),
+        other => panic!("expected allowance rejection, got {other:?}"),
+    }
+    // Control remains exempt and clunk releases the domain FID slot exactly once.
+    assert!(matches!(
+        one_rpc(
+            &mut client_session,
+            &mut server,
+            &mut vfs,
+            wire::TCLUNK,
+            6,
+            &Msg::Tclunk { fid: 2 },
+        ),
+        Msg::Rclunk
+    ));
+    assert_eq!(client.open_fids(owner), 0);
+    assert_eq!(spent.expiry_unix_ms, 30_001);
 }
 
 // ---------------------------------------------------------------------------
@@ -1331,6 +1443,7 @@ fn quota_v2_policy_handle(seq: u64) -> RbacPolicyHandle {
 fn rbac_v2_policy_caches_quota_metadata_with_verified_identity() {
     let (mut server, mut client) = new_session();
     let policy = quota_v2_policy_handle(7);
+    server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     server.set_rbac_policy(Arc::clone(&policy));
     let granted = set(&[1, 2, 63, 64]);
     let identity = local_identity(1001, 7).with_granted_groups(granted);
@@ -1394,8 +1507,10 @@ fn rbac_v2_policy_caches_quota_metadata_with_verified_identity() {
 #[test]
 fn rbac_anonymous_uses_default_anon_quota() {
     let (mut server, mut client) = new_session();
+    server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
     server.set_rbac_policy(quota_v2_policy_handle(7));
     server.set_principal_uid(None);
+    server.set_anonymous_child(0).expect("anonymous child fixture");
     let mut vfs = SimpleVfs::new();
     vfs.add_file(b"pub", b"anon");
     attach(&mut client, &mut server, &mut vfs);
@@ -2202,6 +2317,106 @@ fn quota_deferred_stream_read_replies_once_after_due() {
 }
 
 
+
+#[test]
+fn heavy_congestion_defers_bulk_refuses_at_bound_and_control_progresses() {
+    let mut profile = quota_profile(1_000_000, 100_000, 100, 4);
+    profile.flags = 4; // DENY_BULK_ON_CONGESTION
+    let policy = quota_policy_with_profile(7, profile);
+    let (mut server, mut client) = new_session();
+    server.set_quota_table(Arc::new(PrincipalMeterTable::new()));
+    server.set_rbac_policy(policy);
+    server.set_verified_identity(local_identity(1001, 7)).expect("verified");
+    let heavy = ds::gcra::ClassFeedbackScales {
+        base_fp10: [1024, 665, 256, 51],
+        elastic_fp10: [1024, 665, 256, 51],
+        heavy_congestion: true,
+        regime: ds::gcra::CongestionRegime::HeavyCongestion,
+    };
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"hello", &vec![b'x'; 4096]);
+    attach(&mut client, &mut server, &mut vfs);
+    assert!(matches!(
+        walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"hello"),
+        Msg::Rwalk { .. }
+    ));
+    let opened = open(&mut client, &mut server, &mut vfs, 3, 2, OREAD as u8);
+    assert!(matches!(opened, Msg::Ropen { .. }), "open reply: {opened:?}");
+    server.set_quota_scales(heavy);
+    let handle = server.fid_handle(2).expect("fid handle").to_wire();
+    let request = Msg::Tstream {
+        fid_handle: handle,
+        stream_id: 0x5151,
+        flags: msg::STREAM_OPEN_READ,
+        offset: 0,
+        count: 0,
+        data: Vec::new(),
+    };
+    let mut packet = client
+        .seal_lane(
+            crypto::lane::MeshLane::BulkPage,
+            wire::TSTREAM,
+            7,
+            handle,
+            &Exts::default(),
+            &body(&request),
+            0,
+        )
+        .expect("seal Tstream open");
+    let replies = server
+        .handle_packet(&mut packet, &mut vfs, 0, &mut MockFactotum)
+        .expect("Tstream handled");
+    assert!(replies.is_empty(), "heavy anonymous bulk defers instead of failing now");
+    assert_eq!(server.deferred_len(), 1);
+    // Control remains unshaped while bulk is deferred.
+    assert!(matches!(
+        one_rpc(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TFLUSH,
+            8,
+            &Msg::Tflush { oldtag: 999 },
+        ),
+        Msg::Rflush
+    ));
+    let frames = server.poll_deferred(&mut vfs, 1000).expect("poll deferred");
+    assert_eq!(frames.len(), 1);
+    let mut frame = frames.into_iter().next().unwrap();
+    let verified = client
+        .open_lane(
+            crypto::lane::MeshLane::BulkPage,
+            Unverified::new(&mut frame, 8192).expect("deferred reply frames"),
+            1000,
+            true,
+        )
+        .expect("deferred reply opens");
+    match msg::decode_body(verified.header().typ, verified.body()).expect("reply decodes") {
+        Msg::Rerror { ename } => assert_eq!(
+            ename,
+            b"link congested: scavenger bulk stream deferred"
+        ),
+        other => panic!("expected congestion refusal, got {other:?}"),
+    }
+    assert_eq!(server.deferred_len(), 0);
+
+    // Nominal feedback lets a new bulk open proceed with credit.
+    server.set_quota_scales(ds::gcra::ClassFeedbackScales::nominal());
+    let (reply, credit) = stream_rpc_at(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        handle,
+        0x5152,
+        msg::STREAM_OPEN_READ,
+        0,
+        0,
+        Vec::new(),
+        0,
+    );
+    assert!(matches!(reply, Msg::Rstream { .. }));
+    assert!(credit > 0);
+}
 
 #[test]
 fn plain_reclaim_after_adoption_requires_the_fresh_capability_token() {

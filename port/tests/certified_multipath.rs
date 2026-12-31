@@ -433,6 +433,7 @@ fn certified_datagram_session_with_config(
     let policy = build_policy_domain(7, WIDE, domain.0, &[("/", PermMask::ALL_V1)]);
     let (mut server, client, _negotiated) =
         feature_exchange_config(server_policy, client_offer, config);
+    server.set_quota_table(Arc::new(port::quota_enforcer::PrincipalMeterTable::new()));
     server.set_peer(Some(server_node), Some(token));
     let authority = Arc::new(CertifiedAuthority {
         alive: AtomicBool::new(true),

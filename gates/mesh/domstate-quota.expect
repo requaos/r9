@@ -1,0 +1,6 @@
+#!/usr/bin/env expect -f
+# domstate-quota.expect — live two-serving-node quota/congestion gate scaffold (plan 06-20).
+# Host deterministic client/state-machine tests are implemented; the live kernel
+# quota transport and two-serving-node guest fixture are not wired in this stop.
+puts stderr "domstate-quota: live kernel quota transport/provisioning fixture not wired in plan 06-20 host stop"
+exit 2

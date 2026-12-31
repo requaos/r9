@@ -19,7 +19,7 @@ use crypto::key::DalekEd25519;
 use crypto::identity::directory::{self, VerifiedDirectory};
 use crypto::identity::{AuthorityKey, Domain, IssuerId, KeyId, RootPin, Uid};
 use crypto::key::Key;
-use ds::gcra::CachedFeedbackCell;
+use ds::gcra::{CachedFeedbackCell, ClassFeedbackScales};
 use ds::rate_ring::{RateAccumulatorRing, RateRingSnapshot};
 use ds::roaring::RoaringBitmap;
 use r9_identity_transport::{Body, Kind, Pending, Rpc};
@@ -44,6 +44,52 @@ use crate::mcslock::{Lock, LockNode};
 use crate::namec::NamecMode;
 use crate::pgrp::Pgrp;
 use crate::Result;
+
+
+/// Node-local congestion feedback publisher: samples this serving node's
+/// own `RateAccumulatorRing` and publishes one coherent generation through
+/// a `CachedFeedbackCell` to every registered export session.
+pub struct ServingFeedbackPublisher {
+    ring: Arc<RateAccumulatorRing>,
+    cell: Arc<CachedFeedbackCell>,
+}
+
+impl ServingFeedbackPublisher {
+    pub fn new(ring: Arc<RateAccumulatorRing>) -> Self {
+        Self { ring, cell: Arc::new(CachedFeedbackCell::new()) }
+    }
+
+    pub fn cell(&self) -> Arc<CachedFeedbackCell> {
+        Arc::clone(&self.cell)
+    }
+
+    pub fn publish(&self, now_ms: u64) -> ClassFeedbackScales {
+        let ring = Arc::clone(&self.ring);
+        self.cell.load_or_refresh(now_ms, |tick| ring.snapshot(tick))
+    }
+
+    pub fn published_generation(&self) -> u64 {
+        self.cell.published_generation()
+    }
+
+    /// Register one export session on the coherent scale publication.
+    pub fn register_session(&self, session: &mut ExportSession) {
+        session.set_quota_scales_cell(Arc::clone(&self.cell));
+    }
+
+    /// Publish once and make every session observe that same generation.
+    pub fn publish_to_sessions(
+        &self,
+        now_ms: u64,
+        sessions: &mut [&mut ExportSession],
+    ) -> ClassFeedbackScales {
+        let scales = self.publish(now_ms);
+        for session in sessions.iter_mut() {
+            session.set_quota_scales(scales);
+        }
+        scales
+    }
+}
 
 pub mod certified;
 pub mod chan_vfs;

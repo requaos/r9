@@ -149,7 +149,7 @@ impl ExportSession {
             let table = match authority.serving_authority_key() {
                 Some(key) => crate::quota_enforcer::try_registry_table_for_key(key)
                     .ok_or("quota registry full")?,
-                None => Arc::new(PrincipalMeterTable::new()),
+                None => return Err("quota authority unavailable"),
             };
             self.quota_table = Some(table);
         }

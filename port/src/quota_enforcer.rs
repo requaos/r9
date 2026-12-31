@@ -20,7 +20,9 @@ use ds::gcra::{
 };
 use ds::idset64::IdSet64;
 use r9_rbac::{OwnerKind, QuotaOwnerKey, QuotaProfile, QuotaProfileId};
+use r9_domstate::record::Owner as DomainOwner;
 
+use crate::domain_quota::{AllowanceReservation, DomainQuotaClient, FidToken as DomainFidToken};
 use crate::mcslock::{Lock, LockNode};
 
 pub const SHARD_COUNT: usize = 16;
@@ -68,8 +70,14 @@ impl From<&RootPin> for ServingAuthorityKey {
 /// Maximum distinct serving authorities retained process-wide.
 pub const MAX_SERVING_AUTHORITIES: usize = 16;
 
+struct ServingAuthorityEntry {
+    key: ServingAuthorityKey,
+    table: Arc<PrincipalMeterTable>,
+    domain: Arc<DomainQuotaClient>,
+}
+
 struct ServingAuthorityRegistry {
-    entries: Vec<(ServingAuthorityKey, Arc<PrincipalMeterTable>)>,
+    entries: Vec<ServingAuthorityEntry>,
 }
 
 static SERVING_AUTHORITY_REGISTRY: Lock<ServingAuthorityRegistry> =
@@ -77,18 +85,36 @@ static SERVING_AUTHORITY_REGISTRY: Lock<ServingAuthorityRegistry> =
 
 /// Fetch or create the one shared meter table for `key`; `None` when the
 /// bounded registry has no free slot. Entries are never evicted or reset.
-pub fn try_registry_table_for_key(key: ServingAuthorityKey) -> Option<Arc<PrincipalMeterTable>> {
+fn registry_entry(key: ServingAuthorityKey) -> Option<(Arc<PrincipalMeterTable>, Arc<DomainQuotaClient>)> {
     let node = LockNode::new();
     let mut registry = SERVING_AUTHORITY_REGISTRY.lock(&node);
-    if let Some((_, table)) = registry.entries.iter().find(|(entry, _)| *entry == key) {
-        return Some(Arc::clone(table));
+    if let Some(entry) = registry.entries.iter().find(|entry| entry.key == key) {
+        return Some((Arc::clone(&entry.table), Arc::clone(&entry.domain)));
     }
     if registry.entries.len() >= MAX_SERVING_AUTHORITIES {
         return None;
     }
     let table = Arc::new(PrincipalMeterTable::new());
-    registry.entries.push((key, Arc::clone(&table)));
-    Some(table)
+    let domain = Arc::new(DomainQuotaClient::with_node(key.domain, [0xA1; 16], 1));
+    registry.entries.push(ServingAuthorityEntry {
+        key,
+        table: Arc::clone(&table),
+        domain: Arc::clone(&domain),
+    });
+    Some((table, domain))
+}
+
+pub fn try_registry_table_for_key(key: ServingAuthorityKey) -> Option<Arc<PrincipalMeterTable>> {
+    registry_entry(key).map(|(table, _)| table)
+}
+
+/// Fetch the one shared local allowance client for `key`.
+pub fn try_registry_domain_for_key(key: ServingAuthorityKey) -> Option<Arc<DomainQuotaClient>> {
+    registry_entry(key).map(|(_, domain)| domain)
+}
+
+pub fn try_registry_domain_for(pin: &RootPin) -> Option<Arc<DomainQuotaClient>> {
+    try_registry_domain_for_key(ServingAuthorityKey::from_pin(pin))
 }
 
 /// Key-based variant of [`registry_table_for`].
@@ -219,6 +245,7 @@ pub enum QuotaRejectReason {
     MetadataIopsExceeded,
     StatefulFidLimitExceeded,
     BulkDeniedOnCongestion,
+    AllowanceUnavailable,
 }
 
 /// A verified session identity supplied by the authenticated transport/export
@@ -386,6 +413,25 @@ impl VerifiedIdentity {
         self.auth_tier == 0 && self.principal_uid.is_none()
     }
 
+    /// Complete domain-state owner key for this verified identity.
+    pub fn domain_owner(&self) -> Option<DomainOwner> {
+        match self.auth_tier {
+            0 => Some(DomainOwner { kind: 0, provider_slot: 0, uid: 0 }),
+            1 => self.principal_uid.map(|uid| DomainOwner {
+                kind: 2,
+                provider_slot: self.provider_slot,
+                uid: uid.get(),
+            }),
+            2 => self.principal_uid.map(|uid| DomainOwner {
+                kind: 1,
+                provider_slot: 0,
+                uid: uid.get(),
+            }),
+            SYSTEM_AUTH_TIER => Some(DomainOwner { kind: 3, provider_slot: 0, uid: 0 }),
+            _ => None,
+        }
+    }
+
     fn owner_key(&self) -> Option<QuotaOwnerKey> {
         match self.auth_tier {
             0 => Some(QuotaOwnerKey::anonymous()),
@@ -447,6 +493,8 @@ pub struct ChargeReceipt {
     charged_bytes: u32,
     effective_byte_rate: u64,
     fid_token: Option<FidToken>,
+    domain_reservation: Option<AllowanceReservation>,
+    domain_fid: Option<DomainFidToken>,
     key: MeterKey,
     anon: bool,
 }
@@ -461,6 +509,8 @@ impl ChargeReceipt {
             charged_bytes: 0,
             effective_byte_rate: 0,
             fid_token: None,
+            domain_reservation: None,
+            domain_fid: None,
             key: MeterKey::Empty,
             anon: false,
         }
@@ -474,9 +524,33 @@ impl ChargeReceipt {
         self.byte_delta_ns
     }
 
+    pub const fn iops_delta_ns(&self) -> u64 {
+        self.iops_delta_ns
+    }
+
     pub const fn fid_token(&self) -> Option<FidToken> {
         self.fid_token
     }
+
+    pub const fn domain_reservation(&self) -> Option<AllowanceReservation> {
+        self.domain_reservation
+    }
+
+    pub const fn domain_fid(&self) -> Option<DomainFidToken> {
+        self.domain_fid
+    }
+
+    pub(crate) fn with_domain_reservation(mut self, reservation: AllowanceReservation) -> Self {
+        self.domain_reservation = Some(reservation);
+        self
+    }
+
+    pub(crate) fn with_domain_fid(mut self, token: DomainFidToken) -> Self {
+        self.domain_fid = Some(token);
+        self
+    }
+
+
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -838,11 +912,27 @@ impl PrincipalMeterTable {
         if profile.validate().is_err() {
             return QuotaVerdict::Reject { reason: QuotaRejectReason::InvalidProfile };
         }
+        let max_pace_ns = if profile.is_hard_reject() || soft_mount {
+            0
+        } else if let Some(remaining) = deadline_ns {
+            remaining.saturating_sub(LOCAL_EXEC_MARGIN_NS).min(MAX_SERVER_PACE_NS)
+        } else {
+            MAX_SERVER_PACE_NS
+        };
         if let RequestKind::Data { is_bulk_stream_open: true, .. } = kind {
             if scales.heavy_congestion && profile.deny_bulk_on_congestion() {
                 self.record_throttle_for(identity, now_ms);
-                return QuotaVerdict::Reject {
-                    reason: QuotaRejectReason::BulkDeniedOnCongestion,
+                if max_pace_ns == 0 {
+                    return QuotaVerdict::Reject {
+                        reason: QuotaRejectReason::BulkDeniedOnCongestion,
+                    };
+                }
+                // Heavy congestion defers anonymous bulk within the frozen
+                // request/deadline/one-second bound; the caller refuses if
+                // that bound expires before capacity returns.
+                return QuotaVerdict::Pace {
+                    wait_ns: max_pace_ns,
+                    receipt: ChargeReceipt::zero(),
                 };
             }
         }
@@ -854,13 +944,6 @@ impl PrincipalMeterTable {
                 };
             }
         }
-        let max_pace_ns = if profile.is_hard_reject() || soft_mount {
-            0
-        } else if let Some(remaining) = deadline_ns {
-            remaining.saturating_sub(LOCAL_EXEC_MARGIN_NS).min(MAX_SERVER_PACE_NS)
-        } else {
-            MAX_SERVER_PACE_NS
-        };
         let (byte_rate, iops_rate) = effective_rates(profile, scales);
         let Some(meter_key) = identity.meter_key() else {
             return QuotaVerdict::Reject { reason: QuotaRejectReason::InvalidIdentity };
