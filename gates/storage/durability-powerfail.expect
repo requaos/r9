@@ -243,7 +243,7 @@ if {$phase eq "cut"} {
     send_line "if(! $BIN/fossilsrv --dev '$FOSSIL_PATH' --budget 64 --post-srv fossil) echo DURABILITY-FOSSIL-FAIL"
 }
 expect {
-    -re {DURABILITY-FOSSIL-FAIL} { fail fossil-start "fossilsrv failed to post/format" }
+    -re {\r?\nDURABILITY-FOSSIL-FAIL} { fail fossil-start "fossilsrv failed to post/format" }
     -re {% } { puts stderr "durability-powerfail: stage ok — fossil-posted" }
     -re {KERNEL PANIC|panicked at|bad fd|bad user buffer} { fail fossil-start "kernel fault starting fossilsrv" }
     eof { fail fossil-start "qemu exited starting fossilsrv" }
@@ -251,7 +251,7 @@ expect {
 }
 send_line "if(! $BIN/mount -c /srv/fossil $MOUNT_PATH) echo DURABILITY-MOUNT-FAIL"
 expect {
-    -re {DURABILITY-MOUNT-FAIL} { fail mount "mounting the Fossil 9P service failed" }
+    -re {\r?\nDURABILITY-MOUNT-FAIL} { fail mount "mounting the Fossil 9P service failed" }
     -re {% } { puts stderr "durability-powerfail: stage ok — mount" }
     -re {KERNEL PANIC|panicked at|bad fd|bad user buffer} { fail mount "kernel fault mounting Fossil" }
     eof { fail mount "qemu exited mounting Fossil" }
