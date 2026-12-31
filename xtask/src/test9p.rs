@@ -263,7 +263,7 @@ mod tests {
     fn test9p_command_specs_name_every_listed_file() {
         let cargo = Path::new("/usr/bin/cargo");
         let specs = command_specs(cargo);
-        assert_eq!(specs.len(), 74, "thirty-seven legs, each with a scalar twin: {specs:?}");
+        assert_eq!(specs.len(), 78, "thirty-nine legs, each with a scalar twin: {specs:?}");
 
         // Crypto library filters precede integration tests; each scalar run
         // immediately follows its default counterpart.
@@ -295,11 +295,11 @@ mod tests {
     fn test9p_runs_one_leg_per_listed_port_file() {
         let cargo = Path::new("/usr/bin/cargo");
         let specs = command_specs(cargo);
-        assert_eq!(specs.len(), 74, "thirty-seven legs, each with a scalar twin: {specs:?}");
+        assert_eq!(specs.len(), 78, "thirty-nine legs, each with a scalar twin: {specs:?}");
 
         // The default legs are every other spec, starting at the first.
         let defaults: Vec<&CommandSpec> = specs.iter().step_by(2).collect();
-        assert_eq!(defaults.len(), 37, "one leg per listed file, plus the six crypto pins");
+        assert_eq!(defaults.len(), 39, "one leg per listed file, plus the six crypto pins");
 
         assert_eq!(defaults[0].args, ["test", "--package", "crypto", "--lib", "session"]);
         assert_eq!(defaults[1].args, ["test", "--package", "crypto", "--lib", "noise_ik"]);
@@ -361,6 +361,8 @@ mod tests {
                 "certified_export_parity",
                 "exportfs_multi_client",
                 "mesh_telemetry_stress",
+                "durability_barrier",
+                "certified_multipath",
             ][..],
             "the step runs exactly the registered port wire and mesh-telemetry files"
         );
@@ -387,7 +389,7 @@ mod tests {
         let specs = command_specs(cargo);
         assert!(!specs.is_empty(), "the step has legs to run");
         assert_eq!(specs.len() % 2, 0, "legs come in default/twin pairs: {specs:?}");
-        assert_eq!(specs.len() / 2, 37, "thirty-seven default/twin pairs: {specs:?}");
+        assert_eq!(specs.len() / 2, 39, "thirty-nine default/twin pairs: {specs:?}");
 
         for pair in specs.chunks(2) {
             let default = &pair[0];
@@ -535,7 +537,7 @@ mod tests {
     fn test9p_uses_the_program_it_is_given() {
         let cargo = PathBuf::from("/nix/store/abc-cargo/bin/cargo");
         let specs = command_specs(&cargo);
-        assert_eq!(specs.len(), 74, "checks all seventy-four specs: {specs:?}");
+        assert_eq!(specs.len(), 78, "checks all seventy-eight specs: {specs:?}");
         for spec in specs {
             assert_eq!(spec.program, cargo, "every spec runs the cargo it is given");
         }
