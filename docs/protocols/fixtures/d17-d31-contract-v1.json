@@ -1,0 +1,1321 @@
+{
+  "contract": "d17-d31-contract-v1",
+  "revision": 1,
+  "frozen": "2026-12-31",
+  "common": {
+    "encoding": "unsigned little-endian, no implicit alignment or padding, zero reserved bytes, no trailing data",
+    "id_bytes": 16,
+    "digest_bytes": 32,
+    "ed25519_signature_bytes": 64,
+    "zero_id_rule": "zero is invalid except where a field explicitly denotes absence"
+  },
+  "constants": {
+    "detached_ttl_ms": 300000,
+    "lease_ttl_ms": 30000,
+    "lease_renew_after_ms": 10000,
+    "departed_incarnation_quarantine_ms": 90000,
+    "snapshot_checkpoint_interval_ms": 5000,
+    "max_clock_skew_ms": 2000,
+    "raft_heartbeat_ms": 50,
+    "raft_election_timeout_min_ms": 300,
+    "raft_election_timeout_max_ms": 600,
+    "raft_voters": 3,
+    "raft_quorum": 2,
+    "compaction_entries": 1024,
+    "compaction_payload_bytes": 1048576,
+    "backup_batch_records": 64,
+    "backup_batch_bytes": 262144,
+    "backup_batch_interval_ms": 50,
+    "membership_signed_input_max_bytes": 4096,
+    "operation_journal_max_records": 4096,
+    "operation_journal_max_reply_bytes": 67108864,
+    "operation_journal_max_single_reply_bytes": 16777216,
+    "service_reply_retain_records": 65536,
+    "service_reply_retain_bytes": 67108864,
+    "anonymous_children": 32,
+    "anonymous_child_min": 0,
+    "anonymous_child_max": 31,
+    "detached_sessions_per_listener": 32,
+    "max_server_pace_ns": 1000000000,
+    "migration_ticket_ttl_ms": 30000
+  },
+  "operation_id": {
+    "extension": {
+      "name": "EXT_OPERATION_ID",
+      "bit": 11,
+      "mask": 2048,
+      "type": 11,
+      "reserved": 0,
+      "value_len": 16,
+      "record_len": 24,
+      "padding_len": 4,
+      "value_hex": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+      "good_tlv_hex": "0b0010000f1e2d3c4b5a69788796a5b4c3d2e1f000000000"
+    },
+    "feature": {
+      "name": "FEAT_OPERATION_ID",
+      "bit": 6,
+      "mask": 64
+    },
+    "errors": {
+      "required": "operation id required",
+      "unsupported": "operation id unsupported",
+      "conflict": "operation id conflict",
+      "journal_full": "operation journal full",
+      "invalid": "operation id invalid"
+    },
+    "numbers": {
+      "extension_mask": 2048,
+      "feature_mask": 64,
+      "record_bytes": 24,
+      "value_bytes": 16,
+      "padding_bytes": 4,
+      "max_server_pace_ns": 1000000000
+    },
+    "negatives": [
+      {
+        "name": "zero_id",
+        "tlv_hex": "0b0010000000000000000000000000000000000000000000",
+        "expected_error": "operation id required",
+        "reason": "zero OperationId is invalid and treated as a missing id on a required mutator"
+      },
+      {
+        "name": "bad_length",
+        "tlv_hex": "0b000f000f1e2d3c4b5a69788796a5b4c3d2e1f000000000",
+        "expected_error": "operation id invalid",
+        "reason": "len must be exact 16"
+      },
+      {
+        "name": "bad_padding",
+        "tlv_hex": "0b0010000f1e2d3c4b5a69788796a5b4c3d2e1f000000001",
+        "expected_error": "operation id invalid",
+        "reason": "four padding bytes must be zero"
+      },
+      {
+        "name": "wrong_feature",
+        "tlv_hex": "0b0010000f1e2d3c4b5a69788796a5b4c3d2e1f000000000",
+        "feature_negotiated": false,
+        "mutating": true,
+        "expected_error": "operation id unsupported",
+        "reason": "recognized bit-11 record without negotiated FEAT_OPERATION_ID (bit 6 / 0x40)"
+      },
+      {
+        "name": "reply_echo",
+        "tlv_hex": "0b0010000f1e2d3c4b5a69788796a5b4c3d2e1f000000000",
+        "frame_kind": "reply",
+        "mutating": false,
+        "expected_error": "operation id invalid",
+        "reason": "operation id is never emitted or accepted in a reply"
+      },
+      {
+        "name": "missing_required",
+        "tlv_hex": null,
+        "feature_negotiated": true,
+        "mutating": true,
+        "expected_error": "operation id required",
+        "reason": "mutator missing the record"
+      },
+      {
+        "name": "nonmutating_present",
+        "tlv_hex": "0b0010000f1e2d3c4b5a69788796a5b4c3d2e1f000000000",
+        "mutating": false,
+        "expected_error": "operation id invalid",
+        "reason": "not permitted on reads/walks/stats/ordinary clunk/flush/rekey/lease/attach/sync"
+      }
+    ]
+  },
+  "mutator_classification": {
+    "required": [
+      {
+        "shape": "topen_all",
+        "opcode": 112,
+        "request": "Topen",
+        "condition": "every Topen, including read-only and synthetic opens"
+      },
+      {
+        "shape": "tcreate_all",
+        "opcode": 114,
+        "request": "Tcreate",
+        "condition": "every Tcreate"
+      },
+      {
+        "shape": "twrite_all",
+        "opcode": 118,
+        "request": "Twrite",
+        "condition": "every Twrite, including zero-length"
+      },
+      {
+        "shape": "tremove_all",
+        "opcode": 122,
+        "request": "Tremove",
+        "condition": "every Tremove"
+      },
+      {
+        "shape": "twstat_all",
+        "opcode": 126,
+        "request": "Twstat",
+        "condition": "every Twstat"
+      },
+      {
+        "shape": "tclunk_orclose",
+        "opcode": 120,
+        "request": "Tclunk",
+        "condition": "when it can trigger ORCLOSE removal or mode provenance is unknown"
+      },
+      {
+        "shape": "tstream_write_data",
+        "opcode": 132,
+        "request": "Tstream",
+        "condition": "DATA with nonempty write payload"
+      },
+      {
+        "shape": "tcompound_outer",
+        "opcode": 130,
+        "request": "Tcompound",
+        "condition": "outer frame containing any required operation, ORCLOSE-capable trailing clunk, or implicit FID_CURRENT cleanup with side effects; one ID on the outer frame, inner plain frames carry none"
+      }
+    ],
+    "not_permitted_not_required": [
+      {
+        "shape": "tread",
+        "opcode": 116,
+        "request": "Tread",
+        "condition": "reads"
+      },
+      {
+        "shape": "twalk",
+        "opcode": 110,
+        "request": "Twalk",
+        "condition": "walks"
+      },
+      {
+        "shape": "tstat",
+        "opcode": 124,
+        "request": "Tstat",
+        "condition": "stats"
+      },
+      {
+        "shape": "tclunk_plain",
+        "opcode": 120,
+        "request": "Tclunk",
+        "condition": "ordinary clunk without ORCLOSE or unknown mode provenance"
+      },
+      {
+        "shape": "tflush",
+        "opcode": 108,
+        "request": "Tflush",
+        "condition": "flush"
+      },
+      {
+        "shape": "trekey",
+        "opcode": 138,
+        "request": "Trekey",
+        "condition": "rekey"
+      },
+      {
+        "shape": "tlease_control",
+        "opcode": 134,
+        "request": "Tlease_revoke",
+        "condition": "lease control"
+      },
+      {
+        "shape": "tattach_rebind",
+        "opcode": 104,
+        "request": "Tattach",
+        "condition": "attach and rebind"
+      },
+      {
+        "shape": "tstream_other",
+        "opcode": 132,
+        "request": "Tstream",
+        "condition": "stream open, credit, FIN, read, and empty-DATA"
+      },
+      {
+        "shape": "tsync",
+        "opcode": 144,
+        "request": "Tsync",
+        "condition": "sync"
+      }
+    ],
+    "rules": {
+      "default": "not permitted and not required",
+      "required": "operation id required",
+      "unsupported": "operation id unsupported",
+      "conflict": "operation id conflict",
+      "journal_full": "operation journal full",
+      "extra_on_plain_or_reply": "operation id invalid"
+    }
+  },
+  "fingerprints": {
+    "label": "r9 aead op fingerprint\\0",
+    "formula": "BLAKE3(\"r9 aead op fingerprint\\0\" || opcode_le_u16 || canonical_operation)",
+    "exclusions": [
+      "tag",
+      "route",
+      "transport_sequence",
+      "capability_token",
+      "deadline",
+      "rotating_handle",
+      "session_version",
+      "tlv_padding",
+      "connection_id"
+    ],
+    "cases": [
+      {
+        "name": "twrite_hello",
+        "opcode": 118,
+        "opcode_le_hex": "7600",
+        "canonical_operation_hex": "e1000000000000000000000000000001e2000000000000000000000000000002010000000000000003000000040000008877665544332211020000000000000000000500000068656c6c6f",
+        "canonical_operation_description": "export_id[16] || logical_session_id[16] || fid_handle[8] || dev[4] || devno[4] || qid_path[8] || open_mode[1] || open_format[1] || offset[8] || data_len[4] || data[...] (offset 0, data 'hello')",
+        "fingerprint_hex": "96b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3",
+        "description": "Twrite 118 with five-byte data at offset zero on stable object (3,4,0x1122334455667788)."
+      },
+      {
+        "name": "twrite_hello_excluded_variant",
+        "opcode": 118,
+        "opcode_le_hex": "7600",
+        "canonical_operation_hex": "e1000000000000000000000000000001e2000000000000000000000000000002010000000000000003000000040000008877665544332211020000000000000000000500000068656c6c6f",
+        "canonical_operation_description": "same canonical operation as twrite_hello",
+        "fingerprint_hex": "96b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3",
+        "description": "Different tag, route, transport sequence, deadline, rotating handle and TLV padding, same canonical operation and fingerprint.",
+        "excluded_variants": {
+          "tag": 99,
+          "route": "alternate",
+          "transport_sequence": 1234,
+          "deadline_ns": 5000000,
+          "rotating_handle": 3735928559,
+          "tlv_padding": "zeroed"
+        }
+      },
+      {
+        "name": "topen_write",
+        "opcode": 112,
+        "opcode_le_hex": "7000",
+        "canonical_operation_hex": "e1000000000000000000000000000001e20000000000000000000000000000020200000000000000030000000400000088776655443322110100",
+        "canonical_operation_description": "export_id[16] || logical_session_id[16] || fid_handle[8] || dev[4] || devno[4] || qid_path[8] || mode[1] || open_format[1] (mode 0x01, ASCII format 0)",
+        "fingerprint_hex": "7a7641dd4c952336a743c3ddfdde7638c526c75cbd10c96152318d1431abcd23",
+        "description": "Topen 112 with open mode and format included."
+      },
+      {
+        "name": "tremove_fid",
+        "opcode": 122,
+        "opcode_le_hex": "7a00",
+        "canonical_operation_hex": "e1000000000000000000000000000001e2000000000000000000000000000002030000000000000003000000040000008877665544332211",
+        "canonical_operation_description": "export_id[16] || logical_session_id[16] || fid_handle[8] || dev[4] || devno[4] || qid_path[8]",
+        "fingerprint_hex": "bee06260e5315fff4850415432e9c3221973b406c79c610367dae441b08b3dea",
+        "description": "Tremove 122 bound to the stable export/FID/object identity."
+      },
+      {
+        "name": "tcompound_script",
+        "opcode": 130,
+        "opcode_le_hex": "8200",
+        "canonical_operation_hex": "e1000000000000000000000000000001e20000000000000000000000000000020200140000006e0100010000000200000001000100611300000072010002000000010062b60100000203000000",
+        "canonical_operation_description": "export_id[16] || logical_session_id[16] || num_ops[2] || plain Twalk frame || plain Tcreate frame || simulated FID_CURRENT final binding[4]",
+        "fingerprint_hex": "d58925e74a63f155deb1d0ddfc106dbbe8fb7a6d3bb33f9ec9d0bfc8cb11717d",
+        "description": "Tcompound 130 canonical ordered script with simulated FID_CURRENT binding."
+      }
+    ]
+  },
+  "compound": {
+    "contract": "Rcompound.status = 122 is COMPOUND_EQUOTA/EDQUOT; quota refusal returns num_completed=0 and empty result_stream with zero effects; existing non-quota prefix results and status mappings remain unchanged.",
+    "equota_refusal": {
+      "status": 122,
+      "status_name": "COMPOUND_EQUOTA",
+      "errno_name": "EDQUOT",
+      "num_completed": 0,
+      "result_stream_hex": "",
+      "body_hex": "00007a00",
+      "zero_effects": [
+        "no clunk_current",
+        "no backend effect",
+        "no FID effect",
+        "no lease effect",
+        "no stream effect",
+        "no rename effect",
+        "no metadata effect"
+      ]
+    },
+    "non_quota_prefix": {
+      "description": "Existing non-quota prefix result and status mapping remain unchanged (one completed Rclunk prefix, status 5 EIO).",
+      "status": 5,
+      "num_completed": 1,
+      "result_stream_hex": "07000000790100",
+      "body_hex": "0100050007000000790100"
+    },
+    "existing_statuses": {
+      "0": "OK",
+      "2": "ENOENT",
+      "5": "EIO",
+      "13": "EACCES",
+      "22": "EINVAL"
+    }
+  },
+  "membership": {
+    "magic": "R9DSMBR\\0",
+    "signer_kid": 7,
+    "membership_seq": 1,
+    "domain_hex": "0102030405060708090a0b0c0d0e0f10",
+    "cluster_id_hex": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0",
+    "issuer_id_hex": "1112131415161718191a1b1c1d1e1f20",
+    "voter_count": 3,
+    "quorum": 2,
+    "voter_node_ids_hex": [
+      "10000000000000000000000000000001",
+      "20000000000000000000000000000002",
+      "30000000000000000000000000000003"
+    ],
+    "endpoints": [
+      {
+        "addr_family": 6,
+        "port": 5640,
+        "net_addr_hex": "fd000000000000000000000000000001"
+      },
+      {
+        "addr_family": 6,
+        "port": 5641,
+        "net_addr_hex": "fd000000000000000000000000000002"
+      },
+      {
+        "addr_family": 6,
+        "port": 5642,
+        "net_addr_hex": "fd000000000000000000000000000003"
+      }
+    ],
+    "config_domain": "r9 domstate config\\0",
+    "signature_domain": "r9 domstate membership\\0",
+    "signed_input_max_bytes": 4096,
+    "canonical_tbs_hex": "523944534d4252000700000001000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200300000010000000000000000000000000000001200000000000000000000000000000023000000000000000000000000000000306000816fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd000000000000000000000000000003",
+    "config_digest_hex": "40703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc8",
+    "public_key_hex": "57456bf53f4493edd5f564a82b3cf00691ec013db80a62708d519084a39874ab",
+    "signature_hex": "7525f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a00",
+    "record_hex": "523944534d4252000700000001000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200300000010000000000000000000000000000001200000000000000000000000000000023000000000000000000000000000000306000816fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd00000000000000000000000000000340703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc87525f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a00",
+    "golden_name": "membership",
+    "tamper": [
+      {
+        "name": "bad_magic",
+        "record_hex": "583944534d4252000700000001000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200300000010000000000000000000000000000001200000000000000000000000000000023000000000000000000000000000000306000816fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd00000000000000000000000000000340703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc87525f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a00",
+        "expected_error": "bad magic"
+      },
+      {
+        "name": "short",
+        "record_hex": "523944534d4252000700000001000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200300000010000000000000000000000000000001200000000000000000000000000000023000000000000000000000000000000306000816fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd00000000000000000000000000000340703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc87525f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a",
+        "expected_error": "expected 276 bytes"
+      },
+      {
+        "name": "trailing",
+        "record_hex": "523944534d4252000700000001000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200300000010000000000000000000000000000001200000000000000000000000000000023000000000000000000000000000000306000816fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd00000000000000000000000000000340703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc87525f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a0000",
+        "expected_error": "expected 276 bytes"
+      },
+      {
+        "name": "zero_kid",
+        "record_hex": "523944534d4252000000000001000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200300000010000000000000000000000000000001200000000000000000000000000000023000000000000000000000000000000306000816fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd00000000000000000000000000000340703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc87525f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a00",
+        "expected_error": "signer_kid"
+      },
+      {
+        "name": "zero_seq",
+        "record_hex": "523944534d4252000700000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200300000010000000000000000000000000000001200000000000000000000000000000023000000000000000000000000000000306000816fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd00000000000000000000000000000340703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc87525f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a00",
+        "expected_error": "membership_seq"
+      },
+      {
+        "name": "wrong_voter_count",
+        "record_hex": "523944534d4252000700000001000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200200000010000000000000000000000000000001200000000000000000000000000000023000000000000000000000000000000306000816fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd00000000000000000000000000000340703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc87525f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a00",
+        "expected_error": "voter_count"
+      },
+      {
+        "name": "reserved_nonzero",
+        "record_hex": "523944534d4252000700010001000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200300000010000000000000000000000000000001200000000000000000000000000000023000000000000000000000000000000306000816fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd00000000000000000000000000000340703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc87525f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a00",
+        "expected_error": "reserved"
+      },
+      {
+        "name": "unsorted_voters",
+        "record_hex": "523944534d4252000700000001000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200300000020000000000000000000000000000002100000000000000000000000000000013000000000000000000000000000000306000816fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd00000000000000000000000000000340703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc87525f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a00",
+        "expected_error": "sorted"
+      },
+      {
+        "name": "duplicate_voters",
+        "record_hex": "523944534d4252000700000001000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200300000010000000000000000000000000000001100000000000000000000000000000013000000000000000000000000000000306000816fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd00000000000000000000000000000340703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc87525f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a00",
+        "expected_error": "sorted"
+      },
+      {
+        "name": "zero_node_id",
+        "record_hex": "523944534d4252000700000001000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200300000000000000000000000000000000000000200000000000000000000000000000023000000000000000000000000000000306000816fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd00000000000000000000000000000340703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc87525f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a00",
+        "expected_error": "voter[0]"
+      },
+      {
+        "name": "bad_endpoint_family",
+        "record_hex": "523944534d4252000700000001000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200300000010000000000000000000000000000001200000000000000000000000000000023000000000000000000000000000000305000816fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd00000000000000000000000000000340703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc87525f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a00",
+        "expected_error": "addr_family"
+      },
+      {
+        "name": "zero_port",
+        "record_hex": "523944534d4252000700000001000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200300000010000000000000000000000000000001200000000000000000000000000000023000000000000000000000000000000306000000fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd00000000000000000000000000000340703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc87525f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a00",
+        "expected_error": "port"
+      },
+      {
+        "name": "bad_config_digest",
+        "record_hex": "523944534d4252000700000001000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200300000010000000000000000000000000000001200000000000000000000000000000023000000000000000000000000000000306000816fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd00000000000000000000000000000341703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc87525f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a00",
+        "expected_error": "config_digest"
+      },
+      {
+        "name": "bad_signature",
+        "record_hex": "523944534d4252000700000001000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb01112131415161718191a1b1c1d1e1f200300000010000000000000000000000000000001200000000000000000000000000000023000000000000000000000000000000306000816fd00000000000000000000000000000106000916fd00000000000000000000000000000206000a16fd00000000000000000000000000000340703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc87425f9a45e583f075fa2519267d81acca98497afa92a84a3ac97319dfa99fc7cb1246a385ae300f7b1b0cbf66a6c0a052c4cf11f3f0c9b132929ce0dc1660a00",
+        "expected_error": "signature"
+      }
+    ]
+  },
+  "raft": {
+    "hard_state": {
+      "magic": "R9DSHARD\\0",
+      "current_term": 2,
+      "commit_index": 3,
+      "last_applied_index": 3,
+      "record_hex": "5239445348415244000200000000000000011000000000000000000000000000000140703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc80300000000000000030000000000000001000000000000000100000000000000aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e61531000000000000000000000000000000109000000000000008c2d4c79ed2c0cf0f40e096b6377ce9fb04ce92db60119888cb05c7eacd0f4ac",
+      "tamper": [
+        {
+          "name": "bad_magic",
+          "record_hex": "5839445348415244000200000000000000011000000000000000000000000000000140703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc80300000000000000030000000000000001000000000000000100000000000000aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e61531000000000000000000000000000000109000000000000008c2d4c79ed2c0cf0f40e096b6377ce9fb04ce92db60119888cb05c7eacd0f4ac",
+          "expected_error": "bad magic"
+        },
+        {
+          "name": "short",
+          "record_hex": "5239445348415244000200000000000000011000000000000000000000000000000140703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc80300000000000000030000000000000001000000000000000100000000000000aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e61531000000000000000000000000000000109000000000000008c2d4c79ed2c0cf0f40e096b6377ce9fb04ce92db60119888cb05c7eacd0f4",
+          "expected_error": "expected 186 bytes"
+        },
+        {
+          "name": "trailing",
+          "record_hex": "5239445348415244000200000000000000011000000000000000000000000000000140703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc80300000000000000030000000000000001000000000000000100000000000000aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e61531000000000000000000000000000000109000000000000008c2d4c79ed2c0cf0f40e096b6377ce9fb04ce92db60119888cb05c7eacd0f4ac00",
+          "expected_error": "expected 186 bytes"
+        },
+        {
+          "name": "zero_term",
+          "record_hex": "5239445348415244000000000000000000011000000000000000000000000000000140703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc80300000000000000030000000000000001000000000000000100000000000000aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e61531000000000000000000000000000000109000000000000008c2d4c79ed2c0cf0f40e096b6377ce9fb04ce92db60119888cb05c7eacd0f4ac",
+          "expected_error": "current_term"
+        },
+        {
+          "name": "bad_present",
+          "record_hex": "5239445348415244000200000000000000021000000000000000000000000000000140703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc80300000000000000030000000000000001000000000000000100000000000000aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e61531000000000000000000000000000000109000000000000008c2d4c79ed2c0cf0f40e096b6377ce9fb04ce92db60119888cb05c7eacd0f4ac",
+          "expected_error": "voted_for_present"
+        },
+        {
+          "name": "absent_with_node",
+          "record_hex": "5239445348415244000200000000000000001000000000000000000000000000000140703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc80300000000000000030000000000000001000000000000000100000000000000aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e61531000000000000000000000000000000109000000000000008c2d4c79ed2c0cf0f40e096b6377ce9fb04ce92db60119888cb05c7eacd0f4ac",
+          "expected_error": "voted_for when absent"
+        },
+        {
+          "name": "zero_local_node",
+          "record_hex": "5239445348415244000200000000000000011000000000000000000000000000000140703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc80300000000000000030000000000000001000000000000000100000000000000aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e61530000000000000000000000000000000009000000000000008c2d4c79ed2c0cf0f40e096b6377ce9fb04ce92db60119888cb05c7eacd0f4ac",
+          "expected_error": "local_node_id"
+        },
+        {
+          "name": "zero_incarnation",
+          "record_hex": "5239445348415244000200000000000000011000000000000000000000000000000140703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc80300000000000000030000000000000001000000000000000100000000000000aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e61531000000000000000000000000000000100000000000000008c2d4c79ed2c0cf0f40e096b6377ce9fb04ce92db60119888cb05c7eacd0f4ac",
+          "expected_error": "local_node_incarnation"
+        },
+        {
+          "name": "applied_gt_commit",
+          "record_hex": "5239445348415244000200000000000000011000000000000000000000000000000140703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc80300000000000000040000000000000001000000000000000100000000000000aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e61531000000000000000000000000000000109000000000000008c2d4c79ed2c0cf0f40e096b6377ce9fb04ce92db60119888cb05c7eacd0f4ac",
+          "expected_error": "last_applied_index exceeds"
+        },
+        {
+          "name": "snapshot_zero_mismatch",
+          "record_hex": "5239445348415244000200000000000000011000000000000000000000000000000140703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc80300000000000000030000000000000000000000000000000100000000000000aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e61531000000000000000000000000000000109000000000000008c2d4c79ed2c0cf0f40e096b6377ce9fb04ce92db60119888cb05c7eacd0f4ac",
+          "expected_error": "snapshot_term must be zero"
+        },
+        {
+          "name": "digest_flip",
+          "record_hex": "5239445348415244000200000000000000011000000000000000000000000000000140703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc80300000000000000030000000000000001000000000000000100000000000000aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e61531000000000000000000000000000000109000000000000008c2d4c79ed2c0cf0f40e096b6377ce9fb04ce92db60119888cb05c7eacd0f4ad",
+          "expected_error": "trailing digest mismatch"
+        }
+      ]
+    },
+    "log_entries": [
+      {
+        "index": 1,
+        "term": 1,
+        "kind": 0,
+        "magic": "R9DSLOG\\0",
+        "record_hex": "523944534c4f47000100000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef603516",
+        "tamper": [
+          {
+            "name": "bad_magic",
+            "record_hex": "583944534c4f47000100000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef603516",
+            "expected_error": "bad magic"
+          },
+          {
+            "name": "short",
+            "record_hex": "523944534c4f47000100000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035",
+            "expected_error": "truncated"
+          },
+          {
+            "name": "trailing",
+            "record_hex": "523944534c4f47000100000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef60351600",
+            "expected_error": "exact length mismatch"
+          },
+          {
+            "name": "zero_term",
+            "record_hex": "523944534c4f47000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef603516",
+            "expected_error": "term must be nonzero"
+          },
+          {
+            "name": "zero_index",
+            "record_hex": "523944534c4f47000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef603516",
+            "expected_error": "index must be nonzero"
+          },
+          {
+            "name": "bad_kind",
+            "record_hex": "523944534c4f47000100000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef603516",
+            "expected_error": "bad kind"
+          },
+          {
+            "name": "digest_flip",
+            "record_hex": "523944534c4f47000100000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef603517",
+            "expected_error": "entry_hash mismatch"
+          },
+          {
+            "name": "prev_nonzero_index1",
+            "record_hex": "523944534c4f47000100000000000000010000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef603516",
+            "expected_error": "prev_hash at index 1"
+          },
+          {
+            "name": "noop_with_request_id",
+            "record_hex": "523944534c4f47000100000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000051000000000000000000000000000001000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef603516",
+            "expected_error": "service_request_id for NoOp"
+          }
+        ]
+      },
+      {
+        "index": 2,
+        "term": 2,
+        "kind": 0,
+        "magic": "R9DSLOG\\0",
+        "record_hex": "523944534c4f4700020000000000000002000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160000000000000000000000000000000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d",
+        "tamper": [
+          {
+            "name": "bad_magic",
+            "record_hex": "583944534c4f4700020000000000000002000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160000000000000000000000000000000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d",
+            "expected_error": "bad magic"
+          },
+          {
+            "name": "short",
+            "record_hex": "523944534c4f4700020000000000000002000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160000000000000000000000000000000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b7",
+            "expected_error": "truncated"
+          },
+          {
+            "name": "trailing",
+            "record_hex": "523944534c4f4700020000000000000002000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160000000000000000000000000000000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d00",
+            "expected_error": "exact length mismatch"
+          },
+          {
+            "name": "zero_term",
+            "record_hex": "523944534c4f4700000000000000000002000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160000000000000000000000000000000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d",
+            "expected_error": "term must be nonzero"
+          },
+          {
+            "name": "zero_index",
+            "record_hex": "523944534c4f4700020000000000000000000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160000000000000000000000000000000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d",
+            "expected_error": "index must be nonzero"
+          },
+          {
+            "name": "bad_kind",
+            "record_hex": "523944534c4f4700020000000000000002000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160200000000000000000000000000000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d",
+            "expected_error": "bad kind"
+          },
+          {
+            "name": "digest_flip",
+            "record_hex": "523944534c4f4700020000000000000002000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160000000000000000000000000000000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74c",
+            "expected_error": "entry_hash mismatch"
+          },
+          {
+            "name": "noop_with_request_id",
+            "record_hex": "523944534c4f4700020000000000000002000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160051000000000000000000000000000001000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d",
+            "expected_error": "service_request_id for NoOp"
+          }
+        ]
+      },
+      {
+        "index": 3,
+        "term": 2,
+        "kind": 1,
+        "magic": "R9DSLOG\\0",
+        "record_hex": "523944534c4f4700020000000000000003000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d0151000000000000000000000000000001210000000151000000000000000000000000000001b1000000000000000000000000000001252aaa34a219766ba65721168747cc85edfa848c771d8ebae7f04e6cd166aab8",
+        "tamper": [
+          {
+            "name": "bad_magic",
+            "record_hex": "583944534c4f4700020000000000000003000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d0151000000000000000000000000000001210000000151000000000000000000000000000001b1000000000000000000000000000001252aaa34a219766ba65721168747cc85edfa848c771d8ebae7f04e6cd166aab8",
+            "expected_error": "bad magic"
+          },
+          {
+            "name": "short",
+            "record_hex": "523944534c4f4700020000000000000003000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d0151000000000000000000000000000001210000000151000000000000000000000000000001b1000000000000000000000000000001252aaa34a219766ba65721168747cc85edfa848c771d8ebae7f04e6cd166aa",
+            "expected_error": "exact length mismatch"
+          },
+          {
+            "name": "trailing",
+            "record_hex": "523944534c4f4700020000000000000003000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d0151000000000000000000000000000001210000000151000000000000000000000000000001b1000000000000000000000000000001252aaa34a219766ba65721168747cc85edfa848c771d8ebae7f04e6cd166aab800",
+            "expected_error": "exact length mismatch"
+          },
+          {
+            "name": "zero_term",
+            "record_hex": "523944534c4f4700000000000000000003000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d0151000000000000000000000000000001210000000151000000000000000000000000000001b1000000000000000000000000000001252aaa34a219766ba65721168747cc85edfa848c771d8ebae7f04e6cd166aab8",
+            "expected_error": "term must be nonzero"
+          },
+          {
+            "name": "zero_index",
+            "record_hex": "523944534c4f4700020000000000000000000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d0151000000000000000000000000000001210000000151000000000000000000000000000001b1000000000000000000000000000001252aaa34a219766ba65721168747cc85edfa848c771d8ebae7f04e6cd166aab8",
+            "expected_error": "index must be nonzero"
+          },
+          {
+            "name": "bad_kind",
+            "record_hex": "523944534c4f4700020000000000000003000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d0251000000000000000000000000000001210000000151000000000000000000000000000001b1000000000000000000000000000001252aaa34a219766ba65721168747cc85edfa848c771d8ebae7f04e6cd166aab8",
+            "expected_error": "bad kind"
+          },
+          {
+            "name": "digest_flip",
+            "record_hex": "523944534c4f4700020000000000000003000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d0151000000000000000000000000000001210000000151000000000000000000000000000001b1000000000000000000000000000001252aaa34a219766ba65721168747cc85edfa848c771d8ebae7f04e6cd166aab9",
+            "expected_error": "entry_hash mismatch"
+          },
+          {
+            "name": "command_zero_request_id",
+            "record_hex": "523944534c4f4700020000000000000003000000000000007139fee46e8f036753afd074958b3699859076e54281a2ae819b4b4c72c9b74d0100000000000000000000000000000000210000000151000000000000000000000000000001b1000000000000000000000000000001252aaa34a219766ba65721168747cc85edfa848c771d8ebae7f04e6cd166aab8",
+            "expected_error": "service_request_id for Command"
+          }
+        ]
+      }
+    ],
+    "snapshot": {
+      "magic": "R9DSSNP\\0",
+      "last_included_index": 1,
+      "last_included_term": 1,
+      "last_included_entry_hash_hex": "8e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef603516",
+      "record_hex": "52394453534e5000010000000000000001000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb040703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc811000000cb63c1ff404f1e2031e3c9d48f03a6a979b781936b509b5c73880388f5ce7fed0700000057ee8e1ea08b8ec0418eb30974780ccad738e2d5af6bebc99f3a4d6809d0e7120100000007000000646f6d73746174652d73746174652d76317265706c793a31aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e6153",
+      "tamper": [
+        {
+          "name": "bad_magic",
+          "record_hex": "58394453534e5000010000000000000001000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb040703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc811000000cb63c1ff404f1e2031e3c9d48f03a6a979b781936b509b5c73880388f5ce7fed0700000057ee8e1ea08b8ec0418eb30974780ccad738e2d5af6bebc99f3a4d6809d0e7120100000007000000646f6d73746174652d73746174652d76317265706c793a31aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e6153",
+          "expected_error": "bad magic"
+        },
+        {
+          "name": "short",
+          "record_hex": "52394453534e5000010000000000000001000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb040703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc811000000cb63c1ff404f1e2031e3c9d48f03a6a979b781936b509b5c73880388f5ce7fed0700000057ee8e1ea08b8ec0418eb30974780ccad738e2d5af6bebc99f3a4d6809d0e7120100000007000000646f6d73746174652d73746174652d76317265706c793a31aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e61",
+          "expected_error": "exact length mismatch"
+        },
+        {
+          "name": "trailing",
+          "record_hex": "52394453534e5000010000000000000001000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb040703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc811000000cb63c1ff404f1e2031e3c9d48f03a6a979b781936b509b5c73880388f5ce7fed0700000057ee8e1ea08b8ec0418eb30974780ccad738e2d5af6bebc99f3a4d6809d0e7120100000007000000646f6d73746174652d73746174652d76317265706c793a31aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e615300",
+          "expected_error": "exact length mismatch"
+        },
+        {
+          "name": "zero_index",
+          "record_hex": "52394453534e5000000000000000000001000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb040703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc811000000cb63c1ff404f1e2031e3c9d48f03a6a979b781936b509b5c73880388f5ce7fed0700000057ee8e1ea08b8ec0418eb30974780ccad738e2d5af6bebc99f3a4d6809d0e7120100000007000000646f6d73746174652d73746174652d76317265706c793a31aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e6153",
+          "expected_error": "last_included_index"
+        },
+        {
+          "name": "zero_term",
+          "record_hex": "52394453534e5000010000000000000000000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb040703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc811000000cb63c1ff404f1e2031e3c9d48f03a6a979b781936b509b5c73880388f5ce7fed0700000057ee8e1ea08b8ec0418eb30974780ccad738e2d5af6bebc99f3a4d6809d0e7120100000007000000646f6d73746174652d73746174652d76317265706c793a31aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e6153",
+          "expected_error": "last_included_term"
+        },
+        {
+          "name": "state_digest_flip",
+          "record_hex": "52394453534e5000010000000000000001000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb040703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc811000000ca63c1ff404f1e2031e3c9d48f03a6a979b781936b509b5c73880388f5ce7fed0700000057ee8e1ea08b8ec0418eb30974780ccad738e2d5af6bebc99f3a4d6809d0e7120100000007000000646f6d73746174652d73746174652d76317265706c793a31aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e6153",
+          "expected_error": "state_payload_digest"
+        },
+        {
+          "name": "live_digest_flip",
+          "record_hex": "52394453534e5000010000000000000001000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb040703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc811000000cb63c1ff404f1e2031e3c9d48f03a6a979b781936b509b5c73880388f5ce7fed0700000056ee8e1ea08b8ec0418eb30974780ccad738e2d5af6bebc99f3a4d6809d0e7120100000007000000646f6d73746174652d73746174652d76317265706c793a31aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e6153",
+          "expected_error": "live_state_digest"
+        },
+        {
+          "name": "count_too_big",
+          "record_hex": "52394453534e5000010000000000000001000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb040703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc811000000cb63c1ff404f1e2031e3c9d48f03a6a979b781936b509b5c73880388f5ce7fed0700000057ee8e1ea08b8ec0418eb30974780ccad738e2d5af6bebc99f3a4d6809d0e7120100010007000000646f6d73746174652d73746174652d76317265706c793a31aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e6153",
+          "expected_error": "live_dedup_reply_count"
+        },
+        {
+          "name": "bytes_too_big",
+          "record_hex": "52394453534e5000010000000000000001000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb040703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc811000000cb63c1ff404f1e2031e3c9d48f03a6a979b781936b509b5c73880388f5ce7fed0700000057ee8e1ea08b8ec0418eb30974780ccad738e2d5af6bebc99f3a4d6809d0e7120100000001000004646f6d73746174652d73746174652d76317265706c793a31aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e6153",
+          "expected_error": "live_dedup_reply_bytes"
+        },
+        {
+          "name": "digest_flip",
+          "record_hex": "52394453534e5000010000000000000001000000000000008e4834db7b2fc5109e41ad68ee996dc288b3eb802970cce3d2b675efef6035160102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb040703833115b6e4d672952452064e8e60ef2c8e8b6d8353d58fdf1e01cfd6dc811000000cb63c1ff404f1e2031e3c9d48f03a6a979b781936b509b5c73880388f5ce7fed0700000057ee8e1ea08b8ec0418eb30974780ccad738e2d5af6bebc99f3a4d6809d0e7120100000007000000646f6d73746174652d73746174652d76317265706c793a31aa17a0a1e49d84b151d7587ca73d3716414adfaa9701ea1cdafe7a66e81e6152",
+          "expected_error": "snapshot digest"
+        }
+      ]
+    },
+    "barriers": [
+      "vote/term barrier before vote",
+      "append durable before AppendEntries acknowledgement",
+      "commit-index barrier before apply",
+      "current-term no-op quorum commit/apply before serving",
+      "snapshot data barrier -> atomic rename -> parent barrier before covered-log compaction"
+    ]
+  },
+  "lease": {
+    "magic": "R9DSLES\\0",
+    "state": 1,
+    "lease_id_hex": "b1000000000000000000000000000001",
+    "node_incarnation": 9,
+    "states": {
+      "Active": 0,
+      "Renewing": 1,
+      "Returning": 2,
+      "Expired": 3,
+      "Revoked": 4
+    },
+    "transitions": [
+      "Active -> Renewing -> Active",
+      "Active|Renewing -> Returning -> Expired",
+      "Active|Renewing -> Expired",
+      "Active|Renewing|Returning -> Revoked"
+    ],
+    "record_hex": "523944534c4553000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f000000000000100000000000000000000000000000010900000000000000b1000000000000000000000000000001020000000000000003000000000000000c00000000000000050000000000000000943577000000000065cd1d0000000000001000000000000004000000000000200000000000000000505c18a301000030c55c18a3010000007841cb0200000001c1000000000000000000000000000001c1000000000000000000000000000002000000000000000000000000000000001e9f91658fd52dc9a21dc06c1d20504d8aa189cd47cf15f44fc301585998d73f",
+    "tamper": [
+      {
+        "name": "bad_magic",
+        "record_hex": "583944534c4553000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f000000000000100000000000000000000000000000010900000000000000b1000000000000000000000000000001020000000000000003000000000000000c00000000000000050000000000000000943577000000000065cd1d0000000000001000000000000004000000000000200000000000000000505c18a301000030c55c18a3010000007841cb0200000001c1000000000000000000000000000001c1000000000000000000000000000002000000000000000000000000000000001e9f91658fd52dc9a21dc06c1d20504d8aa189cd47cf15f44fc301585998d73f",
+        "expected_error": "bad magic"
+      },
+      {
+        "name": "short",
+        "record_hex": "523944534c4553000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f000000000000100000000000000000000000000000010900000000000000b1000000000000000000000000000001020000000000000003000000000000000c00000000000000050000000000000000943577000000000065cd1d0000000000001000000000000004000000000000200000000000000000505c18a301000030c55c18a3010000007841cb0200000001c1000000000000000000000000000001c1000000000000000000000000000002000000000000000000000000000000001e9f91658fd52dc9a21dc06c1d20504d8aa189cd47cf15f44fc301585998d7",
+        "expected_error": "expected 268 bytes"
+      },
+      {
+        "name": "trailing",
+        "record_hex": "523944534c4553000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f000000000000100000000000000000000000000000010900000000000000b1000000000000000000000000000001020000000000000003000000000000000c00000000000000050000000000000000943577000000000065cd1d0000000000001000000000000004000000000000200000000000000000505c18a301000030c55c18a3010000007841cb0200000001c1000000000000000000000000000001c1000000000000000000000000000002000000000000000000000000000000001e9f91658fd52dc9a21dc06c1d20504d8aa189cd47cf15f44fc301585998d73f00",
+        "expected_error": "expected 268 bytes"
+      },
+      {
+        "name": "bad_state",
+        "record_hex": "523944534c4553000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f000000000000100000000000000000000000000000010900000000000000b1000000000000000000000000000001020000000000000003000000000000000c00000000000000050000000000000000943577000000000065cd1d0000000000001000000000000004000000000000200000000000000000505c18a301000030c55c18a3010000007841cb0200000005c1000000000000000000000000000001c1000000000000000000000000000002000000000000000000000000000000001e9f91658fd52dc9a21dc06c1d20504d8aa189cd47cf15f44fc301585998d73f",
+        "expected_error": "bad state"
+      },
+      {
+        "name": "zero_acquire_id",
+        "record_hex": "523944534c4553000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f000000000000100000000000000000000000000000010900000000000000b1000000000000000000000000000001020000000000000003000000000000000c00000000000000050000000000000000943577000000000065cd1d0000000000001000000000000004000000000000200000000000000000505c18a301000030c55c18a3010000007841cb020000000100000000000000000000000000000000c1000000000000000000000000000002000000000000000000000000000000001e9f91658fd52dc9a21dc06c1d20504d8aa189cd47cf15f44fc301585998d73f",
+        "expected_error": "acquire_request_id"
+      },
+      {
+        "name": "zero_lease_id",
+        "record_hex": "523944534c4553000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f00000000000010000000000000000000000000000001090000000000000000000000000000000000000000000000020000000000000003000000000000000c00000000000000050000000000000000943577000000000065cd1d0000000000001000000000000004000000000000200000000000000000505c18a301000030c55c18a3010000007841cb0200000001c1000000000000000000000000000001c1000000000000000000000000000002000000000000000000000000000000001e9f91658fd52dc9a21dc06c1d20504d8aa189cd47cf15f44fc301585998d73f",
+        "expected_error": "lease_id"
+      },
+      {
+        "name": "wrong_ttl",
+        "record_hex": "523944534c4553000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f000000000000100000000000000000000000000000010900000000000000b1000000000000000000000000000001020000000000000003000000000000000c00000000000000050000000000000000943577000000000065cd1d0000000000001000000000000004000000000000200000000000000000505c18a301000031c55c18a3010000007841cb0200000001c1000000000000000000000000000001c1000000000000000000000000000002000000000000000000000000000000001e9f91658fd52dc9a21dc06c1d20504d8aa189cd47cf15f44fc301585998d73f",
+        "expected_error": "expiry must equal"
+      },
+      {
+        "name": "bad_owner_kind",
+        "record_hex": "523944534c4553000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20040000ab0f000000000000100000000000000000000000000000010900000000000000b1000000000000000000000000000001020000000000000003000000000000000c00000000000000050000000000000000943577000000000065cd1d0000000000001000000000000004000000000000200000000000000000505c18a301000030c55c18a3010000007841cb0200000001c1000000000000000000000000000001c1000000000000000000000000000002000000000000000000000000000000001e9f91658fd52dc9a21dc06c1d20504d8aa189cd47cf15f44fc301585998d73f",
+        "expected_error": "owner kind"
+      },
+      {
+        "name": "budget_too_big",
+        "record_hex": "523944534c4553000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f000000000000100000000000000000000000000000010900000000000000b1000000000000000000000000000001020000000000000003000000000000000c00000000000000050000000000000000943577000000000065cd1d0000000000001000000000000004000000000000200000000000000000505c18a301000030c55c18a301000001ac23fc0600000001c1000000000000000000000000000001c1000000000000000000000000000002000000000000000000000000000000001e9f91658fd52dc9a21dc06c1d20504d8aa189cd47cf15f44fc301585998d73f",
+        "expected_error": "remaining_monotonic_budget_ns"
+      },
+      {
+        "name": "digest_flip",
+        "record_hex": "523944534c4553000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f000000000000100000000000000000000000000000010900000000000000b1000000000000000000000000000001020000000000000003000000000000000c00000000000000050000000000000000943577000000000065cd1d0000000000001000000000000004000000000000200000000000000000505c18a301000030c55c18a3010000007841cb0200000001c1000000000000000000000000000001c1000000000000000000000000000002000000000000000000000000000000001e9f91658fd52dc9a21dc06c1d20504d8aa189cd47cf15f44fc301585998d73e",
+        "expected_error": "trailing digest mismatch"
+      }
+    ]
+  },
+  "session": {
+    "magic": "R9DSSES\\0",
+    "session_version": 2,
+    "export_id_hex": "e1000000000000000000000000000001",
+    "logical_session_id_hex": "e2000000000000000000000000000002",
+    "inputs": {
+      "identity_binding_input_hex": "666978747572652d6964656e746974792d706f6c6963792d62696e64696e672d7631",
+      "policy_binding_input_hex": "666978747572652d706f6c6963792d62696e64696e672d7631",
+      "selector_input_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "fid_state_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30",
+      "stream_state_hex": "32333435363738393a3b3c3d3e3f4041",
+      "dedup_reply_refs_hex": "a1000000000000000000000000000001a1000000000000000000000000000002"
+    },
+    "forbidden_fields": [
+      "secrets",
+      "Noise keys",
+      "raw capability tokens",
+      "Arc handles",
+      "VFS trait objects",
+      "raw monotonic timestamps"
+    ],
+    "record_hex": "5239445353455300e1000000000000000000000000000001e200000000000000000000000000000202000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f00000000000036296366b911fb89412306f786465b50ba4e9f83b7c9ebaed5a0b53a0764d9d1b677fd6a931d3756eef8d232197eb48530616edc5b655b25e6a09bc2defae9721000000000000000000000000000000109000000000000000094357700000000000000000000000000000000000000001cee4010fb64c7cbf8ffdbe6057c4efe8d5ad290c7ff43407949350a1ae448ad0700000000000000a0d65d18a3010000806a6218a30100002a000000000000008000000000000000070000000000000030000000d5acca2e6468cf4c29c767b68eaa0628f492880d017cf844646bb147638f71f010000000a0ba84453686b5d1320c47755666ce3534c5acecac3d72f9a019a413320e21080200000060000000200000004a6a62e86745dec4b7dc0d625b3f0a0d6541cead8a26a200743aafea1daf5b9a0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3032333435363738393a3b3c3d3e3f4041a1000000000000000000000000000001a1000000000000000000000000000002ff40a47a1c2577ac78b6dbb2869b0e8486f409f83ee4b2ba54cfa509a4da80dc",
+    "tamper": [
+      {
+        "name": "bad_magic",
+        "record_hex": "5839445353455300e1000000000000000000000000000001e200000000000000000000000000000202000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f00000000000036296366b911fb89412306f786465b50ba4e9f83b7c9ebaed5a0b53a0764d9d1b677fd6a931d3756eef8d232197eb48530616edc5b655b25e6a09bc2defae9721000000000000000000000000000000109000000000000000094357700000000000000000000000000000000000000001cee4010fb64c7cbf8ffdbe6057c4efe8d5ad290c7ff43407949350a1ae448ad0700000000000000a0d65d18a3010000806a6218a30100002a000000000000008000000000000000070000000000000030000000d5acca2e6468cf4c29c767b68eaa0628f492880d017cf844646bb147638f71f010000000a0ba84453686b5d1320c47755666ce3534c5acecac3d72f9a019a413320e21080200000060000000200000004a6a62e86745dec4b7dc0d625b3f0a0d6541cead8a26a200743aafea1daf5b9a0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3032333435363738393a3b3c3d3e3f4041a1000000000000000000000000000001a1000000000000000000000000000002ff40a47a1c2577ac78b6dbb2869b0e8486f409f83ee4b2ba54cfa509a4da80dc",
+        "expected_error": "bad magic"
+      },
+      {
+        "name": "short",
+        "record_hex": "5239445353455300e1000000000000000000000000000001e200000000000000000000000000000202000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f00000000000036296366b911fb89412306f786465b50ba4e9f83b7c9ebaed5a0b53a0764d9d1b677fd6a931d3756eef8d232197eb48530616edc5b655b25e6a09bc2defae9721000000000000000000000000000000109000000000000000094357700000000000000000000000000000000000000001cee4010fb64c7cbf8ffdbe6057c4efe8d5ad290c7ff43407949350a1ae448ad0700000000000000a0d65d18a3010000806a6218a30100002a000000000000008000000000000000070000000000000030000000d5acca2e6468cf4c29c767b68eaa0628f492880d017cf844646bb147638f71f010000000a0ba84453686b5d1320c47755666ce3534c5acecac3d72f9a019a413320e21080200000060000000200000004a6a62e86745dec4b7dc0d625b3f0a0d6541cead8a26a200743aafea1daf5b9a0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3032333435363738393a3b3c3d3e3f4041a1000000000000000000000000000001a1000000000000000000000000000002ff40a47a1c2577ac78b6dbb2869b0e8486f409f83ee4b2ba54cfa509a4da80",
+        "expected_error": "exact length mismatch"
+      },
+      {
+        "name": "trailing",
+        "record_hex": "5239445353455300e1000000000000000000000000000001e200000000000000000000000000000202000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f00000000000036296366b911fb89412306f786465b50ba4e9f83b7c9ebaed5a0b53a0764d9d1b677fd6a931d3756eef8d232197eb48530616edc5b655b25e6a09bc2defae9721000000000000000000000000000000109000000000000000094357700000000000000000000000000000000000000001cee4010fb64c7cbf8ffdbe6057c4efe8d5ad290c7ff43407949350a1ae448ad0700000000000000a0d65d18a3010000806a6218a30100002a000000000000008000000000000000070000000000000030000000d5acca2e6468cf4c29c767b68eaa0628f492880d017cf844646bb147638f71f010000000a0ba84453686b5d1320c47755666ce3534c5acecac3d72f9a019a413320e21080200000060000000200000004a6a62e86745dec4b7dc0d625b3f0a0d6541cead8a26a200743aafea1daf5b9a0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3032333435363738393a3b3c3d3e3f4041a1000000000000000000000000000001a1000000000000000000000000000002ff40a47a1c2577ac78b6dbb2869b0e8486f409f83ee4b2ba54cfa509a4da80dc00",
+        "expected_error": "exact length mismatch"
+      },
+      {
+        "name": "zero_export_id",
+        "record_hex": "523944535345530000000000000000000000000000000000e200000000000000000000000000000202000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f00000000000036296366b911fb89412306f786465b50ba4e9f83b7c9ebaed5a0b53a0764d9d1b677fd6a931d3756eef8d232197eb48530616edc5b655b25e6a09bc2defae9721000000000000000000000000000000109000000000000000094357700000000000000000000000000000000000000001cee4010fb64c7cbf8ffdbe6057c4efe8d5ad290c7ff43407949350a1ae448ad0700000000000000a0d65d18a3010000806a6218a30100002a000000000000008000000000000000070000000000000030000000d5acca2e6468cf4c29c767b68eaa0628f492880d017cf844646bb147638f71f010000000a0ba84453686b5d1320c47755666ce3534c5acecac3d72f9a019a413320e21080200000060000000200000004a6a62e86745dec4b7dc0d625b3f0a0d6541cead8a26a200743aafea1daf5b9a0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3032333435363738393a3b3c3d3e3f4041a1000000000000000000000000000001a1000000000000000000000000000002ff40a47a1c2577ac78b6dbb2869b0e8486f409f83ee4b2ba54cfa509a4da80dc",
+        "expected_error": "export_id"
+      },
+      {
+        "name": "zero_session_version",
+        "record_hex": "5239445353455300e1000000000000000000000000000001e200000000000000000000000000000200000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f00000000000036296366b911fb89412306f786465b50ba4e9f83b7c9ebaed5a0b53a0764d9d1b677fd6a931d3756eef8d232197eb48530616edc5b655b25e6a09bc2defae9721000000000000000000000000000000109000000000000000094357700000000000000000000000000000000000000001cee4010fb64c7cbf8ffdbe6057c4efe8d5ad290c7ff43407949350a1ae448ad0700000000000000a0d65d18a3010000806a6218a30100002a000000000000008000000000000000070000000000000030000000d5acca2e6468cf4c29c767b68eaa0628f492880d017cf844646bb147638f71f010000000a0ba84453686b5d1320c47755666ce3534c5acecac3d72f9a019a413320e21080200000060000000200000004a6a62e86745dec4b7dc0d625b3f0a0d6541cead8a26a200743aafea1daf5b9a0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3032333435363738393a3b3c3d3e3f4041a1000000000000000000000000000001a1000000000000000000000000000002ff40a47a1c2577ac78b6dbb2869b0e8486f409f83ee4b2ba54cfa509a4da80dc",
+        "expected_error": "session_version"
+      },
+      {
+        "name": "detached_expiry_wrong",
+        "record_hex": "5239445353455300e1000000000000000000000000000001e200000000000000000000000000000202000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f00000000000036296366b911fb89412306f786465b50ba4e9f83b7c9ebaed5a0b53a0764d9d1b677fd6a931d3756eef8d232197eb48530616edc5b655b25e6a09bc2defae9721000000000000000000000000000000109000000000000000094357700000000000000000000000000000000000000001cee4010fb64c7cbf8ffdbe6057c4efe8d5ad290c7ff43407949350a1ae448ad0700000000000000a0d65d18a3010000816a6218a30100002a000000000000008000000000000000070000000000000030000000d5acca2e6468cf4c29c767b68eaa0628f492880d017cf844646bb147638f71f010000000a0ba84453686b5d1320c47755666ce3534c5acecac3d72f9a019a413320e21080200000060000000200000004a6a62e86745dec4b7dc0d625b3f0a0d6541cead8a26a200743aafea1daf5b9a0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3032333435363738393a3b3c3d3e3f4041a1000000000000000000000000000001a1000000000000000000000000000002ff40a47a1c2577ac78b6dbb2869b0e8486f409f83ee4b2ba54cfa509a4da80dc",
+        "expected_error": "detached expiry"
+      },
+      {
+        "name": "attached_expiry_nonzero",
+        "record_hex": "5239445353455300e1000000000000000000000000000001e200000000000000000000000000000202000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f00000000000036296366b911fb89412306f786465b50ba4e9f83b7c9ebaed5a0b53a0764d9d1b677fd6a931d3756eef8d232197eb48530616edc5b655b25e6a09bc2defae9721000000000000000000000000000000109000000000000000094357700000000000000000000000000000000000000001cee4010fb64c7cbf8ffdbe6057c4efe8d5ad290c7ff43407949350a1ae448ad07000000000000000000000000000000806a6218a301000000000000000000008000000000000000070000000000000030000000d5acca2e6468cf4c29c767b68eaa0628f492880d017cf844646bb147638f71f010000000a0ba84453686b5d1320c47755666ce3534c5acecac3d72f9a019a413320e21080200000060000000200000004a6a62e86745dec4b7dc0d625b3f0a0d6541cead8a26a200743aafea1daf5b9a0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3032333435363738393a3b3c3d3e3f4041a1000000000000000000000000000001a1000000000000000000000000000002ff40a47a1c2577ac78b6dbb2869b0e8486f409f83ee4b2ba54cfa509a4da80dc",
+        "expected_error": "expires_at_unix_ms must be zero"
+      },
+      {
+        "name": "dedup_count_mismatch",
+        "record_hex": "5239445353455300e1000000000000000000000000000001e200000000000000000000000000000202000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f00000000000036296366b911fb89412306f786465b50ba4e9f83b7c9ebaed5a0b53a0764d9d1b677fd6a931d3756eef8d232197eb48530616edc5b655b25e6a09bc2defae9721000000000000000000000000000000109000000000000000094357700000000000000000000000000000000000000001cee4010fb64c7cbf8ffdbe6057c4efe8d5ad290c7ff43407949350a1ae448ad0700000000000000a0d65d18a3010000806a6218a30100002a000000000000008000000000000000070000000000000030000000d5acca2e6468cf4c29c767b68eaa0628f492880d017cf844646bb147638f71f010000000a0ba84453686b5d1320c47755666ce3534c5acecac3d72f9a019a413320e21080300000060000000200000004a6a62e86745dec4b7dc0d625b3f0a0d6541cead8a26a200743aafea1daf5b9a0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3032333435363738393a3b3c3d3e3f4041a1000000000000000000000000000001a1000000000000000000000000000002ff40a47a1c2577ac78b6dbb2869b0e8486f409f83ee4b2ba54cfa509a4da80dc",
+        "expected_error": "dedup_reply_refs_len"
+      },
+      {
+        "name": "bad_owner_kind",
+        "record_hex": "5239445353455300e1000000000000000000000000000001e200000000000000000000000000000202000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20040000ab0f00000000000036296366b911fb89412306f786465b50ba4e9f83b7c9ebaed5a0b53a0764d9d1b677fd6a931d3756eef8d232197eb48530616edc5b655b25e6a09bc2defae9721000000000000000000000000000000109000000000000000094357700000000000000000000000000000000000000001cee4010fb64c7cbf8ffdbe6057c4efe8d5ad290c7ff43407949350a1ae448ad0700000000000000a0d65d18a3010000806a6218a30100002a000000000000008000000000000000070000000000000030000000d5acca2e6468cf4c29c767b68eaa0628f492880d017cf844646bb147638f71f010000000a0ba84453686b5d1320c47755666ce3534c5acecac3d72f9a019a413320e21080200000060000000200000004a6a62e86745dec4b7dc0d625b3f0a0d6541cead8a26a200743aafea1daf5b9a0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3032333435363738393a3b3c3d3e3f4041a1000000000000000000000000000001a1000000000000000000000000000002ff40a47a1c2577ac78b6dbb2869b0e8486f409f83ee4b2ba54cfa509a4da80dc",
+        "expected_error": "owner kind"
+      },
+      {
+        "name": "digest_flip",
+        "record_hex": "5239445353455300e1000000000000000000000000000001e200000000000000000000000000000202000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010000ab0f00000000000036296366b911fb89412306f786465b50ba4e9f83b7c9ebaed5a0b53a0764d9d1b677fd6a931d3756eef8d232197eb48530616edc5b655b25e6a09bc2defae9721000000000000000000000000000000109000000000000000094357700000000000000000000000000000000000000001cee4010fb64c7cbf8ffdbe6057c4efe8d5ad290c7ff43407949350a1ae448ad0700000000000000a0d65d18a3010000806a6218a30100002a000000000000008000000000000000070000000000000030000000d5acca2e6468cf4c29c767b68eaa0628f492880d017cf844646bb147638f71f010000000a0ba84453686b5d1320c47755666ce3534c5acecac3d72f9a019a413320e21080200000060000000200000004a6a62e86745dec4b7dc0d625b3f0a0d6541cead8a26a200743aafea1daf5b9a0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3032333435363738393a3b3c3d3e3f4041a1000000000000000000000000000001a1000000000000000000000000000002ff40a47a1c2577ac78b6dbb2869b0e8486f409f83ee4b2ba54cfa509a4da80dd",
+        "expected_error": "trailing digest mismatch"
+      }
+    ]
+  },
+  "operation_journal": {
+    "kinds": {
+      "Intent": 1,
+      "Completion": 2,
+      "Fence": 3
+    },
+    "bounds": {
+      "max_records": 4096,
+      "max_reply_bytes": 67108864,
+      "max_single_reply_bytes": 16777216
+    },
+    "intent": {
+      "magic": "R9DSOPR\\0",
+      "operation_id_hex": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+      "quota_reservation_id_hex": "d1000000000000000000000000000001",
+      "preconditions_input_hex": "666978747572652d707265636f6e646974696f6e732d7631",
+      "backend_token_hex": "d2000000000000000000000000000002",
+      "record_hex": "523944534f50520001e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3760003000000040000008877665544332211d1000000000000000000000000000001bfbef2144d2c4cb4ada8ed07e2c62181bf232cbc4fc76fa194ddc825f54b2154d20000000000000000000000000000024b000000e1000000000000000000000000000001e2000000000000000000000000000002010000000000000003000000040000008877665544332211020000000000000000000500000068656c6c6fe1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227f",
+      "tamper": [
+        {
+          "name": "bad_magic",
+          "record_hex": "583944534f50520001e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3760003000000040000008877665544332211d1000000000000000000000000000001bfbef2144d2c4cb4ada8ed07e2c62181bf232cbc4fc76fa194ddc825f54b2154d20000000000000000000000000000024b000000e1000000000000000000000000000001e2000000000000000000000000000002010000000000000003000000040000008877665544332211020000000000000000000500000068656c6c6fe1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227f",
+          "expected_error": "bad magic"
+        },
+        {
+          "name": "bad_kind",
+          "record_hex": "523944534f50520000e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3760003000000040000008877665544332211d1000000000000000000000000000001bfbef2144d2c4cb4ada8ed07e2c62181bf232cbc4fc76fa194ddc825f54b2154d20000000000000000000000000000024b000000e1000000000000000000000000000001e2000000000000000000000000000002010000000000000003000000040000008877665544332211020000000000000000000500000068656c6c6fe1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227f",
+          "expected_error": "bad kind"
+        },
+        {
+          "name": "zero_operation_id",
+          "record_hex": "523944534f50520001e1000000000000000000000000000001e200000000000000000000000000000200000000000000000000000000000000020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3760003000000040000008877665544332211d1000000000000000000000000000001bfbef2144d2c4cb4ada8ed07e2c62181bf232cbc4fc76fa194ddc825f54b2154d20000000000000000000000000000024b000000e1000000000000000000000000000001e2000000000000000000000000000002010000000000000003000000040000008877665544332211020000000000000000000500000068656c6c6fe1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227f",
+          "expected_error": "operation_id"
+        },
+        {
+          "name": "nonmutating_opcode",
+          "record_hex": "523944534f50520001e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3740003000000040000008877665544332211d1000000000000000000000000000001bfbef2144d2c4cb4ada8ed07e2c62181bf232cbc4fc76fa194ddc825f54b2154d20000000000000000000000000000024b000000e1000000000000000000000000000001e2000000000000000000000000000002010000000000000003000000040000008877665544332211020000000000000000000500000068656c6c6fe1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227f",
+          "expected_error": "nonmutating opcode"
+        },
+        {
+          "name": "zero_reservation",
+          "record_hex": "523944534f50520001e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb376000300000004000000887766554433221100000000000000000000000000000000bfbef2144d2c4cb4ada8ed07e2c62181bf232cbc4fc76fa194ddc825f54b2154d20000000000000000000000000000024b000000e1000000000000000000000000000001e2000000000000000000000000000002010000000000000003000000040000008877665544332211020000000000000000000500000068656c6c6fe1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227f",
+          "expected_error": "quota_reservation_id"
+        },
+        {
+          "name": "zero_backend_token",
+          "record_hex": "523944534f50520001e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3760003000000040000008877665544332211d1000000000000000000000000000001bfbef2144d2c4cb4ada8ed07e2c62181bf232cbc4fc76fa194ddc825f54b2154000000000000000000000000000000004b000000e1000000000000000000000000000001e2000000000000000000000000000002010000000000000003000000040000008877665544332211020000000000000000000500000068656c6c6fe1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227f",
+          "expected_error": "backend_token"
+        },
+        {
+          "name": "zero_canonical_len",
+          "record_hex": "523944534f50520001e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3760003000000040000008877665544332211d1000000000000000000000000000001bfbef2144d2c4cb4ada8ed07e2c62181bf232cbc4fc76fa194ddc825f54b2154d200000000000000000000000000000200000000e1000000000000000000000000000001e2000000000000000000000000000002010000000000000003000000040000008877665544332211020000000000000000000500000068656c6c6fe1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227f",
+          "expected_error": "canonical_operation_len"
+        },
+        {
+          "name": "digest_flip",
+          "record_hex": "523944534f50520001e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3760003000000040000008877665544332211d1000000000000000000000000000001bfbef2144d2c4cb4ada8ed07e2c62181bf232cbc4fc76fa194ddc825f54b2154d20000000000000000000000000000024b000000e1000000000000000000000000000001e2000000000000000000000000000002010000000000000003000000040000008877665544332211020000000000000000000500000068656c6c6fe1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227e",
+          "expected_error": "trailing digest mismatch"
+        }
+      ]
+    },
+    "completion": {
+      "magic": "R9DSOPR\\0",
+      "operation_id_hex": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+      "quota_reservation_id_hex": "d1000000000000000000000000000001",
+      "reply_bytes_hex": "73656d616e7469632d7265706c792d6f6b",
+      "reply_chunks_hex": [
+        "73656d616e7469632d",
+        "7265706c792d6f6b"
+      ],
+      "record_hex": "523944534f50520002e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb30500000000000000010000000000000000000000d10000000000000000000000000000011100000002000900000073656d616e7469632d080000007265706c792d6f6b2ab3e3966497ea060e7cebdcb9433cdd7105450b745d265a4fd9c98558b577f1",
+      "tamper": [
+        {
+          "name": "bad_magic",
+          "record_hex": "583944534f50520002e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb30500000000000000010000000000000000000000d10000000000000000000000000000011100000002000900000073656d616e7469632d080000007265706c792d6f6b2ab3e3966497ea060e7cebdcb9433cdd7105450b745d265a4fd9c98558b577f1",
+          "expected_error": "bad magic"
+        },
+        {
+          "name": "chunk_sum_mismatch",
+          "record_hex": "523944534f50520002e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb30500000000000000010000000000000000000000d10000000000000000000000000000011200000002000900000073656d616e7469632d080000007265706c792d6f6b2ab3e3966497ea060e7cebdcb9433cdd7105450b745d265a4fd9c98558b577f1",
+          "expected_error": "chunk lengths do not sum"
+        },
+        {
+          "name": "chunk_too_large",
+          "record_hex": "523944534f50520002e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb30500000000000000010000000000000000000000d10000000000000000000000000000011100000002000100010073656d616e7469632d080000007265706c792d6f6b2ab3e3966497ea060e7cebdcb9433cdd7105450b745d265a4fd9c98558b577f1",
+          "expected_error": "chunk 0 length out of bounds"
+        },
+        {
+          "name": "zero_reservation",
+          "record_hex": "523944534f50520002e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb30500000000000000010000000000000000000000000000000000000000000000000000001100000002000900000073656d616e7469632d080000007265706c792d6f6b2ab3e3966497ea060e7cebdcb9433cdd7105450b745d265a4fd9c98558b577f1",
+          "expected_error": "quota_reservation_id"
+        },
+        {
+          "name": "digest_flip",
+          "record_hex": "523944534f50520002e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb30500000000000000010000000000000000000000d10000000000000000000000000000011100000002000900000073656d616e7469632d080000007265706c792d6f6b2ab3e3966497ea060e7cebdcb9433cdd7105450b745d265a4fd9c98558b577f0",
+          "expected_error": "trailing digest mismatch"
+        }
+      ]
+    },
+    "fence": {
+      "magic": "R9DSOPR\\0",
+      "operation_id_hex": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+      "unresolved_intent_digest_hex": "e1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227f",
+      "reason": 2,
+      "detail_utf8": "backend indeterminate",
+      "record_hex": "523944534f50520003e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3e1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227f02150000006261636b656e6420696e64657465726d696e6174654741e9fc188be55339101853f727b3dedfcfa1aae52f3cde4ebc35f673b853d7",
+      "tamper": [
+        {
+          "name": "bad_magic",
+          "record_hex": "583944534f50520003e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3e1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227f02150000006261636b656e6420696e64657465726d696e6174654741e9fc188be55339101853f727b3dedfcfa1aae52f3cde4ebc35f673b853d7",
+          "expected_error": "bad magic"
+        },
+        {
+          "name": "zero_unresolved_digest",
+          "record_hex": "523944534f50520003e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3000000000000000000000000000000000000000000000000000000000000000002150000006261636b656e6420696e64657465726d696e6174654741e9fc188be55339101853f727b3dedfcfa1aae52f3cde4ebc35f673b853d7",
+          "expected_error": "unresolved_intent_digest"
+        },
+        {
+          "name": "bad_reason",
+          "record_hex": "523944534f50520003e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3e1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227f00150000006261636b656e6420696e64657465726d696e6174654741e9fc188be55339101853f727b3dedfcfa1aae52f3cde4ebc35f673b853d7",
+          "expected_error": "bad reason"
+        },
+        {
+          "name": "detail_too_long",
+          "record_hex": "523944534f50520003e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3e1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227f02010400006261636b656e6420696e64657465726d696e6174654741e9fc188be55339101853f727b3dedfcfa1aae52f3cde4ebc35f673b853d7",
+          "expected_error": "detail_len"
+        },
+        {
+          "name": "trailing",
+          "record_hex": "523944534f50520003e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3e1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227f02150000006261636b656e6420696e64657465726d696e6174654741e9fc188be55339101853f727b3dedfcfa1aae52f3cde4ebc35f673b853d700",
+          "expected_error": "exact length mismatch"
+        },
+        {
+          "name": "digest_flip",
+          "record_hex": "523944534f50520003e1000000000000000000000000000001e20000000000000000000000000000020f1e2d3c4b5a69788796a5b4c3d2e1f0020000000000000096b67e48a43e57bd4b159ade14ed9a94def66beb323008c81e5d91a99053cdb3e1bf954bd375cd978ee2239022db1445a562db04327b6ee61ab1b598e539227f02150000006261636b656e6420696e64657465726d696e6174654741e9fc188be55339101853f727b3dedfcfa1aae52f3cde4ebc35f673b853d6",
+          "expected_error": "trailing digest mismatch"
+        }
+      ]
+    }
+  },
+  "migration": {
+    "magic": "R9DSMIG\\0",
+    "states": {
+      "Prepared": 0,
+      "Committed": 1,
+      "Aborted": 2
+    },
+    "initiator": {
+      "only": "destination migd",
+      "authentication": "same full user principal, fresh source/destination node credentials, current canonical CRL/publication, WRITE on the exact svc://domstate/<domain>/<cluster> service scope"
+    },
+    "invalid": [
+      "source initiation",
+      "anonymous identity",
+      "mismatched principal",
+      "stale CRL or publication",
+      "wrong cluster",
+      "peer-only assertion"
+    ],
+    "records": [
+      {
+        "name": "prepared",
+        "state": 0,
+        "record_hex": "523944534d494700b2000000000000000000000000000001b300000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000007507fd20d344ccf136a6c7161874e05769a6f7320ecf5782995e1add4816bd5c",
+        "magic": "R9DSMIG\\0",
+        "migration_id_hex": "b2000000000000000000000000000001",
+        "live_swap_request_hex": "52395452434c4d310100010001000000070000000000000000000000000000001000000000000000000000000000000120000000000000000000000000000002404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f030000004001000008070605040302010100000000000000",
+        "caller_context_digest_hex": "ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a",
+        "live_swap_request_fingerprint_hex": "52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e",
+        "inputs": {
+          "caller_context_input_hex": "666978747572652d63616c6c65722d636f6e746578742d7631",
+          "fid_stream_input_hex": "666978747572652d6669642d73747265616d2d73746174652d7631"
+        },
+        "tamper": [
+          {
+            "name": "bad_magic",
+            "record_hex": "583944534d494700b2000000000000000000000000000001b300000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000007507fd20d344ccf136a6c7161874e05769a6f7320ecf5782995e1add4816bd5c",
+            "expected_error": "bad magic"
+          },
+          {
+            "name": "short",
+            "record_hex": "523944534d494700b2000000000000000000000000000001b300000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000007507fd20d344ccf136a6c7161874e05769a6f7320ecf5782995e1add4816bd",
+            "expected_error": "expected 385 bytes"
+          },
+          {
+            "name": "trailing",
+            "record_hex": "523944534d494700b2000000000000000000000000000001b300000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000007507fd20d344ccf136a6c7161874e05769a6f7320ecf5782995e1add4816bd5c00",
+            "expected_error": "expected 385 bytes"
+          },
+          {
+            "name": "same_src_dst",
+            "record_hex": "523944534d494700b2000000000000000000000000000001b300000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000100000000000000000000000000000010b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000007507fd20d344ccf136a6c7161874e05769a6f7320ecf5782995e1add4816bd5c",
+            "expected_error": "must differ"
+          },
+          {
+            "name": "zero_nonce",
+            "record_hex": "523944534d494700b2000000000000000000000000000001b300000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000000000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000007507fd20d344ccf136a6c7161874e05769a6f7320ecf5782995e1add4816bd5c",
+            "expected_error": "batch_nonce"
+          },
+          {
+            "name": "state_three",
+            "record_hex": "523944534d494700b2000000000000000000000000000001b300000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000037507fd20d344ccf136a6c7161874e05769a6f7320ecf5782995e1add4816bd5c",
+            "expected_error": "bad state"
+          },
+          {
+            "name": "wrong_ttl",
+            "record_hex": "523944534d494700b2000000000000000000000000000001b300000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000071d25f18a3010000007507fd20d344ccf136a6c7161874e05769a6f7320ecf5782995e1add4816bd5c",
+            "expected_error": "expiry must equal"
+          },
+          {
+            "name": "digest_flip",
+            "record_hex": "523944534d494700b2000000000000000000000000000001b300000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000007507fd20d344ccf136a6c7161874e05769a6f7320ecf5782995e1add4816bd5d",
+            "expected_error": "trailing digest mismatch"
+          },
+          {
+            "name": "prepared_commit_id",
+            "record_hex": "523944534d494700b2000000000000000000000000000001b3000000000000000000000000000001b4000000000000000000000000000009000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000007507fd20d344ccf136a6c7161874e05769a6f7320ecf5782995e1add4816bd5c",
+            "expected_error": "commit_request_id for Prepared"
+          }
+        ],
+        "request_tamper": {
+          "live_swap_request_hex": "53395452434c4d310100010001000000070000000000000000000000000000001000000000000000000000000000000120000000000000000000000000000002404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f030000004001000008070605040302010100000000000000"
+        }
+      },
+      {
+        "name": "committed",
+        "state": 1,
+        "record_hex": "523944534d494700b2000000000000000000000000000002b3000000000000000000000000000002b4000000000000000000000000000002000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000019823f372fef3a0a221a455ff9786ff0f61f173b8e4f25e128180bba96ca43ec4",
+        "magic": "R9DSMIG\\0",
+        "migration_id_hex": "b2000000000000000000000000000002",
+        "live_swap_request_hex": "52395452434c4d310100010001000000070000000000000000000000000000001000000000000000000000000000000120000000000000000000000000000002404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f030000004001000008070605040302010100000000000000",
+        "caller_context_digest_hex": "ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a",
+        "live_swap_request_fingerprint_hex": "52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e",
+        "inputs": {
+          "caller_context_input_hex": "666978747572652d63616c6c65722d636f6e746578742d7631",
+          "fid_stream_input_hex": "666978747572652d6669642d73747265616d2d73746174652d7631"
+        },
+        "tamper": [
+          {
+            "name": "bad_magic",
+            "record_hex": "583944534d494700b2000000000000000000000000000002b3000000000000000000000000000002b4000000000000000000000000000002000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000019823f372fef3a0a221a455ff9786ff0f61f173b8e4f25e128180bba96ca43ec4",
+            "expected_error": "bad magic"
+          },
+          {
+            "name": "short",
+            "record_hex": "523944534d494700b2000000000000000000000000000002b3000000000000000000000000000002b4000000000000000000000000000002000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000019823f372fef3a0a221a455ff9786ff0f61f173b8e4f25e128180bba96ca43e",
+            "expected_error": "expected 385 bytes"
+          },
+          {
+            "name": "trailing",
+            "record_hex": "523944534d494700b2000000000000000000000000000002b3000000000000000000000000000002b4000000000000000000000000000002000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000019823f372fef3a0a221a455ff9786ff0f61f173b8e4f25e128180bba96ca43ec400",
+            "expected_error": "expected 385 bytes"
+          },
+          {
+            "name": "same_src_dst",
+            "record_hex": "523944534d494700b2000000000000000000000000000002b3000000000000000000000000000002b4000000000000000000000000000002000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000100000000000000000000000000000010b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000019823f372fef3a0a221a455ff9786ff0f61f173b8e4f25e128180bba96ca43ec4",
+            "expected_error": "must differ"
+          },
+          {
+            "name": "zero_nonce",
+            "record_hex": "523944534d494700b2000000000000000000000000000002b3000000000000000000000000000002b4000000000000000000000000000002000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000000000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000019823f372fef3a0a221a455ff9786ff0f61f173b8e4f25e128180bba96ca43ec4",
+            "expected_error": "batch_nonce"
+          },
+          {
+            "name": "state_three",
+            "record_hex": "523944534d494700b2000000000000000000000000000002b3000000000000000000000000000002b4000000000000000000000000000002000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000039823f372fef3a0a221a455ff9786ff0f61f173b8e4f25e128180bba96ca43ec4",
+            "expected_error": "bad state"
+          },
+          {
+            "name": "wrong_ttl",
+            "record_hex": "523944534d494700b2000000000000000000000000000002b3000000000000000000000000000002b4000000000000000000000000000002000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000071d25f18a3010000019823f372fef3a0a221a455ff9786ff0f61f173b8e4f25e128180bba96ca43ec4",
+            "expected_error": "expiry must equal"
+          },
+          {
+            "name": "digest_flip",
+            "record_hex": "523944534d494700b2000000000000000000000000000002b3000000000000000000000000000002b4000000000000000000000000000002000000000000000000000000000000000102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000019823f372fef3a0a221a455ff9786ff0f61f173b8e4f25e128180bba96ca43ec5",
+            "expected_error": "trailing digest mismatch"
+          },
+          {
+            "name": "committed_abort_id",
+            "record_hex": "523944534d494700b2000000000000000000000000000002b3000000000000000000000000000002b4000000000000000000000000000002b50000000000000000000000000000090102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a3010000019823f372fef3a0a221a455ff9786ff0f61f173b8e4f25e128180bba96ca43ec4",
+            "expected_error": "abort_request_id for Committed"
+          }
+        ],
+        "request_tamper": {
+          "live_swap_request_hex": "53395452434c4d310100010001000000070000000000000000000000000000001000000000000000000000000000000120000000000000000000000000000002404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f030000004001000008070605040302010100000000000000"
+        }
+      },
+      {
+        "name": "aborted",
+        "state": 2,
+        "record_hex": "523944534d494700b2000000000000000000000000000003b300000000000000000000000000000300000000000000000000000000000000b50000000000000000000000000000030102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a301000002eff87841f6207883be9bf2c957aa889356aeea4b77b505c60c080d6b54076952",
+        "magic": "R9DSMIG\\0",
+        "migration_id_hex": "b2000000000000000000000000000003",
+        "live_swap_request_hex": "52395452434c4d310100010001000000070000000000000000000000000000001000000000000000000000000000000120000000000000000000000000000002404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f030000004001000008070605040302010100000000000000",
+        "caller_context_digest_hex": "ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a",
+        "live_swap_request_fingerprint_hex": "52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e",
+        "inputs": {
+          "caller_context_input_hex": "666978747572652d63616c6c65722d636f6e746578742d7631",
+          "fid_stream_input_hex": "666978747572652d6669642d73747265616d2d73746174652d7631"
+        },
+        "tamper": [
+          {
+            "name": "bad_magic",
+            "record_hex": "583944534d494700b2000000000000000000000000000003b300000000000000000000000000000300000000000000000000000000000000b50000000000000000000000000000030102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a301000002eff87841f6207883be9bf2c957aa889356aeea4b77b505c60c080d6b54076952",
+            "expected_error": "bad magic"
+          },
+          {
+            "name": "short",
+            "record_hex": "523944534d494700b2000000000000000000000000000003b300000000000000000000000000000300000000000000000000000000000000b50000000000000000000000000000030102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a301000002eff87841f6207883be9bf2c957aa889356aeea4b77b505c60c080d6b540769",
+            "expected_error": "expected 385 bytes"
+          },
+          {
+            "name": "trailing",
+            "record_hex": "523944534d494700b2000000000000000000000000000003b300000000000000000000000000000300000000000000000000000000000000b50000000000000000000000000000030102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a301000002eff87841f6207883be9bf2c957aa889356aeea4b77b505c60c080d6b5407695200",
+            "expected_error": "expected 385 bytes"
+          },
+          {
+            "name": "same_src_dst",
+            "record_hex": "523944534d494700b2000000000000000000000000000003b300000000000000000000000000000300000000000000000000000000000000b50000000000000000000000000000030102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000100000000000000000000000000000010b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a301000002eff87841f6207883be9bf2c957aa889356aeea4b77b505c60c080d6b54076952",
+            "expected_error": "must differ"
+          },
+          {
+            "name": "zero_nonce",
+            "record_hex": "523944534d494700b2000000000000000000000000000003b300000000000000000000000000000300000000000000000000000000000000b50000000000000000000000000000030102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000000000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a301000002eff87841f6207883be9bf2c957aa889356aeea4b77b505c60c080d6b54076952",
+            "expected_error": "batch_nonce"
+          },
+          {
+            "name": "state_three",
+            "record_hex": "523944534d494700b2000000000000000000000000000003b300000000000000000000000000000300000000000000000000000000000000b50000000000000000000000000000030102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a301000003eff87841f6207883be9bf2c957aa889356aeea4b77b505c60c080d6b54076952",
+            "expected_error": "bad state"
+          },
+          {
+            "name": "wrong_ttl",
+            "record_hex": "523944534d494700b2000000000000000000000000000003b300000000000000000000000000000300000000000000000000000000000000b50000000000000000000000000000030102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000071d25f18a301000002eff87841f6207883be9bf2c957aa889356aeea4b77b505c60c080d6b54076952",
+            "expected_error": "expiry must equal"
+          },
+          {
+            "name": "digest_flip",
+            "record_hex": "523944534d494700b2000000000000000000000000000003b300000000000000000000000000000300000000000000000000000000000000b50000000000000000000000000000030102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a301000002eff87841f6207883be9bf2c957aa889356aeea4b77b505c60c080d6b54076953",
+            "expected_error": "trailing digest mismatch"
+          },
+          {
+            "name": "aborted_commit_id",
+            "record_hex": "523944534d494700b2000000000000000000000000000003b3000000000000000000000000000003b4000000000000000000000000000009b50000000000000000000000000000030102030405060708090a0b0c0d0e0f10a1a2a3a4a5a6a7a8a9aaabacadaeafb0100000000000000000000000000000010900000000000000200000000000000000000000000000020b00000000000000e1000000000000000000000000000001e200000000000000000000000000000202000000000000000700000000000000ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf8373540420f00000000006400000000000000040000000000000002000000000000000001000000000000405d5f18a301000070d25f18a301000002eff87841f6207883be9bf2c957aa889356aeea4b77b505c60c080d6b54076952",
+            "expected_error": "commit_request_id for Aborted"
+          }
+        ],
+        "request_tamper": {
+          "live_swap_request_hex": "53395452434c4d310100010001000000070000000000000000000000000000001000000000000000000000000000000120000000000000000000000000000002404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f030000004001000008070605040302010100000000000000"
+        }
+      }
+    ]
+  },
+  "multipath": {
+    "certified_offer_mask": 39,
+    "bits": [
+      {
+        "name": "FEAT_DATAGRAM_WINDOW",
+        "bit": 0,
+        "mask": 1
+      },
+      {
+        "name": "FEAT_SACK_NACK",
+        "bit": 1,
+        "mask": 2
+      },
+      {
+        "name": "FEAT_MULTIPATH",
+        "bit": 2,
+        "mask": 4
+      },
+      {
+        "name": "FEAT_BURST_FENCED_WRITES",
+        "bit": 5,
+        "mask": 32
+      }
+    ],
+    "offer_expression": "FEAT_BURST_FENCED_WRITES | FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK | FEAT_MULTIPATH",
+    "operation_journal_bit": {
+      "name": "FEAT_OPERATION_ID",
+      "bit": 6,
+      "mask": 64,
+      "only_when": "operation journal genuinely available"
+    },
+    "transport": "datagram_mesh",
+    "metadata_control": "single-path",
+    "tcp_multipath": "forbidden",
+    "multiple_outstanding_frames_per_stream": "forbidden"
+  },
+  "live_swap_supersession": {
+    "scope": "superseded for the future D-26 transaction only",
+    "old_statements": [
+      {
+        "document": ".planning/CANONICAL-EXPORT-REXEC-FULL-PARITY-PLAN.md",
+        "anchor": "OD-14",
+        "old_expectation": "LIVE_SWAP remains rejected",
+        "marker": "superseded for the future D-26 transaction only",
+        "qualification": "unticketed certified LIVE_SWAP remains rejected"
+      },
+      {
+        "document": ".planning/CANONICAL-MESH-RBAC-CONTRACT.md",
+        "anchor": "9.3",
+        "old_expectation": "TRECLAIM(LIVE_SWAP) remains independently rejected",
+        "marker": "superseded for the future D-26 transaction only",
+        "qualification": "unticketed certified LIVE_SWAP remains rejected"
+      },
+      {
+        "document": "docs/protocols/9p2000-aead.md",
+        "anchor": "13.2",
+        "old_expectation": "certified LIVE_SWAP remains rejected",
+        "marker": "superseded for the future D-26 transaction only",
+        "qualification": "unticketed certified LIVE_SWAP remains rejected"
+      }
+    ],
+    "notes": [
+      "unticketed certified LIVE_SWAP remains rejected",
+      "old execution records remain factual",
+      "plain detached rebind is not LIVE_SWAP",
+      "only destination migd with fresh credentials and WRITE on the exact service scope may initiate MigrationPrepare"
+    ]
+  }
+}
