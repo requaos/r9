@@ -79,6 +79,7 @@ R9_MEM="${R9_MEM:-1024M}"
 mkdir -p "$R9_GATE_OUT"
 WORK=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
 R9_RUN_TAG="r9dur-a64-$$-$(date +%s)"
+# shellcheck disable=SC2329
 cleanup() {
     status=$?
     pkill -f "[q]emu-system-aarch64.*${R9_RUN_TAG}" 2>/dev/null || true
