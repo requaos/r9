@@ -195,6 +195,12 @@ proc load_file {who src dst} {
         } else {
             send "echo -n '$chunk' >> $dst\r"
         }
+        # The prompt is printed BEFORE a command's echo: a bare {\n% } matches
+        # the prompt of the previous command and sends the next chunk while
+        # this one still runs (a prompt then lands inside the next output
+        # line).  Wait for this chunk's own echo, then its prompt.
+        expect -re "echo -n '$chunk' >>? $dst\r" { } \
+            timeout { puts stderr "$who: file chunk $dst echo timeout"; exit 1 }
         expect -re {\n% } { } \
             timeout { puts stderr "$who: file chunk $dst timeout"; exit 1 }
         incr i 91
