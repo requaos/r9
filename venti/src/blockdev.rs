@@ -50,6 +50,60 @@ pub enum DevError {
     Unsupported,
 }
 
+/// The durability guarantee a device can actually make for a completed write.
+///
+/// [`DurabilityCapability::WriteThrough`] and [`DurabilityCapability::FlushFua`]
+/// are the only capabilities that may back a durable-open path.  A volatile
+/// memory fixture and a backend that cannot complete a barrier are refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DurabilityCapability {
+    /// Data exists only in volatile storage; no durable claim is possible.
+    Volatile,
+    /// Completed writes are already on the medium (for example negotiated
+    /// write-through cache).
+    WriteThrough,
+    /// Explicit flush or write-then-flush/FUA provides the barrier.
+    FlushFua,
+    /// The device cannot provide a durability barrier.
+    Unsupported,
+}
+
+/// The explicit durability extension over [`BlockDevice`].
+///
+/// `flush` makes every earlier completed write durable.  The default
+/// `write_fua` is strictly one [`BlockDevice::write_at`] followed by a
+/// [`DurableBlockDevice::flush`]; it has no fallback to a weaker barrier.
+pub trait DurableBlockDevice: BlockDevice {
+    /// The strongest durability guarantee this device can offer.
+    fn capability(&self) -> DurabilityCapability;
+
+    /// Complete a durability barrier for every earlier completed write.
+    fn flush(&mut self) -> Result<(), DevError>;
+
+    /// Write `buf` at `offset` with an FUA-style barrier.
+    fn write_fua(&mut self, offset: u64, buf: &[u8]) -> Result<(), DevError> {
+        BlockDevice::write_at(self, offset, buf)?;
+        DurableBlockDevice::flush(self)
+    }
+}
+
+/// Refuse a device whose durability capability is not a real barrier.
+///
+/// Production durable-open paths call this and reject [`DevError::Unsupported`]
+/// rather than accepting a volatile test fixture or an unknown backend.
+pub fn require_durable<D: DurableBlockDevice + ?Sized>(
+    dev: &D,
+) -> Result<DurabilityCapability, DevError> {
+    match dev.capability() {
+        capability @ (DurabilityCapability::WriteThrough | DurabilityCapability::FlushFua) => {
+            Ok(capability)
+        }
+        DurabilityCapability::Volatile | DurabilityCapability::Unsupported => {
+            Err(DevError::Unsupported)
+        }
+    }
+}
+
 /// Check that `offset .. offset + len` lies inside `size`.
 fn check_range(size: u64, offset: u64, len: usize) -> Result<(), DevError> {
     let end = offset.checked_add(len as u64).ok_or(DevError::OutOfRange)?;
@@ -57,6 +111,11 @@ fn check_range(size: u64, offset: u64, len: usize) -> Result<(), DevError> {
 }
 
 /// A flat in-memory device: every byte in one `Vec`.
+///
+/// This is an explicitly volatile test/crash-model fixture, not a production
+/// durable backend.  [`BlockDevice::flush`] stays a no-op for existing
+/// fixtures, while [`DurableBlockDevice::flush`] refuses with
+/// [`DevError::Unsupported`].
 pub struct MemDevice {
     data: Vec<u8>,
 }
@@ -107,11 +166,25 @@ impl BlockDevice for MemDevice {
     }
 }
 
+impl DurableBlockDevice for MemDevice {
+    fn capability(&self) -> DurabilityCapability {
+        DurabilityCapability::Volatile
+    }
+
+    fn flush(&mut self) -> Result<(), DevError> {
+        Err(DevError::Unsupported)
+    }
+}
+
 /// The page a [`SparseDevice`] materialises.
 pub const SPARSE_PAGE: usize = 4096;
 
 /// A device of an arbitrary reported size whose pages exist only once written.
 /// A read of a page never written returns zeros.
+///
+/// Like [`MemDevice`], this is an explicitly volatile test/crash-model fixture:
+/// [`BlockDevice::flush`] remains a no-op for existing fixtures and
+/// [`DurableBlockDevice::flush`] refuses with [`DevError::Unsupported`].
 pub struct SparseDevice {
     size: u64,
     pages: BTreeMap<u64, Box<[u8; SPARSE_PAGE]>>,
@@ -170,5 +243,152 @@ impl BlockDevice for SparseDevice {
 
     fn size(&self) -> u64 {
         self.size
+    }
+}
+
+impl DurableBlockDevice for SparseDevice {
+    fn capability(&self) -> DurabilityCapability {
+        DurabilityCapability::Volatile
+    }
+
+    fn flush(&mut self) -> Result<(), DevError> {
+        Err(DevError::Unsupported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Event {
+        Write(u64, usize),
+        Flush,
+    }
+
+    struct TestDevice {
+        capability: DurabilityCapability,
+        data: Vec<u8>,
+        events: Vec<Event>,
+        flush_result: Result<(), DevError>,
+    }
+
+    impl TestDevice {
+        fn new(capability: DurabilityCapability, flush_result: Result<(), DevError>) -> TestDevice {
+            TestDevice { capability, data: alloc::vec![0u8; 64], events: Vec::new(), flush_result }
+        }
+    }
+
+    impl BlockDevice for TestDevice {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), DevError> {
+            check_range(self.size(), offset, buf.len())?;
+            let start = offset as usize;
+            buf.copy_from_slice(&self.data[start..start + buf.len()]);
+            Ok(())
+        }
+
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), DevError> {
+            check_range(self.size(), offset, buf.len())?;
+            let start = offset as usize;
+            self.data[start..start + buf.len()].copy_from_slice(buf);
+            self.events.push(Event::Write(offset, buf.len()));
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), DevError> {
+            self.flush_result
+        }
+
+        fn size(&self) -> u64 {
+            self.data.len() as u64
+        }
+    }
+
+    impl DurableBlockDevice for TestDevice {
+        fn capability(&self) -> DurabilityCapability {
+            self.capability
+        }
+
+        fn flush(&mut self) -> Result<(), DevError> {
+            self.events.push(Event::Flush);
+            self.flush_result
+        }
+    }
+
+    #[test]
+    fn memory_devices_are_volatile_and_durable_flush_refuses() {
+        let mut mem = MemDevice::new(16);
+        assert_eq!(mem.capability(), DurabilityCapability::Volatile);
+        assert_eq!(BlockDevice::flush(&mut mem), Ok(()));
+        assert_eq!(DurableBlockDevice::flush(&mut mem), Err(DevError::Unsupported));
+        assert_eq!(require_durable(&mem), Err(DevError::Unsupported));
+
+        let mut sparse = SparseDevice::new(16);
+        assert_eq!(sparse.capability(), DurabilityCapability::Volatile);
+        assert_eq!(BlockDevice::flush(&mut sparse), Ok(()));
+        assert_eq!(DurableBlockDevice::flush(&mut sparse), Err(DevError::Unsupported));
+        assert_eq!(require_durable(&sparse), Err(DevError::Unsupported));
+    }
+
+    #[test]
+    fn volatile_write_fua_writes_then_returns_unsupported_without_fallback() {
+        let mut mem = MemDevice::new(8);
+        assert_eq!(DurableBlockDevice::write_fua(&mut mem, 2, b"abc"), Err(DevError::Unsupported));
+        assert_eq!(&mem.bytes()[2..5], b"abc");
+
+        let mut sparse = SparseDevice::new(8192);
+        assert_eq!(
+            DurableBlockDevice::write_fua(&mut sparse, 4094, b"xyz"),
+            Err(DevError::Unsupported)
+        );
+        let mut read = [0u8; 3];
+        sparse.read_at(4094, &mut read).unwrap();
+        assert_eq!(&read, b"xyz");
+    }
+
+    #[test]
+    fn require_durable_accepts_only_real_barriers() {
+        let write_through =
+            TestDevice::new(DurabilityCapability::WriteThrough, Ok(()));
+        assert_eq!(require_durable(&write_through), Ok(DurabilityCapability::WriteThrough));
+
+        let flush_fua = TestDevice::new(DurabilityCapability::FlushFua, Ok(()));
+        assert_eq!(require_durable(&flush_fua), Ok(DurabilityCapability::FlushFua));
+
+        let volatile = TestDevice::new(DurabilityCapability::Volatile, Ok(()));
+        assert_eq!(require_durable(&volatile), Err(DevError::Unsupported));
+
+        let unsupported = TestDevice::new(DurabilityCapability::Unsupported, Ok(()));
+        assert_eq!(require_durable(&unsupported), Err(DevError::Unsupported));
+    }
+
+    #[test]
+    fn write_fua_orders_write_then_flush_for_real_barriers() {
+        for capability in [DurabilityCapability::WriteThrough, DurabilityCapability::FlushFua] {
+            let mut dev = TestDevice::new(capability, Ok(()));
+            dev.write_fua(4, b"durable").unwrap();
+            assert_eq!(
+                dev.events,
+                alloc::vec![Event::Write(4, 7), Event::Flush],
+                "write_fua must write before the barrier for {capability:?}"
+            );
+            assert_eq!(&dev.data[4..11], b"durable");
+        }
+    }
+
+    #[test]
+    fn write_fua_propagates_flush_errors_after_writing() {
+        let mut io = TestDevice::new(DurabilityCapability::FlushFua, Err(DevError::Io));
+        assert_eq!(DurableBlockDevice::write_fua(&mut io, 4, b"data"), Err(DevError::Io));
+        assert_eq!(io.events, alloc::vec![Event::Write(4, 4), Event::Flush]);
+        assert_eq!(&io.data[4..8], b"data");
+
+        let mut unsupported =
+            TestDevice::new(DurabilityCapability::WriteThrough, Err(DevError::Unsupported));
+        assert_eq!(
+            DurableBlockDevice::write_fua(&mut unsupported, 0, b"x"),
+            Err(DevError::Unsupported)
+        );
+        assert_eq!(unsupported.events, alloc::vec![Event::Write(0, 1), Event::Flush]);
     }
 }
