@@ -21,6 +21,7 @@ fail_on {clitest: FAIL [a-z-]+: }
 fail_on {SMOKE-FAIL}
 
 proc tail_main {boot} {
+	global timeout
 	fresh_prompt prompt
 	stage prompt {% }
 
