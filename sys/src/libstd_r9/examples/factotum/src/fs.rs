@@ -19,8 +19,8 @@ use crate::attr::AttrList;
 use crate::env::Env;
 use crate::keyring::KeyRing;
 use crate::rpc::{
-    CoreCtx, FsState, LogBuf, SegmentStart, ctl_write, read_ctl_listing, read_proto_list,
-    rpc_read_with, rpc_write,
+    CoreCtx, FsState, LogBuf, SegmentNode, SegmentStart, ctl_write, read_ctl_listing,
+    read_proto_list, rpc_read_with_node, rpc_write,
 };
 
 pub const QROOT: u64 = 0;
@@ -74,6 +74,7 @@ pub struct FactotumFs<E: Env> {
     last_err: String,
     inuse: [bool; DIRTAB.len()],
     segment_start: Option<SegmentStart<E>>,
+    segment_node: Option<SegmentNode<E>>,
     env: E,
     vault: Option<crate::vault::VaultSession>,
 }
@@ -88,6 +89,7 @@ impl<E: Env> FactotumFs<E> {
             last_err: String::new(),
             inuse: [false; DIRTAB.len()],
             segment_start: None,
+            segment_node: None,
             env,
             vault: None,
         }
@@ -102,11 +104,13 @@ impl<E: Env> FactotumFs<E> {
         self
     }
 
-    pub fn with_noise(self) -> Self
+    pub fn with_noise(mut self) -> Self
     where
         E: crate::proto::noise_ik::Provider,
     {
-        self.with_segment_start(crate::proto::noise_ik::start)
+        self.segment_start = Some(crate::proto::noise_ik::start);
+        self.segment_node = Some(crate::proto::noise_ik::local_node);
+        self
     }
 
     pub fn env(&self) -> &E {
@@ -306,8 +310,9 @@ impl<E: Env> Handler for FactotumFs<E> {
             QROOT | QFACTOTUM => Ok(self.dir_read(fid.qid.path, offset, fss, buf)),
             QRPC => {
                 let start = self.segment_start;
+                let node = self.segment_node;
                 let mut ctx = self.ctx();
-                rpc_read_with(fss, &mut ctx, buf, start)
+                rpc_read_with_node(fss, &mut ctx, buf, start, node)
             }
             QCTL => {
                 Ok(read_ctl_listing(&self.ring, &self.config.owner, self.config.askforkeys, fss, buf))

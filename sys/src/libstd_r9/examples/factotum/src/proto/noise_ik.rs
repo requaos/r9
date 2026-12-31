@@ -22,6 +22,8 @@ const _: () = assert!(
 /// An authorized local selection, with updates and logout serialized against completion.
 pub trait Profile: Send + 'static {
     fn now_unix(&self) -> u64;
+    /// The local authenticated node id from the profile's pinned credential.
+    fn local_node_id(&self) -> Result<[u8; 16], String>;
     fn client(&self) -> Option<Client<'_>>;
     fn server(&self) -> Option<Server<'_>>;
     fn authorize<'a>(&self, request: Request<'a>) -> Result<Decision<'a>, Error>;
@@ -83,6 +85,49 @@ fn done(outcome: &Outcome, credential: Option<&[u8]>) -> Result<Vec<u8>, String>
         segments::server_done(&body)?;
     }
     Ok(body)
+}
+
+/// Return the authenticated local node id for one selected profile without
+/// changing the profile or starting a handshake.
+pub fn local_node<E: Provider>(
+    ctx: &mut CoreCtx<'_, E>,
+    user: &str,
+    params: &str,
+) -> Result<[u8; 16], String> {
+    let mut role = None;
+    let mut name = None;
+    for field in params.split_whitespace() {
+        if let Some(value) = field.strip_prefix("role=") {
+            if role.is_some() {
+                return Err(REFUSED.into());
+            }
+            role = Some(match value {
+                "client" => SegmentRole::Client,
+                "server" => SegmentRole::Server,
+                _ => return Err(REFUSED.into()),
+            });
+        } else if let Some(value) = field.strip_prefix("profile=") {
+            if name.is_some() {
+                return Err(REFUSED.into());
+            }
+            name = Some(value);
+        } else {
+            return Err(REFUSED.into());
+        }
+    }
+    let role = role.ok_or(REFUSED)?;
+    let name = name.ok_or(REFUSED)?;
+    if user.is_empty()
+        || user != ctx.owner
+        || !(1..=64).contains(&name.len())
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    {
+        return Err(REFUSED.into());
+    }
+    let selected = ctx.env.select(user, role, name).ok_or(REFUSED)?;
+    let live = selected.upgrade().ok_or(REFUSED)?;
+    let profile = live.lock().map_err(|_| REFUSED)?;
+    profile.local_node_id()
 }
 
 /// Install via `FactotumFs::with_noise` or `rpc::local_noise`.

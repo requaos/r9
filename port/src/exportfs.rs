@@ -1846,6 +1846,7 @@ impl ServerBootstrapDriver {
                         peer_node: peer,
                         cap_token: cap,
                         multipath: None,
+                        multipath_offer_logged: false,
                         bulk_routes: BTreeMap::new(),
                         quota_table: None,
                         quota_scales: ClassFeedbackScales::nominal(),
@@ -1984,6 +1985,7 @@ pub struct ExportSession {
     peer_node: Option<[u8; 16]>,
     cap_token: [u8; 32],
     multipath: Option<RouteTable>,
+    multipath_offer_logged: bool,
     bulk_routes: BTreeMap<u64, RouteId>,
     quota_table: Option<Arc<PrincipalMeterTable>>,
     quota_scales: ClassFeedbackScales,
@@ -2146,9 +2148,23 @@ impl ExportSession {
 
     fn note_inbound_route(&mut self, src: Endpoint, now: u64) {
         let retained = self.session.retained_seqs();
+        let mut routes = None;
         if let Some(table) = self.multipath.as_mut() {
             let _ = table.admit_authenticated(src, now);
             table.reconcile_retired(&retained, now);
+            routes = Some(table.route_count());
+        }
+        if let Some(count) = routes
+            && count >= 2
+            && !self.multipath_offer_logged
+            && self.multipath_negotiated()
+        {
+            self.multipath_offer_logged = true;
+            crate::println!(
+                "mesh: multipath offer=0x{:x} routes={}",
+                self.negotiated_features,
+                count
+            );
         }
     }
 
@@ -2197,7 +2213,7 @@ impl ExportSession {
         Ok(inner)
     }
 
-    fn route_reply(&mut self, inner: Vec<u8>) -> core::result::Result<RoutedDatagram, MntAuthError> {
+    pub(crate) fn route_reply(&mut self, inner: Vec<u8>) -> core::result::Result<RoutedDatagram, MntAuthError> {
         let header = inner_header(&inner).ok_or(MntAuthError::Protocol)?;
         let path_epoch = self.path_epoch();
         let table = self.multipath.as_ref().ok_or(MntAuthError::Protocol)?;
@@ -5588,7 +5604,7 @@ impl ExportSession {
         };
         let inner = &mut datagram[MESH_ROUTE_HDR_LEN..];
         if let Some(typ) = inner.get(4).copied()
-            && route.lane != request_lane(typ) as u8
+            && route.lane != self.request_lane(typ) as u8
         {
             return Err(MntAuthError::Protocol);
         }
@@ -5713,7 +5729,7 @@ impl ExportSession {
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
         let typ = packet.get(4).copied();
         let lane = match typ {
-            Some(typ) => request_lane(typ),
+            Some(typ) => self.request_lane(typ),
             None => MeshLane::Control,
         };
         if routed_src.is_none()
@@ -5942,8 +5958,12 @@ impl ExportSession {
         };
         // Select the lane by request; a short nonempty response stays on it.
         let bulk_read = match &message {
-            Msg::Tread { offset, count, .. } => *offset % crate::chan::PAGE_LEN as u64 == 0
-                && *count >= crate::chan::PAGE_LEN as u32,
+            Msg::Tread { offset, count, .. } => {
+                (*offset % crate::chan::PAGE_LEN as u64 == 0
+                    && *count >= crate::chan::PAGE_LEN as u32)
+                    || (self.multipath.is_some()
+                        && self.session.features() & crate::features::FEAT_MULTIPATH != 0)
+            }
             _ => false,
         };
         if let Msg::Tcompound { num_ops, op_stream } = &message {
@@ -6561,13 +6581,16 @@ fn inner_header(inner: &[u8]) -> Option<Header> {
     Some(Header::decode(bytes))
 }
 
-fn request_lane(typ: u8) -> MeshLane {
-    match typ {
-        wire::TSTREAM => MeshLane::BulkPage,
-        wire::TCOMPOUND | wire::TACK | wire::RACK | wire::TSYNC | wire::RSYNC => {
-            MeshLane::Metadata
+impl ExportSession {
+    fn request_lane(&self, typ: u8) -> MeshLane {
+        match typ {
+            wire::TREAD | wire::TWRITE if self.multipath.is_some() => MeshLane::BulkPage,
+            wire::TSTREAM => MeshLane::BulkPage,
+            wire::TCOMPOUND | wire::TACK | wire::RACK | wire::TSYNC | wire::RSYNC => {
+                MeshLane::Metadata
+            }
+            _ => MeshLane::Control,
         }
-        _ => MeshLane::Control,
     }
 }
 

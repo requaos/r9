@@ -247,13 +247,20 @@ pub(crate) fn finish_certified_with_options(
     mnt.set_ras_subscription_epoch(done.epoch);
     mnt.set_session_user(&done.user)?;
     let routes_installed = install_certified_routes(&mnt, done.peer_node, options);
-    validate_certified_multipath(
+    let validated = validate_certified_multipath(
         done.features,
         done.datagram_mesh,
         routes_installed,
         options.require_multipath,
     )
     .map_err(multipath_error)?;
+    if validated & FEAT_MULTIPATH != 0 {
+        crate::println!(
+            "mesh: multipath offer=0x{:x} routes={}",
+            done.features,
+            mnt.route_infos().len()
+        );
+    }
     Ok(mnt)
 }
 

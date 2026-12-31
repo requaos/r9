@@ -125,6 +125,10 @@ impl Profile for State {
         self.now
     }
 
+    fn local_node_id(&self) -> Result<[u8; 16], String> {
+        Ok(crypto::mac::node_id_from_pubkey(&X25519.pubkey_from_secret(&SERVER)))
+    }
+
     fn client(&self) -> Option<Client<'_>> {
         Some(Client {
             local: self.local(&CLIENT, &self.client),

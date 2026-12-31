@@ -2370,6 +2370,12 @@ impl<F: FactotumRpcChan> Agent<F> {
     fn transport(&mut self) -> &mut dyn FactotumRpcChan {
         if let Some(rpc) = &mut self.rekey_rpc { rpc } else { &mut self.rpc }
     }
+
+    fn local_node(&mut self) -> Option<[u8; 16]> {
+        let factory = self.rekey_factory.as_ref()?;
+        let name = self.profile.strip_prefix("profile=")?;
+        factory.local_node("server", name).ok()
+    }
 }
 
 impl<F: FactotumRpcChan> FactotumRpcChan for Agent<F> {
@@ -2568,6 +2574,7 @@ struct ConnectionRecord {
     lease_client_id: Option<u32>,
     io_r: Option<Arc<Lock<Box<dyn MntIo + Send>>>>,
     io_w: Option<Arc<Lock<Box<dyn MntIo + Send>>>>,
+    datagram: bool,
     publication_generation: u64,
     closed: bool,
     fenced: bool,
@@ -3437,6 +3444,7 @@ impl ExportInstance {
         if self.admission.is_reloading() {
             return Err("mesh: export reloading");
         }
+        let datagram_peer = r.primary_peer();
         let epoch = self.publication.epoch()?;
         let authority = self.new_authority(connection_id, now_unix)?;
         let policy = self.publication.policy_handle();
@@ -3488,7 +3496,17 @@ impl ExportInstance {
             }
         };
         drop(driver);
+        let mut session = session;
         let binding = session.certified_binding().ok_or(DENIED)?;
+        if let Some(peer_endpoint) = datagram_peer {
+            if !session.multipath_negotiated() {
+                return Err(DENIED);
+            }
+            let local_node = agent.local_node().ok_or(DENIED)?;
+            if !session.enable_multipath_routes(local_node, binding.peer, &[peer_endpoint]) {
+                return Err(DENIED);
+            }
+        }
         let identity = session.verified_identity().ok_or(DENIED)?;
         let caller = VfsContext {
             binding: binding.clone(),
@@ -3569,6 +3587,10 @@ impl ExportInstance {
         session.set_rename_coordinator(Arc::new(InstanceRenameCoordinator {
             instance: Arc::downgrade(self),
         }));
+        let datagram = io_r.as_ref().is_some_and(|io| {
+            let node = LockNode::new();
+            io.lock(&node).is_datagram()
+        });
         let session_slot = Arc::new(Lock::new("mesh-cert-session", Some(session)));
         let pio_slot = Arc::new(Lock::new("mesh-cert-pio", Some(pio)));
         let io_r_for_close = io_r.clone();
@@ -3587,6 +3609,7 @@ impl ExportInstance {
             lease_client_id: lease_client,
             io_r,
             io_w,
+            datagram,
             publication_generation: self.publication.generation(),
             closed: false,
             fenced: false,
@@ -4408,7 +4431,17 @@ impl ExportInstance {
             });
         }
         let poll_node = LockNode::new();
-        let _poll_guard = self.poll_lock.lock(&poll_node);
+        // Best-effort periodic check: a concurrent worker completes the reload.
+        let Some(_poll_guard) = self.poll_lock.try_lock(&poll_node) else {
+            return Ok(SuccessorOutcome {
+                installed: false,
+                generation: self.publication.generation(),
+                epoch: self.publication.epoch()?,
+                closed_sessions: Vec::new(),
+                downgraded: Vec::new(),
+                fenced: Vec::new(),
+            });
+        };
         if let Some(reason) = self.fatal_reason() {
             self.shutdown(reason, now_ms);
             return Err(reason);
@@ -5451,33 +5484,101 @@ pub(super) fn control<'a>(verb: &str, mut words: impl Iterator<Item = &'a str>) 
     {
         return Err(DENIED);
     }
+    let endpoints = if ip.contains(',') {
+        parse_mount_endpoints(ip, port)?
+    } else {
+        alloc::vec::Vec::new()
+    };
+    let multipath = endpoints.len() > 1;
     let rekey = ProtectedRekey::new(path.as_bytes(), profile.clone())?;
-    let mut rpc = FactotumRpc::open(path.as_bytes(), b"", b"")?;
-    let agent = Rpc::new(|line: &[u8]| rpc.req(line).map_err(Into::into), 4096)?;
-    let (r, w) = dial(ip, port)?;
-    let mnt = crate::aead_loop::finish_certified(
-        r,
-        w,
-        agent,
-        &profile,
-        user.as_bytes(),
-        Some(Box::new(rekey)),
-    )?;
-    mnt.set_read_timeout(MESH_READ_TIMEOUT_MS);
-    let root = crate::devmnt::attach_as(&mnt, user.as_bytes(), b"")?;
-    let root_fid = root.mnt_fid.as_ref().map(|fid| **fid).unwrap_or(0);
-    bind_root(root, target.as_bytes())?;
-    let node = LockNode::new();
-    MOUNTS.lock(&node).push(MountRecord {
-        id: NEXT_MOUNT_ID.fetch_add(1, Ordering::AcqRel),
-        mnt: Arc::downgrade(&mnt),
-        _held: Some(mnt),
-        root_fid,
-        auth: AuthMode { path: path.as_bytes().to_vec(), profile: name.as_bytes().to_vec() },
-        ip: ip.as_bytes().to_vec(),
-        port,
-    });
+    if multipath {
+        let local_node = rekey.local_node("client")?;
+        let (r, w) = super::udp::client_udp(&endpoints)?;
+        let mut rpc = FactotumRpc::open(path.as_bytes(), b"", b"")?;
+        let agent = Rpc::new(|line: &[u8]| rpc.req(line).map_err(Into::into), 4096)?;
+        let options = crate::aead_loop::CertifiedClientOptions {
+            require_multipath: true,
+            datagram_capable: true,
+            local_node,
+            endpoints: endpoints.clone(),
+        };
+        let mnt = crate::aead_loop::finish_certified_with_options(
+            r,
+            w,
+            agent,
+            &profile,
+            user.as_bytes(),
+            Some(Box::new(rekey)),
+            &options,
+        )?;
+        let root = crate::devmnt::attach_as(&mnt, user.as_bytes(), b"")?;
+        let root_fid = root.mnt_fid.as_ref().map(|fid| **fid).unwrap_or(0);
+        bind_root(root, target.as_bytes())?;
+        let node = LockNode::new();
+        MOUNTS.lock(&node).push(MountRecord {
+            id: NEXT_MOUNT_ID.fetch_add(1, Ordering::AcqRel),
+            mnt: Arc::downgrade(&mnt),
+            _held: Some(mnt),
+            root_fid,
+            auth: AuthMode { path: path.as_bytes().to_vec(), profile: name.as_bytes().to_vec() },
+            ip: ip.as_bytes().to_vec(),
+            port,
+        });
+    } else {
+        let mut rpc = FactotumRpc::open(path.as_bytes(), b"", b"")?;
+        let agent = Rpc::new(|line: &[u8]| rpc.req(line).map_err(Into::into), 4096)?;
+        let (r, w) = dial(ip, port)?;
+        let mnt = crate::aead_loop::finish_certified(
+            r,
+            w,
+            agent,
+            &profile,
+            user.as_bytes(),
+            Some(Box::new(rekey)),
+        )?;
+        mnt.set_read_timeout(MESH_READ_TIMEOUT_MS);
+        let root = crate::devmnt::attach_as(&mnt, user.as_bytes(), b"")?;
+        let root_fid = root.mnt_fid.as_ref().map(|fid| **fid).unwrap_or(0);
+        bind_root(root, target.as_bytes())?;
+        let node = LockNode::new();
+        MOUNTS.lock(&node).push(MountRecord {
+            id: NEXT_MOUNT_ID.fetch_add(1, Ordering::AcqRel),
+            mnt: Arc::downgrade(&mnt),
+            _held: Some(mnt),
+            root_fid,
+            auth: AuthMode { path: path.as_bytes().to_vec(), profile: name.as_bytes().to_vec() },
+            ip: ip.as_bytes().to_vec(),
+            port,
+        });
+    }
     Ok(())
+}
+
+fn parse_mount_endpoints(ip: &str, default_port: u16) -> Result<Vec<crate::mesh_route::Endpoint>> {
+    let mut out = Vec::new();
+    for item in ip.split(',') {
+        if item.is_empty() {
+            return Err(DENIED);
+        }
+        let (addr_text, port) = if let Some((addr, port_text)) = item.split_once('!') {
+            (addr, parse_u16(port_text)?)
+        } else {
+            (item, default_port)
+        };
+        let addr = crate::devip::parse_ip(addr_text.as_bytes()).ok_or(DENIED)?;
+        if addr == [0u8; 16] || port == 0 {
+            return Err(DENIED);
+        }
+        let endpoint = crate::mesh_route::Endpoint::new(addr, port);
+        if out.contains(&endpoint) || out.len() >= crate::mesh_route::MAX_ROUTES {
+            return Err(DENIED);
+        }
+        out.push(endpoint);
+    }
+    if out.is_empty() {
+        return Err(DENIED);
+    }
+    Ok(out)
 }
 
 fn export_control(config: ExportConfig) -> Result<()> {
@@ -5548,6 +5649,10 @@ enum ExportJob {
     Watchdog {
         instance: Arc<ExportInstance>,
     },
+    UdpListener {
+        instance: Arc<ExportInstance>,
+        listener: super::udp::UdpListener,
+    },
 }
 
 struct ExportJobQueue {
@@ -5616,6 +5721,9 @@ pub(crate) fn export_job_entry() -> ! {
             Some(ExportJob::Watchdog { instance }) => {
                 run_watchdog_job(instance);
             }
+            Some(ExportJob::UdpListener { instance, listener }) => {
+                run_udp_listener_job(instance, listener);
+            }
             None => {
                 let _ = crate::kproc::sleep_ms(5);
             }
@@ -5641,20 +5749,31 @@ fn run_listener_worker(
         }
     };
     instance.attach_listener_stop(listener._announcer.get().dup());
-    if ensure_export_worker().is_err() {
+    let udp_listener = match super::udp::UdpListener::announce(config.port) {
+        Ok(listener) => listener,
+        Err(e) => {
+            super::note("failed", e);
+            return Err(DENIED);
+        }
+    };
+    if ensure_export_worker().is_err() || ensure_export_worker().is_err() {
         instance.wake_listener();
         return Err(DENIED);
     }
     {
         let node = LockNode::new();
         let mut queue = EXPORT_JOBS.lock(&node);
-        if queue.jobs.len() >= MAX_PENDING_EXPORT_JOBS {
+        if queue.jobs.len() + 2 > MAX_PENDING_EXPORT_JOBS {
             drop(queue);
             drop(node);
             instance.wake_listener();
             return Err(DENIED);
         }
         queue.jobs.push_back(ExportJob::Watchdog { instance: Arc::clone(&instance) });
+        queue.jobs.push_back(ExportJob::UdpListener {
+            instance: Arc::clone(&instance),
+            listener: udp_listener,
+        });
     }
     loop {
         if let Some(reason) = instance.fatal_reason() {
@@ -5715,6 +5834,232 @@ fn run_listener_worker(
         if !queued {
             instance.abort_accept(connection_id);
             continue;
+        }
+    }
+}
+
+fn run_udp_listener_job(instance: Arc<ExportInstance>, mut listener: super::udp::UdpListener) {
+    let writer = listener.writer();
+    let mut peers: Vec<Arc<Lock<super::udp::UdpPeerInbox>>> = Vec::new();
+    loop {
+        if instance.fatal_reason().is_some() {
+            return;
+        }
+        let now_ms = clock::now_ms();
+        let now_unix = unix_seconds().unwrap_or(0);
+        if instance.poll_publication(now_unix, now_ms).is_err() {
+            return;
+        }
+        instance.step_expire_detached(now_ms);
+        peers.retain(|state| !super::udp::peer_closed(state));
+        let datagram = match listener.recv_timeout(50) {
+            Ok(Some(datagram)) => datagram,
+            Ok(None) => continue,
+            Err(_) => {
+                let _ = crate::kproc::sleep_ms(1);
+                continue;
+            }
+        };
+        let (src, payload) = datagram;
+        let existing = peers.iter().find_map(|state| {
+            let node = LockNode::new();
+            let guard = state.lock(&node);
+            (!guard.closed && guard.primary.port == src.port).then(|| Arc::clone(state))
+        });
+        if let Some(state) = existing {
+            super::udp::peer_push(&state, src, payload);
+            continue;
+        }
+        if instance.active_count() >= MAX_ACTIVE_CONNECTIONS {
+            continue;
+        }
+        let state = super::udp::new_peer_state(src);
+        super::udp::peer_push(&state, src, payload);
+        peers.push(Arc::clone(&state));
+        let r: Box<dyn MntIo + Send> = Box::new(super::udp::UdpServerRead::new(Arc::clone(&state)));
+        let w: Box<dyn MntIo + Send> =
+            Box::new(super::udp::UdpServerWrite::new(Arc::clone(&writer), src));
+        let connection_id = match instance.begin_accept() {
+            Ok(id) => {
+                instance.note_status_accept();
+                id
+            }
+            Err(_) => continue,
+        };
+        if ensure_export_worker().is_err() {
+            instance.abort_accept(connection_id);
+            continue;
+        }
+        let job = ExportJob::Connection {
+            instance: Arc::clone(&instance),
+            connection_id,
+            r,
+            w,
+        };
+        let queued = {
+            let node = LockNode::new();
+            let mut queue = EXPORT_JOBS.lock(&node);
+            if queue.jobs.len() >= MAX_PENDING_EXPORT_JOBS {
+                false
+            } else {
+                queue.jobs.push_back(job);
+                true
+            }
+        };
+        if !queued {
+            instance.abort_accept(connection_id);
+        }
+    }
+}
+
+fn write_routed_connection_frames(
+    instance: &Arc<ExportInstance>,
+    connection_id: u32,
+    slot: &ConnectionSlot,
+    frames: Vec<crate::mesh_route::RoutedDatagram>,
+    now_ms: u64,
+) -> bool {
+    if frames.is_empty() {
+        return true;
+    }
+    let io_w = {
+        let node = LockNode::new();
+        let guard = slot.lock(&node);
+        guard.as_ref().and_then(|record| record.io_w.clone())
+    };
+    let Some(io_w) = io_w else { return false };
+    for reply in frames {
+        let node = LockNode::new();
+        let mut writer = io_w.lock(&node);
+        match writer.write_routed(reply.route_id, reply.endpoint, &reply.datagram) {
+            Ok(n) if n as usize == reply.datagram.len() => {}
+            _ => {
+                let _ = instance.close_connection(connection_id, now_ms);
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn route_inner_frames(
+    instance: &Arc<ExportInstance>,
+    connection_id: u32,
+    frames: Vec<Vec<u8>>,
+    _now_ms: u64,
+) -> core::result::Result<Vec<crate::mesh_route::RoutedDatagram>, &'static str> {
+    if frames.is_empty() {
+        return Ok(Vec::new());
+    }
+    let session_slot = {
+        let node = LockNode::new();
+        let active = instance.active.lock(&node);
+        let slot = active.map.get(&connection_id).ok_or(DENIED)?;
+        let guard = slot.lock(&node);
+        let record = guard.as_ref().ok_or(DENIED)?;
+        Arc::clone(&record.session)
+    };
+    let node = LockNode::new();
+    let mut session = session_slot.lock(&node);
+    let session = session.as_mut().ok_or(DENIED)?;
+    let mut out = Vec::with_capacity(frames.len());
+    for frame in frames {
+        out.push(session.route_reply(frame).map_err(|_| DENIED)?);
+    }
+    Ok(out)
+}
+
+fn run_datagram_connection_loop(
+    instance: &Arc<ExportInstance>,
+    connection_id: u32,
+    slot: &ConnectionSlot,
+) {
+    loop {
+        let now_ms = clock::now_ms();
+        if let Some(reason) = instance.fatal_reason() {
+            instance.shutdown(reason, now_ms);
+            return;
+        }
+        let now_unix = unix_seconds().unwrap_or(0);
+        if instance.poll_publication(now_unix, now_ms).is_err() {
+            return;
+        }
+        let (io_r, closed) = {
+            let node = LockNode::new();
+            let guard = slot.lock(&node);
+            match guard.as_ref() {
+                Some(record) => (record.io_r.clone(), record.closed || record.fenced),
+                None => return,
+            }
+        };
+        if closed {
+            return;
+        }
+        let Some(io_r) = io_r else { return };
+        let idle_ms = instance
+            .deferred_wait_ms(connection_id, now_ms)
+            .map_or(2, |wait| wait.min(2));
+        let datagram = {
+            let node = LockNode::new();
+            let mut reader = io_r.lock(&node);
+            reader.read_datagram(idle_ms)
+        };
+        let now = clock::now_ms();
+        let mut replies = Vec::new();
+        match datagram {
+            Ok(Some((src, mut frame))) => {
+                if instance
+                    .poll_publication(unix_seconds().unwrap_or(0), now)
+                    .is_err()
+                {
+                    return;
+                }
+                match instance.step_routed_packet(connection_id, src, &mut frame, now) {
+                    Ok(mut routed) => replies.append(&mut routed),
+                    Err(_) => {
+                        if let Some(reason) = instance.fatal_reason() {
+                            instance.shutdown(reason, now);
+                        } else {
+                            let _ = instance.close_connection(connection_id, now);
+                        }
+                        return;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let _ = instance.step_detach(connection_id, now);
+                return;
+            }
+        }
+        match instance.step_deferred(connection_id, now) {
+            Ok(deferred) => match route_inner_frames(instance, connection_id, deferred, now) {
+                Ok(mut routed) => {
+                    replies.append(&mut routed)
+                }
+                Err(_) => {
+                    let _ = instance.close_connection(connection_id, now);
+                    return;
+                }
+            },
+            Err(_) => {
+                if let Some(reason) = instance.fatal_reason() {
+                    instance.shutdown(reason, now);
+                } else {
+                    let _ = instance.close_connection(connection_id, now);
+                }
+                return;
+            }
+        }
+        match instance.poll_routed_reliability(connection_id, now) {
+            Ok(mut timers) => replies.append(&mut timers),
+            Err(_) => {
+                let _ = instance.close_connection(connection_id, now);
+                return;
+            }
+        }
+        if !write_routed_connection_frames(instance, connection_id, slot, replies, now) {
+            return;
         }
     }
 }
@@ -5812,15 +6157,23 @@ fn run_connection_loop(instance: &Arc<ExportInstance>, connection_id: u32) {
                 None => return,
             }
         };
-        let (io_r, closed) = {
+        let (io_r, closed, datagram) = {
             let node = LockNode::new();
             let guard = slot.lock(&node);
             match guard.as_ref() {
-                Some(record) => (record.io_r.clone(), record.closed || record.fenced),
+                Some(record) => (
+                    record.io_r.clone(),
+                    record.closed || record.fenced,
+                    record.datagram,
+                ),
                 None => return,
             }
         };
         if closed {
+            return;
+        }
+        if datagram {
+            run_datagram_connection_loop(instance, connection_id, &slot);
             return;
         }
         let Some(io_r) = io_r else { return };

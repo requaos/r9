@@ -605,6 +605,11 @@ fn noise_grant_and_cpu_admission_use_the_same_witnessed_snapshot() {
         fn now_unix(&self) -> u64 {
             NOW
         }
+        fn local_node_id(&self) -> Result<[u8; 16], String> {
+            let credential = ParsedCredential::from_bytes(&self.server)
+                .map_err(|_| "bad credential".to_string())?;
+            Ok(credential.leaf().fields.node_id().0)
+        }
         fn client(&self) -> Option<noise::Client<'_>> {
             None
         }

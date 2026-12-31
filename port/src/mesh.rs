@@ -47,6 +47,7 @@ use crate::Result;
 
 pub mod certified;
 pub mod chan_vfs;
+pub(crate) mod udp;
 
 /// The mesh TCP keepalive interval (the silent-drop liveness bound).
 const MESH_KEEPALIVE_MS: u64 = 5_000;
@@ -2170,6 +2171,29 @@ impl FactotumRpcFactory {
         crate::namec::close_chan(&walked);
         FactotumRpc::from_chan(opened?, Vec::new(), Vec::new())
     }
+
+    fn local_node(&self, role: &str, profile: &str) -> Result<[u8; 16]> {
+        let mut rpc = self.open()?;
+        let request = format!("localnode role={role} profile={profile}");
+        let reply = rpc.req(request.as_bytes())?;
+        parse_local_node_reply(&reply).ok_or("mesh: factotum local node unavailable")
+    }
+}
+
+fn parse_local_node_reply(reply: &[u8]) -> Option<[u8; 16]> {
+    let text = core::str::from_utf8(reply).ok()?;
+    let hex = text.strip_prefix("ok ")?.trim_end_matches(['\n', '\r', '\0']);
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let bytes = hex.as_bytes();
+    for i in 0..16 {
+        let hi = hex_nibble(bytes[2 * i]).ok()?;
+        let lo = hex_nibble(bytes[2 * i + 1]).ok()?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
 }
 
 impl Drop for FactotumRpcFactory {
@@ -2196,6 +2220,11 @@ impl ProtectedRekey {
             pending: None,
             done: None,
         })
+    }
+
+    fn local_node(&self, role: &str) -> Result<[u8; 16]> {
+        let name = self.profile.strip_prefix("profile=").ok_or("mesh: bad profile")?;
+        self.factory.local_node(role, name)
     }
 }
 

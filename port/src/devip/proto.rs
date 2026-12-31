@@ -1445,7 +1445,7 @@ fn udp_ctl(id: usize, verb: &[u8], args: &[&[u8]]) -> Result<()> {
 /// convs + headers-mode announced convs).  Ok(Some(n)) = delivered
 /// (Qmsg datagram-at-once: a short buffer DISCARDS the excess);
 /// Ok(None) = nothing readable; Err = the advise hangup.
-fn udp_try_recv(id: usize, buf: &mut [u8]) -> Result<Option<u64>> {
+pub(crate) fn udp_try_recv(id: usize, buf: &mut [u8]) -> Result<Option<u64>> {
     // Move socket-staged datagrams into the conv queues first (the
     // Fsnewcall spawn/demux lives in the drain; a no-op when nothing is
     // pending).

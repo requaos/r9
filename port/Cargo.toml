@@ -37,6 +37,8 @@ smoltcp = { version = "0.14.0", default-features = false, features = [
     "medium-ethernet", "medium-ip",
     "proto-ipv4", "proto-ipv6", "proto-ipv6-slaac",
     "proto-ipv4-fragmentation", "proto-ipv6-fragmentation",
+    "fragmentation-buffer-size-16384", "reassembly-buffer-size-16384",
+    "assembler-max-segment-count-8", "reassembly-buffer-count-4",
     "socket-tcp", "socket-udp", "socket-icmp", "socket-tcp-reno",
     "alloc", "multicast", "auto-icmp-echo-reply",
     "iface-max-addr-count-8", "iface-max-route-count-8", "iface-max-prefix-count-4",

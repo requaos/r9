@@ -504,8 +504,30 @@ pub trait MntIo {
 
     /// The source endpoint of the next routed datagram this read half will
     /// produce (multipath transports only; plain/TCP returns `None`).
-    fn source_endpoint(&self) -> Option<Endpoint> {
+    fn source_endpoint(&mut self) -> Option<Endpoint> {
         None
+    }
+
+    /// Write one routed datagram to an explicit peer endpoint on route
+    /// `route_id`.  Plain/TCP transports ignore routing and write the message
+    /// on their established stream.
+    fn write_routed(&mut self, _route_id: u8, _endpoint: Endpoint, buf: &[u8]) -> Result<u64> {
+        self.write_msg(buf)
+    }
+
+    /// Whether this half carries whole datagrams rather than a stream.
+    fn is_datagram(&self) -> bool {
+        false
+    }
+
+    /// The authenticated peer endpoint associated with a datagram read half.
+    fn primary_peer(&self) -> Option<Endpoint> {
+        None
+    }
+
+    /// Read one complete datagram with its source endpoint.
+    fn read_datagram(&mut self, _timeout_ms: u64) -> Result<Option<(Endpoint, Vec<u8>)>> {
+        Err("devmnt: transport is not a datagram carrier")
     }
 }
 

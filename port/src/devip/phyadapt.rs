@@ -245,6 +245,12 @@ pub(crate) const ETHER_LANES: [i32; 3] = [0x800, 0x806, 0x86dd];
 /// never a hand-rolled offset).  Shared by EtherDev (posts) and its
 /// scripted mirror (captures); the pin parses the bytes it returns.
 pub(crate) fn craft_gratuitous_arp(mac: [u8; 6], ip: [u8; 4]) -> Vec<u8> {
+    craft_arp_request(mac, ip, ip)
+}
+
+/// Craft an ARP request from `source` for `target` (used to warm a
+/// multipath endpoint's L2 neighbor entry before route traffic).
+pub(crate) fn craft_arp_request(mac: [u8; 6], source: [u8; 4], target: [u8; 4]) -> Vec<u8> {
     use smoltcp::wire::{
         ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol,
         EthernetRepr, Ipv4Address,
@@ -252,9 +258,9 @@ pub(crate) fn craft_gratuitous_arp(mac: [u8; 6], ip: [u8; 4]) -> Vec<u8> {
     let repr = ArpRepr::EthernetIpv4 {
         operation: ArpOperation::Request,
         source_hardware_addr: EthernetAddress(mac),
-        source_protocol_addr: Ipv4Address::from(ip),
+        source_protocol_addr: Ipv4Address::from(source),
         target_hardware_addr: EthernetAddress([0; 6]),
-        target_protocol_addr: Ipv4Address::from(ip),
+        target_protocol_addr: Ipv4Address::from(target),
     };
     let mut frame = alloc::vec![0u8; 14 + 28];
     let mut ef = EthernetFrame::new_unchecked(&mut frame[..]);
@@ -419,6 +425,11 @@ impl EtherDev {
         let frame = craft_gratuitous_arp(self.mac, ip);
         self.emit(frame);
     }
+
+    pub(crate) fn send_arp_request(&mut self, source: [u8; 4], target: [u8; 4]) {
+        let frame = craft_arp_request(self.mac, source, target);
+        self.emit(frame);
+    }
 }
 
 impl Drop for EtherDev {
@@ -551,6 +562,13 @@ impl ScriptedEtherDev {
         self.tx_log.push(frame);
     }
 
+    pub fn send_arp_request(&mut self, source: [u8; 4], target: [u8; 4]) {
+        let frame = craft_arp_request(self.mac, source, target);
+        super::arp::snoop_frame_if(self.ifindex, &frame, true);
+        super::ipifc::note_pkt_out(self.ifindex);
+        self.tx_log.push(frame);
+    }
+
     fn pop_merged(&mut self) -> Option<Vec<u8>> {
         let mut best: Option<(usize, u64)> = None;
         for (lane, q) in self.lanes.iter().enumerate() {
@@ -663,6 +681,15 @@ impl StackDev {
             StackDev::Ether(dev) => dev.send_gratuitous_arp(ip),
             #[cfg(test)]
             StackDev::ScriptedEther(dev) => dev.send_gratuitous_arp(ip),
+            _ => {}
+        }
+    }
+
+    pub fn send_arp_request(&mut self, source: [u8; 4], target: [u8; 4]) {
+        match self {
+            StackDev::Ether(dev) => dev.send_arp_request(source, target),
+            #[cfg(test)]
+            StackDev::ScriptedEther(dev) => dev.send_arp_request(source, target),
             _ => {}
         }
     }
