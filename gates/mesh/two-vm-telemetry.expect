@@ -7,7 +7,7 @@
 #    exported /net/mesh/stats and asserts one authorized R9MS row.
 
 source [file join [file dirname [info script]] two-vm-l2-common.tcl]
-set timeout [expr {[info exists env(R9_ACCEL)] && $env(R9_ACCEL) eq "tcg" ? 600 : 60}]
+set timeout [expr {[info exists env(R9_ACCEL)] && $env(R9_ACCEL) eq "tcg" ? 1200 : 60}]
 if {[info exists env(R9_STAGE_TIMEOUT)]} {
     set timeout $env(R9_STAGE_TIMEOUT)
 }
