@@ -1,6 +1,6 @@
 # Plan 06-15 — setup wedge and root-mount dropped replies
 
-**Status: COMPLETE on the x86_64 KVM venue (2026-12-31). The setup wedge was captured with the new autopsy and named: a kproc spinning on the `mesh-cert-poll` MCS lock on cpu 0 (IRQs masked) while its holder, the listener kproc, was parked in a devmnt contention wait under `poll_publication`; the spin froze the tick and the block IRQ. Fixed behind a RED test (the poll gate is a parked token now). The gate dropped replies are the D1 interrupted-owner shape. Stream corruption after an interrupted read was found and fixed red-first. 200 setup boots on the fixed kernel, no wedge; two final KVM gate runs PASS.**
+**Status: COMPLETE on the x86_64 KVM venue (2026-12-31), landed on `main` and pushed at the owner's word. The setup wedge was captured with the new autopsy and named: a kproc spinning on the `mesh-cert-poll` MCS lock on cpu 0 (IRQs masked) while its holder, the listener kproc, was parked in a devmnt contention wait under `poll_publication`; the spin froze the tick and the block IRQ. Fixed behind a RED test (the poll gate is a parked token now). The gate dropped replies are the D1 interrupted-owner shape. Stream corruption after an interrupted read was found and fixed red-first. 200 setup boots on the fixed kernel, no wedge; two final KVM gate runs PASS.**
 
 Base: the owner branch was prepared over `9d47793799644efea397af19bbac8ed729d40fb8`; rebased onto `origin/main` `2f9806ae0fbac34a522353b13f796a891fe57849` and completed on the x86_64 host in worktree `wt-0615`.
 
