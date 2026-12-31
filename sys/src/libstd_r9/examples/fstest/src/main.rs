@@ -866,7 +866,9 @@ fn durability_probe(raw: &str, fossil: &str) -> R {
     let mut got_all = vec![0u8; raw_all.len()];
     go(raw_file.seek(SeekFrom::Start(0)))?;
     go(raw_file.read_exact(&mut got_all))?;
-    durability_verify(&got_all, &raw_all, "raw sync_data readback")?;
+    want(got_all == raw_all, "raw sync_data readback differs from both written records")?;
+    durability_verify(&got_all[..raw_record_1.len()], &raw_record_1, "raw intent record readback")?;
+    durability_verify(&got_all[raw_record_1.len()..], &raw_record_2, "raw reply record readback")?;
     probe.mark("raw-sync-data");
     drop(raw_file);
 
