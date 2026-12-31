@@ -76,9 +76,58 @@ fn wait_once() {
     }
     #[cfg(not(test))]
     {
-        if crate::kproc::yield_now().is_err() {
-            core::hint::spin_loop();
+        // A kproc cannot be preempted: a bare spin holds its cpu with IRQs
+        // masked, and on the timebase cpu that freezes every deadline and
+        // device interrupt (06-15 b018).  Park one tick instead.
+        let _ = crate::kproc::sleep_ms(1);
+    }
+}
+
+/// Serializes publication polls.  A token, not a spin lock: a poller holds
+/// it across the publication file reads (blocking mount RPCs), so a
+/// contender must park and retry, never spin — a spinning kproc on cpu 0
+/// masks its timer IRQ and freezes the timebase (06-15 b018).
+struct PollGate {
+    held: crate::mcslock::BusyCell<()>,
+    #[cfg(test)]
+    parks: core::sync::atomic::AtomicUsize,
+}
+
+struct PollGuard<'a> {
+    _gate: &'a PollGate,
+    _held: crate::mcslock::BusyGuard<'a, ()>,
+}
+
+impl PollGate {
+    const fn new() -> PollGate {
+        PollGate {
+            held: crate::mcslock::BusyCell::new(()),
+            #[cfg(test)]
+            parks: core::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    fn acquire(&self) -> PollGuard<'_> {
+        loop {
+            if let Some(held) = self.held.enter() {
+                return PollGuard { _gate: self, _held: held };
+            }
+            #[cfg(test)]
+            self.parks.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            #[cfg(test)]
+            std::thread::yield_now();
+            #[cfg(not(test))]
+            {
+                if crate::kproc::sleep_ms(1).is_err() {
+                    let _ = crate::devmnt::contention_park("mesh: publication poll in progress");
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn parks(&self) -> usize {
+        self.parks.load(core::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -1181,7 +1230,7 @@ impl RenameGate {
             if let Some(guard) = self.try_shared() {
                 return Ok(guard);
             }
-            if clock::now_ms() >= deadline && timeout_ms == 0 || spins >= max_spins {
+            if clock::now_ms() >= deadline || spins >= max_spins {
                 return Err("mesh: rename gate busy");
             }
             spins = spins.saturating_add(1);
@@ -1212,7 +1261,7 @@ impl RenameGate {
                     waiting = true;
                 }
             }
-            if (clock::now_ms() >= deadline && timeout_ms == 0) || spins >= max_spins {
+            if clock::now_ms() >= deadline || spins >= max_spins {
                 if waiting {
                     let node = LockNode::new();
                     let mut state = self.state.lock(&node);
@@ -1319,7 +1368,7 @@ impl AdmissionGate {
             if self.admitted() == 0 {
                 return true;
             }
-            if clock::now_ms() >= deadline && timeout_ms == 0 || spins >= max_spins {
+            if clock::now_ms() >= deadline || spins >= max_spins {
                 return false;
             }
             spins = spins.saturating_add(1);
@@ -1625,6 +1674,16 @@ impl PublicationState {
     }
 
     fn read_file(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        {
+            let hook = {
+                let node = LockNode::new();
+                *TEST_READ_HOOK.lock(&node)
+            };
+            if let Some(hook) = hook {
+                hook(path);
+            }
+        }
         match &self.namespace {
             Some(namespace) => file_in_namespace(namespace, path, limit),
             None => file(path, limit),
@@ -2814,7 +2873,7 @@ pub struct ExportInstance {
     active: Lock<ActiveConnections>,
     detached: Lock<DetachedRegistry<Arc<Lock<Option<DetachedSession>>>>>,
     client_map: Lock<BTreeMap<u32, u32>>,
-    poll_lock: Lock<()>,
+    poll_gate: PollGate,
     listener_stop: Lock<Option<Chan>>,
     shutdown_generation: AtomicU64,
     listening: AtomicBool,
@@ -2853,7 +2912,7 @@ impl ExportInstance {
             ),
             detached: Lock::new("mesh-cert-detached", DetachedRegistry::new()),
             client_map: Lock::new("mesh-cert-client-map", BTreeMap::new()),
-            poll_lock: Lock::new("mesh-cert-poll", ()),
+            poll_gate: PollGate::new(),
             listener_stop: Lock::new("mesh-cert-listener-stop", None),
             shutdown_generation: AtomicU64::new(0),
             listening: AtomicBool::new(false),
@@ -4227,8 +4286,7 @@ impl ExportInstance {
                 fenced: Vec::new(),
             });
         }
-        let poll_node = LockNode::new();
-        let _poll_guard = self.poll_lock.lock(&poll_node);
+        let _poll_guard = self.poll_gate.acquire();
         if let Some(reason) = self.fatal_reason() {
             self.shutdown(reason, now_ms);
             return Err(reason);
@@ -4251,6 +4309,13 @@ impl ExportInstance {
         }
     }
 
+    /// How many pollers parked on the poll gate (host tests: the gate must
+    /// park a contender, never spin it).
+    #[cfg(test)]
+    pub(crate) fn poll_parks(&self) -> usize {
+        self.poll_gate.parks()
+    }
+
     /// Drive receipt recheck, detached expiry, and successor install. Host
     /// tests call this directly; workers call it between packets/timeouts.
     pub fn step_successor(
@@ -4269,8 +4334,7 @@ impl ExportInstance {
         now_unix: u64,
         now_ms: u64,
     ) -> core::result::Result<SuccessorOutcome, &'static str> {
-        let poll_node = LockNode::new();
-        let _poll_guard = self.poll_lock.lock(&poll_node);
+        let _poll_guard = self.poll_gate.acquire();
         self.apply_staged(staged, now_unix, now_ms)
     }
 
@@ -5731,6 +5795,9 @@ impl ExportInstance {
 }
 
 #[cfg(test)]
+static TEST_READ_HOOK: Lock<Option<fn(&str)>> = Lock::new("mesh-cert-test-read", None);
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -6747,5 +6814,84 @@ mod tests {
         let mut conflict = prev;
         conflict.crl.digest = [7; 32];
         assert!(conflict.check_successor(prev).is_err());
+    }
+
+    static READ_HOOK_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static READ_ENTRY: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    static READ_GO: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    static READ_WAIT: std::sync::Condvar = std::sync::Condvar::new();
+    static READ_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    fn blocking_read_hook(_path: &str) {
+        if !READ_ARMED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        *READ_ENTRY.lock().unwrap() = true;
+        READ_WAIT.notify_all();
+        let mut go = READ_GO.lock().unwrap();
+        while !*go {
+            go = READ_WAIT.wait(go).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_second_poller_parks_while_the_first_blocks_in_a_publication_read() {
+        let _serial = READ_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        *READ_ENTRY.lock().unwrap() = false;
+        *READ_GO.lock().unwrap() = false;
+        READ_ARMED.store(true, std::sync::atomic::Ordering::Release);
+        {
+            let node = LockNode::new();
+            *TEST_READ_HOOK.lock(&node) = Some(blocking_read_hook);
+        }
+        let config = parse_extra("root=/").expect("config");
+        let blueprint = NamespaceBlueprint {
+            slash: b"/".to_vec(),
+            dot: b"/".to_vec(),
+            mounts: Vec::new(),
+        };
+        let publication = test_publication(1000);
+        let instance = ExportInstance::from_components(
+            config,
+            blueprint,
+            publication,
+            Arc::new(PrincipalMeterTable::new()),
+            None,
+        )
+        .expect("instance");
+        let first = Arc::clone(&instance);
+        let a = std::thread::spawn(move || first.step_successor(1000, 1000));
+        {
+            let mut entered = READ_ENTRY.lock().unwrap();
+            while !*entered {
+                entered = READ_WAIT.wait(entered).unwrap();
+            }
+        }
+        let second = Arc::clone(&instance);
+        let b = std::thread::spawn(move || second.step_successor(1000, 1000));
+        // The second poller must park while the first holds the poll gate
+        // across the blocking read; an MCS spin on the timebase cpu freezes
+        // every timeout (06-15 b018).
+        let mut parked = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            if instance.poll_parks() > 0 {
+                parked = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        {
+            let mut go = READ_GO.lock().unwrap();
+            *go = true;
+            READ_WAIT.notify_all();
+        }
+        let _ = a.join().expect("first poller");
+        let _ = b.join().expect("second poller");
+        {
+            let node = LockNode::new();
+            *TEST_READ_HOOK.lock(&node) = None;
+        }
+        assert!(parked, "the second poller spun on the poll lock instead of parking");
     }
 }
