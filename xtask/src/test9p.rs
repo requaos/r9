@@ -42,6 +42,8 @@ pub const PORT_TESTS: &[&str] = &[
     "certified_export_parity",
     "exportfs_multi_client",
     "mesh_telemetry_stress",
+    "durability_barrier",
+    "certified_multipath",
 ];
 
 /// The `crypto` test targets the step runs, one `--test NAME` per entry.

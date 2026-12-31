@@ -217,7 +217,7 @@ fn queue_state(_unit: usize) -> (bool, u16) {
     (PENDING.with(|p| p.borrow().is_some()), REAPED.with(Cell::get))
 }
 
-fn poll(_unit: usize) -> Option<bool> {
+fn poll(_unit: usize) -> Option<Result<()>> {
     None
 }
 
@@ -241,6 +241,10 @@ fn block() {
         }
     });
     devsd::completed(0, true);
+}
+
+fn durability(_unit: usize) -> devsd::SdDurability {
+    devsd::SdDurability::Flush
 }
 
 fn flush(_unit: usize) -> bool {
@@ -306,6 +310,7 @@ fn the_device_runs_its_whole_surface_with_the_heap_ranked_as_the_kernel_ranks_it
         post,
         take,
         flush_after_write: flush,
+        durability,
         queue_state,
         poll,
     });

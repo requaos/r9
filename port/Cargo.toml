@@ -66,3 +66,6 @@ zeroize = { version = "=1.9.2", default-features = false }
 # = deny) — every remaining unsafe site in port carries a SAFETY comment.
 [lints]
 workspace = true
+
+[dev-dependencies]
+venti = { path = "../venti" }

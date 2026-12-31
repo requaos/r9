@@ -44,6 +44,7 @@ Harvey is retired and archived read-only. Its remaining bootstrap inventory is c
 ## Storage
 
 - [Fossil and Venti](storage/fossil-and-venti.md)
+- [Storage durability](architecture/storage-durability.md)
 - [PAQFS and early boot](storage/paqfs-and-boot.md)
 
 ## Declarative systems

@@ -942,7 +942,7 @@ fn certified_server_offer_is_frozen_0x27_without_early_operation_id() {
 
 #[test]
 fn certified_required_mount_policy_refuses_missing_closure_datagram_routes_and_downgrade() {
-    let required = certified_client_policy(true);
+    let required = certified_client_policy(true, true).expect("required certified policy");
     assert_eq!(required.validate(), Ok(required));
     assert_ne!(required.offer & FEAT_MULTIPATH, 0);
     assert_ne!(required.required & FEAT_MULTIPATH, 0);
@@ -964,18 +964,18 @@ fn certified_required_mount_policy_refuses_missing_closure_datagram_routes_and_d
         Err(FeaturePolicyError::RequiredMissing(_))
     ));
 
-    let optional = certified_client_policy(false);
+    let optional = certified_client_policy(false, true).expect("optional certified policy");
     assert_eq!(optional.validate(), Ok(optional));
     assert_eq!(optional.required & FEAT_MULTIPATH, 0);
     assert_eq!(optional.accept(0), Ok(0));
     assert_eq!(optional.accept(FEAT_BURST_FENCED_WRITES), Ok(FEAT_BURST_FENCED_WRITES));
 
     assert_eq!(
-        validate_certified_multipath(CERTIFIED_SERVER_FEATURES, true, true, FEAT_MULTIPATH),
+        validate_certified_multipath(CERTIFIED_SERVER_FEATURES, true, true, true),
         Ok(CERTIFIED_SERVER_FEATURES)
     );
     assert_eq!(
-        validate_certified_multipath(CERTIFIED_SERVER_FEATURES, true, true, required.required),
+        validate_certified_multipath(CERTIFIED_SERVER_FEATURES, true, true, true),
         Ok(CERTIFIED_SERVER_FEATURES)
     );
     assert!(
@@ -983,7 +983,7 @@ fn certified_required_mount_policy_refuses_missing_closure_datagram_routes_and_d
             CERTIFIED_SERVER_FEATURES & !FEAT_MULTIPATH,
             true,
             true,
-            FEAT_MULTIPATH
+            true
         )
         .is_err(),
         "server omitting multipath fails required mount"
@@ -993,7 +993,7 @@ fn certified_required_mount_policy_refuses_missing_closure_datagram_routes_and_d
             CERTIFIED_SERVER_FEATURES & !FEAT_DATAGRAM_WINDOW,
             true,
             true,
-            FEAT_MULTIPATH
+            true
         )
         .is_err(),
         "missing bit 0 prerequisite fails required mount"
@@ -1003,22 +1003,22 @@ fn certified_required_mount_policy_refuses_missing_closure_datagram_routes_and_d
             CERTIFIED_SERVER_FEATURES & !FEAT_SACK_NACK,
             true,
             true,
-            FEAT_MULTIPATH
+            true
         )
         .is_err(),
         "missing bit 1 prerequisite fails required mount"
     );
     assert!(
-        validate_certified_multipath(CERTIFIED_SERVER_FEATURES, false, true, FEAT_MULTIPATH)
+        validate_certified_multipath(CERTIFIED_SERVER_FEATURES, false, true, true)
             .is_err(),
         "datagram_mesh == false is never a multipath venue"
     );
     assert!(
-        validate_certified_multipath(CERTIFIED_SERVER_FEATURES, false, true, 0).is_err(),
+        validate_certified_multipath(CERTIFIED_SERVER_FEATURES, false, true, false).is_err(),
         "negotiated multipath without datagram semantics fails session construction"
     );
     assert!(
-        validate_certified_multipath(CERTIFIED_SERVER_FEATURES, true, false, FEAT_MULTIPATH)
+        validate_certified_multipath(CERTIFIED_SERVER_FEATURES, true, false, true)
             .is_err(),
         "no authenticated route table installed fails required mount"
     );
@@ -1085,7 +1085,7 @@ fn tcp_multipath_venue_is_refused_and_plain_mnt_keeps_no_routes() {
             CERTIFIED_SERVER_FEATURES,
             legacy.datagram_mesh,
             true,
-            FEAT_MULTIPATH
+            true
         )
         .is_err(),
         "reliable ordered TCP is never reported as a multipath venue"
@@ -1100,7 +1100,7 @@ fn tcp_multipath_venue_is_refused_and_plain_mnt_keeps_no_routes() {
     assert_eq!(cli.features(), FEAT_BURST_FENCED_WRITES);
     assert_eq!(srv.session_mut().features(), FEAT_BURST_FENCED_WRITES);
     assert_eq!(
-        validate_certified_multipath(negotiated, legacy.datagram_mesh, false, 0),
+        validate_certified_multipath(negotiated, legacy.datagram_mesh, false, false),
         Ok(FEAT_BURST_FENCED_WRITES),
         "optional non-multipath certified mounts retain their existing behavior"
     );
