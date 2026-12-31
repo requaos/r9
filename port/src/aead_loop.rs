@@ -49,7 +49,7 @@ use crate::devmnt::{
 use crate::exportfs::{ExportVfs, StreamEngine, StreamReply};
 use crate::features::{
     FEAT_BURST_FENCED_WRITES, FEAT_MULTIPATH, FEAT_PAGE_MANIFEST, FEAT_SACK_NACK, FeatureMask,
-    ServerFeaturePolicy,
+    ServerFeaturePolicy, validate_certified_multipath,
 };
 use crate::fid::{FidEntry, FidTable, StatefulHandle, VolatilityClass};
 use crate::mcslock::{Lock, LockNode};
@@ -1250,18 +1250,22 @@ impl ClientSealed {
         endpoints: &[Endpoint],
     ) -> bool {
         let table = RouteTable::new(local_node, peer_node, endpoints);
-        let active = table.route_count() > 0;
+        let active =
+            local_node != [0u8; 16] && peer_node != [0u8; 16] && table.route_count() > 0;
         let node = LockNode::new();
         let mut routes = self.routes.lock(&node);
-        if active {
-            *routes = Some(table);
-        }
+        *routes = if active { Some(table) } else { None };
         active
     }
 
     fn routes_enabled(&self) -> bool {
         let node = LockNode::new();
         self.routes.lock(&node).is_some()
+    }
+
+    fn multipath_negotiated(&self) -> bool {
+        let node = LockNode::new();
+        self.session.lock(&node).features() & FEAT_MULTIPATH != 0
     }
 
     fn note_inbound(&self, src: Endpoint, now: u64) {
@@ -1278,6 +1282,9 @@ impl ClientSealed {
     }
 
     fn route_infos(&self) -> Vec<RouteInfo> {
+        if !self.multipath_negotiated() {
+            return Vec::new();
+        }
         let node = LockNode::new();
         self.routes
             .lock(&node)
@@ -1287,6 +1294,9 @@ impl ClientSealed {
     }
 
     fn route_epoch(&self) -> u16 {
+        if !self.multipath_negotiated() {
+            return 0;
+        }
         let node = LockNode::new();
         self.routes
             .lock(&node)
@@ -1728,11 +1738,19 @@ impl SealedTransport for ClientSealed {
         raw_r: Arc<Lock<Box<dyn MntIo>>>,
         raw_w: Arc<Lock<Box<dyn MntIo>>>,
     ) -> Result<()> {
+        if session.features() & FEAT_MULTIPATH != 0 && !session.datagram_mesh() {
+            return Err("aeadloop: multipath requires explicit datagram transport");
+        }
         {
             let node = LockNode::new();
             let mut current = self.session.lock(&node);
             if session.msize() != current.msize() {
                 return Err("aeadloop: rebind changed negotiated msize");
+            }
+            if current.features() & FEAT_MULTIPATH != 0
+                && session.features() & FEAT_MULTIPATH == 0
+            {
+                return Err("aeadloop: rebind downgraded multipath");
             }
             *current = session;
         }
@@ -1926,7 +1944,7 @@ impl SealedTransport for ClientSealed {
     }
 
     fn multipath_enabled(&self) -> bool {
-        self.routes_enabled()
+        ClientSealed::routes_enabled(self) && ClientSealed::multipath_negotiated(self)
     }
 
     fn route_infos(&self) -> Vec<RouteInfo> {
@@ -2602,9 +2620,24 @@ pub(crate) fn finish_mount(
 pub(crate) fn finish_mount_protected(
     io_r: alloc::boxed::Box<dyn MntIo>,
     io_w: alloc::boxed::Box<dyn MntIo>,
+    factotum: Box<dyn FactotumRpcChan>,
+    profile: &str,
+    user: &[u8],
+) -> Result<Arc<Mnt>> {
+    let options = certified::CertifiedClientOptions::legacy();
+    finish_mount_protected_with_options(io_r, io_w, factotum, profile, user, &options)
+}
+
+/// Finish a certified client mount with explicit feature/transport/route
+/// policy.  Multipath-required mounts fail closed before authentication side
+/// effects when the transport or authenticated route inputs are missing.
+pub(crate) fn finish_mount_protected_with_options(
+    io_r: alloc::boxed::Box<dyn MntIo>,
+    io_w: alloc::boxed::Box<dyn MntIo>,
     mut factotum: Box<dyn FactotumRpcChan>,
     profile: &str,
     user: &[u8],
+    options: &certified::CertifiedClientOptions,
 ) -> Result<Arc<Mnt>> {
     let agent = r9_identity_transport::Rpc::new(
         |line: &[u8]| {
@@ -2615,11 +2648,15 @@ pub(crate) fn finish_mount_protected(
         4096,
     )
     .map_err(|_| "aead: factotum rpc refused")?;
-    finish_certified(io_r, io_w, agent, profile, user, None)
+    certified::finish_certified_with_options(io_r, io_w, agent, profile, user, None, options)
 }
 
 mod certified;
-pub(crate) use certified::finish_certified;
+#[allow(unused_imports)]
+pub(crate) use certified::{
+    CertifiedClientOptions, complete_certified, complete_certified_with_options,
+    finish_certified, finish_certified_with_options, install_certified_routes,
+};
 
 /// The fixed-secret loopback rebind used by the gate-only `#M` test device.
 #[cfg(test)]
@@ -2746,9 +2783,28 @@ pub(crate) fn rebind_mount_protected(
     io_r: alloc::boxed::Box<dyn MntIo>,
     io_w: alloc::boxed::Box<dyn MntIo>,
     offer: u32,
+    factotum: Box<dyn FactotumRpcChan>,
+    profile: &str,
+    user: &[u8],
+) -> Result<()> {
+    let options = certified::CertifiedClientOptions::legacy();
+    rebind_mount_protected_with_options(
+        mnt, io_r, io_w, offer, factotum, profile, user, &options,
+    )
+}
+
+/// Fresh certified rebind with explicit feature/transport/route policy.
+/// Renegotiates required features, reinstalls authenticated route state before
+/// resuming streams, and refuses any downgrade of an existing multipath mount.
+pub(crate) fn rebind_mount_protected_with_options(
+    mnt: &Mnt,
+    io_r: alloc::boxed::Box<dyn MntIo>,
+    io_w: alloc::boxed::Box<dyn MntIo>,
+    offer: u32,
     mut factotum: Box<dyn FactotumRpcChan>,
     profile: &str,
     user: &[u8],
+    options: &certified::CertifiedClientOptions,
 ) -> Result<()> {
     let transport = mnt.sealed_transport().ok_or("aead: rebind on a plain mount")?;
     let owner = mnt.session_user().ok_or("aead: mount has no mapped user")?;
@@ -2765,62 +2821,97 @@ pub(crate) fn rebind_mount_protected(
         return Err("aead: invalid mount msize");
     }
     let existing_peer = mnt.ras_peer_node();
-    let (next_selector, peer_node, epoch, cap_token) = mnt.rebind_sealed_with(|| {
-        let agent = r9_identity_transport::Rpc::new(
-            |line: &[u8]| {
-                factotum
-                    .rpc(line)
-                    .map_err(|_| alloc::string::String::from("aead: factotum rpc refused"))
-            },
-            4096,
-        )
-        .map_err(|_| "aead: factotum rpc refused")?;
-        let done = certified::complete_certified(io_r, io_w, agent, profile, &owner, offer)?;
-        let certified::CompletedCertified {
-            mut session,
-            cap_token,
-            peer_node,
-            epoch,
-            features,
-            msize,
-            mut raw_r,
-            mut raw_w,
-            user: done_user,
-        } = done;
-        if done_user != owner {
-            return Err("aead: rebind identity mismatch");
-        }
-        if mnt.msize() != msize {
-            return Err("aead: rebind changed negotiated msize");
-        }
-        if let Some(peer) = existing_peer
-            && peer != peer_node
-        {
-            return Err("aead: rebind peer mismatch");
-        }
-        session.set_features(features);
-        let next_selector = adoption_attach(
-            &mut session,
-            &mut *raw_r,
-            &mut *raw_w,
-            msize,
-            &owner,
-            &cap_token,
-            &selector,
-        )?;
-        if next_selector == selector {
-            return Err("aead: resume selector was not rotated");
-        }
-        let raw_r = Arc::new(Lock::new("aeadloop-rebind-raw-r", raw_r));
-        let raw_w = Arc::new(Lock::new("aeadloop-rebind-raw-w", raw_w));
-        Ok((
-            Arc::clone(&transport),
-            session,
-            raw_r,
-            raw_w,
-            (next_selector, peer_node, epoch, cap_token),
-        ))
-    })?;
+    let old_features = mnt.negotiated_features();
+    let require_multipath =
+        options.require_multipath || old_features & FEAT_MULTIPATH != 0;
+    let mut rebind_options = options.clone();
+    rebind_options.require_multipath = require_multipath;
+    let routes_ready = rebind_options.routes_configured();
+    let (next_selector, peer_node, epoch, cap_token, features, datagram_mesh) =
+        mnt.rebind_sealed_with(|| {
+            let agent = r9_identity_transport::Rpc::new(
+                |line: &[u8]| {
+                    factotum
+                        .rpc(line)
+                        .map_err(|_| alloc::string::String::from("aead: factotum rpc refused"))
+                },
+                4096,
+            )
+            .map_err(|_| "aead: factotum rpc refused")?;
+            let done = certified::complete_certified_with_options(
+                io_r,
+                io_w,
+                agent,
+                profile,
+                &owner,
+                offer,
+                &rebind_options,
+            )?;
+            let certified::CompletedCertified {
+                mut session,
+                cap_token,
+                peer_node,
+                epoch,
+                features,
+                datagram_mesh,
+                msize,
+                mut raw_r,
+                mut raw_w,
+                user: done_user,
+            } = done;
+            if done_user != owner {
+                return Err("aead: rebind identity mismatch");
+            }
+            if mnt.msize() != msize {
+                return Err("aead: rebind changed negotiated msize");
+            }
+            if let Some(peer) = existing_peer
+                && peer != peer_node
+            {
+                return Err("aead: rebind peer mismatch");
+            }
+            validate_certified_multipath(
+                features,
+                datagram_mesh,
+                routes_ready,
+                require_multipath,
+            )
+            .map_err(certified::multipath_error)?;
+            session.set_features_checked(features)?;
+            let next_selector = adoption_attach(
+                &mut session,
+                &mut *raw_r,
+                &mut *raw_w,
+                msize,
+                &owner,
+                &cap_token,
+                &selector,
+            )?;
+            if next_selector == selector {
+                return Err("aead: resume selector was not rotated");
+            }
+            let raw_r = Arc::new(Lock::new("aeadloop-rebind-raw-r", raw_r));
+            let raw_w = Arc::new(Lock::new("aeadloop-rebind-raw-w", raw_w));
+            Ok((
+                Arc::clone(&transport),
+                session,
+                raw_r,
+                raw_w,
+                (next_selector, peer_node, epoch, cap_token, features, datagram_mesh),
+            ))
+        })?;
+    let routes_installed = transport.enable_multipath_routes(
+        rebind_options.local_node,
+        peer_node,
+        &rebind_options.endpoints,
+    );
+    validate_certified_multipath(
+        features,
+        datagram_mesh,
+        routes_installed,
+        require_multipath,
+    )
+    .map_err(certified::multipath_error)?;
     mnt.set_resume_selector(next_selector);
     mnt.set_ras_peer_node(Some(peer_node));
     mnt.set_ras_subscription_epoch(epoch);
@@ -4481,13 +4572,39 @@ mod certified_rebind_tests {
         Arc<Lock<MockServerState>>,
         Arc<AtomicUsize>,
     ) {
+        make_connection_with_policy(
+            epoch,
+            fixture,
+            user,
+            initial_selector,
+            adopter,
+            vfs,
+            TransportConfig::default(),
+            ServerFeaturePolicy::current(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_connection_with_policy(
+        epoch: u16,
+        fixture: FixtureIds,
+        user: &[u8],
+        initial_selector: Option<[u8; 32]>,
+        adopter: Option<Arc<TestResumeAdopter>>,
+        vfs: SimpleVfs,
+        config: TransportConfig,
+        policy: ServerFeaturePolicy,
+    ) -> (
+        Box<dyn MntIo>,
+        Box<dyn MntIo>,
+        Arc<Lock<MockServerState>>,
+        Arc<AtomicUsize>,
+    ) {
         let state = Arc::new(Lock::new(
             "test-certified-server",
             MockServerState {
-                driver: Some(ServerBootstrapDriver::segmented(
-                    epoch,
-                    TransportConfig::default(),
-                    user,
+                driver: Some(ServerBootstrapDriver::segmented_with_feature_policy(
+                    epoch, config, user, policy,
                 )),
                 export: None,
                 vfs: Some(Box::new(vfs)),
@@ -4682,5 +4799,147 @@ mod certified_rebind_tests {
         };
         assert!(untouched, "missing selector fails before any network/mount mutation");
         let _ = no_sel_state;
+    }
+
+    #[test]
+    fn certified_multipath_mount_installs_authenticated_routes() {
+        let fixture = FixtureIds { cap: [0x47u8; 32], secret: [0x5bu8; 32] };
+        let (io_r, io_w, state, _closed) = make_connection_with_policy(
+            9,
+            fixture,
+            b"ada",
+            Some([0x66u8; 32]),
+            None,
+            SimpleVfs::new(),
+            TransportConfig::datagram(8192),
+            ServerFeaturePolicy { supported: crate::features::CERTIFIED_SERVER_FEATURES },
+        );
+        let endpoints = alloc::vec![
+            Endpoint::new([0xaa; 16], 4001),
+            Endpoint::new([0xbb; 16], 4002),
+        ];
+        let options = CertifiedClientOptions::datagram([0x11; 16], &endpoints, true);
+        let mnt = finish_mount_protected_with_options(
+            io_r,
+            io_w,
+            Box::new(MockClientFacto::new(fixture, test_node_id())),
+            "profile=import",
+            b"ada",
+            &options,
+        )
+        .expect("multipath certified mount");
+        assert_eq!(mnt.negotiated_features(), crate::features::CERTIFIED_SERVER_FEATURES);
+        assert!(mnt.multipath_enabled());
+        assert_eq!(mnt.route_infos().len(), endpoints.len());
+        let export_features = {
+            let node = LockNode::new();
+            let state = state.lock(&node);
+            state.export.as_ref().expect("server export").negotiated_features()
+        };
+        assert_eq!(export_features, crate::features::CERTIFIED_SERVER_FEATURES);
+    }
+
+    #[test]
+    fn certified_multipath_required_empty_routes_fails_before_auth() {
+        let fixture = FixtureIds { cap: [0x48u8; 32], secret: [0x5cu8; 32] };
+        let (io_r, io_w, state, _closed) = make_connection_with_policy(
+            9,
+            fixture,
+            b"ada",
+            Some([0x66u8; 32]),
+            None,
+            SimpleVfs::new(),
+            TransportConfig::datagram(8192),
+            ServerFeaturePolicy { supported: crate::features::CERTIFIED_SERVER_FEATURES },
+        );
+        let options = CertifiedClientOptions::datagram([0x11; 16], &[], true);
+        let err = finish_mount_protected_with_options(
+            io_r,
+            io_w,
+            Box::new(MockClientFacto::new(fixture, test_node_id())),
+            "profile=import",
+            b"ada",
+            &options,
+        )
+        .expect_err("multipath without authenticated routes must fail");
+        assert!(err.contains("multipath"), "error names multipath: {err}");
+        let node = LockNode::new();
+        let state = state.lock(&node);
+        assert!(state.export.is_none(), "no authenticated export was bound");
+        assert_eq!(state.frames, 1, "only the cleartext Tversion ran");
+    }
+
+    #[test]
+    fn certified_multipath_rebind_requires_multipath_and_keeps_mount() {
+        let fixture = FixtureIds { cap: [0x49u8; 32], secret: [0x5du8; 32] };
+        let (io_r, io_w, state, old_closed) = make_connection_with_policy(
+            9,
+            fixture,
+            b"ada",
+            Some([0x66u8; 32]),
+            None,
+            SimpleVfs::new(),
+            TransportConfig::datagram(8192),
+            ServerFeaturePolicy { supported: crate::features::CERTIFIED_SERVER_FEATURES },
+        );
+        let endpoints = alloc::vec![
+            Endpoint::new([0xaa; 16], 4001),
+            Endpoint::new([0xbb; 16], 4002),
+        ];
+        let options = CertifiedClientOptions::datagram([0x11; 16], &endpoints, true);
+        let mnt = finish_mount_protected_with_options(
+            io_r,
+            io_w,
+            Box::new(MockClientFacto::new(fixture, test_node_id())),
+            "profile=import",
+            b"ada",
+            &options,
+        )
+        .expect("multipath certified mount");
+        let old_selector = [0x66u8; 32];
+        mnt.set_resume_selector(old_selector);
+        let (old_export, old_vfs) = {
+            let node = LockNode::new();
+            let mut state = state.lock(&node);
+            (
+                state.export.take().expect("old export"),
+                state.vfs.take().expect("old vfs"),
+            )
+        };
+        let adopter = Arc::new(TestResumeAdopter::new(old_selector, [0x77u8; 32], old_export, old_vfs));
+        let fresh_fixture = FixtureIds { cap: [0x4au8; 32], secret: [0x5eu8; 32] };
+        let (fresh_r, fresh_w, fresh_state, _fresh_closed) = make_connection_with_policy(
+            9,
+            fresh_fixture,
+            b"ada",
+            None,
+            Some(Arc::clone(&adopter)),
+            SimpleVfs::new(),
+            TransportConfig::datagram(8192),
+            ServerFeaturePolicy::current(),
+        );
+        let err = rebind_mount_protected_with_options(
+            &mnt,
+            fresh_r,
+            fresh_w,
+            0,
+            Box::new(MockClientFacto::new(fresh_fixture, test_node_id())),
+            "profile=import",
+            b"ada",
+            &options,
+        )
+        .expect_err("rebind returning fewer required features must fail");
+        assert!(err.contains("required"), "error names missing requirement: {err}");
+        assert_eq!(adopter.calls.load(Ordering::SeqCst), 0, "no adoption side effect");
+        assert_eq!(old_closed.load(Ordering::SeqCst), 0, "old transport untouched");
+        assert_eq!(mnt.resume_selector(), Some(old_selector));
+        assert!(mnt.multipath_enabled(), "no active downgrade");
+        assert_eq!(mnt.route_infos().len(), endpoints.len());
+        let untouched = {
+            let node = LockNode::new();
+            let state = fresh_state.lock(&node);
+            state.export.is_none()
+        };
+        assert!(untouched, "fresh authenticated export was never bound");
     }
 }
