@@ -1,5 +1,5 @@
 #!/usr/bin/env expect -f
-# four-vm-domstate.expect — live aarch64 four-guest gate for plan 06-19.
+# four-vm-domstate.expect — live aarch64/x86_64 four-guest gate for plan 06-19.
 # Three replica guests and one serving-node client guest run over a vde L2
 # switch.  Each replica has its own virtio-blk disk; the client drives the
 # fiducial quorum, kill, snapshot catch-up, no-quorum, retry, detached,
@@ -15,6 +15,30 @@ set machine $env(R9_MACHINE)
 set cpu $env(R9_CPU)
 set accel $env(R9_ACCEL)
 set run_tag $env(R9_DOMSTATE_RUN_TAG)
+set arch [expr {[info exists env(R9_ARCH)] ? $env(R9_ARCH) : "a64"}]
+set bin_dir [expr {[info exists env(R9_BIN_DIR)] ? $env(R9_BIN_DIR) : "/arm64/bin"}]
+set ramfs [expr {[info exists env(R9_RAMFS)] ? $env(R9_RAMFS) : "$bin_dir/ramfs"}]
+set ipconfig [expr {[info exists env(R9_IPCONFIG)] ? $env(R9_IPCONFIG) : "$bin_dir/hipconfig"}]
+set domstate [expr {[info exists env(R9_DOMSTATE)] ? $env(R9_DOMSTATE) : "$bin_dir/domstate"}]
+
+proc guest_args {name mac disk} {
+    global env qemu machine cpu accel
+    set args [list -M $machine -cpu $cpu -smp 2 -m 1024M -accel $accel]
+    if {[info exists env(R9_ISO)] && $env(R9_ISO) ne ""} {
+        lappend args -cdrom $env(R9_ISO)
+    } else {
+        lappend args -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
+            -device loader,file=$env(R9_INITRD),addr=0x48000000
+    }
+    lappend args -netdev vde,id=net0,sock=$env(R9_VDE_CTL) \
+        -device "virtio-net-pci-non-transitional,netdev=net0,mac=$mac"
+    if {$disk ne ""} {
+        lappend args -drive "if=none,file=$disk,format=raw,id=d0,cache=writeback" \
+            -device virtio-blk-pci-non-transitional,drive=d0
+    }
+    lappend args -nographic -name $name
+    return $args
+}
 
 set bad {(?:KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception from EL1|Unhandled interrupt|unhandled IRQ|init: (?:exec error|sleeping because exec failed)|domstate: .*(?:required|failed|error|refused|timeout))}
 
@@ -60,7 +84,7 @@ proc wait_boot {} {
 }
 
 proc configure_guest {ip} {
-    global bad
+    global bad ramfs ipconfig
     send "echo -n glenda > /dev/hostowner\r"
     expect {
         -re {\n% } { }
@@ -68,14 +92,14 @@ proc configure_guest {ip} {
         eof { fail hostowner "qemu exited setting hostowner" }
         timeout { fail hostowner "hostowner timeout" }
     }
-    send "/arm64/bin/ramfs\r"
+    send "$ramfs\r"
     expect {
         -re {\n% } { }
         -re $bad { fail ramfs "panic starting ramfs" }
         eof { fail ramfs "qemu exited starting ramfs" }
         timeout { fail ramfs "ramfs timeout" }
     }
-    send "bind -a '#l' /net;bind -a '#I' /net;/arm64/bin/hipconfig ether /net/ether0 add $ip 255.255.0.0 && echo NET-OK\r"
+    send "bind -a '#l' /net;bind -a '#I' /net;$ipconfig ether /net/ether0 add $ip 255.255.0.0 && echo NET-OK\r"
     expect {
         -re {\nNET-OK\r} { }
         -re $bad { fail net "panic configuring network" }
@@ -108,7 +132,7 @@ proc sync_shell {tag} {
 }
 
 proc launch_service {node disk init} {
-    global bad
+    global bad domstate
     set initarg [expr {$init ? " --init" : ""}]
     if {!$init} {
         send "rm /tmp/domstate-stop\r"
@@ -119,7 +143,7 @@ proc launch_service {node disk init} {
             timeout { fail launch "stop file cleanup timeout" }
         }
     }
-    send "/arm64/bin/domstate serve --fixture /mesh/domstate --node $node --disk '#S/sdF0/data' --incarnation 1$initarg &\r"
+    send "$domstate serve --fixture /mesh/domstate --node $node --disk '#S/sdF0/data' --incarnation 1$initarg &\r"
     expect {
         -re "domstate: serving node=$node pid=(\[0-9\]+) endpoint=" {
             set pid $expect_out(1,string)
@@ -160,14 +184,7 @@ if {$role eq "replica"} {
     set start_file $env(R9_START_FILE)
     set killed_file $env(R9_KILLED_FILE)
 
-    spawn $qemu -M $machine -cpu $cpu -smp 2 -m 1024M -accel $accel \
-        -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
-        -device loader,file=$env(R9_INITRD),addr=0x48000000 \
-        -netdev vde,id=net0,sock=$env(R9_VDE_CTL) \
-        -device virtio-net-pci-non-transitional,netdev=net0,mac=$mac \
-        -drive if=none,file=$disk,format=raw,id=d0,cache=writeback \
-        -device virtio-blk-pci-non-transitional,drive=d0 \
-        -nographic -name domstate-a64-r$node-$run_tag
+    spawn $qemu {*}[guest_args "domstate-$arch-r$node-$run_tag" $mac $disk]
     set spawn_pid [exp_pid]
     if {[info exists env(R9_QEMU_PID_FILE)]} {
         set pf [open $env(R9_QEMU_PID_FILE) w]
@@ -217,12 +234,7 @@ if {$role eq "client"} {
     wait_host_file "$gate_out/r1.ready" 300 replica1
     wait_host_file "$gate_out/r2.ready" 300 replica2
 
-    spawn $qemu -M $machine -cpu $cpu -smp 2 -m 1024M -accel $accel \
-        -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
-        -device loader,file=$env(R9_INITRD),addr=0x48000000 \
-        -netdev vde,id=net0,sock=$env(R9_VDE_CTL) \
-        -device virtio-net-pci-non-transitional,netdev=net0,mac=$mac \
-        -nographic -name domstate-a64-client-$run_tag
+    spawn $qemu {*}[guest_args "domstate-$arch-client-$run_tag" $mac ""]
     set spawn_pid [exp_pid]
     if {[info exists env(R9_QEMU_PID_FILE)]} {
         set pf [open $env(R9_QEMU_PID_FILE) w]
@@ -246,7 +258,7 @@ if {$role eq "client"} {
         }
     }
 
-    set cmd "/arm64/bin/domstate client-step probe --fixture /mesh/domstate"
+    set cmd "$domstate client-step probe --fixture /mesh/domstate"
     send "$cmd\r"
     expect_marker probe-discovery {domstate-live: discovery-outage persisted-endpoints ok}
     expect_marker probe-follower {domstate-live: follower-redirect ok}
@@ -259,7 +271,7 @@ if {$role eq "client"} {
     set follower [expr {($leader + 1) % 3}]
     set other [expr {($leader + 2) % 3}]
 
-    send "/arm64/bin/domstate client-step quorum-write --fixture /mesh/domstate\r"
+    send "$domstate client-step quorum-write --fixture /mesh/domstate\r"
     expect_marker quorum-write {domstate-live: quorum-write ok}
     expect_marker quorum-prompt {\n% }
 
@@ -269,7 +281,7 @@ if {$role eq "client"} {
     puts stderr "client: killed follower $follower"
 
     set timeout 900
-    send "/arm64/bin/domstate client-step fill --fixture /mesh/domstate\r"
+    send "$domstate client-step fill --fixture /mesh/domstate\r"
     expect_marker fill-ok {domstate-live: fill ok}
     expect_marker fill-compact {domstate-live: compaction-triggered ok}
     expect_marker fill-prompt {\n% }
@@ -287,7 +299,7 @@ if {$role eq "client"} {
     puts stderr "client: killed follower $other"
 
     set timeout 180
-    send "/arm64/bin/domstate client-step snapshot-write --fixture /mesh/domstate\r"
+    send "$domstate client-step snapshot-write --fixture /mesh/domstate\r"
     expect_marker snapshot-write {domstate-live: snapshot-catchup ok}
     expect_marker snapshot-prompt {\n% }
     set timeout 300
@@ -297,7 +309,7 @@ if {$role eq "client"} {
     file delete -force "$gate_out/r$leader.killed"
     puts stderr "client: killed leader $leader"
 
-    send "/arm64/bin/domstate client-step noquorum --fixture /mesh/domstate\r"
+    send "$domstate client-step noquorum --fixture /mesh/domstate\r"
     expect_marker noquorum {domstate-live: noquorum-refusal ok}
     expect_marker noquorum-prompt {\n% }
 
@@ -308,13 +320,13 @@ if {$role eq "client"} {
     puts stderr "client: restarted leader $leader"
 
     set timeout 180
-    send "/arm64/bin/domstate client-step retry-leader-change --fixture /mesh/domstate\r"
+    send "$domstate client-step retry-leader-change --fixture /mesh/domstate\r"
     expect_marker retry-idempotent {domstate-live: idempotent-retry ok}
     expect_marker retry-newwrite {domstate-live: new-leader-write ok}
     expect_marker retry-prompt {\n% }
     set timeout 300
 
-    send "/arm64/bin/domstate client-step session-migration --fixture /mesh/domstate\r"
+    send "$domstate client-step session-migration --fixture /mesh/domstate\r"
     expect_marker adopt-ok {domstate-live: detached-adoption ok}
     expect_marker migration-ok {domstate-live: migration-retry ok}
     expect_marker final-pass {domstate-live: PASS}

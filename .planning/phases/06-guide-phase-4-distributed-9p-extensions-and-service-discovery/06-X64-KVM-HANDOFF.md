@@ -1,0 +1,35 @@
+# Phase 6 — x86_64 KVM deferred gate handoff
+
+**Branch:** `planning/phase-6-x64-kvm-gates` (created from the rebased Wave 8 head with `origin/main` `d9db2a35` / completed `06-15` absorbed).
+**Venue:** native x86_64 Linux with working `/dev/kvm` and Nix flakes. Run each gate twice consecutively from the same clean checkout and retain the logs.
+
+## Deferred gates
+
+1. **`06-17` durability power-cut gate** — already implemented:
+   ```sh
+   nix run .#boot-r9-durability-powerfail-x64
+   ```
+   Expect forced QEMU power-cut matrix (`writeback` and `writethrough` × 8 cuts = 16 data rows) and `durability-powerfail-x64 PASS`. Logs/matrix under `target/gates/durability-powerfail-x64/`.
+
+2. **`06-23` certified multipath gate** — already implemented:
+   ```sh
+   nix run .#boot-r9-mesh-multipath-x64
+   ```
+   Expect `mesh-multipath-x64 PASS` with the required multipath markers (two authenticated routes, round-robin/affinity, failover inner=identical, metadata-control primary). Captures under `target/gates/mesh-multipath-x64/`.
+
+3. **`06-19` four-VM domstate gate** — newly wired over the q35 chain ISO (KVM default; fails loudly if `/dev/kvm` is absent unless `R9_ACCEL=tcg` is set explicitly):
+   ```sh
+   nix run .#boot-r9-domstate-x64
+   ```
+   Expect `domstate-x64 PASS (kvm)` with the live markers: discovery-outage persisted endpoints, follower redirect, forbidden-scope refusal, quorum write, 1,025-command fill/compaction, snapshot catch-up, no-quorum refusal with one replica, idempotent retry after leader change, detached adoption gating, migration retry, `PASS`. Captures under `target/gates/domstate-x64/`.
+
+4. **Existing x64 stream regression (optional confirmation):**
+   ```sh
+   nix run .#boot-r9-mesh-two-vm-x64
+   ```
+
+## Notes
+
+- `boot-r9-domstate-x64` uses the same `gates/mesh/four-vm-domstate.expect` driver as the a64 gate with `/amd64/bin/domstate`, q35 ISO boot, vde L2, and three per-replica raw virtio-blk disks.
+- The a64 gate (`boot-r9-domstate-a64`) was proven twice under HVF on the `aarch64-darwin` host; the x64 script has not been run on this host because the flake exposes `boot-r9-domstate-x64` only on `x86_64-linux`.
+- Report results/log paths; keep `DIST-17`/`DIST-20` unticked until `06-24` closure.
