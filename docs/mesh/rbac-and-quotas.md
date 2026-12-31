@@ -483,6 +483,8 @@ sequenceDiagram
     Note over P,M: Quota ID, path, binding, or policy changes alone never reset debt
 ```
 
+`Pace` holds the request, and the connection's loop answers it when its wait is up: the loop's read waits no longer than the earliest held reply's remaining wait, so a paced client is answered then and not at the loop's next idle tick. A frame that begins inside so short a wait is still read whole in its own time.
+
 ## CRL propagation is not an RBAC policy update
 
 CRLs and RBAC policies have different authorities, sequence spaces, artifacts, and purposes. The canonical CRL envelope is `R9CRL\0\0\0` (176-byte header, 112-byte signed prefix under `r9 mesh crl\0`, full-width UID set and issuer-qualified serial sets); the policy is `R9RBAC\0\0`.

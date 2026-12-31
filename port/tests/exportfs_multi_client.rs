@@ -4950,3 +4950,76 @@ fn mount_writes_roundtrip_and_errors_propagate() {
     rig.instance.shutdown("mesh: test cleanup", 0);
     ro_rig.instance.shutdown("mesh: test cleanup", 0);
 }
+
+/// A connection's loop asks how long to wait for a frame.  A reply held for
+/// pacing shortens that to when it falls due, and nothing held leaves the
+/// whole wait: a paced client is answered when its wait is up, not when the
+/// loop's idle read happens to end.
+#[test]
+fn a_held_reply_tells_the_connection_loop_when_to_wake() {
+    let _serial = serial();
+    // 10 kB/s with a 100-byte burst: a second 80-byte write right after the
+    // first is held 6 ms.
+    let mut cfg = PolicyConfig::base(WIDE_UID);
+    cfg.quota = quota_file_profile(10_000, 100, false);
+    let rig = Rig::with_components(
+        TestAuthority::new(107),
+        &cfg,
+        ExportMode::ReadWrite,
+        TelemetryMode::None,
+        Arc::new(PrincipalMeterTable::new()),
+        Some(new_hub()),
+    );
+    let conn = rig.instance.begin_accept().expect("accept");
+    let token = [0x9d; 32];
+    let (mut client, conn, _) = admit_with_vfs(
+        &rig,
+        conn,
+        &CredentialSpec::direct(6801).with_peer(0xd5),
+        token,
+        0,
+        leased_simple_vfs(),
+    );
+    let root = attach_walk(&rig, conn, &mut client, token);
+    let w = walk(&rig, conn, &mut client, 2, 1, root, 2, &[b"file"]);
+    assert!(matches!(w.msg, Msg::Rwalk { .. }));
+    let o = open_fid(&rig, conn, &mut client, 3, 2, w.handle, ORDWR as u8);
+    assert!(matches!(o.msg, Msg::Ropen { .. }));
+    assert_eq!(rig.instance.deferred_wait_ms(conn, 0), None, "nothing is held");
+
+    let w1 = rpc(
+        &rig,
+        conn,
+        &mut client,
+        wire::TWRITE,
+        4,
+        o.handle,
+        &Exts::default(),
+        &Msg::Twrite { fid: 2, offset: 0, data: vec![b'A'; 80] },
+        0,
+    );
+    assert!(matches!(w1.msg, Msg::Rwrite { count: 80 }));
+    assert_eq!(rig.instance.deferred_wait_ms(conn, 0), None, "an answered write holds nothing");
+
+    let w2 = rpc_replies(
+        &rig,
+        conn,
+        &mut client,
+        wire::TWRITE,
+        5,
+        o.handle,
+        &Exts::default(),
+        &Msg::Twrite { fid: 2, offset: 0, data: vec![b'B'; 80] },
+        0,
+    );
+    assert!(w2.is_empty(), "the second write is held for pacing");
+    assert_eq!(rig.instance.deferred_wait_ms(conn, 0), Some(6), "six milliseconds until it is due");
+    assert_eq!(rig.instance.deferred_wait_ms(conn, 4), Some(2));
+    assert_eq!(rig.instance.deferred_wait_ms(conn, 6), Some(0), "due: the next read gives way");
+    assert_eq!(rig.instance.deferred_wait_ms(conn, 9), Some(0), "past due: no negative wait");
+
+    assert!(rig.instance.step_deferred(conn, 5).expect("nothing due yet").is_empty());
+    assert_eq!(rig.instance.step_deferred(conn, 6).expect("the due reply").len(), 1);
+    assert_eq!(rig.instance.deferred_wait_ms(conn, 6), None, "answered: nothing is held");
+    rig.instance.shutdown("mesh: test cleanup", 0);
+}

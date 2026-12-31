@@ -3791,6 +3791,30 @@ impl ExportInstance {
         Ok(replies)
     }
 
+    /// Whole milliseconds until the connection's earliest held reply is
+    /// ready, counted from `now_ms`: the wait its loop gives its read.  A
+    /// reply is answered at a whole millisecond, so the count rounds up to
+    /// the next one.  `None` when nothing is held or the connection is gone.
+    #[doc(hidden)]
+    pub fn deferred_wait_ms(&self, connection_id: u32, now_ms: u64) -> Option<u64> {
+        let session = {
+            let node = LockNode::new();
+            let active = self.active.lock(&node);
+            let slot = active.map.get(&connection_id).cloned()?;
+            let guard = slot.lock(&node);
+            let record = guard.as_ref()?;
+            if record.closed || record.fenced {
+                return None;
+            }
+            Arc::clone(&record.session)
+        };
+        let node = LockNode::new();
+        let guard = session.lock(&node);
+        let ready_ns = guard.as_ref()?.next_ready_ns()?;
+        let now_ns = crate::clock::ms_to_ns_checked(now_ms).unwrap_or(u64::MAX);
+        Some((ready_ns.saturating_sub(now_ns) + 999_999) / 1_000_000)
+    }
+
     /// Drive paced deferred replies for one connection without requiring a
     /// new inbound packet (read-timeout/idle emission).
     pub fn step_deferred(
@@ -4823,16 +4847,30 @@ impl ExportInstance {
 /// had arrived.
 const STALLED: &str = "mesh: read stalled";
 
-/// Read one length-prefixed frame.  `timeout_ms` bounds the wait for the
-/// frame's first byte, and `mesh: read timeout` is returned only there: both
-/// callers take that error as "nothing arrived" and read again, so the stream
-/// has to be at a frame boundary when it is returned.  Once a byte is in hand
-/// the frame is read to its end, with `timeout_ms` more for the rest; a peer
-/// that stops halfway gets [`STALLED`].
+/// Read one length-prefixed frame, the same wait for its first byte and for
+/// its rest (see [`read_frame_idle`]).
 fn read_frame_timeout(
     io: &mut dyn MntIo,
     msize: u32,
     timeout_ms: u64,
+) -> core::result::Result<Vec<u8>, &'static str> {
+    read_frame_idle(io, msize, timeout_ms, timeout_ms)
+}
+
+/// Read one length-prefixed frame.  `idle_ms` bounds the wait for the
+/// frame's first byte, in reads no longer than the time left to it, and
+/// `mesh: read timeout` is returned only there: both callers take that error
+/// as "nothing arrived" and read again, so the stream has to be at a frame
+/// boundary when it is returned.  Once a byte is in hand the frame is read
+/// to its end, with `rest_ms` for the rest; a peer that stops halfway gets
+/// [`STALLED`].  The two waits are apart because a caller with a reason to
+/// wake early (a reply falling due) shortens only the first: a frame that
+/// has begun is finished at its own pace.
+fn read_frame_idle(
+    io: &mut dyn MntIo,
+    msize: u32,
+    idle_ms: u64,
+    rest_ms: u64,
 ) -> core::result::Result<Vec<u8>, &'static str> {
     let mut prefix = [0u8; 4];
     let start = clock::now_ms();
@@ -4840,17 +4878,23 @@ fn read_frame_timeout(
     let mut rest_deadline = u64::MAX;
     while read < prefix.len() {
         if read == 0 {
-            if clock::now_ms().saturating_sub(start) > timeout_ms {
+            if clock::now_ms().saturating_sub(start) > idle_ms {
                 return Err("mesh: read timeout");
             }
         } else if clock::now_ms() > rest_deadline {
             return Err(STALLED);
         }
-        match io.read_deadline(&mut prefix[read..], 100) {
+        let now = clock::now_ms();
+        let wait = if read == 0 {
+            start.saturating_add(idle_ms).saturating_sub(now).clamp(1, 100)
+        } else {
+            100
+        };
+        match io.read_deadline(&mut prefix[read..], wait) {
             Ok(0) => return Err(DENIED),
             Ok(n) => {
                 if read == 0 {
-                    rest_deadline = clock::now_ms().saturating_add(timeout_ms);
+                    rest_deadline = now.saturating_add(rest_ms);
                 }
                 read += n as usize;
             }
@@ -5565,6 +5609,9 @@ fn write_connection_frames(
     true
 }
 
+/// How long a connection's read waits for a frame when no reply is due.
+const IDLE_READ_MS: u64 = 1000;
+
 fn run_connection_loop(instance: &Arc<ExportInstance>, connection_id: u32) {
     loop {
         let now_ms = clock::now_ms();
@@ -5596,10 +5643,20 @@ fn run_connection_loop(instance: &Arc<ExportInstance>, connection_id: u32) {
             return;
         }
         let Some(io_r) = io_r else { return };
+        // A reply held for pacing wakes the read when it falls due; with none
+        // held, the read idles for its whole wait.
+        let idle_ms = instance
+            .deferred_wait_ms(connection_id, now_ms)
+            .map_or(IDLE_READ_MS, |wait| wait.min(IDLE_READ_MS));
         let frame = {
             let node = LockNode::new();
             let mut reader = io_r.lock(&node);
-            read_frame_timeout(&mut **reader, crate::devmnt::DEFAULT_MSIZE, 1000)
+            read_frame_idle(
+                &mut **reader,
+                crate::devmnt::DEFAULT_MSIZE,
+                idle_ms,
+                IDLE_READ_MS,
+            )
         };
         let mut frame = match frame {
             Ok(frame) => frame,
@@ -6366,26 +6423,44 @@ mod tests {
     const FRAME_MSIZE: u32 = crate::devmnt::DEFAULT_MSIZE;
 
     /// The discovery gate's red (2026-12-30): the client's walk reached the
-    /// exporter 34 ms after the reader's second idle deadline and before the
-    /// read crossing it ended.  The reader consumed the prefix, then reported
-    /// `mesh: read timeout`; the loop read on from inside the frame, refused
-    /// it, and closed the mounted connection.
+    /// exporter 34 ms after the reader's idle deadline.  The reader answers
+    /// its timeout at a frame boundary, a millisecond past the deadline and
+    /// with nothing consumed; the loop steps what is due and reads again, and
+    /// the frame is read whole.  (The reader it replaced consumed the prefix
+    /// inside the read that crossed the deadline, then reported `mesh: read
+    /// timeout`; the loop read on from inside the frame, refused it, and
+    /// closed the mounted connection.)
     #[test]
     fn a_frame_arriving_after_the_idle_deadline_is_read_whole() {
         crate::smp::test_hooks::set_ticks(5_000);
         let frame = sealed_frame(91);
         let mut wire = Wire::new(&[(5_000 + 1_034, &frame)]);
-        let got = read_frame_timeout(&mut wire, FRAME_MSIZE, 1000).expect("the frame is read");
+        assert_eq!(
+            read_frame_idle(&mut wire, FRAME_MSIZE, 1000, 1000),
+            Err("mesh: read timeout")
+        );
+        assert_eq!(
+            crate::clock::now_ms(),
+            5_000 + 1_001,
+            "the deadline, to the millisecond past it"
+        );
+        assert_eq!(wire.schedule.len(), 1, "nothing of the frame was consumed");
+        let got = read_frame_idle(&mut wire, FRAME_MSIZE, 1000, 1000).expect("the frame is read");
         assert_eq!(got, frame);
         assert!(wire.schedule.is_empty());
     }
 
     #[test]
-    fn a_frame_whose_prefix_straddles_the_idle_deadline_is_read_whole() {
+    fn a_frame_in_two_parts_after_the_idle_deadline_is_read_whole() {
         crate::smp::test_hooks::set_ticks(5_000);
         let frame = sealed_frame(91);
         let mut wire = Wire::new(&[(5_000 + 1_034, &frame[..1]), (5_000 + 1_250, &frame[1..])]);
-        let got = read_frame_timeout(&mut wire, FRAME_MSIZE, 1000).expect("the frame is read");
+        assert_eq!(
+            read_frame_idle(&mut wire, FRAME_MSIZE, 1000, 1000),
+            Err("mesh: read timeout")
+        );
+        assert_eq!(wire.schedule.len(), 2, "the prefix is left whole for the next read");
+        let got = read_frame_idle(&mut wire, FRAME_MSIZE, 1000, 1000).expect("the frame is read");
         assert_eq!(got, frame);
         assert_eq!(crate::clock::now_ms(), 5_000 + 1_250);
     }
@@ -6398,11 +6473,42 @@ mod tests {
             read_frame_timeout(&mut wire, FRAME_MSIZE, 1000),
             Err("mesh: read timeout")
         );
-        assert_eq!(crate::clock::now_ms(), 9_000 + 1_100, "ten empty reads, then the deadline");
+        assert_eq!(
+            crate::clock::now_ms(),
+            9_000 + 1_001,
+            "nine reads of 100 ms, one of the millisecond left, then the deadline"
+        );
         // Nothing was consumed: the next frame reads whole from its first byte.
         let frame = sealed_frame(97);
-        wire.schedule.push_back((9_000 + 1_100, frame.clone()));
+        wire.schedule.push_back((9_000 + 1_001, frame.clone()));
         assert_eq!(read_frame_timeout(&mut wire, FRAME_MSIZE, 1000), Ok(frame));
+    }
+
+    /// A caller with a reply falling due shortens the idle wait, and the
+    /// reader keeps to it: the timeout comes a millisecond past that wait,
+    /// not at the end of a 100 ms read.
+    #[test]
+    fn a_short_idle_wait_ends_at_its_deadline() {
+        crate::smp::test_hooks::set_ticks(3_000);
+        let mut wire = Wire::new(&[]);
+        assert_eq!(
+            read_frame_idle(&mut wire, FRAME_MSIZE, 6, 1000),
+            Err("mesh: read timeout")
+        );
+        assert_eq!(crate::clock::now_ms(), 3_000 + 7, "six milliseconds, and the one past them");
+    }
+
+    /// A frame that begins inside a short idle wait is finished in its own
+    /// time: the wait for its rest is the caller's, not what is left of the
+    /// idle wait.
+    #[test]
+    fn a_frame_begun_in_a_short_idle_wait_gets_the_whole_wait_again() {
+        crate::smp::test_hooks::set_ticks(0);
+        let frame = sealed_frame(400);
+        let mut wire = Wire::new(&[(3, &frame[..200]), (500, &frame[200..])]);
+        let got = read_frame_idle(&mut wire, FRAME_MSIZE, 6, 1000).expect("the frame is read");
+        assert_eq!(got, frame);
+        assert_eq!(crate::clock::now_ms(), 500);
     }
 
     #[test]

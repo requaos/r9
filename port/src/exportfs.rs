@@ -3266,6 +3266,17 @@ impl ExportSession {
         self.deferred.len()
     }
 
+    /// The earliest instant at which [`Self::poll_deferred`] would answer one
+    /// of this session's deferred requests: the time it falls due, or its
+    /// deadline where that comes first.  `None` when nothing is deferred.
+    #[doc(hidden)]
+    pub fn next_ready_ns(&self) -> Option<u64> {
+        self.deferred
+            .values()
+            .map(|entry| entry.due_ns.min(entry.deadline_ns.unwrap_or(u64::MAX)))
+            .min()
+    }
+
     /// Cancel and roll back every deferred request (connection teardown).
     #[doc(hidden)]
     pub fn cancel_deferred(&mut self, now: u64) {
