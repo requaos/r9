@@ -122,6 +122,14 @@ cp "$R9_DTB_SRC" "$R9_DTB"
 chmod u+w "$R9_DTB"
 fdtput -t s "$R9_DTB" /chosen bootargs "debug=proc" \
     || err "fdtput bootargs failed"
+SIZE=$(wc -c < "$R9_INITRD" | tr -d ' ')
+START=$((0x48000000)); END=$((START + SIZE))
+fdtput -t x "$R9_DTB" /chosen linux,initrd-start \
+    "$(printf '0x%x' $((START >> 32)))" "$(printf '0x%x' $((START & 0xffffffff)))" \
+    || err "fdtput initrd-start failed"
+fdtput -t x "$R9_DTB" /chosen linux,initrd-end \
+    "$(printf '0x%x' $((END >> 32)))" "$(printf '0x%x' $((END & 0xffffffff)))" \
+    || err "fdtput initrd-end failed"
 
 echo "== step 2/5: building host fossilsrv and formatting the base Fossil image"
 CARGO_TARGET_DIR="$WORK/host-target" cargo build --quiet --manifest-path "$R9_ROOT/sys/src/libstd_r9/examples/fossilsrv/Cargo.toml" \
