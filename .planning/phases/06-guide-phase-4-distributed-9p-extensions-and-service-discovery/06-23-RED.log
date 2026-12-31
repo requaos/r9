@@ -1,0 +1,519 @@
+# 06-23 RED evidence — baseline 58289e55 (exec/06-23-tests)
+
+Date: 2026-12-31T06:38:15Z
+Base commit: 58289e55f288455e040a0dd2aca0165d087814dd
+Worktree: /private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-23-tests
+
+## Baseline source probe (fenced-only certified server offer / legacy client transport)
+$ git show 58289e55:port/src/mesh/certified.rs | sed -n "3455,3464p"
+            quota_table,
+        };
+        let mut driver = ServerBootstrapDriver::segmented_with_feature_policy(
+            epoch,
+            Default::default(),
+            self.config.user_bytes(),
+            crate::features::ServerFeaturePolicy {
+                supported: crate::features::FEAT_BURST_FENCED_WRITES,
+            },
+        );
+
+$ git show 58289e55:port/src/aead_loop/certified.rs | sed -n "24,59p"
+pub(crate) fn complete_certified(
+    io_r: Box<dyn MntIo>,
+    io_w: Box<dyn MntIo>,
+    agent: Rpc<impl FnMut(&[u8]) -> core::result::Result<Vec<u8>, alloc::string::String>>,
+    profile: &str,
+    user: &[u8],
+    offer: u32,
+) -> Result<CompletedCertified> {
+    let policy = FeaturePolicy {
+        offer: FEAT_BURST_FENCED_WRITES,
+        required: 0,
+    };
+    let Negotiated::Aead(handoff) =
+        Mnt::negotiate_dialect_with_policy(io_r, io_w, offer, Dialect::Aead, policy)?
+    else {
+        return Err("mesh: certified dialect refused");
+    };
+    let msize = handoff.msize;
+    let features = handoff.negotiated_features();
+    let epoch = rversion_epoch(&handoff.rversion)?;
+    if msize < 256 || epoch == 0 {
+        return Err("mesh: invalid certified version");
+    }
+    // An empty user asks for the canonical current mapped user; there is no
+    // hardcoded default identity.
+    let user = if user.is_empty() {
+        crate::devcons::current_user()?
+    } else {
+        user.to_vec()
+    };
+    if !mapped_user_ok(&user) {
+        return Err("mesh: invalid mapped user");
+    }
+    let (mut handshake, mut r, mut w) =
+        handoff.into_handshake(Role::Client, TransportConfig::legacy(msize));
+    let (pending, first) = agent.client(profile).map_err(|_| "mesh: protected client refused")?;
+
+## Baseline behavioral probe: temporary certificate/multipath probe (pre-final test file)
+$ cargo test -p port --test certified_multipath   # temporary probe using only existing APIs
+   Compiling typenum v1.20.1
+   Compiling version_check v0.9.5
+   Compiling proc-macro2 v1.0.101
+   Compiling unicode-ident v1.0.19
+   Compiling cfg-if v1.0.5
+   Compiling libc v0.2.191
+   Compiling semver v1.0.28
+   Compiling cmov v0.5.4
+   Compiling platforms v3.12.0
+   Compiling find-msvc-tools v0.1.15
+   Compiling shlex v2.0.1
+   Compiling subtle v2.6.1
+   Compiling signature v2.2.0
+   Compiling arrayvec v0.7.8
+   Compiling constant_time_eq v0.4.2
+   Compiling rand_core v0.6.4
+   Compiling ds v0.1.0 (/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-23-tests/ds)
+   Compiling heapless v0.9.3
+   Compiling ctutils v0.4.8
+   Compiling cc v1.11.3
+   Compiling ed25519 v2.2.3
+   Compiling byteorder v1.5.0
+   Compiling smoltcp v0.14.0
+   Compiling stable_deref_trait v1.2.1
+   Compiling managed v0.8.0
+   Compiling adler2 v2.0.1
+   Compiling bitflags v1.3.2
+   Compiling rustc_version v0.4.1
+   Compiling hash32 v0.3.1
+   Compiling generic-array v0.14.7
+   Compiling miniz_oxide v0.9.1
+   Compiling bitflags v2.9.4
+   Compiling hybrid-array v0.4.15
+   Compiling r9-identity-transport v0.1.0 (/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-23-tests/sys/src/lib/r9-identity-transport)
+   Compiling curve25519-dalek v4.1.2
+   Compiling block-buffer v0.12.1
+   Compiling crypto-common v0.2.2
+   Compiling inout v0.2.6
+   Compiling quote v1.0.40
+   Compiling syn v2.0.106
+   Compiling blake3 v1.8.7
+   Compiling digest v0.11.3
+   Compiling cpufeatures v0.2.17
+   Compiling cipher v0.5.2
+   Compiling cpufeatures v0.3.1
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling digest v0.10.7
+   Compiling hmac v0.13.0
+   Compiling sha2 v0.11.1
+   Compiling chacha20 v0.10.2
+   Compiling sha2 v0.10.9
+   Compiling hkdf v0.13.0
+   Compiling zeroize_derive v1.5.0
+   Compiling zeroize v1.9.2
+   Compiling ed25519-dalek v2.1.1
+   Compiling x25519-dalek v2.0.1
+   Compiling crypto v0.1.0 (/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-23-tests/crypto)
+   Compiling r9-rbac v0.1.0 (/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-23-tests/sys/src/lib/r9-rbac)
+   Compiling r9-identity-store v0.1.0 (/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-23-tests/sys/src/lib/r9-identity-store)
+   Compiling port v0.1.0 (/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-23-tests/port)
+warning: unused imports: `ExportSession` and `ServerBootstrapDriver`
+  --> port/src/mesh.rs:31:23
+   |
+31 | use crate::exportfs::{ExportSession, RbacPolicyHandle, ServerBootstrapDriver};
+   |                       ^^^^^^^^^^^^^                    ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> port/src/aead_loop.rs:2531:9
+     |
+2531 |     let mut client = ClientSealed::new(
+     |         ----^^^^^^
+     |         |
+     |         help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `wrap_sealed` is never used
+    --> port/src/aead_loop.rs:2507:4
+     |
+2507 | fn wrap_sealed(
+     |    ^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `attach_path` is never used
+   --> port/src/exportfs.rs:421:4
+    |
+421 | fn attach_path(aname: &[u8]) -> Vec<u8> {
+    |    ^^^^^^^^^^^
+
+warning: methods `child_scope` and `scope_quota` are never used
+    --> port/src/exportfs.rs:3679:8
+     |
+1980 | impl ExportSession {
+     | ------------------ methods in this implementation
+...
+3679 |     fn child_scope(&self, parent: u16, name: &[u8]) -> u16 {
+     |        ^^^^^^^^^^^
+...
+3687 |     fn scope_quota(
+     |        ^^^^^^^^^^^
+
+warning: function `reply_volatility` is never used
+    --> port/src/exportfs.rs:6445:15
+     |
+6445 | pub(crate) fn reply_volatility<'a>(
+     |               ^^^^^^^^^^^^^^^^
+
+warning: static `STATS_QUOTA_TABLE` is never used
+   --> port/src/mesh.rs:469:8
+    |
+469 | static STATS_QUOTA_TABLE: Lock<Option<Arc<PrincipalMeterTable>>> =
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: function `stats_quota_table` is never used
+   --> port/src/mesh.rs:472:4
+    |
+472 | fn stats_quota_table() -> Arc<PrincipalMeterTable> {
+    |    ^^^^^^^^^^^^^^^^^
+
+warning: function `stats_register_from_session` is never used
+   --> port/src/mesh.rs:483:4
+    |
+483 | fn stats_register_from_session(
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `StatsRowGuard` is never constructed
+   --> port/src/mesh.rs:505:8
+    |
+505 | struct StatsRowGuard {
+    |        ^^^^^^^^^^^^^
+
+warning: static `NEXT_CLIENT_ID` is never used
+    --> port/src/mesh.rs:2029:8
+     |
+2029 | static NEXT_CLIENT_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+     |        ^^^^^^^^^^^^^^
+
+warning: function `read_frame` is never used
+    --> port/src/mesh.rs:2283:4
+     |
+2283 | fn read_frame(io: &mut dyn MntIo, msize: u32) -> Result<Vec<u8>> {
+     |    ^^^^^^^^^^
+
+warning: function `read_exact` is never used
+    --> port/src/mesh.rs:2296:4
+     |
+2296 | fn read_exact(io: &mut dyn MntIo, buf: &mut [u8]) -> Result<()> {
+     |    ^^^^^^^^^^
+
+warning: function `write_frame` is never used
+    --> port/src/mesh.rs:2308:4
+     |
+2308 | fn write_frame(io: &mut dyn MntIo, frame: &[u8]) -> Result<()> {
+     |    ^^^^^^^^^^^
+
+warning: `port` (lib) generated 14 warnings (run `cargo fix --lib -p port` to apply 2 suggestions)
+    Finished `test` profile [optimized + debuginfo] target(s) in 39.25s
+     Running tests/certified_multipath.rs (target/debug/deps/certified_multipath-80af919e1d0f917c)
+
+running 2 tests
+test baseline_datagram_probe ... FAILED
+test baseline_certified_offer_probe ... FAILED
+
+failures:
+
+---- baseline_datagram_probe stdout ----
+
+thread 'baseline_datagram_probe' (614209) panicked at port/tests/certified_multipath.rs:20:5:
+baseline default transport is reliable ordered TCP-like, not datagram_mesh
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- baseline_certified_offer_probe stdout ----
+
+thread 'baseline_certified_offer_probe' (614208) panicked at port/tests/certified_multipath.rs:15:5:
+assertion `left == right` failed: baseline default server offer is not the frozen 0x27 certified offer
+  left: 0
+ right: 39
+
+
+failures:
+    baseline_certified_offer_probe
+    baseline_datagram_probe
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p port --test certified_multipath`
+
+## Baseline existing pins (must stay green before implementation branches)
+$ cargo test -p port --test aead_p2_multipath --test certified_export_parity
+warning: unused imports: `ExportSession` and `ServerBootstrapDriver`
+  --> port/src/mesh.rs:31:23
+   |
+31 | use crate::exportfs::{ExportSession, RbacPolicyHandle, ServerBootstrapDriver};
+   |                       ^^^^^^^^^^^^^                    ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> port/src/aead_loop.rs:2531:9
+     |
+2531 |     let mut client = ClientSealed::new(
+     |         ----^^^^^^
+     |         |
+     |         help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `wrap_sealed` is never used
+    --> port/src/aead_loop.rs:2507:4
+     |
+2507 | fn wrap_sealed(
+     |    ^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `attach_path` is never used
+   --> port/src/exportfs.rs:421:4
+    |
+421 | fn attach_path(aname: &[u8]) -> Vec<u8> {
+    |    ^^^^^^^^^^^
+
+warning: methods `child_scope` and `scope_quota` are never used
+    --> port/src/exportfs.rs:3679:8
+     |
+1980 | impl ExportSession {
+     | ------------------ methods in this implementation
+...
+3679 |     fn child_scope(&self, parent: u16, name: &[u8]) -> u16 {
+     |        ^^^^^^^^^^^
+...
+3687 |     fn scope_quota(
+     |        ^^^^^^^^^^^
+
+warning: function `reply_volatility` is never used
+    --> port/src/exportfs.rs:6445:15
+     |
+6445 | pub(crate) fn reply_volatility<'a>(
+     |               ^^^^^^^^^^^^^^^^
+
+warning: static `STATS_QUOTA_TABLE` is never used
+   --> port/src/mesh.rs:469:8
+    |
+469 | static STATS_QUOTA_TABLE: Lock<Option<Arc<PrincipalMeterTable>>> =
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: function `stats_quota_table` is never used
+   --> port/src/mesh.rs:472:4
+    |
+472 | fn stats_quota_table() -> Arc<PrincipalMeterTable> {
+    |    ^^^^^^^^^^^^^^^^^
+
+warning: function `stats_register_from_session` is never used
+   --> port/src/mesh.rs:483:4
+    |
+483 | fn stats_register_from_session(
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `StatsRowGuard` is never constructed
+   --> port/src/mesh.rs:505:8
+    |
+505 | struct StatsRowGuard {
+    |        ^^^^^^^^^^^^^
+
+warning: static `NEXT_CLIENT_ID` is never used
+    --> port/src/mesh.rs:2029:8
+     |
+2029 | static NEXT_CLIENT_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+     |        ^^^^^^^^^^^^^^
+
+warning: function `read_frame` is never used
+    --> port/src/mesh.rs:2283:4
+     |
+2283 | fn read_frame(io: &mut dyn MntIo, msize: u32) -> Result<Vec<u8>> {
+     |    ^^^^^^^^^^
+
+warning: function `read_exact` is never used
+    --> port/src/mesh.rs:2296:4
+     |
+2296 | fn read_exact(io: &mut dyn MntIo, buf: &mut [u8]) -> Result<()> {
+     |    ^^^^^^^^^^
+
+warning: function `write_frame` is never used
+    --> port/src/mesh.rs:2308:4
+     |
+2308 | fn write_frame(io: &mut dyn MntIo, frame: &[u8]) -> Result<()> {
+     |    ^^^^^^^^^^^
+
+warning: `port` (lib) generated 14 warnings (run `cargo fix --lib -p port` to apply 2 suggestions)
+   Compiling port v0.1.0 (/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-23-tests/port)
+    Finished `test` profile [optimized + debuginfo] target(s) in 7.58s
+     Running tests/aead_p2_multipath.rs (target/debug/deps/aead_p2_multipath-8b2f50e4639145c4)
+
+running 9 tests
+test aead_p2_route_health_updates_mesh_replica_health_without_reclaim ... ok
+test aead_transport_route_failover_replays_identical_inner_packet ... ok
+test aead_transport_path_epoch_changes_only_on_rekey ... ok
+test aead_transport_multipath_one_outstanding_per_stream ... ok
+test aead_transport_multipath_vertical_tracer_two_streams ... ok
+test aead_p2_concurrent_client_and_exportfs_fixtures ... ok
+test aead_transport_multipath_respects_global_replay_and_byte_windows ... ok
+test aead_transport_multipath_striping_and_route_failover ... ok
+test aead_p2_main_integration_multipath_eight_streams ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/certified_export_parity.rs (target/debug/deps/certified_export_parity-d118215b76ae5fdd)
+
+running 29 tests
+test create_uses_full_perm_and_child_scope_permissions ... ok
+test directory_reads_offsets_and_mutations ... ok
+test export_control_rejects_missing_duplicate_misplaced_unknown_extra_and_side_effects ... ok
+test denied_runtime_unknown_and_reconstructed_chains_fail_closed_without_effects ... ok
+test duplicate_fid_and_failed_walk_create_remove_cleanup ... ok
+test export_control_requires_explicit_root_and_ordered_options ... ok
+test lease_conflicted_otrunc_leaves_bytes_unchanged ... ok
+test export_root_slash_and_arbitrary_nested_tree_resolve_under_mapped_user ... ok
+test namespace_blueprint_blocks_synthetic_mesh_ctl_and_control_device_mutations ... ok
+test mutation_permissions_write_create_remove_wstat_and_denials ... ok
+test leases_require_shared_and_exclusive_bits ... ok
+test export_rejects_missing_nonexistent_file_and_escape_roots ... ok
+test wstat_parses_record_and_rejects_escape_root_rename_and_owner_denial ... ok
+test namespace_blueprint_reconstructs_bind_device_and_union_under_mapped_user ... ok
+test same_qid_fids_keep_independent_modes_formats_offsets_and_leases ... ok
+test special_paths_recheck_certified_before_effect ... ok
+test namespace_blueprint_rejects_unproven_devmnt_and_never_reuses_fids ... ok
+test namespace_blueprint_isolated_from_live_bind_unmount ... ok
+test stream_permissions_offsets_resume_and_volatility_classes ... ok
+test stream_requires_directional_permission_and_stream ... ok
+test sync_requires_write_and_fenced_sync_requires_current_lease_write ... ok
+test telemetry_mesh_registers_owner_and_is_read_only_under_export_policy ... ok
+test telemetry_mutation_paths_refuse_and_no_synthetic_ctl ... ok
+test telemetry_none_never_shadows_real_net_mesh ... ok
+test tstat_requires_stat_exec_open_requires_exec_only ... ok
+test writable_file_create_write_append_truncate_rename_remove_and_sync_roundtrip ... ok
+test union_mcreate_and_union_traversal_order ... ok
+test write_checks_offset_length_overflow_short_write_and_directory_refusal ... ok
+test remove_orclose_never_double_removes ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+## Final RED: certified_multipath.rs fails to compile against baseline (missing new frozen APIs)
+$ cargo test -p port --test certified_multipath
+    Blocking waiting for file lock on package cache
+warning: unused imports: `ExportSession` and `ServerBootstrapDriver`
+  --> port/src/mesh.rs:31:23
+   |
+31 | use crate::exportfs::{ExportSession, RbacPolicyHandle, ServerBootstrapDriver};
+   |                       ^^^^^^^^^^^^^                    ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> port/src/aead_loop.rs:2531:9
+     |
+2531 |     let mut client = ClientSealed::new(
+     |         ----^^^^^^
+     |         |
+     |         help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `wrap_sealed` is never used
+    --> port/src/aead_loop.rs:2507:4
+     |
+2507 | fn wrap_sealed(
+     |    ^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `attach_path` is never used
+   --> port/src/exportfs.rs:421:4
+    |
+421 | fn attach_path(aname: &[u8]) -> Vec<u8> {
+    |    ^^^^^^^^^^^
+
+warning: methods `child_scope` and `scope_quota` are never used
+    --> port/src/exportfs.rs:3679:8
+     |
+1980 | impl ExportSession {
+     | ------------------ methods in this implementation
+...
+3679 |     fn child_scope(&self, parent: u16, name: &[u8]) -> u16 {
+     |        ^^^^^^^^^^^
+...
+3687 |     fn scope_quota(
+     |        ^^^^^^^^^^^
+
+warning: function `reply_volatility` is never used
+    --> port/src/exportfs.rs:6445:15
+     |
+6445 | pub(crate) fn reply_volatility<'a>(
+     |               ^^^^^^^^^^^^^^^^
+
+warning: static `STATS_QUOTA_TABLE` is never used
+   --> port/src/mesh.rs:469:8
+    |
+469 | static STATS_QUOTA_TABLE: Lock<Option<Arc<PrincipalMeterTable>>> =
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: function `stats_quota_table` is never used
+   --> port/src/mesh.rs:472:4
+    |
+472 | fn stats_quota_table() -> Arc<PrincipalMeterTable> {
+    |    ^^^^^^^^^^^^^^^^^
+
+warning: function `stats_register_from_session` is never used
+   --> port/src/mesh.rs:483:4
+    |
+483 | fn stats_register_from_session(
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `StatsRowGuard` is never constructed
+   --> port/src/mesh.rs:505:8
+    |
+505 | struct StatsRowGuard {
+    |        ^^^^^^^^^^^^^
+
+warning: static `NEXT_CLIENT_ID` is never used
+    --> port/src/mesh.rs:2029:8
+     |
+2029 | static NEXT_CLIENT_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+     |        ^^^^^^^^^^^^^^
+
+warning: function `read_frame` is never used
+    --> port/src/mesh.rs:2283:4
+     |
+2283 | fn read_frame(io: &mut dyn MntIo, msize: u32) -> Result<Vec<u8>> {
+     |    ^^^^^^^^^^
+
+warning: function `read_exact` is never used
+    --> port/src/mesh.rs:2296:4
+     |
+2296 | fn read_exact(io: &mut dyn MntIo, buf: &mut [u8]) -> Result<()> {
+     |    ^^^^^^^^^^
+
+warning: function `write_frame` is never used
+    --> port/src/mesh.rs:2308:4
+     |
+2308 | fn write_frame(io: &mut dyn MntIo, frame: &[u8]) -> Result<()> {
+     |    ^^^^^^^^^^^
+
+warning: `port` (lib) generated 14 warnings (run `cargo fix --lib -p port` to apply 2 suggestions)
+   Compiling port v0.1.0 (/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-23-tests/port)
+error[E0432]: unresolved imports `port::features::CERTIFIED_SERVER_FEATURES`, `port::features::certified_client_policy`, `port::features::validate_certified_multipath`
+  --> port/tests/certified_multipath.rs:43:5
+   |
+43 |     CERTIFIED_SERVER_FEATURES, FEAT_BURST_FENCED_WRITES, FEAT_DATAGRAM_WINDOW, FEAT_MULTIPATH,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^ no `CERTIFIED_SERVER_FEATURES` in `features`
+44 |     FEAT_SACK_NACK, FeatureMask, FeaturePolicyError, ServerFeaturePolicy, certified_client_policy,
+   |                                                                           ^^^^^^^^^^^^^^^^^^^^^^^ no `certified_client_policy` in `features`
+45 |     dependency_closure, negotiate, validate_certified_multipath,
+   |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `validate_certified_multipath` in `features`
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `port` (test "certified_multipath") due to 1 previous error
