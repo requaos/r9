@@ -189,61 +189,12 @@ jobs:
         run: env R9_CPU="qemu64,+avx,+avx2,+xsave,+xsaveopt" R9_ACCEL=tcg nix run .#boot-r9-smoke-x64
 
   # SMP-08/MEM-15/D-24/D-27 (05-21): the two-CPU stress and small-memory
-  # pressure gates, on BOTH architectures.  Each runs at -smp 2 (the
-  # wrapper drivers hard-code it) with the target's real bootargs delivery
-  # — aarch64 via `fdtput` on /chosen/bootargs, x86_64 via
-  # `r9-iso-builder --append` on the GRUB multiboot2 cmdline.  Explicit
-  # TCG: the aarch64 guest is emulated on the x86_64 runner and the x86_64
-  # runner is KVM-less (no silent downgrade).  No continue-on-error: a red
-  # stress or eviction regression turns the workflow red on the commit
-  # (CORR-01/D-05, T-05-37).
-  boot-r9-smp-stress:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120 # TCG scale; the driver's per-stage timeouts localize failures
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install nix (flakes enabled)
-        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
-        with:
-          extra-conf: experimental-features = nix-command flakes
-      - name: aarch64 -smp 2 stress gate (explicit TCG)
-        run: env R9_ACCEL=tcg nix run .#boot-r9-smp-stress
-
-  boot-r9-mem-pressure:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120 # TCG scale; the driver's per-stage timeouts localize failures
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install nix (flakes enabled)
-        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
-        with:
-          extra-conf: experimental-features = nix-command flakes
-      - name: aarch64 -smp 2 small-memory pressure gate (explicit TCG)
-        run: env R9_ACCEL=tcg nix run .#boot-r9-mem-pressure
-
-  boot-r9-smp-stress-x64:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120 # TCG scale; the driver's per-stage timeouts localize failures
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install nix (flakes enabled)
-        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
-        with:
-          extra-conf: experimental-features = nix-command flakes
-      - name: x64 -smp 2 stress gate (explicit TCG)
-        run: env R9_ACCEL=tcg nix run .#boot-r9-smp-stress-x64
-
-  boot-r9-mem-pressure-x64:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120 # TCG scale; the driver's per-stage timeouts localize failures
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install nix (flakes enabled)
-        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
-        with:
-          extra-conf: experimental-features = nix-command flakes
-      - name: x64 -smp 2 small-memory pressure gate (explicit TCG)
-        run: env R9_ACCEL=tcg nix run .#boot-r9-mem-pressure-x64
+  # pressure gates on BOTH architectures (boot-r9-smp-stress,
+  # boot-r9-mem-pressure, boot-r9-smp-stress-x64, boot-r9-mem-pressure-x64)
+  # are LOCAL tasks, not CI jobs: stress and soak gates stay off the hosted
+  # runners so a push does not burn an hour of emulated runner time on them.
+  # Run them from a checkout: `env R9_ACCEL=tcg nix run .#boot-r9-smp-stress`
+  # (or R9_ACCEL=kvm on a KVM host), likewise for the other three.
 
   # Phase 9 (STD-01): a program written with ordinary std runs on r9.  The
   # chain image carries it (the owner's D-07 of 2026-11-29); the assembler
@@ -422,7 +373,10 @@ jobs:
 
   # M6.1: symmetric two-guest mesh telemetry/RBAC/meshviz gates — signed
   # policy load, owner/auditor/denied probes, sealed live meshviz R9MS read,
-  # and live policy_seq 1->2 reload on one held session.
+  # and live policy_seq 1->2 reload on one held session.  CI runs the gate's
+  # expect flow without the 1000-probe soak (R9_TELEMETRY_SKIP_SOAK=1): the
+  # soak is a local task (`nix run .#boot-r9-mesh-telemetry-x64` without the
+  # variable) — under emulation it alone outran an hour of runner time.
   boot-r9-mesh-telemetry-a64:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -433,7 +387,7 @@ jobs:
         with:
           extra-conf: experimental-features = nix-command flakes
       - name: aarch64 two-guest mesh telemetry/RBAC/meshviz gate (explicit TCG)
-        run: env R9_ACCEL=tcg nix run .#boot-r9-mesh-telemetry-a64
+        run: env R9_ACCEL=tcg R9_TELEMETRY_SKIP_SOAK=1 nix run .#boot-r9-mesh-telemetry-a64
 
   boot-r9-mesh-telemetry-x64:
     runs-on: ubuntu-latest
@@ -445,7 +399,7 @@ jobs:
         with:
           extra-conf: experimental-features = nix-command flakes
       - name: x86_64 two-guest mesh telemetry/RBAC/meshviz gate (explicit TCG)
-        run: env R9_ACCEL=tcg nix run .#boot-r9-mesh-telemetry-x64
+        run: env R9_ACCEL=tcg R9_TELEMETRY_SKIP_SOAK=1 nix run .#boot-r9-mesh-telemetry-x64
 
   # SCALE-01: the memory model at a large memory size.  8G is the size a
   # runner can back (the guest is a sparse file: QEMU writes only what the

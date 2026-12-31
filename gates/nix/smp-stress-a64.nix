@@ -11,7 +11,7 @@
     boots = 1;
     passMarker = "R9-VM-PASS";
     machine = "virt,gic-version=3";
-    stageTimeout = 600;
+    stageTimeout = 1800; # TCG: the three-worker stress stage alone ran past 600 s
     driver = ../aarch64/smp-stress-a64.tail;
   };
 }

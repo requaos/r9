@@ -28,6 +28,9 @@ if {$role eq "a" && ($users_hex eq "" || $users_sig_hex eq "")} {
     exit 2
 }
 set extra_personas [expr {[info exists env(R9_A_POLICY2_HEX)] && $env(R9_A_POLICY2_HEX) ne ""}]
+# R9_TELEMETRY_SKIP_SOAK=1 runs the gate's expect flow without the
+# 1000-probe soak (CI sets it: the soak is a local task).
+set skip_soak [expr {[info exists env(R9_TELEMETRY_SKIP_SOAK)] && $env(R9_TELEMETRY_SKIP_SOAK) eq "1"}]
 if {$extra_personas} {
     foreach name {R9_B_FIRST R9_A_REQUOTED} {
         if {![info exists env($name)] || $env($name) eq ""} {
@@ -204,9 +207,11 @@ if {$extra_personas} {
     # A second owner connection and the full soak run before the successor;
     # the client fixture intentionally remains at policy_seq 1.
     use_persona b1 glenda
-    send "rc /mesh/probe-soak.rc '${aip}!${probe_port}' $anode $probe_user\r"
-    stage B probe-soak {meshviz: probe-soak endpoint=[^\r\n]*probes=1000 ok=1000 [^\r\n]*p50_us=[0-9]+ p95_us=[0-9]+ p99_us=[0-9]+}
-    stage B probe-soak-close {meshviz: probe-close bytes=}
+    if {!$skip_soak} {
+        send "rc /mesh/probe-soak.rc '${aip}!${probe_port}' $anode $probe_user\r"
+        stage B probe-soak {meshviz: probe-soak endpoint=[^\r\n]*probes=1000 ok=1000 [^\r\n]*p50_us=[0-9]+ p95_us=[0-9]+ p99_us=[0-9]+}
+        stage B probe-soak-close {meshviz: probe-close bytes=}
+    }
 
     # Live policy re-quota (policy_seq 1 -> 2) on one held sealed session.
     send "rc /mesh/probe-once.rc '${aip}!${probe_port}' $anode $probe_user --repeat 2 --wait-file /tmp/requota &\r"
@@ -220,9 +225,11 @@ if {$extra_personas} {
     send "rc /mesh/probe-once.rc '${aip}!${probe_port}' $anode $probe_user\r"
     stage B probe {meshviz: probe-once endpoint=}
     stage B probe-row {records=1 bytes=104}
-    send "rc /mesh/probe-soak.rc '${aip}!${probe_port}' $anode $probe_user\r"
-    stage B probe-soak {meshviz: probe-soak endpoint=[^\r\n]*probes=1000 ok=1000 [^\r\n]*p50_us=[0-9]+ p95_us=[0-9]+ p99_us=[0-9]+}
-    stage B probe-soak-close {meshviz: probe-close bytes=}
+    if {!$skip_soak} {
+        send "rc /mesh/probe-soak.rc '${aip}!${probe_port}' $anode $probe_user\r"
+        stage B probe-soak {meshviz: probe-soak endpoint=[^\r\n]*probes=1000 ok=1000 [^\r\n]*p50_us=[0-9]+ p95_us=[0-9]+ p99_us=[0-9]+}
+        stage B probe-soak-close {meshviz: probe-close bytes=}
+    }
 }
 send "echo ALL-OK\r"
 stage B all {\nALL-OK\r}

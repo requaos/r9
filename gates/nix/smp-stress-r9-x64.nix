@@ -6,7 +6,7 @@
   venue = {
     series = "smp-stress-r9-x64";
     boots = 1;
-    stageTimeout = 600;
+    stageTimeout = 1800; # TCG: the three-worker stress stage alone ran past 600 s
     bootstrap = true;
     imageBootstrap = false;
     baseManifest = "smpstress";
