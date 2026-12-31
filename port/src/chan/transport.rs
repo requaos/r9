@@ -52,7 +52,7 @@ use ds::rate_ring::{RateAccumulatorRing, RateRingSnapshot};
 use crate::dat::Qid;
 use crate::mcslock::{Lock, LockNode};
 
-use crate::features::{FEAT_SACK_NACK, FeatureMask};
+use crate::features::{FEAT_MULTIPATH, FEAT_SACK_NACK, FeatureMask};
 
 use super::ingress::{self, IngressReject, IngressStage};
 use super::msg;
@@ -487,6 +487,9 @@ impl TransportConfig {
         }
         if !crate::features::prerequisites_satisfied(self.features) {
             return Err("chan: feature mask violates dependency prerequisites");
+        }
+        if self.features & FEAT_MULTIPATH != 0 && !self.datagram_mesh {
+            return Err("chan: multipath requires explicit datagram transport");
         }
         Ok(())
     }
@@ -1275,12 +1278,53 @@ impl Handshake {
         self.config.msize = self.config.msize.min(answer);
     }
 
+    /// Dependency-closed features that remain valid for this handshake's
+    /// transport semantics; multipath without explicit datagram selection is
+    /// refused.
+    pub fn validated_features(&self) -> core::result::Result<FeatureMask, &'static str> {
+        let features = crate::features::dependency_closure(self.config.features);
+        if features & FEAT_MULTIPATH != 0 && !self.config.datagram_mesh {
+            return Err("chan: multipath requires explicit datagram transport");
+        }
+        Ok(features)
+    }
+
     /// Derive the session keys and hand back the ready [`Session`].
     ///
     /// The transcript hash is the HKDF salt, the secret is the input keying
     /// material, and generation 0 is the initial generation (P2).
+    ///
+    /// A session whose features include multipath without explicit datagram
+    /// transport is stripped and closed rather than claim reliable-ordered TCP
+    /// multipath; callers that need an error use [`Self::finish_checked`].
     pub fn finish(&mut self, secret: Key) -> Session {
-        self.config.features = crate::features::dependency_closure(self.config.features);
+        let mut features = crate::features::dependency_closure(self.config.features);
+        let multipath_without_datagram =
+            features & FEAT_MULTIPATH != 0 && !self.config.datagram_mesh;
+        if multipath_without_datagram {
+            features &= !FEAT_MULTIPATH;
+        }
+        self.config.features = features;
+        let mut session = self.finish_validated(secret);
+        if multipath_without_datagram {
+            session.authenticated = false;
+            session.teardown();
+        }
+        session
+    }
+
+    /// Checked session construction: refuse multipath unless explicit
+    /// datagram transport was selected.
+    pub fn finish_checked(
+        &mut self,
+        secret: Key,
+    ) -> core::result::Result<Session, &'static str> {
+        let features = self.validated_features()?;
+        self.config.features = features;
+        Ok(self.finish_validated(secret))
+    }
+
+    fn finish_validated(&mut self, secret: Key) -> Session {
         self.config.max_retained_bytes =
             self.config.max_retained_bytes.min(MAX_RETAINED_BYTES_CEILING);
         let transcript = self.transcript.hash();
@@ -1497,6 +1541,11 @@ impl Session {
         self.config.msize
     }
 
+    /// Whether this session selected explicit datagram semantics.
+    pub fn datagram_mesh(&self) -> bool {
+        self.config.datagram_mesh
+    }
+
     /// The sending half, shareable across threads: every `send` seals, writes
     /// and advances under the one per-direction lock (D-21).
     pub fn send_half(&self) -> &SendHalf {
@@ -1515,8 +1564,32 @@ impl Session {
 
     /// Install the negotiated feature mask (from `Tversion`/`Rversion` or
     /// handshake policy).  Default remains zero for legacy sessions.
+    ///
+    /// Multipath is never installed on a reliable-ordered session; callers
+    /// that need an explicit refusal use [`Self::set_features_checked`].
     pub fn set_features(&mut self, features: FeatureMask) {
+        let mut features = crate::features::dependency_closure(features);
+        if features & FEAT_MULTIPATH != 0 && !self.config.datagram_mesh {
+            features &= !FEAT_MULTIPATH;
+        }
+        self.install_features(features);
+    }
+
+    /// Checked feature installation: refuse multipath unless this session
+    /// selected explicit datagram transport.
+    pub fn set_features_checked(
+        &mut self,
+        features: FeatureMask,
+    ) -> core::result::Result<FeatureMask, &'static str> {
         let features = crate::features::dependency_closure(features);
+        if features & FEAT_MULTIPATH != 0 && !self.config.datagram_mesh {
+            return Err("chan: multipath requires explicit datagram transport");
+        }
+        self.install_features(features);
+        Ok(features)
+    }
+
+    fn install_features(&mut self, features: FeatureMask) {
         self.config.features = features;
         self.send.set_features(features);
     }
@@ -3742,4 +3815,55 @@ pub fn open_packet(
     }
     let verified = Verified::new_verified(header, &buf, false, None)?;
     Ok((header.typ, header.tag, header.fid_handle, verified.body().to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::{FEAT_DATAGRAM_WINDOW, FEAT_MULTIPATH, FEAT_SACK_NACK};
+
+    fn config_with(features: FeatureMask, datagram_mesh: bool) -> TransportConfig {
+        let mut config = TransportConfig::new(DEFAULT_MSIZE, datagram_mesh);
+        config.features = features;
+        config
+    }
+
+    #[test]
+    fn transport_config_rejects_multipath_without_datagram() {
+        let mp = FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK | FEAT_MULTIPATH;
+        assert!(config_with(mp, false).validate().is_err());
+        assert!(config_with(mp, true).validate().is_ok());
+        assert!(config_with(FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK, false).validate().is_ok());
+    }
+
+    #[test]
+    fn session_construction_rejects_tcp_multipath() {
+        let key = Key::from_bytes([0x11; 32]);
+        let mp = FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK | FEAT_MULTIPATH;
+
+        let mut checked = Handshake::new(Role::Client, config_with(mp, false));
+        assert!(checked.finish_checked(key.clone()).is_err());
+
+        let mut legacy = Handshake::new(Role::Client, config_with(mp, false));
+        let stripped = legacy.finish(key.clone());
+        assert_eq!(stripped.features() & FEAT_MULTIPATH, 0);
+        assert!(!stripped.datagram_mesh());
+
+        let mut datagram = Handshake::new(Role::Client, config_with(mp, true));
+        let accepted = datagram.finish_checked(key.clone()).expect("datagram multipath");
+        assert_eq!(accepted.features(), mp);
+        assert!(accepted.datagram_mesh());
+
+        let mut legacy_session =
+            Handshake::new(Role::Client, config_with(0, false)).finish(key.clone());
+        assert_eq!(
+            legacy_session.set_features_checked(mp),
+            Err("chan: multipath requires explicit datagram transport")
+        );
+        legacy_session.set_features(mp);
+        assert_eq!(legacy_session.features() & FEAT_MULTIPATH, 0);
+
+        let mut datagram_session = Handshake::new(Role::Client, config_with(0, true)).finish(key);
+        assert_eq!(datagram_session.set_features_checked(mp), Ok(mp));
+    }
 }
