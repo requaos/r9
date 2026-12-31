@@ -145,6 +145,22 @@ pub enum SdData<'a> {
     Discard { sectors: u32 },
 }
 
+/// A unit's proven durability contract for explicit barriers, published by
+/// the bind from what it negotiated — never inferred from a write returning
+/// `Ok`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SdDurability {
+    /// The cache is off (virtio CONFIG_WCE cleared and read back): a
+    /// completed write is on the medium, so a barrier only serializes with
+    /// the unit.
+    WriteThrough,
+    /// The device has a working FLUSH: a barrier issues VIRTIO_BLK_T_FLUSH
+    /// after all prior writes and waits for its real completion.
+    Flush,
+    /// No proven cache barrier: durable operations fail closed.
+    Unsupported,
+}
+
 /// Arch driver operations registered at bind. A posted request can
 /// complete through the IRQ handler or the polling path.
 #[derive(Clone, Copy)]
@@ -168,14 +184,19 @@ pub struct SdDriverOps {
     /// for a unit without FLUSH (it would answer UNSUP); a unit that set
     /// its write-back cache off needs none.
     pub flush_after_write: fn(unit: usize) -> bool,
+    /// The unit's explicit-barrier capability. Publish `WriteThrough` only
+    /// for a negotiated, read-back cache-off state; `Flush` only when a
+    /// FLUSH command is known to work; otherwise `Unsupported`.
+    pub durability: fn(unit: usize) -> SdDurability,
     /// The driver queue's state: `(a request is outstanding, the used-ring
     /// drain position)`.  `#S` uses it to retire a stale completion before
     /// posting the next request and to prove the completion it took was
     /// the one it posted.
     pub queue_state: fn(unit: usize) -> (bool, u16),
-    /// Retire a completion the IRQ did not deliver: `Some(ok)` when a used
-    /// entry was waiting, `None` when none was.
-    pub poll: fn(unit: usize) -> Option<bool>,
+    /// Retire a completion the IRQ did not deliver: `Some(result)` when a
+    /// used entry was waiting, `None` when none was.  The device's verdict
+    /// travels so UNSUP stays distinct from IOERR and a device fault.
+    pub poll: fn(unit: usize) -> Option<Result<()>>,
 }
 
 /// Units this era's kernel takes (the `XFER` slots).
@@ -227,7 +248,10 @@ const SECSIZE: u64 = 512;
 const BOUNCE_LEN: usize = (BLK_MAX_SECTORS * BLK_SECTOR) as usize;
 
 // The donor's error words (port/error.h), behind the device prefix.
-const EIO: &str = "devsd: i/o error";
+pub const EIO: &str = "devsd: i/o error";
+/// A device refusing a FLUSH (virtio UNSUP, or an unproven cache barrier).
+/// `std`'s errstr classification maps "not implement" to `Unsupported`.
+pub const EUNSUP: &str = "devsd: flush unsupported: not implemented";
 const EBADCTL: &str = "devsd: bad process or channel control request";
 const ECHANGE: &str = "devsd: media or partition has changed";
 const ENONEXIST: &str = "devsd: file does not exist";
@@ -582,10 +606,11 @@ static XFER: IrqSpinLock<[UnitXfer; MAX_UNITS]> =
     IrqSpinLock::new("devsd_xfer", LockRank::BlkIrq, [const { UnitXfer::new() }; MAX_UNITS]);
 
 /// The IRQ side's entry (the arch handler calls it AFTER its own lock
-/// drops): record the completion of the unit's outstanding request and
-/// wake the owner, outside the lock — the wake hook takes PROC_TABLE.
-/// Interrupt context: no print beyond one bounded `iprint!` on a fault.
-pub fn completed(unit: usize, ok: bool) {
+/// drops): record the completion of the unit's outstanding request with
+/// the device's verdict and wake the owner, outside the lock — the wake
+/// hook takes PROC_TABLE.  Interrupt context: no print beyond one bounded
+/// `iprint!` on a fault.
+pub fn completed_status(unit: usize, result: Result<()>) {
     let node = LockNode::new();
     let waiter = {
         let mut guard = XFER.lock(&node);
@@ -594,13 +619,19 @@ pub fn completed(unit: usize, ok: bool) {
             return;
         }
         u.in_flight = false;
-        u.done = Some(if ok { Ok(()) } else { Err(EIO) });
+        u.done = Some(result);
         u.io_waiter.take()
     };
     let Some(pid) = waiter else { return };
     if let Ok(h) = hooks() {
         (h.wake)(&[pid]);
     }
+}
+
+/// Boolean completion entry (ordinary failure is EIO); UNSUP and device
+/// faults use [`completed_status`].
+pub fn completed(unit: usize, ok: bool) {
+    completed_status(unit, if ok { Ok(()) } else { Err(EIO) });
 }
 
 /// Take the unit for one transfer, parking until its owner releases it
@@ -690,8 +721,8 @@ fn wait_done(ops: SdDriverOps, unit: usize, req: BlkReq) -> Result<()> {
             crate::smp::prepare_block();
             u.io_waiter = Some(pid);
         }
-        if let Some(ok) = (ops.poll)(unit) {
-            devsd_complete_now(unit, ok);
+        if let Some(result) = (ops.poll)(unit) {
+            completed_status(unit, result);
             continue;
         }
         (h.block)();
@@ -707,10 +738,10 @@ fn wait_done(ops: SdDriverOps, unit: usize, req: BlkReq) -> Result<()> {
 fn request(ops: SdDriverOps, unit: usize, req: BlkReq, data: SdData<'_>) -> Result<()> {
     let mut spins = 0u32;
     while (ops.queue_state)(unit).0 {
-        if let Some(ok) = (ops.poll)(unit) {
+        if let Some(result) = (ops.poll)(unit) {
             // The previous request's used entry was waiting with no IRQ
             // left to deliver it; retire it and let the queue go on.
-            devsd_complete_now(unit, ok);
+            completed_status(unit, result);
         }
         if spins == 4096 {
             crate::println!(
@@ -762,24 +793,9 @@ fn request(ops: SdDriverOps, unit: usize, req: BlkReq, data: SdData<'_>) -> Resu
     }
 }
 
-/// Complete one request whose used entry the poll found (no IRQ arrived).
-fn devsd_complete_now(unit: usize, ok: bool) {
-    let node = LockNode::new();
-    let waiter = {
-        let mut guard = XFER.lock(&node);
-        let Some(u) = guard.get_mut(unit) else { return };
-        if !u.in_flight {
-            return;
-        }
-        u.in_flight = false;
-        u.done = Some(if ok { Ok(()) } else { Err(EIO) });
-        u.io_waiter.take()
-    };
-    if let Some(pid) = waiter
-        && let Ok(h) = hooks()
-    {
-        (h.wake)(&[pid]);
-    }
+/// Issue one FLUSH request on a held unit and wait for its real status.
+fn flush_unit(ops: SdDriverOps, unit: usize) -> Result<()> {
+    request(ops, unit, BlkReq { typ: VIRTIO_BLK_T_FLUSH, sector: 0 }, SdData::None)
 }
 
 /// Discard `sectors` at `sector` in at most [`BLK_MAX_SECTORS`]
@@ -957,6 +973,12 @@ impl DevsdSwapDev {
     }
 }
 
+/// Map a device refusal to the swap seam's error, keeping an unsupported
+/// barrier distinct from a generic I/O failure.
+fn swap_error(err: &'static str) -> SwapBlkError {
+    if err.contains("not implement") { SwapBlkError::Unsupported } else { SwapBlkError::Io }
+}
+
 impl SwapBlockDev for DevsdSwapDev {
     fn sector_size(&self) -> usize {
         SECSIZE as usize
@@ -989,7 +1011,7 @@ impl SwapBlockDev for DevsdSwapDev {
                     "swap: #S read error slot={slot} off={off} len={} pid={pid}: {err}",
                     buf.len()
                 );
-                Err(SwapBlkError::Io)
+                Err(swap_error(err))
             }
         }
     }
@@ -1017,7 +1039,7 @@ impl SwapBlockDev for DevsdSwapDev {
                     "swap: #S write error slot={slot} off={off} len={} pid={pid}: {err}",
                     buf.len()
                 );
-                Err(SwapBlkError::Io)
+                Err(swap_error(err))
             }
         }
     }
@@ -1026,19 +1048,28 @@ impl SwapBlockDev for DevsdSwapDev {
         // #S exposes a FLUSH primitive only; it owns no journal/commit
         // semantics.  The burst journal lives in port::burst and requires
         // this explicit barrier.
-        acquire(self.unit).map_err(|_| SwapBlkError::Io)?;
-        let result = request(
-            self.ops,
-            self.unit,
-            BlkReq { typ: VIRTIO_BLK_T_FLUSH, sector: 0 },
-            SdData::None,
-        );
-        release(self.unit);
-        result.map_err(|_| SwapBlkError::Io)
+        match (self.ops.durability)(self.unit) {
+            SdDurability::WriteThrough => {
+                acquire(self.unit).map_err(|_| SwapBlkError::Io)?;
+                release(self.unit);
+                Ok(())
+            }
+            SdDurability::Flush => {
+                acquire(self.unit).map_err(|_| SwapBlkError::Io)?;
+                let result = flush_unit(self.ops, self.unit);
+                release(self.unit);
+                result.map_err(swap_error)
+            }
+            SdDurability::Unsupported => Err(SwapBlkError::Unsupported),
+        }
     }
 
     fn write_block_fua(&self, slot: u64, buf: &[u8]) -> core::result::Result<(), SwapBlkError> {
         let off = self.byte_offset(slot, buf.len())?;
+        let durability = (self.ops.durability)(self.unit);
+        if durability == SdDurability::Unsupported {
+            return Err(SwapBlkError::Unsupported);
+        }
         if let Err(err) = acquire(self.unit) {
             crate::println!("swap: #S fua write acquire slot={slot} failed: {err}");
             return Err(SwapBlkError::Io);
@@ -1048,15 +1079,14 @@ impl SwapBlockDev for DevsdSwapDev {
                 if n != buf.len() {
                     return Err("short fua write");
                 }
-                request(
-                    self.ops,
-                    self.unit,
-                    BlkReq { typ: VIRTIO_BLK_T_FLUSH, sector: 0 },
-                    SdData::None,
-                )
+                match durability {
+                    SdDurability::WriteThrough => Ok(()),
+                    SdDurability::Flush => flush_unit(self.ops, self.unit),
+                    SdDurability::Unsupported => Err(EUNSUP),
+                }
             });
         release(self.unit);
-        result.map_err(|_| SwapBlkError::Io)
+        result.map_err(swap_error)
     }
 
     fn discard_block(&self, slot: u64) -> core::result::Result<(), SwapBlkError> {
@@ -1073,7 +1103,7 @@ impl SwapBlockDev for DevsdSwapDev {
         acquire(self.unit).map_err(|_| SwapBlkError::Io)?;
         let result = discard_sectors(self.ops, self.unit, sector, sectors);
         release(self.unit);
-        result.map_err(|_| SwapBlkError::Io)
+        result.map_err(swap_error)
     }
 }
 
@@ -1102,6 +1132,37 @@ pub fn open_swap_device(c: &Chan) -> Result<Arc<dyn SwapBlockDev>> {
     Ok(Arc::new(DevsdSwapDev { ops, unit, start, end, blocks }))
 }
 
+/// Explicit durability barrier for an open `#S` partition file.  The
+/// channel must name a valid, non-stale partition; the unit's published
+/// [`SdDurability`] decides whether that is a serialized write-through
+/// success, a real FLUSH waited on for completion, or an unsupported
+/// refusal that never returns success.
+pub fn sync(c: &Chan) -> Result<()> {
+    if c.untrusted_wire {
+        return Err("sync: untrusted channel cannot sync");
+    }
+    if c.dev != DEV_SD || c.qid.typ != QTFILE || qtype(c.qid.path) != QPART {
+        return Err("sync: device does not implement sync");
+    }
+    let unit = qunit(c.qid.path);
+    let part = qpart(c.qid.path);
+    let (ops, _start, _end) = extent(unit, part, c.qid.vers)?;
+    match (ops.durability)(unit) {
+        SdDurability::WriteThrough => {
+            acquire(unit)?;
+            release(unit);
+            Ok(())
+        }
+        SdDurability::Flush => {
+            acquire(unit)?;
+            let result = flush_unit(ops, unit);
+            release(unit);
+            result
+        }
+        SdDurability::Unsupported => Err(EUNSUP),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn swap_dev_for_extent_test(start: u64, end: u64) -> Result<Arc<dyn SwapBlockDev>> {
     let ops = with_table(|table| Ok(table.ops))?;
@@ -1109,6 +1170,16 @@ pub(crate) fn swap_dev_for_extent_test(start: u64, end: u64) -> Result<Arc<dyn S
     if blocks == 0 {
         return Err("swap: #S partition is smaller than one 4 KiB block");
     }
+    Ok(Arc::new(DevsdSwapDev { ops, unit: 0, start, end, blocks }))
+}
+
+#[cfg(test)]
+pub(crate) fn swap_dev_with_blocks_for_test(
+    start: u64,
+    end: u64,
+    blocks: u64,
+) -> Result<Arc<dyn SwapBlockDev>> {
+    let ops = with_table(|table| Ok(table.ops))?;
     Ok(Arc::new(DevsdSwapDev { ops, unit: 0, start, end, blocks }))
 }
 

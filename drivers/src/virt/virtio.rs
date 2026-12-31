@@ -978,6 +978,17 @@ pub const VIRTIO_BLK_S_OK: u8 = 0;
 pub const VIRTIO_BLK_S_IOERR: u8 = 1;
 pub const VIRTIO_BLK_S_UNSUP: u8 = 2;
 
+/// The port-layer outcome of a virtio-blk status byte: OK succeeds,
+/// UNSUP stays distinct as the barrier-unsupported refusal, and IOERR or
+/// any unknown status fails as an I/O error.
+pub fn blk_status_result(status: u8) -> port::Result<()> {
+    match status {
+        VIRTIO_BLK_S_OK => Ok(()),
+        VIRTIO_BLK_S_UNSUP => Err(port::devsd::EUNSUP),
+        _ => Err(port::devsd::EIO),
+    }
+}
+
 /// The queue index: virtio-blk without MQ has exactly one (§5.2.2).
 pub const VIRTIO_BLK_QUEUE: u16 = 0;
 
@@ -4334,5 +4345,20 @@ impl<M: RingMem> port::devaudio::AudioDmaBackend for VirtioSoundBackend<M> {
         }
         let n = self.queues.capture(&mut buf[..frames * frame])?;
         Ok((n / frame * frame) as u64)
+    }
+}
+
+#[cfg(test)]
+mod blk_status_tests {
+    use super::*;
+
+    #[test]
+    fn blk_status_result_keeps_unsup_distinct_from_ioerr_and_unknown_status() {
+        assert_eq!(blk_status_result(VIRTIO_BLK_S_OK), Ok(()));
+        let unsup = blk_status_result(VIRTIO_BLK_S_UNSUP).unwrap_err();
+        assert!(unsup.contains("not implement"), "UNSUP must classify as unsupported: {unsup}");
+        assert_ne!(unsup, port::devsd::EIO);
+        assert_eq!(blk_status_result(VIRTIO_BLK_S_IOERR).unwrap_err(), port::devsd::EIO);
+        assert_eq!(blk_status_result(0xFF).unwrap_err(), port::devsd::EIO);
     }
 }

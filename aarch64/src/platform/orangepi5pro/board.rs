@@ -70,8 +70,8 @@ use port::smp::LockRank;
     )
 ))]
 use port::devsd::{
-    BlkReq, SdData, SdDriverOps, VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN,
-    VIRTIO_BLK_T_OUT,
+    BlkReq, SdData, SdDriverOps, SdDurability, VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH,
+    VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
 };
 #[cfg(any(
     test,
@@ -542,6 +542,26 @@ fn nvme_flush_after_write(unit: usize) -> bool {
         feature = "drv-rk3588-soc"
     )
 ))]
+fn nvme_durability(unit: usize) -> SdDurability {
+    if unit != 0 {
+        return SdDurability::Unsupported;
+    }
+    let node = LockNode::new();
+    if LIVE_NVME.lock(&node).is_some() {
+        SdDurability::Flush
+    } else {
+        SdDurability::Unsupported
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 fn nvme_queue_state(unit: usize) -> (bool, u16) {
     if unit != 0 {
         return (false, 0);
@@ -561,7 +581,7 @@ fn nvme_queue_state(unit: usize) -> (bool, u16) {
         feature = "drv-rk3588-soc"
     )
 ))]
-fn nvme_poll(unit: usize) -> Option<bool> {
+fn nvme_poll(unit: usize) -> Option<port::Result<()>> {
     if unit != 0 {
         return None;
     }
@@ -570,7 +590,7 @@ fn nvme_poll(unit: usize) -> Option<bool> {
     let n = guard.as_mut()?;
     let ok = n.pending_ok.take()?;
     n.drain_seq = n.drain_seq.wrapping_add(1);
-    Some(ok)
+    Some(if ok { Ok(()) } else { Err(port::devsd::EIO) })
 }
 
 #[cfg(any(
@@ -969,6 +989,7 @@ fn init_nvme(dt: &DeviceTree) {
         post: nvme_post,
         take: nvme_take,
         flush_after_write: nvme_flush_after_write,
+        durability: nvme_durability,
         queue_state: nvme_queue_state,
         poll: nvme_poll,
     });

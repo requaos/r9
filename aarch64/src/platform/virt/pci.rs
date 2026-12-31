@@ -1623,6 +1623,26 @@ fn blk_cache_policy(negotiated: &drivers::virtio::FeatureMask) -> port::Result<b
     }
 }
 
+/// The unit's explicit-barrier capability from the negotiated bits and the
+/// write-back byte read back after the bind cleared it: only a negotiated
+/// CONFIG_WCE that read back 0 is write-through; otherwise a negotiated
+/// FLUSH is the barrier; anything else is unsupported.  Pure: pinned
+/// beside the cache policy.
+#[cfg(any(test, dev_sd))]
+fn blk_durability_policy(
+    negotiated: &drivers::virtio::FeatureMask,
+    writeback: Option<u8>,
+) -> port::devsd::SdDurability {
+    use port::devsd::SdDurability;
+    if negotiated.has(drivers::virtio::VIRTIO_BLK_F_CONFIG_WCE) && writeback == Some(0) {
+        SdDurability::WriteThrough
+    } else if negotiated.has(drivers::virtio::VIRTIO_BLK_F_FLUSH) {
+        SdDurability::Flush
+    } else {
+        SdDurability::Unsupported
+    }
+}
+
 /// The disk's capability extents ([`cap_extents_hold`]'s bounds), with
 /// the device configuration held to `need` bytes: virtio_blk.h's capacity
 /// is a le64 (8), and the write-back byte the bind clears sits at offset
@@ -1698,12 +1718,14 @@ fn virtio_irq_targets(net_intid: u32, blk_intids: &[u32], intid: u32) -> (bool, 
 }
 
 /// What a bound disk tells `#S`: its size in 512-byte sectors, whether a
-/// FLUSH must follow every write on it, and whether it took writes at all.
+/// FLUSH must follow every write on it, whether it took writes at all, and
+/// its explicit-barrier capability.
 #[cfg(dev_sd)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlkFacts {
     pub sectors: u64,
     pub flush_after_write: bool,
+    pub durability: port::devsd::SdDurability,
     pub read_only: bool,
     pub discard: bool,
     /// True when the unit is served by the NVMe backend instead of
@@ -1741,8 +1763,14 @@ static VIRTIO_BLK: IrqSpinLock<[Option<BlkDisk>; MAX_BLK_DEVICES]> =
 /// read by its two ops.
 #[cfg(dev_sd)]
 static BLK_FACTS: SyncUnsafeCell<[BlkFacts; MAX_BLK_DEVICES]> = SyncUnsafeCell::new(
-    [BlkFacts { sectors: 0, flush_after_write: false, read_only: false, discard: false, nvme: false };
-        MAX_BLK_DEVICES],
+    [BlkFacts {
+        sectors: 0,
+        flush_after_write: false,
+        durability: port::devsd::SdDurability::Unsupported,
+        read_only: false,
+        discard: false,
+        nvme: false,
+    }; MAX_BLK_DEVICES],
 );
 
 /// Each bound disk's GIC INTID (0 = no disk at that unit), one cell a
@@ -1882,6 +1910,7 @@ fn bind_blk_inner(dt: &DeviceTree) -> port::Result<()> {
     let mut facts = [BlkFacts {
         sectors: 0,
         flush_after_write: false,
+        durability: port::devsd::SdDurability::Unsupported,
         read_only: false,
         discard: false,
         nvme: false,
@@ -1984,6 +2013,7 @@ fn bind_blk_inner(dt: &DeviceTree) -> port::Result<()> {
         post: blk_post,
         take: blk_take,
         flush_after_write: blk_flush_after_write,
+        durability: blk_durability,
         queue_state: blk_queue_state,
         poll: blk_poll,
     });
@@ -2126,14 +2156,19 @@ fn bind_one(
     if config.capacity == 0 {
         return Err("no medium: the device reports 0 sectors");
     }
-    if negotiated.has(virtio::VIRTIO_BLK_F_CONFIG_WCE) {
+    let writeback = if negotiated.has(virtio::VIRTIO_BLK_F_CONFIG_WCE) {
         // Write-through: the byte is the driver's while the bit is
         // negotiated, and a device that will not take it is refused.
         virtio::blk_set_writeback(&devcfg, 0);
-        if virtio::blk_read_config(&devcfg, &negotiated).writeback != Some(0) {
+        let readback = virtio::blk_read_config(&devcfg, &negotiated).writeback;
+        if readback != Some(0) {
             return Err("the device keeps its write-back cache on (device fault)");
         }
-    }
+        readback
+    } else {
+        None
+    };
+    let durability = blk_durability_policy(&negotiated, writeback);
     match config.size_max {
         Some(max) => {
             println!("virtio-blk: {} sectors, a request at most {max} bytes", config.capacity)
@@ -2193,6 +2228,7 @@ fn bind_one(
         BlkFacts {
             sectors: config.capacity,
             flush_after_write,
+            durability,
             read_only: negotiated.has(virtio::VIRTIO_BLK_F_RO),
             discard: negotiated.has(virtio::VIRTIO_BLK_F_DISCARD),
             nvme: false,
@@ -2571,6 +2607,7 @@ fn bind_nvme_one(
         BlkFacts {
             sectors: ns.sectors_512,
             flush_after_write: true,
+            durability: port::devsd::SdDurability::Flush,
             read_only: false,
             discard: false,
             nvme: true,
@@ -2598,6 +2635,14 @@ fn blk_flush_after_write(unit: usize) -> bool {
     // SAFETY: as blk_capacity.
     let facts = unsafe { &*BLK_FACTS.get() };
     facts[unit].flush_after_write
+}
+
+/// The durability op: the unit's negotiated explicit-barrier capability.
+#[cfg(dev_sd)]
+fn blk_durability(unit: usize) -> port::devsd::SdDurability {
+    // SAFETY: as blk_capacity.
+    let facts = unsafe { &*BLK_FACTS.get() };
+    facts[unit].durability
 }
 
 /// Whether a bound unit is served by the NVMe backend.
@@ -2630,19 +2675,19 @@ fn blk_queue_state(unit: usize) -> (bool, u16) {
 
 /// Retire a used entry the IRQ did not deliver.
 #[cfg(dev_sd)]
-fn blk_poll(unit: usize) -> Option<bool> {
+fn blk_poll(unit: usize) -> Option<port::Result<()>> {
     if unit_is_nvme(unit) {
         let node = LockNode::new();
         let mut guard = NVME.lock(&node);
         let disk = guard.get_mut(unit).and_then(Option::as_mut)?;
         let ok = disk.pending_ok.take()?;
         disk.drain_seq = disk.drain_seq.wrapping_add(1);
-        return Some(ok);
+        return Some(if ok { Ok(()) } else { Err(port::devsd::EIO) });
     }
     let node = LockNode::new();
     let mut guard = VIRTIO_BLK.lock(&node);
     let disk = guard.get_mut(unit).and_then(Option::as_mut)?;
-    disk.queue.reap().map(|status| matches!(status, Ok(virtio::VIRTIO_BLK_S_OK)))
+    disk.queue.reap().map(|status| status.and_then(virtio::blk_status_result))
 }
 
 /// The post op (syscall context; #S guarantees one request at a time a
@@ -2830,7 +2875,7 @@ fn virtio_blk_irq_one(unit: usize) {
         }
         match disk.queue.reap() {
             None => None,
-            Some(Ok(virtio::VIRTIO_BLK_S_OK)) => Some(true),
+            Some(Ok(virtio::VIRTIO_BLK_S_OK)) => Some(Ok(())),
             Some(Ok(status)) => {
                 disk.faults += 1;
                 if disk.faults == 1 {
@@ -2838,19 +2883,19 @@ fn virtio_blk_irq_one(unit: usize) {
                         "virtio-blk: sdF{unit}: the device answered a request with status {status}"
                     );
                 }
-                Some(false)
+                Some(virtio::blk_status_result(status))
             }
             Some(Err(msg)) => {
                 disk.faults += 1;
                 if disk.faults == 1 {
                     iprintln!("virtio-blk: sdF{unit}: device fault: {msg}");
                 }
-                Some(false)
+                Some(Err(msg))
             }
         }
     };
-    if let Some(ok) = verdict {
-        port::devsd::completed(unit, ok);
+    if let Some(result) = verdict {
+        port::devsd::completed_status(unit, result);
     }
 }
 
@@ -4469,8 +4514,8 @@ mod cap_extents_tests {
 #[cfg(test)]
 mod blk_tests {
     use super::{
-        BLK_BAR_STRIDE, MAX_BLK_DEVICES, blk_bar_at, blk_cache_policy, check_blk_cap_extents,
-        int_trigger, is_blk_device, notify_reachable, virtio_irq_targets,
+        BLK_BAR_STRIDE, MAX_BLK_DEVICES, blk_bar_at, blk_cache_policy, blk_durability_policy,
+        check_blk_cap_extents, int_trigger, is_blk_device, notify_reachable, virtio_irq_targets,
     };
     use drivers::virtio::{CapTriple, Caps, FeatureMask};
 
@@ -4523,6 +4568,31 @@ mod blk_tests {
         };
         let err = blk_cache_policy(&bare).unwrap_err();
         assert!(err.contains("neither CONFIG_WCE nor FLUSH"), "{err}");
+    }
+
+    // The explicit-barrier capability follows the negotiated bits and the
+    // read-back write-back byte, never a write's return: only a cleared
+    // CONFIG_WCE is WriteThrough; FLUSH alone (or an uncleared cache with
+    // FLUSH) is Flush; an unknown cache without FLUSH is Unsupported.
+    #[test]
+    fn blk_durability_requires_cleared_wce_for_write_through_and_flush_for_the_rest() {
+        use port::devsd::SdDurability;
+        let wce = FeatureMask {
+            lo: (1 << drivers::virtio::VIRTIO_BLK_F_CONFIG_WCE)
+                | (1 << drivers::virtio::VIRTIO_BLK_F_FLUSH),
+            hi: 1,
+        };
+        assert_eq!(blk_durability_policy(&wce, Some(0)), SdDurability::WriteThrough);
+        assert_eq!(blk_durability_policy(&wce, Some(1)), SdDurability::Flush);
+        assert_eq!(blk_durability_policy(&wce, None), SdDurability::Flush);
+        let flush = FeatureMask { lo: 1 << drivers::virtio::VIRTIO_BLK_F_FLUSH, hi: 1 };
+        assert_eq!(blk_durability_policy(&flush, None), SdDurability::Flush);
+        let bare = FeatureMask {
+            lo: (1 << drivers::virtio::VIRTIO_BLK_F_RO) | (1 << drivers::virtio::VIRTIO_BLK_F_SIZE_MAX),
+            hi: 1,
+        };
+        assert_eq!(blk_durability_policy(&bare, None), SdDurability::Unsupported);
+        assert_eq!(blk_durability_policy(&bare, Some(0)), SdDurability::Unsupported);
     }
 
     // The disk's cap extents: the live shape binds with the capacity

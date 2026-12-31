@@ -20,7 +20,8 @@ use std::cell::{Cell, RefCell};
 use std::sync::{MutexGuard, Once};
 
 use crate::dat::{Chan, ORDWR, OREAD, OWRITE};
-use crate::devsd::BlkReq;
+use crate::devsd::{BlkReq, SdDurability};
+use crate::swap_blk::SwapBlkError;
 use crate::{Result, devsd};
 
 const EIO: &str = "devsd: i/o error";
@@ -54,8 +55,11 @@ thread_local! {
     /// The request `post` parked, for `block` to perform: (unit, request,
     /// the bytes of an OUT, the byte count of an IN).
     static PENDING: RefCell<Option<(usize, BlkReq, Option<Vec<u8>>, u32)>> = const { RefCell::new(None) };
-    /// Whether the device fails the next request.
-    static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
+    /// How the device fails the next request.
+    static FAIL_NEXT: Cell<Fail> = const { Cell::new(Fail::None) };
+    /// The durability fact each unit publishes at bind.
+    static DURABILITY: RefCell<[SdDurability; 4]> =
+        const { RefCell::new([SdDurability::Flush; 4]) };
     /// Every request in order: (type, sector, byte count).
     static REQUESTS: RefCell<Vec<(u32, u64, u32)>> = const { RefCell::new(Vec::new()) };
     /// The units that need a FLUSH after every write: bit `unit`.  All of
@@ -66,11 +70,37 @@ thread_local! {
     static REAPED: Cell<u16> = const { Cell::new(0) };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fail {
+    None,
+    /// The device completes the request with IOERR/EIO.
+    Io,
+    /// The device answers VIRTIO_BLK_S_UNSUP.
+    Unsup,
+    /// The IRQ-side boolean completion reports failure.
+    Irq,
+    /// The driver detects a short/invalid request completion.
+    Short,
+    /// The poll path reports IOERR instead of the IRQ hook.
+    PollIo,
+    /// The poll path reports UNSUP instead of the IRQ hook.
+    PollUnsup,
+    /// The post itself refuses as unsupported.
+    PostUnsup,
+}
+
 fn mock_capacity(unit: usize) -> u64 {
     DISKS.with(|d| (d.borrow()[unit].len() / SECTOR) as u64)
 }
 
 fn mock_post(unit: usize, req: BlkReq, data: devsd::SdData<'_>) -> Result<()> {
+    match FAIL_NEXT.with(|f| f.get()) {
+        Fail::PostUnsup => {
+            FAIL_NEXT.with(|f| f.set(Fail::None));
+            return Err(devsd::EUNSUP);
+        }
+        _ => {}
+    }
     let pending = match data {
         devsd::SdData::None => (unit, req, None, 0),
         devsd::SdData::Read { len } => (unit, req, None, len),
@@ -110,8 +140,17 @@ fn mock_queue_state(_unit: usize) -> (bool, u16) {
     (PENDING.with(|p| p.borrow().is_some()), REAPED.with(Cell::get))
 }
 
-fn mock_poll(_unit: usize) -> Option<bool> {
-    None
+fn mock_poll(_unit: usize) -> Option<Result<()>> {
+    let mode = FAIL_NEXT.with(|f| f.get());
+    if !matches!(mode, Fail::PollIo | Fail::PollUnsup) {
+        return None;
+    }
+    FAIL_NEXT.with(|f| f.set(Fail::None));
+    PENDING.with(|p| {
+        p.borrow_mut().take();
+    });
+    REAPED.with(|r| r.set(r.get().wrapping_add(1)));
+    Some(Err(if mode == Fail::PollUnsup { devsd::EUNSUP } else { EIO }))
 }
 
 fn mock_block() {
@@ -119,37 +158,57 @@ fn mock_block() {
         panic!("devsd parked with no request outstanding");
     };
     REAPED.with(|r| r.set(r.get().wrapping_add(1)));
-    let fail = FAIL_NEXT.with(|f| f.replace(false));
-    if !fail {
-        DISKS.with(|d| {
-            let mut disks = d.borrow_mut();
-            let disk = &mut disks[unit];
-            let at = req.sector as usize * SECTOR;
-            match bytes {
-                Some(data) => {
-                    assert!(at + data.len() <= disk.len(), "a write past the mock disk's end");
-                    disk[at..at + data.len()].copy_from_slice(&data);
-                }
-                None if req.typ == T_IN => {
-                    assert!(at + len as usize <= disk.len(), "a read past the mock disk's end");
-                    SLOT.with(|s| *s.borrow_mut() = disk[at..at + len as usize].to_vec());
-                }
-                None if req.typ == T_DISCARD => {
-                    let end = at + len as usize * SECTOR;
-                    assert!(end <= disk.len(), "a discard past the mock disk's end");
-                    disk[at..end].fill(0);
-                }
-                None => {}
-            }
-        });
+    let fail = FAIL_NEXT.with(|f| f.replace(Fail::None));
+    if fail != Fail::None {
+        let result = match fail {
+            Fail::Unsup => Err(devsd::EUNSUP),
+            Fail::Short => Err("virtio-blk: short request completion"),
+            Fail::Io | Fail::Irq => Err(EIO),
+            Fail::None | Fail::PollIo | Fail::PollUnsup | Fail::PostUnsup => Ok(()),
+        };
+        if fail == Fail::Irq {
+            devsd::completed(unit, false);
+        } else {
+            devsd::completed_status(unit, result);
+        }
+        return;
     }
-    devsd::completed(unit, !fail);
+    DISKS.with(|d| {
+        let mut disks = d.borrow_mut();
+        let disk = &mut disks[unit];
+        let at = req.sector as usize * SECTOR;
+        match bytes {
+            Some(data) => {
+                assert!(at + data.len() <= disk.len(), "a write past the mock disk's end");
+                disk[at..at + data.len()].copy_from_slice(&data);
+            }
+            None if req.typ == T_IN => {
+                assert!(at + len as usize <= disk.len(), "a read past the mock disk's end");
+                SLOT.with(|s| *s.borrow_mut() = disk[at..at + len as usize].to_vec());
+            }
+            None if req.typ == T_DISCARD => {
+                let end = at + len as usize * SECTOR;
+                assert!(end <= disk.len(), "a discard past the mock disk's end");
+                disk[at..end].fill(0);
+            }
+            None => {}
+        }
+    });
+    devsd::completed_status(unit, Ok(()));
 }
 
 fn mock_wake(_pids: &[u64]) {}
 
 fn mock_flush(unit: usize) -> bool {
     FLUSH_UNITS.with(|f| f.get() & (1 << unit) != 0)
+}
+
+fn mock_durability(unit: usize) -> SdDurability {
+    DURABILITY.with(|d| d.borrow()[unit])
+}
+
+fn set_durability(unit: usize, durability: SdDurability) {
+    DURABILITY.with(|d| d.borrow_mut()[unit] = durability);
 }
 
 fn mock_note_pending() -> bool {
@@ -186,6 +245,7 @@ fn mounted() -> MutexGuard<'static, ()> {
             post: mock_post,
             take: mock_take,
             flush_after_write: mock_flush,
+            durability: mock_durability,
             queue_state: mock_queue_state,
             poll: mock_poll,
         });
@@ -193,6 +253,8 @@ fn mounted() -> MutexGuard<'static, ()> {
     fresh_disks();
     REQUESTS.with(|r| r.borrow_mut().clear());
     FLUSH_UNITS.with(|f| f.set(u8::MAX));
+    DURABILITY.with(|d| *d.borrow_mut() = [SdDurability::Flush; 4]);
+    FAIL_NEXT.with(|f| f.set(Fail::None));
     guard
 }
 
@@ -876,10 +938,10 @@ fn chunks_tile_a_transfer_exactly() {
 fn a_failing_request_is_eio_and_the_unit_goes_on() {
     let _g = mounted();
     let mut d = data(0);
-    FAIL_NEXT.with(|f| f.set(true));
+    FAIL_NEXT.with(|f| f.set(Fail::Io));
     assert_eq!(devsd::write(&mut d, &[0xEEu8; 512], 0).unwrap_err(), EIO);
     assert!(disk(0).iter().all(|&b| b == 0), "a failed write lands nothing");
-    FAIL_NEXT.with(|f| f.set(true));
+    FAIL_NEXT.with(|f| f.set(Fail::Io));
     assert_eq!(devsd::read(&mut d, &mut [0u8; 512], 0).unwrap_err(), EIO);
     // The failed write asked for no flush, and the failed read nothing more.
     assert_eq!(requests(), vec![(T_OUT, 0, 512), (T_IN, 0, 512)]);
@@ -1143,4 +1205,149 @@ fn part_rejects_reserved_or_slash_names_and_max_sector_swap_discard_bounds_check
     assert_eq!(huge.total_blocks(), u64::MAX / 8);
     assert_eq!(huge.discard_block(u64::MAX), Err(crate::swap_blk::SwapBlkError::BadSlot));
     assert_eq!(huge.discard_block(u64::MAX / 8), Err(crate::swap_blk::SwapBlkError::BadSlot));
+}
+
+// ---------------------------------------------------------------------------
+// Explicit durability barrier: capability, ordering, failure propagation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn explicit_flush_orders_prior_writes_and_propagates_every_failure() {
+    let _g = mounted();
+    set_durability(0, SdDurability::Flush);
+    // Ordinary writes on unit 0: no auto-flush, so sync's FLUSH is the one
+    // barrier after the OUTs.
+    FLUSH_UNITS.with(|f| f.set(f.get() & !1));
+    let mut d = data(0);
+    assert_eq!(devsd::write(&mut d, &[0x33u8; 1024], 0).unwrap(), 1024);
+    assert_eq!(requests(), vec![(T_OUT, 0, 1024)]);
+    assert_eq!(devsd::sync(&d), Ok(()));
+    assert_eq!(requests(), vec![(T_FLUSH, 0, 0)], "all prior OUTs precede one FLUSH");
+
+    assert_eq!(devsd::write(&mut d, &[0x44u8; 9 * 512], 0).unwrap(), 9 * 512);
+    assert_eq!(requests(), vec![(T_OUT, 0, 4096), (T_OUT, 8, 512)]);
+    assert_eq!(devsd::sync(&d), Ok(()));
+    assert_eq!(requests(), vec![(T_FLUSH, 0, 0)], "one FLUSH covers the whole write");
+
+    for mode in [
+        Fail::Unsup,
+        Fail::Io,
+        Fail::Irq,
+        Fail::Short,
+        Fail::PollUnsup,
+        Fail::PollIo,
+        Fail::PostUnsup,
+    ] {
+        FAIL_NEXT.with(|f| f.set(mode));
+        let err = devsd::sync(&d).unwrap_err();
+        if matches!(mode, Fail::Unsup | Fail::PollUnsup | Fail::PostUnsup) {
+            assert_eq!(err, devsd::EUNSUP, "{mode:?}");
+            assert!(err.contains("not implement"), "{mode:?}: {err}");
+        } else if mode == Fail::Short {
+            assert!(err.contains("short"), "{mode:?}: {err}");
+        } else {
+            assert_eq!(err, EIO, "{mode:?}");
+        }
+        assert_eq!(devsd::sync(&d), Ok(()), "unit released and usable after {mode:?}");
+        let _ = requests();
+    }
+}
+
+#[test]
+fn explicit_barrier_respects_the_published_durability_capability() {
+    let _g = mounted();
+    set_durability(0, SdDurability::Flush);
+    set_durability(1, SdDurability::WriteThrough);
+    set_durability(2, SdDurability::Unsupported);
+    FLUSH_UNITS.with(|f| f.set(0));
+    let d0 = data(0);
+    assert_eq!(devsd::sync(&d0), Ok(()));
+    assert_eq!(requests(), vec![(T_FLUSH, 0, 0)], "Flush requires a real FLUSH");
+
+    let d1 = data(1);
+    assert_eq!(devsd::sync(&d1), Ok(()));
+    assert!(requests().is_empty(), "negotiated WriteThrough needs no FLUSH");
+
+    let d2 = data(2);
+    let err = devsd::sync(&d2).unwrap_err();
+    assert_eq!(err, devsd::EUNSUP);
+    assert!(err.contains("not implement"), "Unsupported classifies as unsupported: {err}");
+    assert!(requests().is_empty(), "Unsupported never posts a fake FLUSH");
+}
+
+#[test]
+fn sync_validates_the_partition_channel_and_rejects_stale_partitions() {
+    let _g = mounted();
+    set_durability(0, SdDurability::WriteThrough);
+    set_durability(3, SdDurability::WriteThrough);
+
+    let pipe = Chan::new(
+        crate::dat::DEV_PIPE,
+        crate::dat::Qid { path: 0, vers: 0, typ: crate::dat::QTFILE },
+        ORDWR,
+    );
+    assert!(devsd::sync(&pipe).is_err(), "non-DEV_SD channel is rejected");
+
+    let root = devsd::attach(b"").unwrap();
+    assert!(devsd::sync(&root).is_err(), "directory channel is rejected");
+    let unit = devsd::walk(&root, b"sdF0").unwrap();
+    assert!(devsd::sync(&unit).is_err(), "unit directory is rejected");
+    let ctl = devsd::open(&devsd::walk(&unit, b"ctl").unwrap(), OREAD).unwrap();
+    assert!(devsd::sync(&ctl).is_err(), "ctl file is not a partition file");
+
+    clear_parts(3);
+    ctl_write(3, b"part s 0 8\n").unwrap();
+    let stale = open_at(b"sdF3", &[b"s"], ORDWR).unwrap();
+    ctl_write(3, b"delpart s\n").unwrap();
+    assert_eq!(devsd::sync(&stale).unwrap_err(), ECHANGE);
+    ctl_write(3, b"part s 0 8\n").unwrap();
+    assert_eq!(devsd::sync(&stale).unwrap_err(), ECHANGE, "re-added partition stays stale");
+    ctl_write(3, b"delpart s\n").unwrap();
+
+    let valid = open_at(b"sdF3", &[b"data"], OREAD).unwrap();
+    assert_eq!(devsd::sync(&valid), Ok(()), "a valid partition syncs");
+}
+
+#[test]
+fn swap_device_barriers_respect_durability_and_map_unsupported() {
+    let _g = mounted();
+    FLUSH_UNITS.with(|f| f.set(0));
+    let root = devsd::attach(b"").unwrap();
+    let unit = devsd::walk(&root, b"sdF0").unwrap();
+    let open = devsd::open(&devsd::walk(&unit, b"data").unwrap(), ORDWR).unwrap();
+    let dev = devsd::open_swap_device(&open).expect("raw partition opens");
+
+    let page = [0x5Au8; 4096];
+    set_durability(0, SdDurability::WriteThrough);
+    dev.write_block_fua(0, &page).expect("write-through FUA writes");
+    assert_eq!(requests(), vec![(T_OUT, 0, 4096)], "no FLUSH on write-through FUA");
+    assert_eq!(disk(0)[..4096], page);
+    dev.flush().expect("write-through flush");
+    assert!(requests().is_empty(), "write-through flush issues no request");
+
+    set_durability(0, SdDurability::Flush);
+    dev.write_block_fua(1, &page).expect("flush FUA writes then flushes");
+    assert_eq!(requests(), vec![(T_OUT, 8, 4096), (T_FLUSH, 0, 0)]);
+    dev.flush().expect("flush barrier");
+    assert_eq!(requests(), vec![(T_FLUSH, 0, 0)]);
+
+    FAIL_NEXT.with(|f| f.set(Fail::Unsup));
+    assert_eq!(dev.flush(), Err(SwapBlkError::Unsupported));
+    FAIL_NEXT.with(|f| f.set(Fail::Io));
+    assert_eq!(dev.flush(), Err(SwapBlkError::Io));
+    let _ = requests();
+
+    // A clipped/short write never reaches the FLUSH or claims durability.
+    let short = devsd::swap_dev_with_blocks_for_test(0, 7, 1).unwrap();
+    assert_eq!(short.write_block_fua(0, &page), Err(SwapBlkError::Io));
+    assert_eq!(requests(), vec![(T_OUT, 0, 7 * 512)], "short write never flushes");
+
+    // A raspi4b-like stub (no proven barrier): both FUA and flush fail
+    // closed as Unsupported and issue no request or write.
+    set_durability(0, SdDurability::Unsupported);
+    let before = disk(0);
+    assert_eq!(dev.flush(), Err(SwapBlkError::Unsupported));
+    assert_eq!(dev.write_block_fua(2, &page), Err(SwapBlkError::Unsupported));
+    assert!(requests().is_empty());
+    assert_eq!(disk(0), before);
 }
