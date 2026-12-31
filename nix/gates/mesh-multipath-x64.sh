@@ -47,7 +47,7 @@ chmod 700 "$KEYS"
 (od -An -N 32 -tx1 /dev/urandom | tr -d ' \n'; printf '\n') > "$KEYS/meshsetup.pw"
 chmod 600 "$KEYS/meshsetup.pw"
 "$MESHSETUP" create --root "$KEYS/mesh" --domain mesh --user glenda --uid 1001 \
-    --groups 0 --address 127.0.0.1 --port 17010 \
+    --groups cpu_access,compute,import --address 127.0.0.1 --port 17010 \
     --password-file "$KEYS/meshsetup.pw" --stage-only --no-start-cpusrv \
     > "$KEYS/create.out" || err "meshsetup create failed"
 MESH_STATE="$KEYS/mesh/adm/mesh/mesh"
@@ -56,11 +56,21 @@ R9_DRIVER_FIXTURES="$R9_ROOT/gates/mesh/driver-fixtures.sh"
 # shellcheck source=gates/mesh/driver-shell.sh
 # shellcheck disable=SC1091
 source "$R9_ROOT/gates/mesh/driver-shell.sh"
-r9_driver_client b glenda glenda 1001 0 || err "meshsetup invite B failed"
+r9_driver_client b glenda glenda 1001 cpu_access,compute,import || err "meshsetup invite B failed"
 "$R9_DRIVER_FIXTURES" stage "$MESH_STATE" - "$KEYS/driver" \
     || err "protected-profile/publication fixture packaging failed"
 TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
-"$R9_DRIVER_FIXTURES" image "$R9_ROOT/target/images/x86_64/chain.stage" \
+# The driver types `cp` and `hcmp`; the chain image ships neither alias (the
+# cpu manifest does), so stage both into this guest's copy of the stage.
+STAGE="$TMPD/stage"
+cp -a "$R9_ROOT/target/images/x86_64/chain.stage" "$STAGE"
+chmod -R u+w "$STAGE"
+[ -f "$R9_ROOT/target/std/x86_64/coreutils.elf" ] \
+    || err "target/std/x86_64/coreutils.elf missing after chain assembly"
+for alias in cp hcmp; do
+    install -m 0755 "$R9_ROOT/target/std/x86_64/coreutils.elf" "$STAGE/amd64/bin/$alias"
+done
+"$R9_DRIVER_FIXTURES" image "$STAGE" \
     "$KEYS/driver" "$TMPD/guest.paq" || err "fixture image assembly failed"
 "$R9_ISO_BUILDER" "$KERNEL" "$TMPD" --append=meshscale=10 "$TMPD/guest.paq" bootfs.paq \
     || err "iso-builder failed"

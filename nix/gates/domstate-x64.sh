@@ -91,6 +91,12 @@ STAGE="$WORK/stage"
 cp -a "$STAGE_SRC" "$STAGE"
 chmod -R u+w "$STAGE"
 [ -x "$STAGE/amd64/bin/domstate" ] || err "staged /amd64/bin/domstate missing"
+# The driver clears /tmp/domstate-stop with `rm` between replica restarts; the
+# chain image ships no rm (the cpu manifest does), so stage the coreutils
+# multicall alias into this guest copy.
+[ -f "$R9_ROOT/target/std/x86_64/coreutils.elf" ] \
+    || err "target/std/x86_64/coreutils.elf missing after chain assembly"
+install -m 0755 "$R9_ROOT/target/std/x86_64/coreutils.elf" "$STAGE/amd64/bin/rm"
 
 echo "== step 2/6: generating the signed three-member fixture"
 FIXTURE="$WORK/domstate-fixture"

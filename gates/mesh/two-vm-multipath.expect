@@ -36,6 +36,7 @@ if {[info exists env(R9_STAGE_TIMEOUT)]} {
     set timeout $env(R9_STAGE_TIMEOUT)
 }
 set role [expr {[info exists env(R9_ROLE)] ? $env(R9_ROLE) : "b"}]
+set image_arch [expr {[info exists env(R9_IMAGE_ARCH)] ? $env(R9_IMAGE_ARCH) : "arm64"}]
 set aip [expr {[info exists env(R9_A_IP)] ? $env(R9_A_IP) : "169.254.9.1"}]
 set bip [expr {[info exists env(R9_B_IP)] ? $env(R9_B_IP) : "169.254.9.2"}]
 set aip2 [expr {[info exists env(R9_A_IP2)] ? $env(R9_A_IP2) : "169.254.9.11"}]
@@ -165,14 +166,14 @@ stage B bulkpage-fault {mesh: bulkpage fault pid=[0-9]+ va=0x[0-9a-f]{5,}}
 stage B hello {hello from std on r9: 1 argument\(s\), pid [0-9]+}
 wait_marker $env(R9_B_LOG) {mesh: multipath round-robin route0=[1-9][0-9]* route1=[1-9][0-9]*} B "round-robin route counters"
 wait_marker $env(R9_B_LOG) {mesh: multipath affinity stream=[0-9]+ route=[01]} B "stream affinity"
-send "cd /mnt; cat /mnt/arm64/bin/cp >/tmp/mp.stream && echo STREAM-DONE & echo STREAM-BG\r"
+send "cd /mnt; cat /mnt/$image_arch/bin/cp >/tmp/mp.stream && echo STREAM-DONE & echo STREAM-BG\r"
 stage B stream-bg {\nSTREAM-BG\r}
 exec touch $env(R9_PHASE_DROP)
 wait_file B $env(R9_PHASE_DROPPED)
 wait_marker $env(R9_B_LOG) {mesh: multipath failover route=[01]->[01] inner=identical} B "failover on route drop"
 wait_marker $env(R9_B_LOG) {mesh: multipath metadata-control primary} B "Metadata/Control primary route"
 wait_marker $env(R9_B_LOG) {STREAM-DONE} B "background stream done"
-send "cat $bin >/tmp/mp.after && /arm64/bin/hcmp /tmp/mp.before /tmp/mp.after && echo BYTES-OK\r"
+send "cat $bin >/tmp/mp.after && /$image_arch/bin/hcmp /tmp/mp.before /tmp/mp.after && echo BYTES-OK\r"
 stage B bytes {\nBYTES-OK\r}
 stage B bytes-prompt {\n% }
 send "cd $target; $bin\r"
