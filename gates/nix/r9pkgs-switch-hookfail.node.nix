@@ -9,10 +9,7 @@
     enrollmentMethod = "offline-bundle";
     bundleFile = "/cfg/r9/join.r9join"; # canonical R9ENROL\0; QR at /cfg/r9/join.r9qr
   };
-  boot.nvram = {
-    partition = "/cfg/r9/r9nvram";
-    unlockPolicy = "platform-seed";
-  };
+  boot.nvram.partition = "ram-ephemeral";
   boot.root = {
     method = "fossil";
     device = "#S/sdF0/data";

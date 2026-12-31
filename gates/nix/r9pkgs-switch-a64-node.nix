@@ -11,10 +11,7 @@
     # No enrollment material is staged in this gate (a test-domain join
     # config: install makes gen-0001 without key genesis).
   };
-  boot.nvram = {
-    partition = "/cfg/r9/r9nvram";
-    unlockPolicy = "platform-seed";
-  };
+  boot.nvram.partition = "ram-ephemeral";
   boot.root = {
     method = "fossil";
     device = "#S/sdF0/data";
