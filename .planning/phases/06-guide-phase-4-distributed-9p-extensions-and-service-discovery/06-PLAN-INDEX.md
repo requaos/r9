@@ -1,8 +1,8 @@
 # Phase 6 Execution Plan Index — Handoff Guide
 
 **Phase:** 6 — Guide Phase 4: Distributed `9P2000.aead` Mesh Extensions & Service Discovery
-**Prepared:** 2026-12-10 (on `main` at `8ea8c29a`, Phase 9 closed 20/20, Phase 6 aligned with Dec 2026 RFC & `docs/`)
-**Requirements:** `DIST-01`..`DIST-16` + `USER-05` (17 requirements; `06-01` x86_64 Rust `factotum` already landed)
+**Prepared:** 2026-12-10 (on `main` at `8ea8c29a`, Phase 9 closed 20/20, Phase 6 aligned with Dec 2026 RFC & `docs/`); **follow-up split:** 2026-12-31 (D-17..D-31, `06-16`..`06-24`)
+**Requirements:** `DIST-01`..`DIST-21` + `USER-05` (22 requirements; `06-01` x86_64 Rust `factotum` already landed; `DIST-17`..`DIST-21` are the D-17..D-31 follow-up)
 
 ---
 
@@ -12,13 +12,13 @@
 2. **Golden Invariant:** `main` boots to `rio` on QEMU `q35` at every commit. Never leave a broken intermediate commit.
 3. **Commit Hygiene:** **NEVER** add AI/Claude attribution trailers (`Co-Authored-By: ...`, "Generated with ..."). Keep comments concise (one-line where non-obvious; omit obvious comments).
 4. **No Push Without Owner Approval:** Never run `git push` unless the owner explicitly says so.
-5. **Owner Stops & `port/src` Waiver (D-01, D-15):** The per-commit `port/src` diff-first rule is waived within each wave; instead, **stop at every Owner Stop** (`06-08`, `06-11`, `06-13`, `06-14`), generate the cumulative `port/src` diff patch (`06-WAVE-N-PORT-DIFF.patch`), write `06-OWNER-STOP-N.md`, and wait for the owner's review before starting the next wave.
+5. **Owner Stops & `port/src` Waiver (D-01, D-15):** The per-commit `port/src` diff-first rule is waived within each wave; instead, **stop at every Owner Stop** (`06-08`, `06-11`, `06-13`, `06-14`, and the follow-up closure `06-24`), generate the cumulative `port/src` diff patch (`06-WAVE-N-PORT-DIFF.patch`), write the named owner-stop record, and wait for the owner's review before starting the next wave or pushing.
 6. **Unsafe Policy (CORR-05, `UNSAFE-AUDIT.md`):**
    - `crypto/`: crate-level `#![forbid(unsafe_code)]` (0 sites).
    - `ds/`: per-module `#[forbid(unsafe_code)]` except `ds/src/tpht/` and `ds/src/setops_simd.rs` — **no third unsafe module** (`ds/src/aead_pager.rs` MUST be `#![forbid(unsafe_code)]`).
    - `port/`: per-module `#[forbid(unsafe_code)]` except the 4 named floors (`globalalloc`, `mcslock`, `devip_waker`, `framestore`) — **no fifth floor without owner approval**. All new Phase 6 `port/` modules (`exportfs`, `legacy_9p`, `lease`, `union`, `pager_bridge`) MUST carry `#[forbid(unsafe_code)]`.
    - `x86_64/` and `aarch64/`: every `unsafe` block/impl MUST carry a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks = "deny"`). Kernel SIMD MUST run inside `fpu::with_simd()`.
-   - Userland (`sys/src/libstd_r9/examples/{domctl,beacon,discover}`): standalone Cargo workspaces (NEVER add to root `Cargo.toml` workspace), `#![forbid(unsafe_code)]`, native static ELF64 via `cargo xtask std --arch <arch> --program <name>`, pure core registered in `xtask/src/testuser.rs::USER_CORES`.
+   - Userland (`sys/src/libstd_r9/examples/{domctl,beacon,discover,domstate}`): standalone Cargo workspaces (NEVER add to root `Cargo.toml` workspace), `#![forbid(unsafe_code)]`, native static ELF64 via `cargo xtask std --arch <arch> --program <name>`, pure core registered in `xtask/src/testuser.rs::USER_CORES`.
 7. **Lock Ranks (`port/src/smp.rs::LockRank`):** Always respect strict ascending rank order:
    `DevTop(10) < DevMid(12) < DevNetStack(14) < PageCache(20) < KernelVm(25) < VmShared(30) < FidShard(40) < ProcTable(50) < SwapStore(55) < SwapIndex(56) < PageOut(57) < RunQueue(60) < PageAlloc(70) < HeapAlloc(80) < NetIrq(90) < BlkIrq(91) < Console(100)`.
    **Never allocate on the heap while holding any lock `>= HeapAlloc(80)`** (`NetIrq`, `BlkIrq`, `Console`).
@@ -45,6 +45,15 @@
 | `06-13` | 3 | `06-12` | `DIST-09`, `DIST-10`, `DIST-11` | `examples/beacon` & `examples/discover` (`#![forbid(unsafe_code)]`, `libstd_r9`), 208B signed `MeshBeaconV1` with dynamic local-IP / peer-endpoint rebind (`#M` `rebind`), overlay relay, `/srv/{node_hex}_…` + `/n/dom/…`, 30s/330s multi-path lifecycle | **DONE (host evidence, `7f8bbb15`/`fa944a80`)** — Owner Stop 3 cleared 2026-12-13; the live 2-VM mount leg is an open harness defect (CI deferred) |
 | `06-14` | 4 | `06-13` | `DIST-16` | `ds/src/aead_pager.rs` (`#![forbid(unsafe_code)]`), `port/src/pager_bridge.rs`, `{x86_64,aarch64}/src/aead_fault.rs`, §15.C pins 6–8, Phase 6 closing records | Final 2-VM demand-paged exec + **OWNER STOP 4** (`06-OWNER-STOP-4.md`) |
 | `06-15` | set aside | the canonical gate (`boot-r9-canonical-export-rexec-x64`) | — (a defect chase) | **SET ASIDE 2026-12-30, not started** — the setup wedge at the exporter's announce and the root mount's dropped replies: the evidence, four hypotheses for the wedge and two for the drops, the steps | the canonical gate twice under KVM |
+| `06-16` | 5 | D-17..D-31 | `DIST-17`..`DIST-21` | Exact operation-id, compound, allowance, consensus, session, journal, migration and multipath contracts plus named verification matrix | Contract review before production edits |
+| `06-17` | 6 | `06-16` | `DIST-17`, `DIST-18` | Real file/block flush/FUA barrier replacing r9's no-op `fsync`/`datasync` | Kill/power-loss and torn-record recovery |
+| `06-23` | 6 | `06-16` | `DIST-21` | Certified BulkPage multipath over authenticated datagram routes | Round robin, affinity, failover; Metadata/Control unchanged |
+| `06-18` | 7 | `06-17` | `DIST-17` | Statically provisioned three-replica Raft-style core, durable votes/log/snapshots, current-term no-op | Deterministic election/partition/restart/catch-up suite |
+| `06-19` | 8 | `06-18` | `DIST-17`, `DIST-20` | `domstate` allowance/meter/session/backup/migration state machines, authenticated API/discovery and client | One replica loss survives; no quorum refuses writes |
+| `06-20` | 9 | `06-19` | `DIST-17`, `DIST-19` | Kernel allowance quotas incl. FID headroom/open count, crash liability, anonymous children, congestion | Two-node aggregate quota and outage/shaping tests |
+| `06-21` | 9 | `06-17`, `06-19` | `DIST-18` | Operation IDs, durable intent/completion journal, backend reconciliation, replay, compound preflight, burst/forward recovery | Full crash matrix; no duplicate mutation |
+| `06-22` | 10 | `06-19`, `06-21` | `DIST-20` | Certified LIVE_SWAP through `domstate` and live `migd` | Valid handoff, old-writer fencing, CRL abort, rollback |
+| `06-24` | 11 | `06-20`..`06-23` | `DIST-17`..`DIST-21` | Integrated multi-node gates, docs/requirements/roadmap/state closure and cumulative `port/src` review | **NEW OWNER STOP**; available live gates twice |
 
 ---
 
@@ -57,3 +66,4 @@
 - **Service Discovery (`MeshBeaconV1`, `beacon`, `discover`):** `docs/r9-mesh-service-discovery.md`
 - **Permissions & Suite 4 Tests:** `docs/r9-mesh-permissions-and-test-plan.md`
 - **Phase 6 Owner Decisions:** `.planning/phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-CONTEXT.md`
+- **D-17..D-31 Follow-up Architecture:** `.planning/phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-D17-D27-PLAN.md`

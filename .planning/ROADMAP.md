@@ -24,7 +24,7 @@ Structure note: the standard granularity band (4-6 phases) would compress this, 
 ## Milestones
 
 - ✅ **v3.0 Cross-Build Harness and Wire Foundations** - Phases 1-4 (shipped 2026-11-25)
-- 🚧 **v3.1 Early SMP and Cluster Fabric** - Phases 5-7 (Phase 5 complete; Phase 6 13/14 complete; Phase 7 `PROC-04` complete, `riscv64` remaining)
+- 🚧 **v3.1 Early SMP and Cluster Fabric** - Phases 5-7 (Phase 5 complete; Phase 6 original 13/14 complete, D-17..D-31 follow-up 0/9 planned; Phase 7 `PROC-04` complete, `riscv64` remaining)
 - 🚧 **v3.2 SMP Scale-Out and Native std** - Phases 8-9, 17 (Phases 9 & 17 complete; Phase 8 `-smp 8` soak & HVF series remaining)
 - ✅ **v3.3 Harvey Userland Port (Track P)** - Phases 10-12 (code complete on `main`; `0` `HARVEY_REMAINING`; x86_64 Linux golden gate re-run pending venue)
 - 🚧 **v3.4 Storage and Graphics** - Phases 13-14 (storage engine & 2D GPU complete; minimega `PERM-01..05`, manual 300 TiB gate, & Venus 3D `GFX-05` remaining)
@@ -150,9 +150,9 @@ Plans:
 **Open questions**: Settled at the phase discussion on 2026-11-25; the decisions are D-01 to D-35 in `.planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-CONTEXT.md`. Order: course correction and audit follow-ups, then SMP on aarch64 and x86_64, then the memory work. The phase is planned in one pass with four owner stops (after the course correction; after SMP; after the AVX/XSAVE change; at phase end); the `port/src` diff-first rule is waived for this phase with the cumulative diff reviewed at each stop. CI is the per-commit check for x86_64 and the SMP and stress gates also run under KVM on the owner's x86_64 Linux host at stops 2 to 4. Still to verify before planning: what is actually red at `900f58b`. `boot-iso` becoming a pure derivation changes the owner's byte-change rule: once it lands, green CI on the commit is the check for an x86_64 kernel byte change and no hash is committed; the old rule holds until then. An aarch64 kernel byte change gets the quick pass. For research to confirm: that the fence-paired seqlock is sound in safe Rust on all three architectures; how a dropped shared text page is unmapped from every address space; which `port/` paths sleep while holding user memory; whether CI can run an AVX2 CPU model under TCG in acceptable time. From the superseded Phase 5 research, to re-verify: `x86_64/` has 32 undocumented `unsafe` blocks in 9 files and aarch64 has 7; the x86_64 table in `UNSAFE-AUDIT.md` names files that no longer exist; `xtask/src/test9p.rs` pins the leg count; neither architecture tracks dirty pages; the page-in paths panic on allocation failure; `UserSlice` holds nothing that could release a pin. More than two CPUs, the full arm64 HVF series and the WINDOWS items are Phase 8. Deferred: the geometric chunk spine for slab shards (owner design, Phase 6 or later).
 
 #### Phase 6: Guide Phase 4 - Distributed 9P Extensions and Service Discovery
-**Goal**: Cluster nodes mutually authenticate via `Noise_IKpsk2` + Ed25519 `MeshCert`s + Roaring CRLs (`factotum` + `domctl`), speak multi-lane `9P2000.aead` over `exportfs` and TCP/mesh `devmnt`, run prefix-atomic compound operations, stream bidirectional data with flow control, cache shared files under per-client fenced leases, mount partition-isolated unions in parallel, interoperate with legacy 9P peers, discover each other's services via signed `MeshBeaconV1` beacons, and demand-decrypt `BulkPage` DMA frames on fault.
+**Goal**: Cluster nodes mutually authenticate via `Noise_IKpsk2` + Ed25519 `MeshCert`s + Roaring CRLs (`factotum` + `domctl`), speak multi-lane `9P2000.aead` over `exportfs` and TCP/mesh `devmnt`, run prefix-atomic compound operations, stream bidirectional data with flow control, cache shared files under per-client fenced leases, mount partition-isolated unions in parallel, interoperate with legacy 9P peers, discover each other's services via signed `MeshBeaconV1` beacons, and demand-decrypt `BulkPage` DMA frames on fault. The D-17..D-31 follow-up adds replicated domain quota/session durability, idempotent AEAD mutation, whole-compound quota admission, congestion enforcement, certified LIVE_SWAP and certified BulkPage multipath.
 **Depends on**: Phase 5; and Phase 9, which runs first (owner, 2026-11-29: the Rust std is built before this phase and factotum is its first consumer)
-**Requirements**: DIST-01, DIST-02, DIST-03, DIST-04, DIST-05, DIST-06, DIST-07, DIST-08, DIST-09, DIST-10, DIST-11, DIST-12, DIST-13, DIST-14, DIST-15, DIST-16 (plus USER-05 pulled forward from Phase 12 by D-03)
+**Requirements**: DIST-01, DIST-02, DIST-03, DIST-04, DIST-05, DIST-06, DIST-07, DIST-08, DIST-09, DIST-10, DIST-11, DIST-12, DIST-13, DIST-14, DIST-15, DIST-16, DIST-17, DIST-18, DIST-19, DIST-20, DIST-21 (plus USER-05 pulled forward from Phase 12 by D-03)
 **Success Criteria** (what must be TRUE):
   1. Multi-lane `9P2000.aead` wire (`Control`/`Metadata`/`BulkPage`) verifies the 16B Header MAC before frame allocation, enforces `AFID_REKEY = 0xFFFF_FFFD` / `FID_CURRENT = 0xFFFF_FFFE` and server callback tags `0x8000..=0xFFFE`, validates 36B `StatelessCap`s, and passes the RFC Appendix A.2 and `docs/factotum-mesh-bringup.md` §15 wire/lane/replay gate pins.
   2. Two `-smp 2` VMs connected over an unprivileged `virtio-net` UDP socket bus mutually authenticate with 1-RTT `Noise_IKpsk2` + 152B `MeshCert` via Rust `factotum`, enforce `revoked.roar` Roaring CRLs in O(1) (`domctl` generating CA/certs/CRLs), mount `/n/remote` from `exportfs`, and execute an ELF64 `libstd_r9` binary on both `x86_64` and `aarch64`.
@@ -160,7 +160,8 @@ Plans:
   4. A plan9port / 9front client mounts through the legacy bounce gateway (`port/src/legacy_9p.rs`, bounce frames zeroized + `CLFLUSHOPT` / `DC CIVAC + DSB ISH`), and a process created with `rfork(RFNOLEGACY)` (bit 18) cannot bind, mount, walk or inherit `CHAN_UNTRUSTED_WIRE` channels.
   5. Signed 208-byte `MeshBeaconV1` (`R9MSH1`) beacons from `cmd/beacon` populate `/srv/{node_hex}_{res_class}_{res_instance}` and `/n/dom/{domain}/services/{res_class}/{res_instance}/{node_hex}` via `cmd/discover` over IPv4, IPv6, and mesh overlay relays; after 30 s of silence `.status` reads `unhealthy`, `healthy_replicas` clears, and the channel stays open (alternate-route probes restore `healthy` without re-keying); beyond 330 s `/srv` and `/n/dom` entries are removed and capability grants zeroized.
   6. Last in the phase (after live sessions exist, owner 2026-12-06 `09-CONTEXT.md` D-21): `ds/src/aead_pager.rs` (`#![forbid(unsafe_code)]`), `port/src/pager_bridge.rs`, and `{x86_64,aarch64}/src/aead_fault.rs` lazily decrypt `BulkPage` DMA frames at ChaCha20 counter `1 + 64i` on fault (single decrypt under `RFMEM | RFSTACK` contention, retiring-generation drain before `Trekey` scrub, SIMD registers scrubbed before return).
-**Plans**: 13 of 14 executed (`06-01`..`06-07` and `06-09`..`06-14` complete, including `06-13` live discovery `80159e1f` and `06-14` `BulkPage` sealed-frame demand pager `adbc593f`/`4f98b7b1`; `06-08` certified `x86_64` `DIST-15` Part B leg open; `06-PLAN-INDEX.md` carries the handoff guide, dependency DAG, standing guardrails, and wave/stop rules):
+  7. The D-17..D-31 follow-up proves a real durability barrier and three-replica domain-state consensus; aggregate byte/operation/FID allowances survive restart without stale-credit replay; every AEAD mutation is idempotent or refused before effect; compound quota refusal has zero effects; kernel congestion shaping follows profile flags; certified LIVE_SWAP preserves session/FID/stream/lease/quota/replay state through `domstate`; and certified BulkPage multipath round-robins independent work and fails over while Metadata and Control stay single-path (`DIST-17`..`DIST-21`).
+**Plans**: 13 of 14 original plans executed (`06-01`..`06-07` and `06-09`..`06-14` complete, including `06-13` live discovery `80159e1f` and `06-14` `BulkPage` sealed-frame demand pager `adbc593f`/`4f98b7b1`; `06-08` certified `x86_64` `DIST-15` Part B leg open; `06-15` set aside; the D-17..D-31 follow-up is split into `06-16`..`06-24` below; `06-PLAN-INDEX.md` carries the handoff guide, dependency DAG, standing guardrails, and wave/stop rules):
 
 **Wave 0 — Close `USER-05` on `aarch64`**
 - [x] 06-01-PLAN.md — Rust `factotum` (`USER-05`, D-03, x86_64): `#![forbid(unsafe_code)]` core (`des`, `cap`, `wire`, `ndb`, `attr`, `keyring`, `pass`/`p9sk1`/`p9any`, `rpc`, `fs` over `r9-9p`), thin r9 shell, `factotumtest` leg 4l, and manifest swap replacing `/amd64/bin/hfactotum` across `cpu`, `auth`, `services`, `tier` (zero kernel bytes; `aarch64` staged in 09-14)
@@ -204,6 +205,32 @@ Plans:
 
 **Set aside at the owner's word on 2026-12-30 — written, not started:**
 - [ ] 06-15-PLAN.md — The setup wedge at the exporter's announce and the root mount's dropped replies (`boot-r9-canonical-export-rexec-x64`): three wedges in about forty-five hand-driven boots and dropped reply tags in two of thirteen gate runs, with what the code says, the hypotheses and the steps to chase them at a later time
+
+**Follow-up — replicated domain state, durable mutation and mobility (D-17..D-31; reviewed umbrella `06-D17-D27-PLAN.md`):**
+
+**Wave 5 — Contract freeze**
+- [ ] 06-16-PLAN.md — Exact operation-id, compound quota, allowance, consensus, logical-session, journal, migration and multipath contracts plus the named verification matrix (`DIST-17`..`DIST-21`)
+
+**Wave 6 — Durability and independent multipath**
+- [ ] 06-17-PLAN.md — Real file/block flush and FUA semantics replacing r9's no-op `fsync`/`datasync`, with torn-write and power-fail recovery proof (`DIST-17`, `DIST-18`)
+- [ ] 06-23-PLAN.md — Certified BulkPage multipath over authenticated datagram routes, with Metadata and Control single-path (`DIST-21`)
+
+**Wave 7 — Replicated consensus**
+- [ ] 06-18-PLAN.md — Statically provisioned three-replica Raft-style core with durable votes/log/snapshots, current-term no-op, quorum commit/apply and deterministic partition/restart tests (`DIST-17`)
+
+**Wave 8 — Domain-state service**
+- [ ] 06-19-PLAN.md — `domstate` allowance, meter, detached-session, operation-backup and migration state machines, canonical authenticated API/discovery and serving-node client (`DIST-17`, `DIST-20`)
+
+**Wave 9 — Kernel quota and durable mutation**
+- [ ] 06-20-PLAN.md — Local allowance quotas including FID headroom/open count, crash-liability checkpoints, domain anonymous children and congestion enforcement (`DIST-17`, `DIST-19`)
+- [ ] 06-21-PLAN.md — `EXT_OPERATION_ID`, durable intent/completion journal, exact backend reconciliation, replay, whole-compound reservation, and burst/forward recovery (`DIST-18`)
+
+**Wave 10 — Certified migration**
+- [ ] 06-22-PLAN.md — Certified LIVE_SWAP through quorum-recorded `domstate` migration transactions and live `migd` wiring (`DIST-20`)
+
+**Wave 11 — Integrated verification and closure**
+- [ ] 06-24-PLAN.md — Multi-node durability/quota/recovery/migration/multipath gates, documentation and requirements closure, cumulative `port/src` review and owner stop (`DIST-17`..`DIST-21`)
+
 **Open questions**: *Original 2026-11-29 notes settled by `06-CONTEXT.md` D-01..D-15 and Phase 9 (`STD-K02`..`STD-K06`), then realigned 2026-12-10 with the December 2026 RFC (`.planning/rfc-9p2000-aead.md`, commit `d5ebd728`) and `docs/` mesh specifications (`factotum-mesh-bringup.md`, `meshcerts_roaringbitmap_crl_integration.md`, `domctl_domain_authority_cli_libstd_r9.md`, `r9-mesh-service-discovery.md`, `r9-mesh-permissions-and-test-plan.md`):*
 - **Settled 2026-11-29 (`06-CONTEXT.md` D-01..D-15) & Phase 9:** three waves with an owner stop after each (network first, then semantics, then discovery; D-01); `segattach`/`segdetach`/`segfree` (`STD-K03`), x86_64 wall clock + `#c/bintime` (`STD-K02`), IPv6 TCP/UDP (`STD-K04`), and native static ELF64 (`STD-K06`) are already landed on `main`; `port/src` diff-first rule waived per wave with cumulative review at each owner stop (D-15); geometric chunk spine taken for leases/union routes (D-14).
 - **Aligned 2026-12-10 (December 2026 RFC & `docs/` specs):**
@@ -211,6 +238,7 @@ Plans:
   - *Discovery (DIST-09..DIST-11):* `DiscoveryBeaconV2` (`R9DSC2`, hostname-keyed) is superseded by Ed25519-signed 208B `MeshBeaconV1` (`R9MSH1`, `NodeId`-keyed `/srv/{node_hex}_{res_class}_{res_instance}` + `/n/dom/{domain}/services/...`), settling W7 and closing threat-model beacon spoofing. `cmd/beacon`, `cmd/discover`, and `cmd/domctl` are all native ELF64 `#![forbid(unsafe_code)]` `libstd_r9` binaries (aligned in `docs/r9-mesh-service-discovery.md` §§7–8).
   - *Scope & reconciliation note:* Software RAM encryption, PKEYs/`WRPKRU`, and shadow frames remain permanently retired (v3.0 compendium §1); `DIST-16` (`ds/src/aead_pager.rs` `#![forbid(unsafe_code)]` + `{x86_64,aarch64}/src/aead_fault.rs`) applies strictly to wire-ciphertext `BulkPage` DMA frames per RFC §9 and the owner's 2026-12-06 decision (`09-CONTEXT.md` D-21). `docs/r9-mesh-permissions-and-test-plan.md` Test Suite 4 has been aligned: Test 4.1 (`TEST_MMU_RFNOLEGACY`) tests hardware MMU isolation + `rfork(RFNOLEGACY)` (`bit 18`) enforcement (`DIST-07`), and Test 4.2 (`TEST_BULKPAGE_PAGER`) maps to `DIST-16`.
   - *Remaining open items before Wave 1:* none from Wave 0 — the aarch64 `factotum` `p9any-p9sk1-tcp-authsrv` empty-cap check was closed by plan `06-02` on 2026-12-10 (`#¤` in virtshell, 12/12 checks; `USER-05` ticked). (`docs/factotum-mesh-bringup.md` §§10–11 now emits `Rversion` `msize[4] version[] epoch[2]` with absent-field defaulting to epoch `0` and full-frame absorption into `H_0`, matching D-05.)
+- *Follow-up direction settled 2026-12-31 (`06-CONTEXT.md` D-17..D-31):* aggregate durable quotas use replicated consensus; every AEAD mutation carries an operation id and reconciles with its backend; allowance leases include FID headroom; certified LIVE_SWAP and BulkPage multipath are in scope. Exact cadences, table bounds, membership signer/offline replacement and migration initiator ceremony are `06-16` contract deliverables, not unresolved owner direction.
 
 #### Phase 7: Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync
 **Goal**: Notes are delivered only onto a genuine stack, and the riscv64 kernel is back in step with the portable layer.

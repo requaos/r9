@@ -605,6 +605,7 @@ for a running consensus protocol.
 - **Q3** since `0c106182`: a lease refusal in a compound answers 13; only
   a quota refusal still answers 5.
 
-**Execution draft:** `06-D17-D27-PLAN.md` turns D-17 through D-31 into the
-proposed `06-16` through `06-24` dependency-ordered work packages.  It is
-for owner review before those plans are split and executed.
+**Execution plan:** `06-D17-D27-PLAN.md` turns D-17 through D-31 into the
+approved `06-16` through `06-24` dependency-ordered work packages.  The
+individual `06-XX-PLAN.md` files carry the implementation detail; execution
+still follows their owner-review gates.
