@@ -1,0 +1,461 @@
+# Plan 06-17 RED evidence — captured 2026-12-31 before implementation files exist in this worktree
+
+WORKTREE: /private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-17-tests
+BRANCH: exec/06-17-tests
+BASELINE: 58289e55 (Wave 5 contract freeze approved)
+
+The RED pins live in `port/tests/durability_barrier.rs` and the gate dry-run
+pairs in `nix/gates/durability-powerfail-{x64,a64}.sh` plus
+`gates/storage/durability-powerfail.expect`.  Implementation symbols are
+absent at this baseline, so the integration test target fails to compile
+with missing module types/fields/functions; the behavioral baseline probes
+below show the false-success stubs that the plan replaces.
+
+## 1. Baseline behavioral probes (compile against baseline public APIs)
+
+### 1a. venti::blockdev MemDevice/SparseDevice flush returns Ok while volatile
+
+Temporary probe (outside the repository, never committed): constructs
+`MemDevice::new(4096)` and `SparseDevice::new(4096)` and calls
+`BlockDevice::flush`.
+
+$ cargo build -p venti
+Finished dev profile (venti built from baseline)
+
+$ rustc --edition 2024 -C panic=abort venti_probe.rs --extern venti=target/debug/libventi.rlib -L dependency=target/debug/deps -o venti_probe && ./venti_probe
+baseline MemDevice::flush = Ok(())
+baseline SparseDevice::flush = Ok(())
+
+This is the baseline false success: both in-memory devices answer `Ok(())`
+to `BlockDevice::flush` while having no durable medium.  They must become
+explicitly `DurabilityCapability::Volatile` fixtures and be rejected by
+production durable-open paths.
+
+### 1b. DurableBlockDevice / DurabilityCapability are missing at baseline
+
+$ rustc --edition 2024 venti_cap_probe.rs --extern venti=target/debug/libventi.rlib -L dependency=target/debug/deps -o venti_cap_probe
+error[E0432]: unresolved imports `venti::blockdev::DurableBlockDevice`, `venti::blockdev::DurabilityCapability`
+ --> /private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/venti_cap_probe.rs:1:23
+  |
+1 | use venti::blockdev::{DurableBlockDevice, DurabilityCapability, MemDevice};
+  |                       ^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^ no `DurabilityCapability` in `blockdev`
+  |                       |
+  |                       no `DurableBlockDevice` in `blockdev`
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0432`.
+
+(Also captured the expected Rust panic-strategy mismatch for a default
+unwind probe before adding `-C panic=abort`; the missing-symbol errors above
+are the API RED evidence.)
+
+### 1c. Baseline source anchors for the false success being replaced
+
+$ sed -n '708,718p' sys/src/libstd_r9/overlay/files/std/src/sys/fs/r9.rs
+    /// Plan 9 has no sync: a write has not returned before the file server
+    /// answered it.
+    pub fn fsync(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn datasync(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+$ sed -n '832,840p' aarch64/src/platform/raspi4b/board.rs
+        (VIRTIO_BLK_T_FLUSH, _) | (VIRTIO_BLK_T_DISCARD, _) => Ok(()),
+        _ => Err("sd: unsupported request"),
+    };
+
+$ sed -n '1422,1436p' port/src/namec.rs
+pub fn sync_chan(c: &Chan) -> Result<()> {
+    match dispatch_dev(c) {
+        DEV_MNT => {
+            let mnt = c.mnt_session().ok_or("sync: not a mounted session")?;
+            let fid = c.mnt_fid_value().ok_or("sync: fid-less channel")?;
+            mnt.sync(fid)
+        }
+        _ => Err("sync: device does not implement sync"),
+    }
+}
+
+$ sed -n '148,154p' sys/src/libstd_r9/examples/fstest/src/main.rs
+fn create_write() -> R {
+    let mut file = go(File::create(FILE))?;
+    go(file.write_all(TEXT.as_bytes()))?;
+    go(file.sync_all())?;
+
+`fstest` expects ramfs `sync_all` success at baseline and has no
+`--durability-probe` CLI or `durability-barrier` markers.
+
+## 2. New integration test fails to compile at baseline
+
+$ cargo test -p port --test durability_barrier
+exit status: 101 (10 compile errors: unresolved crate `venti`, missing
+`port::devsd::SdDurability`, missing `port::devsd::sync`, and missing
+`SdDriverOps::durability` field once the crate imports resolve)
+
+Full output:
+warning: unused imports: `ExportSession` and `ServerBootstrapDriver`
+  --> port/src/mesh.rs:31:23
+   |
+31 | use crate::exportfs::{ExportSession, RbacPolicyHandle, ServerBootstrapDriver};
+   |                       ^^^^^^^^^^^^^                    ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> port/src/aead_loop.rs:2531:9
+     |
+2531 |     let mut client = ClientSealed::new(
+     |         ----^^^^^^
+     |         |
+     |         help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `wrap_sealed` is never used
+    --> port/src/aead_loop.rs:2507:4
+     |
+2507 | fn wrap_sealed(
+     |    ^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `attach_path` is never used
+   --> port/src/exportfs.rs:421:4
+    |
+421 | fn attach_path(aname: &[u8]) -> Vec<u8> {
+    |    ^^^^^^^^^^^
+
+warning: methods `child_scope` and `scope_quota` are never used
+    --> port/src/exportfs.rs:3679:8
+     |
+1980 | impl ExportSession {
+     | ------------------ methods in this implementation
+...
+3679 |     fn child_scope(&self, parent: u16, name: &[u8]) -> u16 {
+     |        ^^^^^^^^^^^
+...
+3687 |     fn scope_quota(
+     |        ^^^^^^^^^^^
+
+warning: function `reply_volatility` is never used
+    --> port/src/exportfs.rs:6445:15
+     |
+6445 | pub(crate) fn reply_volatility<'a>(
+     |               ^^^^^^^^^^^^^^^^
+
+warning: static `STATS_QUOTA_TABLE` is never used
+   --> port/src/mesh.rs:469:8
+    |
+469 | static STATS_QUOTA_TABLE: Lock<Option<Arc<PrincipalMeterTable>>> =
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: function `stats_quota_table` is never used
+   --> port/src/mesh.rs:472:4
+    |
+472 | fn stats_quota_table() -> Arc<PrincipalMeterTable> {
+    |    ^^^^^^^^^^^^^^^^^
+
+warning: function `stats_register_from_session` is never used
+   --> port/src/mesh.rs:483:4
+    |
+483 | fn stats_register_from_session(
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `StatsRowGuard` is never constructed
+   --> port/src/mesh.rs:505:8
+    |
+505 | struct StatsRowGuard {
+    |        ^^^^^^^^^^^^^
+
+warning: static `NEXT_CLIENT_ID` is never used
+    --> port/src/mesh.rs:2029:8
+     |
+2029 | static NEXT_CLIENT_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+     |        ^^^^^^^^^^^^^^
+
+warning: function `read_frame` is never used
+    --> port/src/mesh.rs:2283:4
+     |
+2283 | fn read_frame(io: &mut dyn MntIo, msize: u32) -> Result<Vec<u8>> {
+     |    ^^^^^^^^^^
+
+warning: function `read_exact` is never used
+    --> port/src/mesh.rs:2296:4
+     |
+2296 | fn read_exact(io: &mut dyn MntIo, buf: &mut [u8]) -> Result<()> {
+     |    ^^^^^^^^^^
+
+warning: function `write_frame` is never used
+    --> port/src/mesh.rs:2308:4
+     |
+2308 | fn write_frame(io: &mut dyn MntIo, frame: &[u8]) -> Result<()> {
+     |    ^^^^^^^^^^^
+
+warning: `port` (lib) generated 14 warnings (run `cargo fix --lib -p port` to apply 2 suggestions)
+   Compiling port v0.1.0 (/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-17-tests/port)
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `venti`
+  --> port/tests/durability_barrier.rs:14:5
+   |
+14 | use venti::blockdev::{
+   |     ^^^^^ use of unresolved module or unlinked crate `venti`
+   |
+   = help: if you wanted to use a crate named `venti`, use `cargo add venti` to add it to your `Cargo.toml`
+
+error[E0432]: unresolved import `port::devsd::SdDurability`
+  --> port/tests/durability_barrier.rs:12:54
+   |
+12 | use port::devsd::{self, BlkReq, SdData, SdDriverOps, SdDurability, SdHooks};
+   |                                                      ^^^^^^^^^^^^ no `SdDurability` in `devsd`
+
+error[E0425]: cannot find function `sync` in module `devsd`
+   --> port/tests/durability_barrier.rs:321:12
+    |
+321 |     devsd::sync(&data).expect("explicit FLUSH succeeds on a Flush unit");
+    |            ^^^^ not found in `devsd`
+
+error[E0425]: cannot find function `sync` in module `devsd`
+   --> port/tests/durability_barrier.rs:333:33
+    |
+333 |     let err = expect_err(devsd::sync(&data));
+    |                                 ^^^^ not found in `devsd`
+
+error[E0425]: cannot find function `sync` in module `devsd`
+   --> port/tests/durability_barrier.rs:341:33
+    |
+341 |     let err = expect_err(devsd::sync(&data));
+    |                                 ^^^^ not found in `devsd`
+
+error[E0425]: cannot find function `sync` in module `devsd`
+   --> port/tests/durability_barrier.rs:349:33
+    |
+349 |     let err = expect_err(devsd::sync(&data));
+    |                                 ^^^^ not found in `devsd`
+
+error[E0425]: cannot find function `sync` in module `devsd`
+   --> port/tests/durability_barrier.rs:362:12
+    |
+362 |     devsd::sync(&data).expect("explicit FLUSH after short write");
+    |            ^^^^ not found in `devsd`
+
+error[E0425]: cannot find function `sync` in module `devsd`
+   --> port/tests/durability_barrier.rs:376:12
+    |
+376 |     devsd::sync(&through).expect("write-through barrier succeeds without FLUSH");
+    |            ^^^^ not found in `devsd`
+
+error[E0425]: cannot find function `sync` in module `devsd`
+   --> port/tests/durability_barrier.rs:381:12
+    |
+381 |     devsd::sync(&flush).expect("Flush barrier completes a FLUSH");
+    |            ^^^^ not found in `devsd`
+
+error[E0425]: cannot find function `sync` in module `devsd`
+   --> port/tests/durability_barrier.rs:388:20
+    |
+388 |     assert!(devsd::sync(&unsupported).is_err(), "Unsupported never succeeds");
+    |                    ^^^^ not found in `devsd`
+
+Some errors have detailed explanations: E0425, E0432, E0433.
+For more information about an error, try `rustc --explain E0425`.
+error: could not compile `port` (test "durability_barrier") due to 10 previous errors
+
+Note: `port` has no `venti` dependency in `port/Cargo.toml` at baseline.
+The test uses the required `venti::blockdev::{BlockDevice, DevError,
+DurableBlockDevice, DurabilityCapability, MemDevice, SparseDevice}` public
+names; the integrator must add `venti = { path = "../venti" }` under
+`[dev-dependencies]` in `port/Cargo.toml` (not owned by this task) so the
+merged tree compiles.
+
+## 3. Baseline existing devsd unit tests pass
+
+$ cargo test -p port --lib devsd_tests
+exit status: 0
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on artifact directory
+warning: unused imports: `ExportSession` and `ServerBootstrapDriver`
+  --> port/src/mesh.rs:31:23
+   |
+31 | use crate::exportfs::{ExportSession, RbacPolicyHandle, ServerBootstrapDriver};
+   |                       ^^^^^^^^^^^^^                    ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `MigWireError` and `ProcSnapHeader`
+ --> port/src/principal_tests.rs:4:54
+  |
+4 | use crate::migration_wire::{MAX_SNAP_BYTES, MigArch, MigWireError, ProcSnapHeader};
+  |                                                      ^^^^^^^^^^^^  ^^^^^^^^^^^^^^
+
+warning: variable does not need to be mutable
+    --> port/src/aead_loop.rs:2531:9
+     |
+2531 |     let mut client = ClientSealed::new(
+     |         ----^^^^^^
+     |         |
+     |         help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `attach_path` is never used
+   --> port/src/exportfs.rs:421:4
+    |
+421 | fn attach_path(aname: &[u8]) -> Vec<u8> {
+    |    ^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: methods `child_scope` and `scope_quota` are never used
+    --> port/src/exportfs.rs:3679:8
+     |
+1980 | impl ExportSession {
+     | ------------------ methods in this implementation
+...
+3679 |     fn child_scope(&self, parent: u16, name: &[u8]) -> u16 {
+     |        ^^^^^^^^^^^
+...
+3687 |     fn scope_quota(
+     |        ^^^^^^^^^^^
+
+warning: function `reply_volatility` is never used
+    --> port/src/exportfs.rs:6445:15
+     |
+6445 | pub(crate) fn reply_volatility<'a>(
+     |               ^^^^^^^^^^^^^^^^
+
+warning: static `STATS_QUOTA_TABLE` is never used
+   --> port/src/mesh.rs:469:8
+    |
+469 | static STATS_QUOTA_TABLE: Lock<Option<Arc<PrincipalMeterTable>>> =
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: function `stats_quota_table` is never used
+   --> port/src/mesh.rs:472:4
+    |
+472 | fn stats_quota_table() -> Arc<PrincipalMeterTable> {
+    |    ^^^^^^^^^^^^^^^^^
+
+warning: function `stats_register_from_session` is never used
+   --> port/src/mesh.rs:483:4
+    |
+483 | fn stats_register_from_session(
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `StatsRowGuard` is never constructed
+   --> port/src/mesh.rs:505:8
+    |
+505 | struct StatsRowGuard {
+    |        ^^^^^^^^^^^^^
+
+warning: static `NEXT_CLIENT_ID` is never used
+    --> port/src/mesh.rs:2029:8
+     |
+2029 | static NEXT_CLIENT_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+     |        ^^^^^^^^^^^^^^
+
+warning: function `read_frame` is never used
+    --> port/src/mesh.rs:2283:4
+     |
+2283 | fn read_frame(io: &mut dyn MntIo, msize: u32) -> Result<Vec<u8>> {
+     |    ^^^^^^^^^^
+
+warning: function `read_exact` is never used
+    --> port/src/mesh.rs:2296:4
+     |
+2296 | fn read_exact(io: &mut dyn MntIo, buf: &mut [u8]) -> Result<()> {
+     |    ^^^^^^^^^^
+
+warning: function `write_frame` is never used
+    --> port/src/mesh.rs:2308:4
+     |
+2308 | fn write_frame(io: &mut dyn MntIo, frame: &[u8]) -> Result<()> {
+     |    ^^^^^^^^^^^
+
+warning: function `registered_count` is never used
+    --> port/src/mesh.rs:2678:15
+     |
+2678 | pub(crate) fn registered_count(mnt: &Arc<Mnt>) -> usize {
+     |               ^^^^^^^^^^^^^^^^
+
+warning: `port` (lib test) generated 15 warnings (run `cargo fix --lib -p port --tests` to apply 3 suggestions)
+    Finished `test` profile [optimized + debuginfo] target(s) in 18.58s
+     Running unittests src/lib.rs (target/debug/deps/port-8bafbc4679b85222)
+
+running 24 tests
+test devsd_tests::plan_transfer_is_the_donors_arithmetic ... ok
+test devsd_tests::chunks_tile_a_transfer_exactly ... ok
+test devsd_tests::a_call_is_clipped_at_sdmaxio ... ok
+test devsd_tests::a_failing_request_is_eio_and_the_unit_goes_on ... ok
+test devsd_tests::a_unit_that_needs_a_flush_after_every_write_gets_one_and_one_with_its_cache_off_gets_none ... ok
+test devsd_tests::attach_roots_a_unit_directory_or_refuses_with_the_donors_words ... ok
+test devsd_tests::data_reads_what_was_written ... ok
+test devsd_tests::an_aligned_zero_length_write_is_eio_and_an_unaligned_one_rewrites_a_sector ... ok
+test devsd_tests::a_partial_write_mends_its_head_and_tail_and_leaves_the_neighbours ... ok
+test devsd_tests::every_units_waiter_list_has_its_capacity_from_the_publication ... ok
+test devsd_tests::gpt_partitions_register_named_firmware_and_data_entries ... ok
+test devsd_tests::mbr_partitions_register_p1_boot_and_p2_fossil ... ok
+test devsd_tests::directories_and_sdctl_refuse_what_the_donor_refuses ... ok
+test devsd_tests::part_and_delpart_follow_the_donor ... ok
+test devsd_tests::part_rejects_reserved_or_slash_names_and_max_sector_swap_discard_bounds_check ... ok
+test devsd_tests::partitions_clip_at_their_last_sector ... ok
+test devsd_tests::reads_at_or_past_the_end_return_zero_and_writes_there_are_eio ... ok
+test devsd_tests::stat_and_listings_report_the_donors_modes_and_lengths ... ok
+test devsd_tests::streaming_reads_and_writes_advance_the_chan_offset ... ok
+test devsd_tests::swap_device_adapter_uses_the_partition_and_discards ... ok
+test devsd_tests::the_ctl_text_is_the_donors ... ok
+test devsd_tests::the_duplicate_search_stops_at_the_first_free_slot ... ok
+test devsd_tests::the_table_grows_to_256_and_refuses_more ... ok
+test devsd_tests::the_tree_is_the_donors ... ok
+
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 725 filtered out; finished in 0.01s
+
+
+
+(`cargo test -p port devsd_tests` without `--lib` also compiles the new
+integration target and therefore fails with the same baseline missing-symbol
+errors above; the library unit suite itself is green.)
+
+## 4. Gate scripts dry-run at baseline fail explicitly
+
+The live gate scripts validate the probe CLI/markers before burning a boot
+in `R9_DURABILITY_DRY_RUN=1` mode; baseline `fstest` has neither the probe
+CLI nor the barrier markers, so the guest would refuse `--durability-probe`
+and the raw-block recovery oracle cannot pass.  No host-only pass is
+substituted.
+
+$ R9_DURABILITY_DRY_RUN=1 bash nix/gates/durability-powerfail-x64.sh
+exit status: 1
+error: dry-run: baseline fstest has no --durability-probe CLI; the guest would refuse the probe and the raw-block recovery oracle cannot pass
+
+$ R9_DURABILITY_DRY_RUN=1 bash nix/gates/durability-powerfail-a64.sh
+exit status: 1
+error: dry-run: baseline fstest has no --durability-probe CLI; the guest would refuse the probe and the raw-block recovery oracle cannot pass
+
+
+Without the flake app's kernel/ISO environment the scripts also fail
+explicitly rather than faking a pass:
+
+$ bash nix/gates/durability-powerfail-x64.sh
+exit status: 1
+error: R9_KERNEL_X64_PKG unset — run via nix run .#boot-r9-durability-powerfail-x64
+
+$ bash nix/gates/durability-powerfail-a64.sh
+exit status: 1
+error: R9_KERNEL_PKG unset — run via nix run .#boot-r9-durability-powerfail-a64
+
+
+## 5. Crash-model fixture self-check
+
+The crash-store model portions of `port/tests/durability_barrier.rs`
+(`atomic_replace_persists_temp_then_rename_then_parent`,
+`wal_intent_reply_two_barriers_survive_power_cut`,
+`raft_vote_log_snapshot_barrier_order`,
+`torn_or_uncommitted_record_rejected_on_recovery`) were compiled standalone
+against std with a local `SECTOR` constant and pass their crash cuts; they
+fail to compile in the repository only because of the missing public
+`port::devsd` / `venti::blockdev` implementation symbols listed in section 2.
