@@ -724,6 +724,20 @@ fn durability_verify_file(path: &Path, expected: &[u8], what: &str) -> R {
     durability_verify(&got, expected, what)
 }
 
+fn durability_verify_records_file(path: &Path, expected: &[&[u8]], what: &str) -> R {
+    let got = fs::read(path).map_err(|err| format!("{what}: {err}"))?;
+    let mut want_bytes = Vec::new();
+    for record in expected {
+        want_bytes.extend_from_slice(record);
+    }
+    want(got == want_bytes, format!("{what}: readback differs from the written fixture"))?;
+    let parsed = durability_parse(&got).map_err(|err| format!("{what}: {err}"))?;
+    want(
+        parsed.len() == expected.len(),
+        format!("{what}: {} records, want {}", parsed.len(), expected.len()),
+    )
+}
+
 /// The opt-in durability probe: raw block WAL/record sync and Fossil-backed
 /// atomic replacement plus WAL record barriers.  Markers appear only after
 /// the preceding operation or barrier succeeded.
@@ -909,21 +923,17 @@ fn durability_probe(raw: &str, fossil: &str) -> R {
     let mut wal_file = go(File::create(&wal_path))?;
     go(wal_file.write_all(&intent))?;
     go(wal_file.sync_all())?;
-    durability_verify_file(&wal_path, &intent, "wal intent readback")?;
+    durability_verify_records_file(&wal_path, &[&intent], "wal intent readback")?;
     probe.mark("intent");
     probe.cutpoint("after-intent-before-effect");
     go(wal_file.write_all(&effect))?;
     go(wal_file.sync_all())?;
-    let mut prefix = intent.clone();
-    prefix.extend_from_slice(&effect);
-    durability_verify_file(&wal_path, &prefix, "wal effect readback")?;
+    durability_verify_records_file(&wal_path, &[&intent, &effect], "wal effect readback")?;
     probe.mark("effect");
     probe.cutpoint("after-effect-before-reply");
     go(wal_file.write_all(&reply))?;
     go(wal_file.sync_data())?;
-    let mut whole = prefix;
-    whole.extend_from_slice(&reply);
-    durability_verify_file(&wal_path, &whole, "wal reply readback")?;
+    durability_verify_records_file(&wal_path, &[&intent, &effect, &reply], "wal reply readback")?;
     probe.mark("reply");
     probe.cutpoint("after-reply-before-response");
     drop(wal_file);
