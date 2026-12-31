@@ -239,6 +239,74 @@ compose_artifact() { # compose_artifact NODE_PLAN_JSON NODE_DIR
 	esac
 }
 
+# --- single-guest canonical mesh domain (venue.domain) ---
+# A single-guest plan whose venue.domain is enabled gets a fresh canonical
+# domain minted on the host: meshsetup create for the service account, the
+# client invites, driver-fixtures.sh stage for the protected profiles and
+# the witnessed publication.  The fixtures are staged into the node's image
+# at /mesh by re-evaluating the plan with R9_VM_MESH_FIXTURES set (plan.nix
+# adds them to extraFiles) and building that image; the node's activation
+# reads /mesh for its certified services.
+provision_single_domain() {
+	local enabled dom user uid groups mesh_state img_drv img_out built
+	local role cname cuser cuid cgroups
+	enabled=$(jq -r '.domain.enable // false' <<<"$plan_json")
+	[ "$enabled" = true ] || return 0
+	dom=$(jq -r '.domain.dom // "mesh"' <<<"$plan_json")
+	user=$(jq -r '.domain.user // "glenda"' <<<"$plan_json")
+	uid=$(jq -r '.domain.uid // 1001' <<<"$plan_json")
+	groups=$(jq -r '.domain.groups // "cpu_access,compute,import"' <<<"$plan_json")
+	keys_dir="$run_dir/keys"
+	mkdir -p "$keys_dir"
+	chmod 700 "$keys_dir"
+	MESHSETUP="${R9_MESHSETUP:-}"
+	if [ -z "$MESHSETUP" ]; then
+		MESHSETUP="$R9_ROOT/sys/src/libstd_r9/examples/meshsetup/target/debug/meshsetup"
+		if [ ! -x "$MESHSETUP" ]; then
+			( cd "$R9_ROOT/sys/src/libstd_r9/examples/meshsetup" && cargo build --quiet ) \
+				|| err "host meshsetup build failed"
+		fi
+	fi
+	[ -x "$MESHSETUP" ] || err "canonical host meshsetup missing: $MESHSETUP"
+	(od -An -N 32 -tx1 /dev/urandom | tr -d ' \n'; printf '\n') >"$keys_dir/meshsetup.pw"
+	chmod 600 "$keys_dir/meshsetup.pw"
+	"$MESHSETUP" create --root "$keys_dir/mesh" --domain "$dom" --user "$user" --uid "$uid" \
+		--groups "$groups" --address 127.0.0.1 --port 17010 \
+		--password-file "$keys_dir/meshsetup.pw" --stage-only --no-start-cpusrv \
+		>"$keys_dir/create.out" || err "meshsetup create failed"
+	mesh_state="$keys_dir/mesh/adm/mesh/$dom"
+	[ -f "$mesh_state/state" ] || err "canonical mesh state missing at $mesh_state"
+	R9_DRIVER_FIXTURES="$R9_ROOT/gates/mesh/driver-fixtures.sh"
+	# shellcheck disable=SC2034 # read by the sourced r9_driver_client
+	KEYS="$keys_dir"
+	# shellcheck disable=SC2034 # read by the sourced r9_driver_client
+	MESH_STATE="$mesh_state"
+	# shellcheck source=gates/mesh/driver-shell.sh
+	# shellcheck disable=SC1091
+	source "$R9_ROOT/gates/mesh/driver-shell.sh"
+	while IFS=$'\t' read -r role cname cuser cuid cgroups; do
+		[ -n "$role" ] || continue
+		r9_driver_client "$role" "$cname" "$cuser" "$cuid" "$cgroups" \
+			|| err "meshsetup invite $role failed"
+	done < <(jq -r '.domain.clients[]? | [.role, .name, .user, (.uid | tostring), .groups] | @tsv' <<<"$plan_json")
+	"$R9_DRIVER_FIXTURES" stage "$mesh_state" - "$keys_dir/driver" \
+		|| err "protected-profile/publication fixture packaging failed"
+	plan_json=$(R9_VM_MESH_FIXTURES="$keys_dir/driver" nix eval --impure --json --expr \
+		"import $R9_LAUNCH_PLAN (import $R9_LAUNCH_LIB) (builtins.getFlake \"$R9_LAUNCH_FLAKE\")") \
+		|| err "the launch plan with the mesh fixtures did not evaluate"
+	plan_json=$(sed -e "s|@RUN_DIR@|$run_dir|g" -e "s|@RUN_TAG@|$tag|g" <<<"$plan_json")
+	img_drv=$(jq -r '.image.drv // empty' <<<"$plan_json")
+	if [ -n "$img_drv" ]; then
+		img_out=$(jq -r '.image.out' <<<"$plan_json")
+		built=$(nix build --no-link --print-out-paths "${img_drv}^out") \
+			|| err "the plan's mesh-fixture root image did not build: $img_drv"
+		[ "$built" = "$img_out" ] \
+			|| err "the root image built is not the plan's — the tree moved under the run; run again"
+	fi
+	write_node_files "$plan_json" "$run_dir"
+	echo "== r9-vm: domain $dom provisioned (service account $user uid $uid; /mesh fixtures staged)"
+}
+
 disk_copy() { # disk_copy IMAGE COPY PERSIST BOOT
 	if [ "$4" -ne 1 ] && [ "$3" = true ] && [ -e "$2" ]; then
 		return 0
@@ -320,6 +388,8 @@ if [ "$is_multi" != true ]; then
 		exit "$rc"
 	}
 	trap cleanup EXIT
+
+	provision_single_domain
 
 	compose_artifact "$plan_json" "$run_dir"
 

@@ -89,18 +89,26 @@
     if(~ $etherstat ok) echo cpurc: ETHER-OK
     if not echo cpurc: FAIL ether
 
+    # The certified cpu server's factotum: the domain's server profile and
+    # keyblob staged at /mesh by r9-vm's single-guest domain provisioning.
     factstat=fail
-    if($B/hfactotum -s factotum){
-      if(svc_waitpath 10 /mnt/factotum/ctl){
+    if($B/hfactotum -P /mesh/profiles/server.conf -m /mnt < /mesh/keys/server.keyblob){
+      if(svc_waitpath 10 /mnt/factotum/rpc){
         factstat=ok
       }
     }
     if(~ $factstat ok) echo cpurc: FACTOTUM-OK
     if not echo cpurc: FAIL factotum
 
+    # The certified cpu server: its arguments come from the provisioned /mesh
+    # fixtures and it runs as the domain's service account, never the
+    # hostowner -- `cpu seat` mints the capability and switches the child.
     cpustat=fail
     if(~ $factstat ok){
-      $B/cpu serve 'addr=0.0.0.0:17010' 'dom='^$meshdom 'factotum_rpc=/mnt/factotum/rpc' &
+      . /mesh/server.rc
+      sw=`{cat /mesh/witness.hex}
+      sd=`{cat /mesh/node_digest.hex}
+      $B/cpu seat $suser $B/cpu serve 'addr=0.0.0.0:17010' 'dom='^$sdom 'service=cpu' 'user='^$suser 'uid='^$suid 'profile='^$sprofile 'rpc=/mnt/factotum/rpc' 'publication=/mesh/publication/server' 'receipt=/mesh/receipt' 'witness='^$sw 'node_digest='^$sd 'epoch_floor=1' &
       svc_waitport 10 17010
       if(! ~ $svcportfound ''') cpustat=ok
     }

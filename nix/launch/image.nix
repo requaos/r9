@@ -535,6 +535,11 @@ let
       normalizeExtraFile = value:
         if lib.isPath value then
           { source = value; content = ""; size = null; mode = "0644"; }
+        else if builtins.isString value && lib.hasPrefix builtins.storeDir value
+          && builtins.pathExists value then
+          # A store path as a string (builtins.path on a run-time path):
+          # a source, file or directory, never file content.
+          { source = value; content = ""; size = null; mode = "0644"; }
         else if builtins.isString value then
           { content = toString value; size = null; mode = "0644"; }
         else
@@ -888,17 +893,35 @@ for item in data["extraFiles"]:
         raise SystemExit(f"r9Image: bad extra file path {rel}")
     dest = os.path.join(stage, rel)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    if item.get("source") is not None:
+    if item.get("source") is not None and os.path.isdir(item["source"]):
+        # A directory source stages its whole tree under dest, each file with
+        # its own mode and verbatim bytes (no token substitution: a fixture
+        # tree carries keys).
+        src_root = item["source"]
+        for root_dir, _dirs, files in os.walk(src_root):
+            for fname in files:
+                sp = os.path.join(root_dir, fname)
+                d = os.path.join(dest, os.path.relpath(sp, src_root))
+                os.makedirs(os.path.dirname(d), exist_ok=True)
+                with open(sp, "rb") as src:
+                    content = src.read()
+                with open(d, "wb") as out:
+                    out.write(content)
+                os.chmod(d, os.stat(sp).st_mode & 0o777)
+    elif item.get("source") is not None:
         with open(item["source"], "rb") as src:
             content = src.read()
         with open(dest, "wb") as out:
             out.write(binary_token.sub(substitute, content))
+        if item.get("size") is not None:
+            os.truncate(dest, int(item["size"]))
+        os.chmod(dest, int(item.get("mode", "0644"), 8))
     else:
         with open(dest, "w") as out:
             out.write(token.sub(substitute, item["content"]))
-    if item.get("size") is not None:
-        os.truncate(dest, int(item["size"]))
-    os.chmod(dest, int(item.get("mode", "0644"), 8))
+        if item.get("size") is not None:
+            os.truncate(dest, int(item["size"]))
+        os.chmod(dest, int(item.get("mode", "0644"), 8))
 PY
 
           ${installerStageCommands}

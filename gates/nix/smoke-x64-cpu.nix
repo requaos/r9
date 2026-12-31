@@ -19,6 +19,21 @@
     imageBudgetMiB = 128;
     memory = "1024M";
     network = "user";
+    # The cpu node's canonical mesh domain: r9-vm mints it per run (meshsetup
+    # create for the service account ada, a client invite, driver-fixtures.sh
+    # stage) and stages the protected-profile/publication fixtures into the
+    # node's root at /mesh; the activation's cpusrv leg reads /mesh and seats
+    # the certified server as ada (never the hostowner).
+    domain = {
+      enable = true;
+      dom = "mesh";
+      user = "ada";
+      uid = 1001;
+      groups = "cpu_access,compute,import";
+      clients = [
+        { role = "b"; name = "glenda"; user = "glenda"; uid = 1002; groups = "cpu_access,compute,import"; }
+      ];
+    };
     qemuArgs = [
       "-netdev" "user,id=n1,hostfwd=tcp:127.0.0.1:17010-:17010"
       "-device" "virtio-net-pci-non-transitional,netdev=n1"

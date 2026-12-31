@@ -549,8 +549,11 @@ pub fn provision(input_path: &Path, policy_path: &Path, out: &Path) -> Result<()
     )?;
     write_private(&out.join("keys/server.keyblob"), &keyblob(&input.node_secret, &input.psk))?;
     let mut meta = format!(
-        "server_node={}\n",
-        hex(&node_id_from_pubkey(&X25519.pubkey_from_secret(&input.node_secret)))
+        "server_node={}\ndomain={}\nserver.user={}\nserver.uid={}\n",
+        hex(&node_id_from_pubkey(&X25519.pubkey_from_secret(&input.node_secret))),
+        input.domain,
+        input.export_user,
+        input.export_uid
     );
     for client in &input.clients {
         let mut gateway_credential = None;
@@ -637,6 +640,17 @@ pub fn provision(input_path: &Path, policy_path: &Path, out: &Path) -> Result<()
         }
     }
     write_file(&out.join("meta"), meta.as_bytes())?;
+    // The server's seat for a node's own activation ladder (rc-sourceable):
+    // the service account the certified server must run as, its uid, the
+    // domain, and the factotum profile name the fixture's server.conf holds.
+    write_file(
+        &out.join("server.rc"),
+        format!(
+            "suser={}\nsuid={}\nsdom={}\nsprofile=mesh\n",
+            input.export_user, input.export_uid, input.domain
+        )
+        .as_bytes(),
+    )?;
     write_file(
         &out.join("root.rc"),
         b"mkdir -p /tmp/export/$1 /tmp/export/lib\nbind /$1 /tmp/export/$1\nbind /lib /tmp/export/lib\necho ROOT-OK\n",
@@ -667,7 +681,12 @@ pub fn provision(input_path: &Path, policy_path: &Path, out: &Path) -> Result<()
     )?;
     let witness_pub = DalekEd25519.pubkey_from_seed(&input.witness_seed);
     write_file(&out.join("witness.pub"), &witness_pub)?;
-    write_file(&out.join("node.digest"), &blake3_hash(&input.node_credential))?;
+    let node_digest = blake3_hash(&input.node_credential);
+    write_file(&out.join("node.digest"), &node_digest)?;
+    // The same two pins as hex lines, for the certified cpusrv whose
+    // witness=/node_digest= arguments are 64 hex digits, not raw bytes.
+    write_file(&out.join("witness.hex"), format!("{}\n", hex(&witness_pub)).as_bytes())?;
+    write_file(&out.join("node_digest.hex"), format!("{}\n", hex(&node_digest)).as_bytes())?;
     if let Some(crl) = &input.revoked_update {
         write_file(&out.join("revoked-update.roar"), crl)?;
     }

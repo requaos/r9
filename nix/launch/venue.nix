@@ -284,6 +284,19 @@ in
         /cfg/r9/pkgs.idx gets its own signed index and blobs.
       '';
     };
+    domain = mkOption {
+      type = types.nullOr (types.attrsOf types.anything);
+      default = null;
+      description = ''
+        A canonical mesh domain the launcher provisions for this single-guest
+        plan (r9-vm): { enable = true; dom; user; uid; groups; clients = [ {
+        role; name; user; uid; groups; } ]; }.  r9-vm mints the domain with the
+        host meshsetup, invites the clients, stages the protected-profile and
+        publication fixtures (driver-fixtures.sh stage) into the node's image
+        at /mesh (the image is rebuilt with them as extraFiles), and the node's
+        activation reads /mesh for its certified services.  null: nothing.
+      '';
+    };
     extraFiles = mkOption {
       type = types.attrsOf (types.either (types.either types.path types.str)
         (types.submodule {

@@ -94,10 +94,18 @@ let
           budgetMiB = v.imageBudgetMiB;
           indexMiB = v.imageIndexMiB;
           extraConfigs = v.extraConfigs;
-          extraFiles = v.extraFiles;
+          extraFiles = v.extraFiles // lib.optionalAttrs (meshFixtures != "") {
+            # builtins.path on a string returns a store-path string;
+            # normalizeExtraFile stages an existing store path as a source.
+            mesh = builtins.path { path = meshFixtures; name = "mesh-fixtures"; };
+          };
         } // lib.optionalAttrs (v.installerMode != null) {
           installerMode = v.installerMode;
         });
+      # r9-vm sets R9_VM_MESH_FIXTURES to the staged /mesh fixture tree when a
+      # single-guest venue.domain is provisioned: the image is rebuilt with it
+      # as extraFiles so the guest's root carries /mesh (impure: a run-time path).
+      meshFixtures = builtins.getEnv "R9_VM_MESH_FIXTURES";
       imageRoot = if imageNeeded then "${imageDrv.outPath}/root.img" else null;
       imageIndex =
         if imageNeeded && indexDevice != null
@@ -358,6 +366,7 @@ let
         disks = dataDisks;
 
         inherit (v) boots stageTimeout passMarker matchMax;
+        domain = v.domain;
         wrapVmnet = v.network == "vmnet";
         nodeEnv = v.env;
         captureName = v.captureName;
