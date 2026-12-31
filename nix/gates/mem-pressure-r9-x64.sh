@@ -56,7 +56,7 @@ fi
 [ -f "$R9_ISO_BUILDER" ] && [ -x "$R9_ISO_BUILDER" ] \
 	|| err "R9_ISO_BUILDER $R9_ISO_BUILDER: not an executable file (want <pkg>/bin/r9-iso-builder)"
 
-R9_MEM="${R9_MEM:-256M}"
+R9_MEM="${R9_MEM:-512M}"
 R9_PALLOC_MAX_FRAMES="${R9_PALLOC_MAX_FRAMES:-2048}"
 R9_PRESSURE_LINES="${R9_PRESSURE_LINES:-32000}"
 export R9_MEM R9_PALLOC_MAX_FRAMES R9_PRESSURE_LINES
