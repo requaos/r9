@@ -8,8 +8,8 @@
   mesh.join = {
     enable = true;
     rootCaPub = "407d5c8efdc7d22ae6827ca549edd1434bb9def736751f856d45ce68f26c00ea";
-    enrollmentMethod = "offline-bundle";
-    bundleFile = "/cfg/r9/join.r9join"; # canonical R9ENROL\0; QR at /cfg/r9/join.r9qr
+    # No enrollment material is staged in this gate (a test-domain join
+    # config: install makes gen-0001 without key genesis).
   };
   boot.nvram = {
     partition = "/cfg/r9/r9nvram";
