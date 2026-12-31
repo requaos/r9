@@ -1420,9 +1420,9 @@ pub fn wstat_chan(c: &Chan, stat: &[u8]) -> Result<()> {
     }
 }
 
-/// The durable commit dispatch: only a mounted 9P session carries a real
-/// whole-FID Tsync barrier.  Success means the backend completed the barrier,
-/// never a local no-op.
+/// The durable commit dispatch: a mounted 9P session carries a whole-FID
+/// Tsync barrier and a `#S` channel carries the block device barrier.
+/// Success means the backend completed the barrier, never a local no-op.
 pub fn sync_chan(c: &Chan) -> Result<()> {
     match dispatch_dev(c) {
         DEV_MNT => {
@@ -1430,6 +1430,7 @@ pub fn sync_chan(c: &Chan) -> Result<()> {
             let fid = c.mnt_fid_value().ok_or("sync: fid-less channel")?;
             mnt.sync(fid)
         }
+        DEV_SD => crate::devsd::sync(c),
         _ => Err("sync: device does not implement sync"),
     }
 }
