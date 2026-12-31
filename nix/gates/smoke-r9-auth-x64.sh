@@ -72,7 +72,7 @@ chmod 700 "$KEYS"
 chmod 600 "$KEYS/meshsetup.pw"
 DOM=mesh
 "$MESHSETUP" create --root "$KEYS/mesh" --domain "$DOM" --user glenda --uid 1001 \
-	--groups 0 --address 127.0.0.1 --port 17010 \
+	--groups cpu_access,compute,import --address 127.0.0.1 --port 17010 \
 	--password-file "$KEYS/meshsetup.pw" --stage-only --no-start-cpusrv \
 	> "$KEYS/create.out" || err "domain — meshsetup create failed"
 MESH_STATE="$KEYS/mesh/adm/mesh/$DOM"
@@ -89,7 +89,7 @@ R9_DRIVER_FIXTURES="$R9_ROOT/gates/mesh/driver-fixtures.sh"
 # shellcheck source=gates/mesh/driver-shell.sh
 # shellcheck disable=SC1091
 source "$R9_ROOT/gates/mesh/driver-shell.sh"
-r9_driver_client b glenda glenda 1001 0 || err "domain — meshsetup invite B failed"
+r9_driver_client b glenda glenda 1001 cpu_access,compute,import || err "domain — meshsetup invite B failed"
 BNODE=$R9_DRIVER_CLIENT_NODE
 if [ "$R9_MESH_EXPECT" = refused ]; then
 	printf 'b\n' > "$MESH_STATE/driver-revoke"

@@ -44,7 +44,7 @@ chmod 700 "$KEYS"
 (od -An -N 32 -tx1 /dev/urandom | tr -d ' \n'; printf '\n') > "$KEYS/meshsetup.pw"
 chmod 600 "$KEYS/meshsetup.pw"
 "$MESHSETUP" create --root "$KEYS/mesh" --domain mesh --user glenda --uid 1001 \
-    --groups 0 --address 127.0.0.1 --port 17010 \
+    --groups cpu_access,compute,import --address 127.0.0.1 --port 17010 \
     --password-file "$KEYS/meshsetup.pw" --stage-only --no-start-cpusrv \
     > "$KEYS/create.out" || err "meshsetup create failed"
 MESH_STATE="$KEYS/mesh/adm/mesh/mesh"
@@ -53,7 +53,7 @@ R9_DRIVER_FIXTURES="$R9_ROOT/gates/mesh/driver-fixtures.sh"
 # shellcheck source=gates/mesh/driver-shell.sh
 # shellcheck disable=SC1091
 source "$R9_ROOT/gates/mesh/driver-shell.sh"
-r9_driver_client b glenda glenda 1001 0 || err "meshsetup invite B failed"
+r9_driver_client b glenda glenda 1001 cpu_access,compute,import || err "meshsetup invite B failed"
 "$R9_DRIVER_FIXTURES" stage "$MESH_STATE" - "$KEYS/driver" \
     || err "protected-profile/publication fixture packaging failed"
 
