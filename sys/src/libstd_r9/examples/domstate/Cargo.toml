@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 crypto = { path = "../../../../../crypto" }
+ds = { path = "../../../../../ds" }
 venti = { path = "../../../../../venti" }
 r9-domstate = { path = "../../../lib/r9-domstate" }
 

@@ -1,4 +1,4 @@
-//! Native `domstate` service staging entrypoint (plan 06-19).
+//! Native `domstate` service and live gate entrypoint (plan 06-19).
 #![forbid(unsafe_code)]
 
 fn main() {
@@ -7,7 +7,24 @@ fn main() {
         println!("domstate 0.1.0");
         return;
     }
-    println!("domstate: service core available; static member config required via host integration");
+    let result = match args.first().map(String::as_str) {
+        Some("fixture") => {
+            match args.iter().position(|arg| arg == "--out").and_then(|i| args.get(i + 1)) {
+                Some(out) => domstate::live::generate_fixture(std::path::Path::new(out)),
+                None => Err("fixture: --out required".to_string()),
+            }
+        }
+        Some("serve") => domstate::live::run_serve(&args[1..]),
+        Some("client-step") => domstate::live::run_client_step(&args[1..]),
+        _ => {
+            println!("domstate: service core available; use serve, client-step, or fixture");
+            Ok(())
+        }
+    };
+    if let Err(error) = result {
+        eprintln!("domstate-live: ERROR {error}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]

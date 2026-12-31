@@ -1,6 +1,328 @@
 #!/usr/bin/env expect -f
-# four-vm-domstate.expect — four-guest domstate service/client live gate scaffold (plan 06-19).
-# The host deterministic core/client is implemented; the live daemon listener and
-# four-guest authenticated provisioning fixture are not wired in this host stop.
-puts stderr "four-vm-domstate: live daemon transport/provisioning fixture not wired in plan 06-19 host stop"
+# four-vm-domstate.expect — live aarch64 four-guest gate for plan 06-19.
+# Three replica guests and one serving-node client guest run over a vde L2
+# switch.  Each replica has its own virtio-blk disk; the client drives the
+# fiducial quorum, kill, snapshot catch-up, no-quorum, retry, detached,
+# and migration scenarios.  Host-side host files coordinate process kills
+# and restarts inside the replica guests (the VM and networking stay up).
+
+set role $env(R9_DOMSTATE_ROLE)
+set timeout 300
+match_max 524288
+
+set qemu $env(R9_QEMU)
+set machine $env(R9_MACHINE)
+set cpu $env(R9_CPU)
+set accel $env(R9_ACCEL)
+set run_tag $env(R9_DOMSTATE_RUN_TAG)
+
+set bad {(?:KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception from EL1|Unhandled interrupt|unhandled IRQ|init: (?:exec error|sleeping because exec failed)|domstate: .*(?:required|failed|error|refused|timeout))}
+
+proc fail {name why} {
+    global spawn_pid bad
+    puts stderr "four-vm-domstate: FAIL ($name): $why"
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+    exit 1
+}
+
+proc wait_host_file {path secs label} {
+    set waited 0
+    while {![file exists $path]} {
+        after 200
+        incr waited
+        if {$waited > $secs * 5} {
+            fail $label "host file $path was not created"
+        }
+    }
+}
+
+proc wait_boot {} {
+    global bad
+    expect {
+        -re {r9 from the Internet} { }
+        -re $bad { fail banner "panic during boot" }
+        eof { fail banner "qemu exited during boot" }
+        timeout { fail banner "boot banner timeout" }
+    }
+    expect {
+        -re {mesh: bulkpage pager selftest ok} { }
+        -re $bad { fail banner "panic before bulkpage selftest" }
+        eof { fail banner "qemu exited before bulkpage selftest" }
+        timeout { fail banner "bulkpage selftest timeout" }
+    }
+    expect {
+        -re {\n% } { }
+        -re $bad { fail prompt "panic before shell prompt" }
+        eof { fail prompt "qemu exited before shell prompt" }
+        timeout { fail prompt "shell prompt timeout" }
+    }
+}
+
+proc configure_guest {ip} {
+    global bad
+    send "echo -n glenda > /dev/hostowner\r"
+    expect {
+        -re {\n% } { }
+        -re $bad { fail hostowner "panic setting hostowner" }
+        eof { fail hostowner "qemu exited setting hostowner" }
+        timeout { fail hostowner "hostowner timeout" }
+    }
+    send "/arm64/bin/ramfs\r"
+    expect {
+        -re {\n% } { }
+        -re $bad { fail ramfs "panic starting ramfs" }
+        eof { fail ramfs "qemu exited starting ramfs" }
+        timeout { fail ramfs "ramfs timeout" }
+    }
+    send "bind -a '#l' /net;bind -a '#I' /net;/arm64/bin/hipconfig ether /net/ether0 add $ip 255.255.0.0 && echo NET-OK\r"
+    expect {
+        -re {\nNET-OK\r} { }
+        -re $bad { fail net "panic configuring network" }
+        eof { fail net "qemu exited configuring network" }
+        timeout { fail net "network configuration timeout" }
+    }
+    expect {
+        -re {\n% } { }
+        -re $bad { fail net "panic after network configuration" }
+        eof { fail net "qemu exited after network configuration" }
+        timeout { fail net "network prompt timeout" }
+    }
+}
+
+proc sync_shell {tag} {
+    global bad
+    send "echo $tag\r"
+    expect {
+        -re "\n$tag\r" { }
+        -re $bad { fail sync "panic before shell sync" }
+        eof { fail sync "qemu exited before shell sync" }
+        timeout { fail sync "shell sync timeout" }
+    }
+    expect {
+        -re {\n% } { }
+        -re $bad { fail sync "panic after shell sync" }
+        eof { fail sync "qemu exited after shell sync" }
+        timeout { fail sync "shell sync prompt timeout" }
+    }
+}
+
+proc launch_service {node disk init} {
+    global bad
+    set initarg [expr {$init ? " --init" : ""}]
+    if {!$init} {
+        send "rm /tmp/domstate-stop\r"
+        expect {
+            -re {\n% } { }
+            -re $bad { fail launch "panic clearing stop file" }
+            eof { fail launch "qemu exited clearing stop file" }
+            timeout { fail launch "stop file cleanup timeout" }
+        }
+    }
+    send "/arm64/bin/domstate serve --fixture /mesh/domstate --node $node --disk '#S/sdF0/data' --incarnation 1$initarg &\r"
+    expect {
+        -re "domstate: serving node=$node pid=(\[0-9\]+) endpoint=" {
+            set pid $expect_out(1,string)
+        }
+        -re {domstate-live: ERROR ([^\r\n]+)\r?\n} {
+            fail launch "service error: $expect_out(1,string)"
+        }
+        -re $bad { fail launch "panic launching domstate" }
+        eof { fail launch "qemu exited launching domstate" }
+        timeout { fail launch "domstate launch timeout" }
+    }
+    return $pid
+}
+
+proc drain_replica {} {
+    global bad
+    expect {
+        -timeout 1
+        -re {domstate-live: ERROR ([^\r\n]+)\r?\n} { fail drain "service error: $expect_out(1,string)" }
+        -re $bad { fail drain "panic or service error while idle" }
+        -re {.+} { }
+        timeout { }
+        eof { exit 0 }
+    }
+}
+
+if {$role eq "replica"} {
+    set node $env(R9_NODE)
+    set ip $env(R9_IP)
+    set mac $env(R9_MAC)
+    set disk $env(R9_DISK)
+    set init [expr {$env(R9_INIT) eq "1"}]
+    set log $env(R9_REPLICA_LOG)
+    set net_file $env(R9_NET_FILE)
+    set launch_file $env(R9_LAUNCH_FILE)
+    set ready_file $env(R9_READY_FILE)
+    set kill_file $env(R9_KILL_FILE)
+    set start_file $env(R9_START_FILE)
+    set killed_file $env(R9_KILLED_FILE)
+
+    spawn $qemu -M $machine -cpu $cpu -smp 2 -m 1024M -accel $accel \
+        -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
+        -device loader,file=$env(R9_INITRD),addr=0x48000000 \
+        -netdev vde,id=net0,sock=$env(R9_VDE_CTL) \
+        -device virtio-net-pci-non-transitional,netdev=net0,mac=$mac \
+        -drive if=none,file=$disk,format=raw,id=d0,cache=writeback \
+        -device virtio-blk-pci-non-transitional,drive=d0 \
+        -nographic -name domstate-a64-r$node-$run_tag
+    set spawn_pid [exp_pid]
+    if {[info exists env(R9_QEMU_PID_FILE)]} {
+        set pf [open $env(R9_QEMU_PID_FILE) w]
+        puts $pf $spawn_pid
+        close $pf
+    }
+    log_file $log
+    wait_boot
+    configure_guest $ip
+    exec touch $net_file
+    wait_host_file $launch_file 300 launch
+    set svc_pid [launch_service $node $disk $init]
+    sync_shell "RDY$node"
+    exec touch $ready_file
+    puts stderr "replica$node: ready pid=$svc_pid ip=$ip"
+    while {1} {
+        if {[file exists $kill_file]} {
+            send "echo stop > /tmp/domstate-stop\r"
+            expect {
+                -re {\n% } { }
+                -re $bad { fail kill "panic stopping replica service" }
+                eof { fail kill "qemu exited stopping replica service" }
+                timeout { fail kill "stop signal timeout" }
+            }
+            after 500
+            exec touch $killed_file
+            file delete -force $kill_file
+        }
+        if {[file exists $start_file]} {
+            set svc_pid [launch_service $node $disk 0]
+            sync_shell "RDY$node"
+            exec touch $ready_file
+            file delete -force $start_file
+            puts stderr "replica$node: restarted pid=$svc_pid"
+        }
+        drain_replica
+    }
+}
+
+if {$role eq "client"} {
+    set ip $env(R9_IP)
+    set mac $env(R9_MAC)
+    set log $env(R9_CLIENT_LOG)
+    set gate_out $env(R9_GATE_OUT)
+
+    wait_host_file "$gate_out/r0.ready" 300 replica0
+    wait_host_file "$gate_out/r1.ready" 300 replica1
+    wait_host_file "$gate_out/r2.ready" 300 replica2
+
+    spawn $qemu -M $machine -cpu $cpu -smp 2 -m 1024M -accel $accel \
+        -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
+        -device loader,file=$env(R9_INITRD),addr=0x48000000 \
+        -netdev vde,id=net0,sock=$env(R9_VDE_CTL) \
+        -device virtio-net-pci-non-transitional,netdev=net0,mac=$mac \
+        -nographic -name domstate-a64-client-$run_tag
+    set spawn_pid [exp_pid]
+    if {[info exists env(R9_QEMU_PID_FILE)]} {
+        set pf [open $env(R9_QEMU_PID_FILE) w]
+        puts $pf $spawn_pid
+        close $pf
+    }
+    log_file $log
+    wait_boot
+    configure_guest $ip
+
+    proc expect_marker {label re} {
+        global bad expect_out
+        expect {
+            -re $re { }
+            -re {domstate-live: ERROR ([^\r\n]+)\r?\n} {
+                fail $label "domstate error: $expect_out(1,string)"
+            }
+            -re $bad { fail $label "panic or live error" }
+            eof { fail $label "client qemu exited" }
+            timeout { fail $label "client marker timeout" }
+        }
+    }
+
+    set cmd "/arm64/bin/domstate client-step probe --fixture /mesh/domstate"
+    send "$cmd\r"
+    expect_marker probe-discovery {domstate-live: discovery-outage persisted-endpoints ok}
+    expect_marker probe-follower {domstate-live: follower-redirect ok}
+    expect_marker probe-scope {domstate-live: forbidden-scope refused ok}
+    expect_marker probe-leader {domstate-live: leader ([0-9])}
+    set leader $expect_out(1,string)
+    expect_marker probe-ok {domstate-live: probe ok}
+    expect_marker probe-prompt {\n% }
+
+    set follower [expr {($leader + 1) % 3}]
+    set other [expr {($leader + 2) % 3}]
+
+    send "/arm64/bin/domstate client-step quorum-write --fixture /mesh/domstate\r"
+    expect_marker quorum-write {domstate-live: quorum-write ok}
+    expect_marker quorum-prompt {\n% }
+
+    exec touch "$gate_out/r$follower.kill"
+    wait_host_file "$gate_out/r$follower.killed" 60 kill-follower
+    file delete -force "$gate_out/r$follower.killed"
+    puts stderr "client: killed follower $follower"
+
+    set timeout 900
+    send "/arm64/bin/domstate client-step fill --fixture /mesh/domstate\r"
+    expect_marker fill-ok {domstate-live: fill ok}
+    expect_marker fill-compact {domstate-live: compaction-triggered ok}
+    expect_marker fill-prompt {\n% }
+    set timeout 300
+
+    file delete -force "$gate_out/r$follower.ready"
+    exec touch "$gate_out/r$follower.start"
+    wait_host_file "$gate_out/r$follower.ready" 180 restart-follower
+    file delete -force "$gate_out/r$follower.start"
+    puts stderr "client: restarted follower $follower"
+
+    exec touch "$gate_out/r$other.kill"
+    wait_host_file "$gate_out/r$other.killed" 60 kill-other
+    file delete -force "$gate_out/r$other.killed"
+    puts stderr "client: killed follower $other"
+
+    set timeout 180
+    send "/arm64/bin/domstate client-step snapshot-write --fixture /mesh/domstate\r"
+    expect_marker snapshot-write {domstate-live: snapshot-catchup ok}
+    expect_marker snapshot-prompt {\n% }
+    set timeout 300
+
+    exec touch "$gate_out/r$leader.kill"
+    wait_host_file "$gate_out/r$leader.killed" 60 kill-leader
+    file delete -force "$gate_out/r$leader.killed"
+    puts stderr "client: killed leader $leader"
+
+    send "/arm64/bin/domstate client-step noquorum --fixture /mesh/domstate\r"
+    expect_marker noquorum {domstate-live: noquorum-refusal ok}
+    expect_marker noquorum-prompt {\n% }
+
+    file delete -force "$gate_out/r$leader.ready"
+    exec touch "$gate_out/r$leader.start"
+    wait_host_file "$gate_out/r$leader.ready" 180 restart-leader
+    file delete -force "$gate_out/r$leader.start"
+    puts stderr "client: restarted leader $leader"
+
+    set timeout 180
+    send "/arm64/bin/domstate client-step retry-leader-change --fixture /mesh/domstate\r"
+    expect_marker retry-idempotent {domstate-live: idempotent-retry ok}
+    expect_marker retry-newwrite {domstate-live: new-leader-write ok}
+    expect_marker retry-prompt {\n% }
+    set timeout 300
+
+    send "/arm64/bin/domstate client-step session-migration --fixture /mesh/domstate\r"
+    expect_marker adopt-ok {domstate-live: detached-adoption ok}
+    expect_marker migration-ok {domstate-live: migration-retry ok}
+    expect_marker final-pass {domstate-live: PASS}
+    puts stderr "client: live four-VM domstate PASS"
+    after 500
+    catch { exec kill -KILL $spawn_pid }
+    exit 0
+}
+
+puts stderr "four-vm-domstate: unknown R9_DOMSTATE_ROLE=$role"
 exit 2

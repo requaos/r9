@@ -19,6 +19,8 @@ pub mod storage;
 pub mod transport;
 pub mod state;
 pub mod service;
+pub mod wire;
+pub mod live;
 
 pub type Id = [u8; 16];
 pub type Hash = [u8; 32];

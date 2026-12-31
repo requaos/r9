@@ -1738,7 +1738,8 @@ EARLY
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-domstate-a64" ./nix/gates/domstate-a64.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
-            '' bootR9RuntimeInputs}/bin/boot-r9-domstate-a64";
+              export R9_VDE_SWITCH="${pkgs.vde2}/bin/vde_switch"
+            '' (bootR9RuntimeInputs ++ [ pkgs.vde2 ])}/bin/boot-r9-domstate-a64";
           };
           # Plan 06-17 (DIST-17/DIST-18): forced QEMU power-cut durability gate.
           boot-r9-durability-powerfail-a64 = {
