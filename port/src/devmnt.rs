@@ -1063,7 +1063,7 @@ impl ExtPendingNew {
 
 struct LocalExtShared {
     volatility: Arc<Volatility>,
-    features: FeatureMask,
+    features: AtomicU32,
     pending_new: Lock<Vec<(u16, ExtPendingNew)>>,
     pending_fid: Lock<Vec<(u16, u32)>>,
     credits: Lock<BTreeMap<u32, u32>>,
@@ -1075,7 +1075,7 @@ impl LocalExtShared {
     fn new(volatility: Arc<Volatility>, features: FeatureMask) -> Self {
         LocalExtShared {
             volatility,
-            features,
+            features: AtomicU32::new(features),
             pending_new: Lock::new("mnt-ext-pending-new", Vec::new()),
             pending_fid: Lock::new("mnt-ext-pending-fid", Vec::new()),
             credits: Lock::new("mnt-ext-credits", BTreeMap::new()),
@@ -1282,7 +1282,7 @@ impl MntIo for LocalExtWriteIo {
         }
         let mut exts =
             Exts { obinary, deadline: opts.deadline_ns, ..Exts::default() };
-        if self.shared.features & FEAT_BURST_FENCED_WRITES != 0
+        if self.shared.features.load(Ordering::Relaxed) & FEAT_BURST_FENCED_WRITES != 0
             && matches!(typ, wire::TWRITE | wire::TSTREAM)
             && let Some(fid) = request_fid
         {
@@ -4152,7 +4152,7 @@ impl Mnt {
             return Err("devmnt: short write on the 9P connection");
         }
         let rversion = Self::frame_one(&mut io_r, offer, 0)?.frame;
-        Self::check_reply(&rversion, RVERSION, NOTAG)?;
+        Mnt::check_reply(&rversion, RVERSION, NOTAG)?;
         let (msize, version, epoch, server_mask) =
             match msg::decode_body(wire::RVERSION, &rversion[7..]) {
                 Ok(Msg::Rversion {
@@ -5493,6 +5493,62 @@ pub fn session_of(c: &Chan) -> Option<Arc<Mnt>> {
     None
 }
 
+
+/// Re-negotiate a local extended session with an explicit feature offer on
+/// the same connection after the initial legacy `Tversion`.  A classic
+/// 9P2000 server never reaches this path; the server resets the session
+/// (no fids are attached during `fversion`), so only the feature mask and
+/// the local extended state change.
+fn upgrade_local_features(mnt: &mut Mnt, offer: FeatureMask) -> Result<()> {
+    let msize = mnt.msize;
+    let mut body = Vec::new();
+    msg::encode_body(
+        &Msg::Tversion {
+            msize,
+            version: VERSION_AEAD_LOCAL.to_vec(),
+            feature_mask: Some(offer),
+        },
+        &mut body,
+    )
+    .map_err(|_| "devmnt: malformed Tversion")?;
+    let tversion = tmsg(TVERSION, NOTAG, &body);
+    {
+        let mut writer = mnt.io_w.enter().ok_or("devmnt: busy during feature upgrade")?;
+        let w = writer.0.write_msg(&tversion)? as usize;
+        if w != tversion.len() {
+            return Err("devmnt: short write on the 9P connection");
+        }
+    }
+    let rversion = {
+        let mut reader = mnt.io_r.enter().ok_or("devmnt: busy during feature upgrade")?;
+        Mnt::frame_one(&mut reader, msize, 0)?.frame
+    };
+    Mnt::check_reply(&rversion, RVERSION, NOTAG)?;
+    let (reply_msize, version, server_mask) =
+        match msg::decode_body(wire::RVERSION, &rversion[7..]) {
+            Ok(Msg::Rversion { msize, version, feature_mask, .. }) => {
+                (msize, version, feature_mask.unwrap_or(0))
+            }
+            _ => return Err("devmnt: malformed Rversion"),
+        };
+    if version != VERSION_AEAD_LOCAL {
+        return Err("devmnt: bad 9P version returned from server");
+    }
+    if reply_msize > msize {
+        return Err("devmnt: server tried to increase msize in fversion");
+    }
+    if !(MSIZE_MIN..=MSIZE_MAX).contains(&reply_msize) {
+        return Err("devmnt: nonsense msize in fversion");
+    }
+    let negotiated = crate::features::negotiate(offer, server_mask);
+    mnt.features = negotiated;
+    if let Some(shared) = &mnt.local_ext_shared {
+        shared.features.store(negotiated, Ordering::Relaxed);
+    }
+    mnt.msize = reply_msize;
+    Ok(())
+}
+
 /// sys_fversion's helper (donor sysfversion): negotiate over the fd's chan
 /// and park the session on it.  Idempotent on an established session (the
 /// donor's c->mux replay: answers from the stored negotiation).  `out` is
@@ -5533,7 +5589,11 @@ pub fn fversion(chan: &mut Chan, offer: u32, out: &mut [u8]) -> Result<u64> {
     // fd closes at init's closefds).
     let io_r = ChanIo { chan: chan.dup() };
     let io_w = ChanIo { chan: chan.dup() };
-    let mnt = Arc::new(Mnt::negotiate_local(Box::new(io_r), Box::new(io_w), offer)?);
+    let mut mnt = Mnt::negotiate_local(Box::new(io_r), Box::new(io_w), offer)?;
+    if mnt.version() == VERSION_AEAD_LOCAL {
+        upgrade_local_features(&mut mnt, FEAT_BURST_FENCED_WRITES)?;
+    }
+    let mnt = Arc::new(mnt);
     #[cfg(not(test))]
     register_idle_mnt(&mnt);
     if let Some(pipe) = &chan.pipe {

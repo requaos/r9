@@ -1278,6 +1278,10 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         Ok(())
     }
 
+    fn authenticated_client_id(&self) -> Option<u32> {
+        Some(0)
+    }
+
     fn sync(&mut self, fid: &mut Fid<FidState>, lease_generation: u64) -> Result<()> {
         let current = self.lease_generation(fid);
         self.validate_sync_generation(fid, lease_generation, current)?;
