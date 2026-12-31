@@ -9,7 +9,9 @@ the `docs/` mesh specifications, Phase 9's landed prerequisites, and the
 owner's 2026-12-06 ordering (`09-CONTEXT.md` D-21); see the **2026-12-10
 Alignment Addendum** at the end of this file.  One decision reaches beyond
 this phase: the Rust std for r9 (Phase 9's `libstd_r9`) is built FIRST,
-and factotum is its first consumer (D-03).
+and factotum is its first consumer (D-03).  **Decided again:** 2026-12-31 — the
+owner answered eleven questions on the review's open items (D-17 to
+D-27); see the **2026-12-31 Addendum** at the end of this file.
 
 Research: `06-RESEARCH.md` beside this file (five read-only passes over
 `main` at `23b863f` plus the records commit).
@@ -448,3 +450,121 @@ Between 2026-11-29 and 2026-12-10, three major things changed:
   synced in `docs/`. Only upgrading `04-WIRE-DECISIONS.md` and existing
   Phase 4 wire tests (`port/tests/aead_*.rs`) in place to `DIST-13` as
   the first Wave 1 plan remains a Wave 1 planning detail.
+
+
+## 2026-12-31 Addendum — The Review's Open Items (Owner Decisions D-17 to D-27)
+
+**Asked and answered 2026-12-31**, after the review of `a32aaeb0`
+(`docs/rbac-quota-tests/r9-review-a32aaeb0-182953e4.md`) and the landing
+of the fixes for its four reproductions and Q1 (`origin/main` `ea148c8a`),
+on the owner's word "if there are design decisions to settle, go ahead
+and ask me questions to settle those now".  Every question was grounded
+in the tree at `ea148c8a` first; the items keep the review's names.
+Sizes, formats, identifiers and cadences are left for the plans to
+propose against these decisions.
+
+**D-17 — Quota meters and detached sessions are aggregate and durable
+(Q4).**  *(The owner, 2026-12-31, choosing "Aggregate and durable" over
+"Per node, in memory".)*  A principal's allowance is one allowance across
+every serving node of its domain, and a node's restart resumes its meters
+and its detached sessions.  What the code does today — one table per
+kernel, shared by that kernel's connections and exports
+(`quota_enforcer::try_registry_table_for_key`), forgotten at restart —
+is the state this replaces, not the design: `docs/mesh/rbac-and-quotas.md`'s
+"shared by serving domain" read that way until now.
+
+**D-18 — Serving nodes share the domain's table through leases from a
+service.**  A new always-on service holds each domain's meter table (none
+exists today: the authority is a certificate and `domctl` is an
+operator's tool).  A serving node takes a time-bounded allowance — so
+many bytes and operations for so long — spends it locally and returns
+what is left.  The data path stays local, and the domain's total is
+overshot by at most one lease per node.  *(Chosen over asking the service
+on every charge, and over replicas that gossip.)*
+
+**D-19 — A node that cannot reach the service fails closed when its
+lease is spent.**  It keeps serving on the allowance it already holds;
+once that is used up, data operations are refused until the service
+answers again.  Control operations stay exempt, as they are now.  *(Chosen
+over falling back to local accounting, and over refusing at once.)*
+
+**D-20 — A restart resumes from the node's own copy and from the
+service.**  Both: a local copy for speed and the service as the backup.
+Meters are snapshotted periodically and a detached session is written
+when it detaches; the few seconds of debt before a crash are lost.
+
+**D-21 — A retried mutating request never applies twice.**  The
+operation's id is written to durable storage before it applies and its
+reply after, so a retried id gets the stored answer.  One small durable
+write per mutating request.  *(Chosen over accepting that a retry after a
+restart may apply twice.)*
+
+**D-22 — An anonymous connection takes the next of the 32 fairness
+children (Q5).**  Peers with one connection each get their own share; the
+anonymous parent still bounds the total, so a peer that opens many
+connections does no better than today.  The export charges child 0 for
+every anonymous request now; the export session does not know its peer's
+network address, which fairness per host (not chosen) would have needed.
+
+**D-23 — A compound is admitted as a whole script before any side effect
+(Q3).**  Every operation is charged first; if the quota cannot carry the
+script now, the whole compound is held until it can, under the same
+one-second bound as other requests (`MAX_SERVER_PACE_NS`, `96683d9c`),
+and refused whole with a quota status if it never can.  No half-applied
+compound, and a client can tell throttling from an I/O error: today a
+throttled operation fails the compound with status 5 after an earlier
+write has applied.  *(Chosen over a quota status alone, and over leaving
+status 5.)*  The status's number is the protocol doc's to fix.
+
+**D-24 — Mutating requests carry an operation id (P1).**  An optional
+extension: the exporter keeps each operation's reply with the session, and
+a retry with the same id gets the stored answer.  It lives as long as the
+session — 300 s when detached — and, by D-21 and D-20, in the journal and
+the durable copies.  The extension's identifier is the next free one in
+`docs/protocols/9p2000-aead.md`'s table (10 is `EXT_RESUME_SELECTOR`).
+
+**D-25 — The kernel enforces congestion shaping as the profile flags say
+(Q2).**  It computes the scales from its own link telemetry and admits by
+them: four QoS classes, elastic borrow, and an anonymous bulk stream
+deferred under heavy congestion, as the default anonymous profile's
+`DENY_BULK_ON_CONGESTION` already states.  Today `set_quota_scales` has no
+caller and only meshviz computes what the scales would be.  *(Chosen over
+scaling without the deny, and over removing the seam.)*
+
+**D-26 — Fids follow a migrating process to another node, through the
+domain service (G1).**  The destination node adopts the session through
+the service of D-18: the two-phase `Treclaim(LIVE_SWAP)` algorithm
+(`port::reclaim_batch`, host-tested) is wired into the live path and
+offered on certified exports.  *(Chosen over the roadmap, and over the
+same server first.)*
+
+**D-27 — Certified mounts offer multipath for `BulkPage` (G2).**  The
+certified server advertises `FEAT_MULTIPATH`: `BulkPage` frames take
+healthy routes round-robin and fail over, and metadata and control stay
+single-path, as the protocol doc describes the feature.  Today the
+certified server advertises fenced writes alone.  *(Chosen over the
+roadmap.)*
+
+**Settled by the code or the protocol, so not asked:**
+
+- **Q6:** the registry's shared meter table is the only one;
+  `set_rbac_policy` stops installing a private table.
+- **P2:** the server keeps its stream cursor and returns it; the client
+  resumes from there.
+- **P4:** `plain_reclaim` refuses an epoch other than the current one, as
+  `docs/protocols/9p2000-aead.md` §13.1 already requires.
+- **G3:** the 300 s and 32 of a listener's detached sessions stay — the
+  protocol doc fixes both (§13, "Detached lifetime and cleanup").
+
+**Corrected in the review's text by the grounding:**
+
+- **G3** said rebind has no automatic caller.  `discover` has written
+  `rebind <mount> <fd>` on every roam since `7f8bbb15` (2026-12-13), and
+  the discovery gate exercises it.  What stands is its subject: the same
+  server only.
+- **Q4** read "shared by serving domain" as a promise across nodes.  The
+  doc's registry is one kernel's.  D-17 now makes the promise real.
+- **G1** on x86_64 (which the review had not checked): the live migration
+  path does not call the file server's reclaim engine there either.
+- **Q3** since `0c106182`: a lease refusal in a compound answers 13; only
+  a quota refusal still answers 5.
