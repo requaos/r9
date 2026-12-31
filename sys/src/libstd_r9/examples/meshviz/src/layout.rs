@@ -604,17 +604,44 @@ pub fn staged_row_stride(width: u16) -> usize {
     ((usize::from(width) + 63) / 64) * 64
 }
 
-fn segment_hits(px: i128, py: i128, ax: i128, ay: i128, bx: i128, by: i128, r2: i128) -> bool {
+/// The integer the rasteriser counts in: `i64` wherever it can bound every
+/// operand ([`capsules_fit_i64`]), `i128` for anything larger, so that no
+/// product overflows in either.
+trait SampleInt:
+    Copy
+    + Ord
+    + std::ops::Add<Output = Self>
+    + std::ops::Sub<Output = Self>
+    + std::ops::Mul<Output = Self>
+    + std::ops::Div<Output = Self>
+    + From<i32>
+    + Into<i128>
+    + From<u16>
+    + From<u32>
+{
+}
+
+impl SampleInt for i64 {}
+impl SampleInt for i128 {}
+
+/// The tile side, the radius and the segment length, in [`FX_SCALE`] units,
+/// up to which the rasteriser counts in `i64`.  A sample the loop reaches
+/// lies in a segment's box grown by the radius, so its offsets from the
+/// segment's ends stay below `2^15`, and `cross * cross`, the largest
+/// product of [`segment_hits`], below `2^61`.
+const CAPSULE_I64_LIMIT_FX: i32 = MAX_TILE_DIM as i32 * FX_SCALE;
+
+fn segment_hits<T: SampleInt>(px: T, py: T, ax: T, ay: T, bx: T, by: T, r2: T) -> bool {
     let vx = bx - ax;
     let vy = by - ay;
     let wx = px - ax;
     let wy = py - ay;
     let len2 = vx * vx + vy * vy;
-    if len2 == 0 {
+    if len2 == T::from(0) {
         return wx * wx + wy * wy <= r2;
     }
     let dot = wx * vx + wy * vy;
-    if dot <= 0 {
+    if dot <= T::from(0) {
         return wx * wx + wy * wy <= r2;
     }
     if dot >= len2 {
@@ -624,6 +651,111 @@ fn segment_hits(px: i128, py: i128, ax: i128, ay: i128, bx: i128, by: i128, r2: 
     }
     let cross = wx * vy - wy * vx;
     cross * cross <= r2 * len2
+}
+
+/// Whether a tile's raster has every operand within [`CAPSULE_I64_LIMIT_FX`]:
+/// a tile, a radius and segments no longer than that, which is every tile
+/// the coverage plan builds.
+fn capsules_fit_i64(
+    width: u16,
+    height: u16,
+    segments: &[(FxPoint, FxPoint)],
+    radius_fx: i32,
+) -> bool {
+    width <= MAX_TILE_DIM
+        && height <= MAX_TILE_DIM
+        && radius_fx <= CAPSULE_I64_LIMIT_FX
+        && segments.iter().all(|(a, b)| {
+            a.x.saturating_sub(b.x).unsigned_abs() <= CAPSULE_I64_LIMIT_FX as u32
+                && a.y.saturating_sub(b.y).unsigned_abs() <= CAPSULE_I64_LIMIT_FX as u32
+        })
+}
+
+fn rasterize_in<T: SampleInt>(
+    tile_min: Point,
+    width: u16,
+    height: u16,
+    segments: &[(FxPoint, FxPoint)],
+    radius_fx: i32,
+    sample_bits: &mut [u16],
+) {
+    let w = usize::from(width);
+    let scale = T::from(FX_SCALE);
+    let origin_x = T::from(tile_min.x) * scale;
+    let origin_y = T::from(tile_min.y) * scale;
+    let (one, two) = (T::from(1), T::from(2));
+    let r = T::from(radius_fx.max(0));
+    let r2 = r * r;
+    let sub_step = scale / T::from(SUBSAMPLES_PER_AXIS);
+    let (max_x, max_y) =
+        (i128::from(width) * i128::from(FX_SCALE), i128::from(height) * i128::from(FX_SCALE));
+    // A pixel with every sub-sample hit gains nothing from a later segment.
+    let every = u16::MAX >> (16 - SUBSAMPLES_PER_AXIS * SUBSAMPLES_PER_AXIS);
+
+    for (a, b) in segments {
+        let ax = T::from(a.x) - origin_x;
+        let ay = T::from(a.y) - origin_y;
+        let bx = T::from(b.x) - origin_x;
+        let by = T::from(b.y) - origin_y;
+        // The box and the pixel range it reaches are counted as they always
+        // were, in `i128`.
+        let min_fx_x: i128 = (ax.min(bx) - r).into();
+        let max_fx_x: i128 = (ax.max(bx) + r).into();
+        let min_fx_y: i128 = (ay.min(by) - r).into();
+        let max_fx_y: i128 = (ay.max(by) + r).into();
+        if max_fx_x < 0 || max_fx_y < 0 || min_fx_x >= max_x || min_fx_y >= max_y {
+            continue;
+        }
+        let px0 =
+            (min_fx_x.div_euclid(i128::from(FX_SCALE))).clamp(0, i128::from(width) - 1) as usize;
+        let px1 =
+            (max_fx_x.div_euclid(i128::from(FX_SCALE))).clamp(0, i128::from(width) - 1) as usize;
+        let py0 =
+            (min_fx_y.div_euclid(i128::from(FX_SCALE))).clamp(0, i128::from(height) - 1) as usize;
+        let py1 =
+            (max_fx_y.div_euclid(i128::from(FX_SCALE))).clamp(0, i128::from(height) - 1) as usize;
+        for py in py0..=py1 {
+            for px in px0..=px1 {
+                let base_x = T::from(px as u32) * scale;
+                let base_y = T::from(py as u32) * scale;
+                let idx = py * w + px;
+                let mut bits = sample_bits[idx];
+                if bits == every {
+                    continue;
+                }
+                let mut sy = 0u32;
+                while sy < SUBSAMPLES_PER_AXIS {
+                    let py_fx = base_y + (T::from(sy) * two + one) * sub_step / two;
+                    let mut sx = 0u32;
+                    while sx < SUBSAMPLES_PER_AXIS {
+                        let bit = 1u16 << (sy * SUBSAMPLES_PER_AXIS + sx);
+                        if bits & bit == 0 {
+                            let px_fx = base_x + (T::from(sx) * two + one) * sub_step / two;
+                            if segment_hits(px_fx, py_fx, ax, ay, bx, by, r2) {
+                                bits |= bit;
+                            }
+                        }
+                        sx += 1;
+                    }
+                    sy += 1;
+                }
+                sample_bits[idx] = bits;
+            }
+        }
+    }
+}
+
+/// Each pixel's coverage: its hit sub-samples out of all, as `0..=255`.
+fn coverage_pixels(sample_bits: Vec<u16>) -> Vec<u8> {
+    let total_samples = SUBSAMPLES_PER_AXIS * SUBSAMPLES_PER_AXIS;
+    let mut pixels = vec![0u8; sample_bits.len()];
+    for (idx, bits) in sample_bits.into_iter().enumerate() {
+        let hits = bits.count_ones();
+        if hits > 0 {
+            pixels[idx] = ((hits * 255 + total_samples / 2) / total_samples) as u8;
+        }
+    }
+    pixels
 }
 
 pub fn rasterize_capsules(
@@ -639,66 +771,158 @@ pub fn rasterize_capsules(
         return Vec::new();
     }
     let mut sample_bits = vec![0u16; w * h];
-    let origin_x = i128::from(tile_min.x) * i128::from(FX_SCALE);
-    let origin_y = i128::from(tile_min.y) * i128::from(FX_SCALE);
-    let r = i128::from(radius_fx.max(0));
-    let r2 = r * r;
-    let sub_step = i128::from(FX_SCALE) / i128::from(SUBSAMPLES_PER_AXIS);
-    let max_x = i128::from(width) * i128::from(FX_SCALE);
-    let max_y = i128::from(height) * i128::from(FX_SCALE);
+    if capsules_fit_i64(width, height, segments, radius_fx) {
+        rasterize_in::<i64>(tile_min, width, height, segments, radius_fx, &mut sample_bits);
+    } else {
+        rasterize_in::<i128>(tile_min, width, height, segments, radius_fx, &mut sample_bits);
+    }
+    coverage_pixels(sample_bits)
+}
 
-    for (a, b) in segments {
-        let ax = i128::from(a.x) - origin_x;
-        let ay = i128::from(a.y) - origin_y;
-        let bx = i128::from(b.x) - origin_x;
-        let by = i128::from(b.y) - origin_y;
-        let min_fx_x = ax.min(bx) - r;
-        let max_fx_x = ax.max(bx) + r;
-        let min_fx_y = ay.min(by) - r;
-        let max_fx_y = ay.max(by) + r;
-        if max_fx_x < 0 || max_fx_y < 0 || min_fx_x >= max_x || min_fx_y >= max_y {
-            continue;
+#[cfg(test)]
+mod raster_tests {
+    use super::*;
+
+    /// `count` joined segments whose steps an LCG draws from `-step..=step`.
+    fn polyline(count: usize, step: i32, seed: u64) -> Vec<(FxPoint, FxPoint)> {
+        let mut state = seed | 1;
+        let mut out = Vec::with_capacity(count);
+        let (mut x, mut y) = (-3000, -7000);
+        for _ in 0..count {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let dx = ((state >> 33) as i32).rem_euclid(2 * step + 1) - step;
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let dy = ((state >> 13) as i32).rem_euclid(2 * step + 1) - step;
+            let (nx, ny) = (x + dx, y + dy);
+            out.push((FxPoint { x, y }, FxPoint { x: nx, y: ny }));
+            (x, y) = (nx, ny);
         }
-        let px0 = (min_fx_x.div_euclid(i128::from(FX_SCALE))).clamp(0, i128::from(width) - 1) as usize;
-        let px1 = (max_fx_x.div_euclid(i128::from(FX_SCALE))).clamp(0, i128::from(width) - 1) as usize;
-        let py0 = (min_fx_y.div_euclid(i128::from(FX_SCALE))).clamp(0, i128::from(height) - 1) as usize;
-        let py1 = (max_fx_y.div_euclid(i128::from(FX_SCALE))).clamp(0, i128::from(height) - 1) as usize;
-        for py in py0..=py1 {
-            for px in px0..=px1 {
-                let base_x = (px as i128) * i128::from(FX_SCALE);
-                let base_y = (py as i128) * i128::from(FX_SCALE);
-                let idx = py * w + px;
-                let mut bits = sample_bits[idx];
-                let mut sy = 0;
-                while sy < SUBSAMPLES_PER_AXIS {
-                    let py_fx = base_y + (i128::from(sy) * 2 + 1) * sub_step / 2;
-                    let mut sx = 0;
-                    while sx < SUBSAMPLES_PER_AXIS {
-                        let bit = 1u16 << (sy * SUBSAMPLES_PER_AXIS + sx);
-                        if bits & bit == 0 {
-                            let px_fx = base_x + (i128::from(sx) * 2 + 1) * sub_step / 2;
-                            if segment_hits(px_fx, py_fx, ax, ay, bx, by, r2) {
-                                bits |= bit;
-                            }
+        out
+    }
+
+    /// The definition, with no bounding box and no skipping: every sample
+    /// against every segment, counted in `i128`, as each pixel's hit bits.
+    fn oracle(
+        tile_min: Point,
+        width: u16,
+        height: u16,
+        segments: &[(FxPoint, FxPoint)],
+        radius_fx: i32,
+    ) -> Vec<u16> {
+        let (ox, oy) = (
+            i128::from(tile_min.x) * i128::from(FX_SCALE),
+            i128::from(tile_min.y) * i128::from(FX_SCALE),
+        );
+        let (r, sub_step) =
+            (i128::from(radius_fx.max(0)), i128::from(FX_SCALE) / i128::from(SUBSAMPLES_PER_AXIS));
+        let ends: Vec<_> = segments
+            .iter()
+            .map(|(a, b)| {
+                (
+                    i128::from(a.x) - ox,
+                    i128::from(a.y) - oy,
+                    i128::from(b.x) - ox,
+                    i128::from(b.y) - oy,
+                )
+            })
+            .collect();
+        let mut out = Vec::with_capacity(usize::from(width) * usize::from(height));
+        for py in 0..height {
+            for px in 0..width {
+                let mut bits = 0u16;
+                for sy in 0..SUBSAMPLES_PER_AXIS {
+                    for sx in 0..SUBSAMPLES_PER_AXIS {
+                        let sample = (
+                            i128::from(px) * i128::from(FX_SCALE)
+                                + (i128::from(sx) * 2 + 1) * sub_step / 2,
+                            i128::from(py) * i128::from(FX_SCALE)
+                                + (i128::from(sy) * 2 + 1) * sub_step / 2,
+                        );
+                        if ends.iter().any(|(ax, ay, bx, by)| {
+                            segment_hits(sample.0, sample.1, *ax, *ay, *bx, *by, r * r)
+                        }) {
+                            bits |= 1u16 << (sy * SUBSAMPLES_PER_AXIS + sx);
                         }
-                        sx += 1;
                     }
-                    sy += 1;
                 }
-                sample_bits[idx] = bits;
+                out.push(bits);
+            }
+        }
+        out
+    }
+
+    fn oracle_coverage(tile_min: Point, segments: &[(FxPoint, FxPoint)], radius: i32) -> Vec<u8> {
+        coverage_pixels(oracle(tile_min, MAX_TILE_DIM, MAX_TILE_DIM, segments, radius))
+    }
+
+    fn bits(width: u16, height: u16) -> Vec<u16> {
+        vec![0u16; usize::from(width) * usize::from(height)]
+    }
+
+    #[test]
+    fn within_the_limit_both_widths_and_the_oracle_agree() {
+        // The limit itself: the largest tile, radius and steps that take the narrow path.
+        let limit = CAPSULE_I64_LIMIT_FX;
+        let segments = polyline(64, limit, 0x9e3779b9);
+        for (width, height) in [(MAX_TILE_DIM, MAX_TILE_DIM), (1, MAX_TILE_DIM), (37, 41)] {
+            for radius in [limit, limit / 9 + 1, FX_SCALE] {
+                for (x, y) in [(-4096, 7000), (65535, -65535)] {
+                    let tile_min = Point { x, y };
+                    let (mut narrow, mut wide) = (bits(width, height), bits(width, height));
+                    rasterize_in::<i64>(tile_min, width, height, &segments, radius, &mut narrow);
+                    rasterize_in::<i128>(tile_min, width, height, &segments, radius, &mut wide);
+                    assert_eq!(narrow, wide, "{width}x{height}, radius {radius}, tile at {x},{y}");
+                    assert_eq!(narrow, oracle(tile_min, width, height, &segments, radius));
+                }
             }
         }
     }
 
-    let total_samples = (SUBSAMPLES_PER_AXIS * SUBSAMPLES_PER_AXIS) as u32;
-    let mut pixels = vec![0u8; w * h];
-    for (idx, bits) in sample_bits.into_iter().enumerate() {
-        let hits = u32::from(bits.count_ones());
-        if hits > 0 {
-            pixels[idx] = ((hits * 255 + total_samples / 2) / total_samples) as u8;
+    #[test]
+    fn the_plan_builder_shapes_raster_as_before() {
+        // Short steps and the two radii the coverage plan uses.
+        let segments = polyline(300, 9 * FX_SCALE, 0x51ed_270b);
+        for radius in [7 * FX_SCALE, 2 * FX_SCALE] {
+            let tile_min = Point { x: -3, y: 11 };
+            let raster =
+                rasterize_capsules(tile_min, MAX_TILE_DIM, MAX_TILE_DIM, &segments, radius);
+            let mut wide = bits(MAX_TILE_DIM, MAX_TILE_DIM);
+            rasterize_in::<i128>(
+                tile_min,
+                MAX_TILE_DIM,
+                MAX_TILE_DIM,
+                &segments,
+                radius,
+                &mut wide,
+            );
+            assert_eq!(raster, coverage_pixels(wide));
+            assert_eq!(raster, oracle_coverage(tile_min, &segments, radius));
+            // Whole pixels are where a later segment meets nothing left to hit.
+            assert!(raster.contains(&255), "the polyline covers whole pixels");
         }
     }
-    pixels
+
+    #[test]
+    fn larger_shapes_stay_on_the_wide_arithmetic() {
+        let limit = CAPSULE_I64_LIMIT_FX;
+        let (a, b) = (FxPoint { x: 0, y: 0 }, FxPoint { x: limit, y: 0 });
+        assert!(capsules_fit_i64(MAX_TILE_DIM, MAX_TILE_DIM, &[(a, b)], limit));
+        let long = (a, FxPoint { x: limit + 1, y: 0 });
+        assert!(!capsules_fit_i64(MAX_TILE_DIM, MAX_TILE_DIM, &[long], limit));
+        let steep = (FxPoint { x: 0, y: i32::MIN }, a);
+        assert!(!capsules_fit_i64(MAX_TILE_DIM, MAX_TILE_DIM, &[(a, b), steep], limit));
+        assert!(!capsules_fit_i64(MAX_TILE_DIM, MAX_TILE_DIM, &[(a, b)], limit + 1));
+        assert!(!capsules_fit_i64(MAX_TILE_DIM + 1, MAX_TILE_DIM, &[(a, b)], limit));
+        let wide = rasterize_capsules(
+            Point { x: 0, y: 0 },
+            MAX_TILE_DIM + 1,
+            MAX_TILE_DIM,
+            &[long, (a, b)],
+            limit + 1,
+        );
+        assert_eq!(wide.len(), usize::from(MAX_TILE_DIM + 1) * usize::from(MAX_TILE_DIM));
+        assert!(wide.iter().any(|byte| *byte > 0));
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
