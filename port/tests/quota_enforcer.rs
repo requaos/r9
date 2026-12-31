@@ -155,6 +155,8 @@ fn bytes_charge_pace_throttle_rollback_and_short_read() {
         now + 100_000_000
     );
 
+    // The same request again is 100 ms of pacing, past what its own deadline
+    // leaves (30 ms less the local execution margin): refused, and counted.
     let verdict = table.charge_request(
         &id,
         &prof,
@@ -164,7 +166,7 @@ fn bytes_charge_pace_throttle_rollback_and_short_read() {
         now,
         now_ms,
         false,
-        None,
+        Some(30_000_000),
     );
     assert_eq!(verdict, QuotaVerdict::Reject { reason: QuotaRejectReason::RateLimitExceeded });
     let snap = table.snapshot(&id, &nominal(), now_ms).unwrap();
@@ -503,7 +505,12 @@ fn anonymous_children_share_one_aggregate_parent() {
         false,
         None,
     );
-    assert_eq!(third, QuotaVerdict::Reject { reason: QuotaRejectReason::RateLimitExceeded });
+    // The children do not multiply the parent's allowance: the third waits
+    // for it (80 ms), inside the hold's bound.
+    match third {
+        QuotaVerdict::Pace { wait_ns, .. } => assert_eq!(wait_ns, 80_000_000),
+        other => panic!("expected Pace, got {other:?}"),
+    }
 
     // Aggregate parent FID ceiling: max 2 across all children.
     let fid_table = PrincipalMeterTable::new();

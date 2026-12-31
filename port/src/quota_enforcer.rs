@@ -27,7 +27,11 @@ pub const SHARD_COUNT: usize = 16;
 pub const SLOTS_PER_SHARD: usize = 64;
 pub const TOTAL_SLOTS: usize = SHARD_COUNT * SLOTS_PER_SHARD;
 pub const MAX_ANON_CHILDREN: u32 = 32;
-pub const MAX_SERVER_PACE_NS: u64 = 25_000_000;
+/// The longest a request is held for pacing.  One needing more is refused
+/// (`rate limit exceeded`) rather than held: too large for its profile to
+/// admit in a wait the server should sit out.  A request's own deadline
+/// bounds its hold further, less [`LOCAL_EXEC_MARGIN_NS`].
+pub const MAX_SERVER_PACE_NS: u64 = 1_000_000_000;
 pub const LOCAL_EXEC_MARGIN_NS: u64 = 5_000_000;
 pub const SYSTEM_AUTH_TIER: u8 = 0xFF;
 

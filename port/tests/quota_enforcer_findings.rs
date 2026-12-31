@@ -1,11 +1,14 @@
 //! The quota enforcer as the review of 2026-12-30 (of `a32aaeb0`) found it:
-//! each test here failed there.
+//! the review's three tests here each failed there; the fourth pins the hold's
+//! bound beside them.
 
 #![forbid(unsafe_code)]
 
 use crypto::identity::Uid;
 use ds::gcra::ClassFeedbackScales;
-use port::quota_enforcer::{PrincipalMeterTable, QuotaVerdict, RequestKind, VerifiedIdentity};
+use port::quota_enforcer::{
+    PrincipalMeterTable, QuotaRejectReason, QuotaVerdict, RequestKind, VerifiedIdentity,
+};
 use r9_rbac::QuotaProfile;
 
 /// The instant every charge of a test is made at.
@@ -46,7 +49,9 @@ fn data(bytes: u32) -> RequestKind {
 fn unlimited_scope_must_not_forgive_debt() {
     let t = PrincipalMeterTable::new();
     let me = id(1000);
-    let slow = prof(1000, 1000, 4);
+    // At 100 B/s a second kilobyte right after the first is ten seconds of
+    // pacing: refused at any bound on the hold.
+    let slow = prof(100, 1000, 4);
     let open = prof(u64::MAX, u32::MAX, u16::MAX);
     assert!(matches!(go(&t, &me, &slow, data(1000)), QuotaVerdict::Allow { .. }));
     assert!(matches!(go(&t, &me, &slow, data(1000)), QuotaVerdict::Reject { .. }));
@@ -61,11 +66,9 @@ fn unlimited_scope_must_not_forgive_debt() {
 }
 
 /// A 64 KiB read on the default anonymous profile is 31 ms of pacing at its
-/// 2 MiB/s, past `MAX_SERVER_PACE_NS` (25 ms), and is refused where a 32 KiB
-/// one is paced.  Whether a wait that long is paced or refused is for the
-/// design to say; this holds the review's reading until it does.
+/// 2 MiB/s once the burst is spent: it is held for that, as a 32 KiB one is,
+/// where a hold capped at 25 ms refused it.
 #[test]
-#[ignore = "open design question of the 2026-12-30 review (T3): pace or refuse past MAX_SERVER_PACE_NS"]
 fn anon_64k_after_burst_should_pace() {
     let t = PrincipalMeterTable::new();
     let a = VerifiedIdentity::anonymous(0, 1);
@@ -80,8 +83,36 @@ fn anon_64k_after_burst_should_pace() {
     for _ in 0..4 {
         assert!(matches!(go(&t, &a, &p, data(65536)), QuotaVerdict::Allow { .. }));
     }
+    match go(&t, &a, &p, data(65536)) {
+        QuotaVerdict::Pace { wait_ns, .. } => {
+            assert_eq!(wait_ns, 31_250_000, "64 KiB at 2 MiB/s");
+        }
+        other => panic!("expected Pace, got {other:?}"),
+    }
+}
+
+/// The hold is bounded at `MAX_SERVER_PACE_NS`: the same read on a profile
+/// slow enough to need more than a second of pacing is refused, not held.
+#[test]
+fn anon_64k_needing_more_than_a_second_is_refused() {
+    let t = PrincipalMeterTable::new();
+    let a = VerifiedIdentity::anonymous(0, 1);
+    let p = QuotaProfile {
+        sustained_bps: 32_768,
+        burst_bytes: 262_144,
+        max_iops: 120,
+        max_stateful_fids: 0,
+        qos_class: 3,
+        flags: 4,
+    };
+    for _ in 0..4 {
+        assert!(matches!(go(&t, &a, &p, data(65536)), QuotaVerdict::Allow { .. }));
+    }
     let v = go(&t, &a, &p, data(65536));
-    assert!(matches!(v, QuotaVerdict::Pace { .. }), "got {v:?}");
+    assert!(
+        matches!(v, QuotaVerdict::Reject { reason: QuotaRejectReason::RateLimitExceeded }),
+        "got {v:?}"
+    );
 }
 
 /// A hole that idle reclamation leaves ahead of a principal is not a second
