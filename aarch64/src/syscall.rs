@@ -72,6 +72,7 @@ const MOUNT: u64 = 46;
 const AWAIT: u64 = 47;
 const PREAD: u64 = 50;
 const PWRITE: u64 = 51;
+const SYNC: u64 = 52;
 const NSEC: u64 = 53;
 
 /// The rfork flags this kernel implements.  Any other bit is rejected
@@ -137,6 +138,7 @@ static DISPATCH: [Option<Handler>; 55] = {
     t[AWAIT as usize] = Some(sys_await);
     t[PREAD as usize] = Some(sys_pread);
     t[PWRITE as usize] = Some(sys_pwrite);
+    t[SYNC as usize] = Some(sys_sync);
     t[NSEC as usize] = Some(sys_nsec);
     t[SEGATTACH as usize] = Some(sys_segattach);
     t[SEGDETACH as usize] = Some(sys_segdetach);
@@ -433,6 +435,25 @@ fn sys_pread(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     }
     match result {
         Ok(read) => read,
+        Err(msg) => err(proc, msg),
+    }
+}
+
+/// SYNC(52): fd — the fd-based durability barrier.  Resolve exactly one
+/// open descriptor, ask its device to complete the barrier, and answer 0
+/// only after that barrier succeeded.
+fn sys_sync(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+    let Some(args) = sargs(frame, proc, 1) else {
+        return err(proc, "sync: bad argument block");
+    };
+    let fd = args[0] & 0xffff_ffff; // fd is an int
+    let Some(chan) = proc.fd_op_ref(fd) else {
+        return err(proc, "sync: bad fd");
+    };
+    let result = port::namec::sync_chan(&chan);
+    proc.fd_op_done(fd, chan);
+    match result {
+        Ok(()) => 0,
         Err(msg) => err(proc, msg),
     }
 }
@@ -3303,6 +3324,17 @@ mod rfork_mask_tests {
         );
         assert_eq!(RFORK_SUPPORTED & RFSTACK, RFSTACK, "RFSTACK is implemented (plan 09-16)");
         assert_eq!(RFORK_SUPPORTED, 0xc7c7f, "the implemented set is bits 0-6, 10-14, 18 and 19");
+    }
+}
+
+/// SYNC(52) has its own wire slot.
+#[cfg(test)]
+mod sync_slot_tests {
+    use super::{DISPATCH, SYNC};
+
+    #[test]
+    fn sync_slot_carries_named_handler() {
+        assert!(DISPATCH[SYNC as usize].is_some(), "slot {SYNC} must carry a named handler");
     }
 }
 

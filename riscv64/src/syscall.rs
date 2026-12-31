@@ -56,6 +56,7 @@ const MOUNT: u64 = 46;
 const AWAIT: u64 = 47;
 const PREAD: u64 = 50;
 const PWRITE: u64 = 51;
+const SYNC: u64 = 52;
 const NSEC: u64 = 53;
 
 const EXEC_DONE: u64 = u64::MAX - 1;
@@ -101,6 +102,7 @@ static DISPATCH: [Option<Handler>; 55] = {
     t[AWAIT as usize] = Some(sys_await);
     t[PREAD as usize] = Some(sys_pread);
     t[PWRITE as usize] = Some(sys_pwrite);
+    t[SYNC as usize] = Some(sys_sync);
     t[NSEC as usize] = Some(sys_nsec);
     t[SEGATTACH as usize] = Some(sys_segattach);
     t[SEGDETACH as usize] = Some(sys_segdetach);
@@ -251,6 +253,18 @@ fn sys_pread(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     proc.fd_op_done(fd, chan);
     match result {
         Ok(read) => read,
+        Err(msg) => err(proc, msg),
+    }
+}
+
+fn sys_sync(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+    let Some(args) = sargs(frame, 1) else { return err_str(proc, "sync: bad argument block") };
+    let fd = args[0] & 0xffff_ffff;
+    let Some(chan) = proc.fd_op_ref(fd) else { return err_str(proc, "sync: bad fd") };
+    let result = port::namec::sync_chan(&chan);
+    proc.fd_op_done(fd, chan);
+    match result {
+        Ok(()) => 0,
         Err(msg) => err(proc, msg),
     }
 }
