@@ -648,6 +648,7 @@ dependencies = [
  "r9-identity-transport",
  "r9-rbac",
  "smoltcp",
+ "venti",
  "zeroize",
 ]
 

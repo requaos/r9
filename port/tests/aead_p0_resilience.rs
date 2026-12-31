@@ -142,7 +142,16 @@ fn feature_exchange(
     factotum: &mut MockFactotum,
     feature_mask: Option<u32>,
 ) -> (ExportSession, Session, Vec<u8>) {
-    let mut client = ClientBootstrapDriver::new(Role::Client, TransportConfig::default());
+    feature_exchange_config(server, factotum, feature_mask, TransportConfig::default())
+}
+
+fn feature_exchange_config(
+    server: &mut ServerBootstrapDriver,
+    factotum: &mut MockFactotum,
+    feature_mask: Option<u32>,
+    config: TransportConfig,
+) -> (ExportSession, Session, Vec<u8>) {
+    let mut client = ClientBootstrapDriver::new(Role::Client, config);
     let tversion = frame(
         wire::TVERSION,
         NOTAG,
@@ -436,12 +445,13 @@ fn aead_negotiate_feature_mask_intersection_and_legacy_fallback() {
     let supported = FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK | FEAT_MULTIPATH | FEAT_RAS_CALLBACKS;
     let policy = ServerFeaturePolicy { supported };
 
+    let mutlipath_config = TransportConfig::datagram(MSIZE);
     let mut server =
-        ServerBootstrapDriver::with_feature_policy(epoch, TransportConfig::default(), policy);
+        ServerBootstrapDriver::with_feature_policy(epoch, mutlipath_config, policy);
     let mut factotum = MockFactotum;
     let full_offer = supported | (1u32 << 20) | (1u32 << 31);
     let (mut srv, mut cli, rversion) =
-        feature_exchange(&mut server, &mut factotum, Some(full_offer));
+        feature_exchange_config(&mut server, &mut factotum, Some(full_offer), mutlipath_config);
     let mask = match msg::decode_body(wire::RVERSION, &rversion[7..]).expect("Rversion decodes") {
         Msg::Rversion { epoch: Some(e), feature_mask: Some(mask), .. } => {
             assert_eq!(e, epoch);

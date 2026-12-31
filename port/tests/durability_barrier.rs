@@ -132,12 +132,12 @@ fn mock_queue_state(unit: usize) -> (bool, u16) {
     with_mock(|st| (st.pending.as_ref().is_some_and(|p| p.0 == unit), st.reaped))
 }
 
-fn mock_poll(_unit: usize) -> Option<bool> {
+fn mock_poll(_unit: usize) -> Option<Result<()>> {
     with_mock(|st| match st.pending.as_ref().map(|p| p.4) {
         Some(PendingOutcome::PollFalse) => {
             st.pending.take();
             st.reaped = st.reaped.wrapping_add(1);
-            Some(false)
+            Some(Err(EIO))
         }
         _ => None,
     })
