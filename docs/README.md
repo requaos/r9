@@ -36,6 +36,7 @@ Harvey is retired and archived read-only. Its remaining bootstrap inventory is c
 - [Mesh domains and domctl](mesh/domains-and-domctl.md)
 - [Discovery and enrollment](mesh/discovery-and-enrollment.md)
 - [RBAC and quota policies](mesh/rbac-and-quotas.md)
+- [User capabilities, groups, and service admission](mesh/user-capabilities.md)
 - [Roads federated identity](mesh/roads.md)
 - [CPU service and remote execution](mesh/cpu-service.md)
 - [Mesh telemetry and meshviz](mesh/telemetry-and-meshviz.md)
