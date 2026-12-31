@@ -4085,10 +4085,32 @@ impl Mnt {
             }
             _ => Ok(()),
         };
-        let outcome = match drain_result {
+        let mut outcome = match drain_result {
             Ok(()) => self.send_tsync(fid, generation),
             Err(err) => Err(err),
         };
+        // A write in this barrier revokes the leased fid at the server and its
+        // `Tlease_revoke` follows the write's reply.  If this `Tsync` raced
+        // ahead of that callback, the server answers "stale lease generation";
+        // wait for the revoke (its own barrier syncs and adopts the newer
+        // generation), then commit at the generation the revoke named.
+        if matches!(outcome, Err("stale lease generation"))
+            && revoke_lease_gen.is_none()
+            && let Some(volatility) = volatility
+        {
+            for _ in 0..1000 {
+                let _ = self.poll_idle_callbacks();
+                let _ = self.service_callbacks();
+                let next = volatility
+                    .lease_generation(fid)
+                    .filter(|next| *next != 0 && *next != generation);
+                if let Some(next) = next {
+                    outcome = self.send_tsync(fid, next);
+                    break;
+                }
+                let _ = crate::kproc::sleep_ms(1);
+            }
+        }
         match outcome {
             Ok(()) => {
                 if let (Some(buffer), Some(qid)) = (&burst, qid_opt) {
@@ -7521,6 +7543,122 @@ mod push_tests {
         assert_eq!(wrote.len(), 1, "exactly one Rlease_ack");
         assert_eq!(wrote[0][4], RLEASE_ACK);
         assert_eq!(u16::from_le_bytes([wrote[0][5], wrote[0][6]]), tag);
+    }
+
+    #[test]
+    fn a_sync_that_raced_the_revoke_after_a_write_adopts_the_new_generation() {
+        // The server revokes a leased fid after a write: its Rwrite is followed
+        // by a Tlease_revoke at generation+1.  A client Tsync that arrives
+        // before that callback is answered "stale lease generation"; the
+        // barrier must wait for the revoke, adopt its generation, and commit.
+        struct ServerState {
+            frames: std::collections::VecDeque<Vec<u8>>,
+            current: Vec<u8>,
+            at: usize,
+            revoke_pending: bool,
+            revoke: Vec<u8>,
+            stale_sent: bool,
+            sync_generations: Vec<u64>,
+            acks: usize,
+        }
+        struct RevokeRaceServer {
+            state: Arc<std::sync::Mutex<ServerState>>,
+        }
+        impl MntIo for RevokeRaceServer {
+            fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+                let mut state = self.state.lock().unwrap();
+                let typ = buf[4];
+                let tag = u16::from_le_bytes([buf[5], buf[6]]);
+                if typ == wire::TSYNC {
+                    let generation = u64::from_le_bytes(buf[7..15].try_into().unwrap());
+                    state.sync_generations.push(generation);
+                    let mut body = Vec::new();
+                    if generation == 1 && !state.stale_sent {
+                        state.stale_sent = true;
+                        msg::encode_body(
+                            &Msg::Rerror { ename: b"stale lease generation".to_vec() },
+                            &mut body,
+                        )
+                        .unwrap();
+                        state.frames.push_back(tmsg(RERROR, tag, &body));
+                        state.revoke_pending = true;
+                    } else if generation == 2 {
+                        state.frames.push_back(tmsg(wire::RSYNC, tag, &[]));
+                    } else {
+                        msg::encode_body(
+                            &Msg::Rerror { ename: b"invalid lease generation".to_vec() },
+                            &mut body,
+                        )
+                        .unwrap();
+                        state.frames.push_back(tmsg(RERROR, tag, &body));
+                    }
+                } else if typ == RLEASE_ACK {
+                    state.acks += 1;
+                }
+                Ok(buf.len() as u64)
+            }
+            fn read_some(&mut self, out: &mut [u8]) -> Result<u64> {
+                let mut state = self.state.lock().unwrap();
+                if state.at >= state.current.len() {
+                    state.current.clear();
+                    state.at = 0;
+                    if let Some(frame) = state.frames.pop_front() {
+                        state.current = frame;
+                    } else if state.revoke_pending {
+                        state.revoke_pending = false;
+                        state.current = state.revoke.clone();
+                    } else {
+                        return Ok(0);
+                    }
+                }
+                let n = out.len().min(state.current.len() - state.at);
+                out[..n].copy_from_slice(&state.current[state.at..state.at + n]);
+                state.at += n;
+                Ok(n as u64)
+            }
+            fn poll_idle(&mut self) -> Result<bool> {
+                let state = self.state.lock().unwrap();
+                Ok(!state.frames.is_empty() || state.revoke_pending)
+            }
+        }
+
+        let revoke = Msg::TleaseRevoke {
+            qid_path: 0x1000,
+            lease_gen: 2,
+            target_mode: 2,
+            num_blocks: 1,
+            block_ranges: [0u8, 0, 0, 0, 1, 0, 0, 0].to_vec(),
+        };
+        let mut body = Vec::new();
+        msg::encode_body(&revoke, &mut body).unwrap();
+        let state = Arc::new(std::sync::Mutex::new(ServerState {
+            frames: std::collections::VecDeque::new(),
+            current: Vec::new(),
+            at: 0,
+            revoke_pending: false,
+            revoke: tmsg(TLEASE_REVOKE, 0x8123, &body),
+            stale_sent: false,
+            sync_generations: Vec::new(),
+            acks: 0,
+        }));
+        let mut mnt = Mnt::plain_session(
+            MntIoBox(Box::new(RevokeRaceServer { state: Arc::clone(&state) })),
+            MntIoBox(Box::new(RevokeRaceServer { state: Arc::clone(&state) })),
+            8192,
+            crate::chan::VERSION_AEAD.to_vec(),
+        );
+        mnt.features = crate::features::FEAT_BURST_FENCED_WRITES;
+        let volatility = Arc::new(Volatility::new());
+        volatility.note_fid(5, 0x1000);
+        volatility.set_fid_lease(5, 0x40, 1, crate::lease::LEASE_MODE_WRITE);
+        mnt.volatility = Some(Arc::clone(&volatility));
+
+        assert_eq!(mnt.sync(5), Ok(()));
+        let state = state.lock().unwrap();
+        assert_eq!(state.sync_generations, vec![1, 2, 2], "stale sync, revoke barrier, retry");
+        assert_eq!(state.acks, 1, "the revoke is acknowledged once");
+        drop(state);
+        assert_eq!(volatility.lease_generation(5), Some(2));
     }
 
     #[test]
