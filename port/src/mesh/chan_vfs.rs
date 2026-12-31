@@ -187,7 +187,7 @@ pub(crate) fn admit_mounts(
             {
                 kind = MountRecordKind::LocalBind;
             }
-            kept_mount(kind, &record.spec, &record.aname).then(|| NamespaceMount {
+            kept_mount(kind, &record.spec, &record.aname).then_some(NamespaceMount {
                 mount_id: record.mount_id,
                 mount_point: record.mount_point,
                 flags: record.flags,
