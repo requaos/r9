@@ -3600,7 +3600,7 @@ impl Mnt {
         revoke_ranges: &[(u32, u32)],
     ) -> Result<()> {
         if self.features & FEAT_BURST_FENCED_WRITES == 0 {
-            return Err("devmnt: Tsync requires FEAT_BURST_FENCED_WRITES");
+            return Err("devmnt: sync unsupported: Tsync requires FEAT_BURST_FENCED_WRITES");
         }
         let volatility = self.volatility.as_ref();
         if let Err(err) = self.maybe_rekey() {
