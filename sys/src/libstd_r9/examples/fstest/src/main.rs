@@ -695,9 +695,11 @@ fn durability_checksum(bytes: &[u8]) -> u32 {
     hash
 }
 
+const DURABILITY_MAGIC: &[u8] = b"R9DURv1";
+
 fn durability_record(seq: u32, kind: &str, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(b"R9DURv1");
+    out.extend_from_slice(DURABILITY_MAGIC);
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(&(kind.len() as u32).to_le_bytes());
     out.extend_from_slice(kind.as_bytes());
@@ -790,13 +792,13 @@ fn durability_parse(bytes: &[u8]) -> Result<Vec<(u32, String, Vec<u8>)>, String>
     let mut records = Vec::new();
     while at < bytes.len() {
         let start = at;
-        if bytes.len() - at < 8 {
+        if bytes.len() - at < DURABILITY_MAGIC.len() {
             return Err(format!("truncated record header at byte {at}"));
         }
-        if &bytes[at..at + 8] != b"R9DURv1" {
+        if &bytes[at..at + DURABILITY_MAGIC.len()] != DURABILITY_MAGIC {
             return Err(format!("bad record magic at byte {at}"));
         }
-        at += 8;
+        at += DURABILITY_MAGIC.len();
         let seq = read_u32_le(bytes, &mut at)?;
         let kind_len = read_u32_le(bytes, &mut at)? as usize;
         if kind_len > bytes.len() - at {
