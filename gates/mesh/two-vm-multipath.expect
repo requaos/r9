@@ -1,0 +1,182 @@
+#!/usr/bin/env expect -f
+# two-vm-multipath.expect — one role (A or B) of the certified BulkPage
+# multipath live gate (plan 06-23, DIST-21).
+#
+# Venue: the existing L2 `stream` or `vde` QEMU netdev machinery (never
+# slirp TCP).  Both guests get two independent L2 addresses over that link
+# (primary + secondary alias); the certified mount installs two authenticated
+# routes and the gate exercises independent BulkPage streams/RPCs, inspects
+# route counters/affinity, drops the secondary route mid-transfer, verifies
+# continuation and unchanged application bytes, and asserts Metadata/Control
+# stay on the primary route.  Exact inner-packet byte equality is verified by
+# the host suite, not claimed here.
+#
+# Required production evidence lines (emitted by the certified multipath
+# integration; see 06-23-SUMMARY.md integration notes):
+#   mesh: multipath offer=0x27 routes=2
+#   mesh: multipath round-robin route0=<n> route1=<n>
+#   mesh: multipath affinity stream=<id> route=<r>
+#   mesh: multipath failover route=<r0>-><r1> inner=identical
+#   mesh: multipath metadata-control primary
+#
+# Env: R9_ROLE (a|b), R9_QEMU, R9_MACHINE, R9_CPU, R9_ACCEL, R9_NIC,
+#      R9_KERNEL/R9_DTB/R9_INITRD or R9_ISO, R9_MESH_VENUE (stream|vde),
+#      R9_MESH_SOCK or R9_VDE_CTL, R9_A_IP/R9_B_IP,
+#      R9_A_IP2/R9_B_IP2 (secondary L2 endpoints),
+#      R9_A_MAC/R9_B_MAC, R9_A_LOG/R9_B_LOG,
+#      R9_A_READY, R9_STOP, R9_PHASE_DROP, R9_PHASE_DROPPED.
+
+source [file join [file dirname [info script]] two-vm-l2-common.tcl]
+if {$venue ni {stream vde}} {
+    puts stderr "two-vm-multipath: R9_MESH_VENUE=$venue: want stream|vde (slirp TCP is not a multipath venue)"
+    exit 2
+}
+set timeout [expr {[info exists env(R9_ACCEL)] && $env(R9_ACCEL) eq "tcg" ? 300 : 60}]
+if {[info exists env(R9_STAGE_TIMEOUT)]} {
+    set timeout $env(R9_STAGE_TIMEOUT)
+}
+set role [expr {[info exists env(R9_ROLE)] ? $env(R9_ROLE) : "b"}]
+set aip [expr {[info exists env(R9_A_IP)] ? $env(R9_A_IP) : "169.254.9.1"}]
+set bip [expr {[info exists env(R9_B_IP)] ? $env(R9_B_IP) : "169.254.9.2"}]
+set aip2 [expr {[info exists env(R9_A_IP2)] ? $env(R9_A_IP2) : "169.254.9.11"}]
+set bip2 [expr {[info exists env(R9_B_IP2)] ? $env(R9_B_IP2) : "169.254.9.12"}]
+set target [expr {[info exists env(R9_MOUNT)] ? $env(R9_MOUNT) : "/mnt"}]
+
+proc wait_file {who path} {
+    global env timeout
+    startup_progress "waiting for [file tail $path]"
+    set deadline [expr {[clock seconds] + $timeout}]
+    while {![file exists $path]} {
+        if {[file exists $env(R9_STOP)]} { cleanup; exit 0 }
+        expect -timeout 1 {
+            -re {.+} {}
+            eof { exit 1 }
+        }
+        if {[clock seconds] > $deadline} {
+            puts stderr "$who: $path never appeared"
+            exit 1
+        }
+    }
+}
+
+if {$role eq "a"} {
+    start_progress A "$env(R9_A_LOG).stages"
+    spawn $env(R9_QEMU) {*}[qemu_args "mesh-mp-a" $env(R9_A_MAC) on ""]
+} else {
+    start_progress B "$env(R9_B_LOG).stages"
+    spawn $env(R9_QEMU) {*}[qemu_args "mesh-mp-b" $env(R9_B_MAC) off ""]
+}
+set spawn_pid [exp_pid]
+match_max 1048576
+log_file [expr {$role eq "a" ? $env(R9_A_LOG) : $env(R9_B_LOG)}]
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+
+expect_before -re {panic|Unhandled interrupt|uart16550: WARNING: RX byte loss} {
+    puts stderr "$role: panic or UART RX loss"
+    cleanup
+    exit 1
+}
+expect_before -re {rc: [^\r\n]*syntax error|mesh: certified export refused|mesh: multipath refused|mesh: mount did not complete} {
+    global role
+    puts stderr "$role: export/mount command failed"
+    cleanup
+    exit 1
+}
+
+if {$role eq "a"} {
+    stage A banner {r9 from the Internet}
+    stage A bulkpage {mesh: bulkpage pager selftest ok faults=1 drained=1}
+    stage A prompt {\n% }
+    send "echo -n glenda > /dev/hostowner\r"
+    stage A hostowner-prompt {\n% }
+    send "$env(R9_RAMFS)\r"
+    stage A ramfs-prompt {\n% }
+    send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
+    stage A ramfs-mounted {\nramfs-ok\r}
+    stage A probe-prompt {\n% }
+    send "$env(R9_FACTOTUM) -P /mesh/profiles/server.conf -m /mnt < /mesh/keys/server.keyblob\r"
+    stage A factotum-prompt {\n% }
+    send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
+    stage A factotum {\nF-OK\r}
+    stage A rpc-prompt {\n% }
+    send "cd /mnt; echo CD-OK\r"
+    stage A cd {\nCD-OK\r}
+    stage A cd-prompt {\n% }
+    send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $aip 255.255.0.0; echo add $aip2 255.255.0.0 > /net/ipifc/0/ctl; cat /net/ipselftab; echo NET-OK\r"
+    stage A net {\nNET-OK\r}
+    stage A net-prompt {\n% }
+    send "rc /mesh/export.rc 564 &\r"
+    stage A announce {mesh: announce ok}
+    exec touch $env(R9_A_READY)
+    wait_marker $env(R9_A_LOG) {mesh: multipath offer=0x27 routes=2} A "two authenticated routes"
+    wait_file A $env(R9_PHASE_DROP)
+    send "echo remove $aip2 255.255.0.0 > /net/ipifc/0/ctl && echo DROP-OK\r"
+    stage A drop {\nDROP-OK\r}
+    exec touch $env(R9_PHASE_DROPPED)
+    wait_file A $env(R9_STOP)
+    cleanup
+    exit 0
+}
+
+# --- B: the certified multipath client --------------------------------------
+wait_file B $env(R9_A_READY)
+stage B banner {r9 from the Internet}
+stage B bulkpage {mesh: bulkpage pager selftest ok faults=1 drained=1}
+stage B prompt {\n% }
+send "echo -n glenda > /dev/hostowner\r"
+stage B hostowner-prompt {\n% }
+send "$env(R9_RAMFS)\r"
+stage B ramfs-prompt {\n% }
+send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
+stage B ramfs-mounted {\nramfs-ok\r}
+stage B probe-prompt {\n% }
+send "$env(R9_FACTOTUM) -P /mesh/profiles/b.conf -m /mnt < /mesh/keys/b.keyblob\r"
+stage B factotum-prompt {\n% }
+send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
+stage B factotum {\nF-OK\r}
+stage B rpc-prompt {\n% }
+send "cd /mnt; echo CD-OK\r"
+stage B cd {\nCD-OK\r}
+stage B cd-prompt {\n% }
+send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $bip 255.255.0.0; echo add $bip2 255.255.0.0 > /net/ipifc/0/ctl; cat /net/ipselftab; echo NET-OK\r"
+stage B net {\nNET-OK\r}
+stage B net-prompt {\n% }
+
+send "echo mount 564 mesh /mnt/factotum/rpc glenda $aip $target>'#m/ctl' && echo MOUNT-OK\r"
+expect {
+    -re {\nMOUNT-OK\r} { }
+    -re {\n% |mesh: mount did not complete} { puts stderr "B: mount failed"; cleanup; exit 1 }
+    timeout { puts stderr "B: TIMEOUT mount"; cleanup; exit 1 }
+    eof { puts stderr "B: EOF mount"; exit 1 }
+}
+stage B mounted {\n% }
+wait_marker $env(R9_B_LOG) {mesh: multipath offer=0x27 routes=2} B "two authenticated client routes"
+
+set bin $env(R9_BIN)
+send "cp $bin /tmp/mp.before && echo REF-OK\r"
+stage B ref {\nREF-OK\r}
+send "cd $target; $bin\r"
+stage B bulkpage-exec {mesh: bulkpage exec staged mount=[0-9]+ pages=[0-9]+}
+stage B bulkpage-fault {mesh: bulkpage fault pid=[0-9]+ va=0x[0-9a-f]{5,}}
+stage B hello {hello from std on r9: 1 argument\(s\), pid [0-9]+}
+wait_marker $env(R9_B_LOG) {mesh: multipath round-robin route0=[1-9][0-9]* route1=[1-9][0-9]*} B "round-robin route counters"
+wait_marker $env(R9_B_LOG) {mesh: multipath affinity stream=[0-9]+ route=[01]} B "stream affinity"
+send "cd /mnt; cat $bin >/tmp/mp.stream & echo STREAM-BG\r"
+stage B stream-bg {\nSTREAM-BG\r}
+exec touch $env(R9_PHASE_DROP)
+wait_file B $env(R9_PHASE_DROPPED)
+wait_marker $env(R9_B_LOG) {mesh: multipath failover route=[01]->[01] inner=identical} B "failover on route drop"
+wait_marker $env(R9_B_LOG) {mesh: multipath metadata-control primary} B "Metadata/Control primary route"
+send "cat $bin >/tmp/mp.after && cmp /tmp/mp.before /tmp/mp.after && echo BYTES-OK\r"
+stage B bytes {\nBYTES-OK\r}
+stage B bytes-prompt {\n% }
+send "cd $target; $bin\r"
+stage B hello-after {hello from std on r9: 1 argument\(s\), pid [0-9]+}
+send "echo MP-OK\r"
+stage B done {\nMP-OK\r}
+cleanup
+exit 0
