@@ -261,22 +261,30 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
         if bytes.is_empty() {
             return Ok(());
         }
-        let (path, principal) = {
-            let aux = fid.aux.as_ref().ok_or("unknown fid")?;
-            (aux.path.clone(), aux.principal.clone())
-        };
-        let outcome = {
-            let aux = fid.aux.as_mut().ok_or("unknown fid")?;
-            let handle = aux.open.as_mut().ok_or("file is not open")?;
-            let fs = self.fs_mut()?;
-            fs.write_open_as(handle, 0, &bytes)
+        let outcome: std::result::Result<fossil::Result<()>, String> = match fid.aux.as_mut() {
+            None => Err("unknown fid".to_string()),
+            Some(aux) => match aux.open.as_mut() {
+                None => Err("file is not open".to_string()),
+                Some(handle) => match self.fs_mut() {
+                    Ok(fs) => Ok(fs.write_open_as(handle, 0, &bytes)),
+                    Err(words) => Err(words),
+                },
+            },
         };
         match outcome {
-            Ok(()) => Ok(()),
-            Err(error) => {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                if let Some(aux) = fid.aux.as_mut() {
+                    aux.pending = Some(bytes);
+                }
                 self.stats.denied += u64::from(error == FossilError::PermissionDenied);
-                let _ = (path, principal);
                 Err(words(error))
+            }
+            Err(words) => {
+                if let Some(aux) = fid.aux.as_mut() {
+                    aux.pending = Some(bytes);
+                }
+                Err(words)
             }
         }
     }
@@ -1270,6 +1278,18 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         Ok(())
     }
 
+    fn sync(&mut self, fid: &mut Fid<FidState>, lease_generation: u64) -> Result<()> {
+        let current = self.lease_generation(fid);
+        self.validate_sync_generation(fid, lease_generation, current)?;
+        let aux = fid.aux.as_ref().ok_or("unknown fid")?;
+        if aux.open.is_none() {
+            return Err("file is not open".to_string());
+        }
+        self.flush_pending(fid)?;
+        self.fs_mut()?.flush().map_err(words)?;
+        Ok(())
+    }
+
     fn volatility(&self, fid: &Fid<FidState>) -> VolatilityClass {
         let Some(aux) = fid.aux.as_ref() else {
             return VolatilityClass::Volatile;
@@ -1604,5 +1624,238 @@ mod lease_volatility_tests {
             }
             other => panic!("expected Tlease_revoke, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod durability_sync_tests {
+    use super::*;
+    use ds::tpht::store::BoxedStore;
+    use fossil::fs::FsOptions;
+    use r9_9p::{
+        Fid, Handler, Msg, NOFID, NOTAG, ORDWR, OWRITE, Server, VERSION_EXTENDED,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use venti::blockdev::{BlockDevice, DevError, SparseDevice};
+    use venti::index::WORDS;
+
+    const MIB: u64 = 1024 * 1024;
+    const FEAT_BURST_FENCED_WRITES: u32 = 1 << 5;
+
+    #[derive(Clone)]
+    struct Shared {
+        fail_writes: Rc<Cell<bool>>,
+        fail_flush: Rc<Cell<bool>>,
+        flush_unsupported: Rc<Cell<bool>>,
+        flushes: Rc<Cell<u64>>,
+    }
+
+    impl Shared {
+        fn new() -> Shared {
+            Shared {
+                fail_writes: Rc::new(Cell::new(false)),
+                fail_flush: Rc::new(Cell::new(false)),
+                flush_unsupported: Rc::new(Cell::new(false)),
+                flushes: Rc::new(Cell::new(0)),
+            }
+        }
+    }
+
+    struct FaultyDevice {
+        inner: SparseDevice,
+        shared: Shared,
+    }
+
+    impl BlockDevice for FaultyDevice {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), DevError> {
+            self.inner.read_at(offset, buf)
+        }
+
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> std::result::Result<(), DevError> {
+            if self.shared.fail_writes.get() {
+                return Err(DevError::Io);
+            }
+            self.inner.write_at(offset, buf)
+        }
+
+        fn flush(&mut self) -> std::result::Result<(), DevError> {
+            self.shared.flushes.set(self.shared.flushes.get() + 1);
+            if self.shared.fail_flush.get() {
+                return Err(if self.shared.flush_unsupported.get() {
+                    DevError::Unsupported
+                } else {
+                    DevError::Io
+                });
+            }
+            self.inner.flush()
+        }
+
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+    }
+
+    type TestHandler = FossilHandler<FaultyDevice, BoxedStore<WORDS>>;
+
+    fn options() -> FsOptions {
+        FsOptions::new(64 * MIB, 4 * 4096)
+    }
+
+    fn fixture() -> (TestHandler, Shared) {
+        let shared = Shared::new();
+        let dev = FaultyDevice { inner: SparseDevice::new(64 * MIB), shared: shared.clone() };
+        let fs = Fs::format(dev, options()).expect("formats");
+        (FossilHandler::new(fs, options(), DEFAULT_CTL.to_vec(), None), shared)
+    }
+
+    fn create_file(handler: &mut TestHandler, name: &[u8]) -> Fid<FidState> {
+        let mut root: Fid<FidState> = Fid::new(1);
+        handler.attach(&mut root, b"glenda", b"").expect("attach");
+        let mut file: Fid<FidState> = Fid::new(2);
+        handler.clone(&root, &mut file).expect("clone");
+        handler.create(&mut file, name, 0o644, ORDWR).expect("create");
+        file
+    }
+
+    #[test]
+    fn sync_flushes_pending_and_store_then_succeeds() {
+        let (mut handler, shared) = fixture();
+        let mut file = create_file(&mut handler, b"synced");
+        handler.write(&mut file, 0, b"pending data").expect("buffer write");
+        assert_eq!(
+            file.aux.as_ref().and_then(|aux| aux.pending.as_deref()),
+            Some(&b"pending data"[..])
+        );
+        let flushes_before = shared.flushes.get();
+        handler.sync(&mut file, 0).expect("clean sync");
+        assert!(file.aux.as_ref().is_some_and(|aux| aux.pending.is_none()));
+        assert!(shared.flushes.get() > flushes_before, "Fs::flush must reach the device");
+        let mut buf = [0u8; 12];
+        let n = handler.read(&mut file, 0, &mut buf).expect("read back");
+        assert_eq!(&buf[..n], b"pending data");
+    }
+
+    #[test]
+    fn pending_write_failure_returns_error_and_keeps_fid_and_pending() {
+        let (mut handler, shared) = fixture();
+        let mut file = create_file(&mut handler, b"pending-fail");
+        handler.write(&mut file, 0, b"keep me").expect("buffer write");
+        shared.fail_writes.set(true);
+        assert!(handler.sync(&mut file, 0).is_err());
+        assert!(handler.fs().is_some(), "a failed pending write keeps the filesystem");
+        let aux = file.aux.as_ref().expect("fid retained");
+        assert!(aux.open.is_some(), "open handle retained");
+        assert_eq!(aux.pending.as_deref(), Some(&b"keep me"[..]), "pending data retained");
+        shared.fail_writes.set(false);
+        handler.sync(&mut file, 0).expect("retry succeeds");
+        assert!(file.aux.as_ref().is_some_and(|aux| aux.pending.is_none()));
+        let mut buf = [0u8; 7];
+        let n = handler.read(&mut file, 0, &mut buf).expect("read back");
+        assert_eq!(&buf[..n], b"keep me");
+    }
+
+    #[test]
+    fn store_flush_failure_returns_error_and_keeps_fid() {
+        let (mut handler, shared) = fixture();
+        let mut file = create_file(&mut handler, b"flush-fail");
+        shared.fail_flush.set(true);
+        shared.flush_unsupported.set(true);
+        let error = handler.sync(&mut file, 0).expect_err("store flush failure");
+        assert!(error.contains("Unsupported"), "Unsupported must propagate, got {error}");
+        assert!(handler.fs().is_some(), "a failed sync keeps the filesystem");
+        let aux = file.aux.as_ref().expect("fid retained");
+        assert!(aux.open.is_some(), "open handle retained");
+        shared.fail_flush.set(false);
+        handler.sync(&mut file, 0).expect("retry succeeds");
+    }
+
+    #[test]
+    fn sync_rejects_unknown_and_closed_fids() {
+        let (mut handler, _) = fixture();
+        let mut unknown: Fid<FidState> = Fid::new(9);
+        assert!(handler.sync(&mut unknown, 0).is_err());
+        let mut file = create_file(&mut handler, b"closed");
+        file.aux.as_mut().expect("aux").open = None;
+        assert!(handler.sync(&mut file, 0).is_err());
+    }
+
+    #[test]
+    fn server_rejects_wrong_lease_and_closed_fid_and_returns_rsync() {
+        let (mut handler, _shared) = fixture();
+        let _ = create_file(&mut handler, b"leased");
+        let mut server: Server<TestHandler> = Server::new();
+        server.set_supported_features(FEAT_BURST_FENCED_WRITES);
+        let (reply, _) = server.handle_extended(
+            Msg::TversionFeature {
+                tag: NOTAG,
+                msize: 8192,
+                version: VERSION_EXTENDED.to_vec(),
+                feature_mask: FEAT_BURST_FENCED_WRITES,
+            },
+            &mut handler,
+        );
+        assert!(matches!(reply, Msg::RversionFeature { .. }), "{reply:?}");
+        let (reply, _) = server.handle_extended(
+            Msg::Tattach {
+                tag: 1,
+                fid: 1,
+                afid: NOFID,
+                uname: b"glenda".to_vec(),
+                aname: Vec::new(),
+            },
+            &mut handler,
+        );
+        assert!(matches!(reply, Msg::Rattach { .. }), "{reply:?}");
+        let (reply, _) = server.handle_extended(
+            Msg::Twalk { tag: 2, fid: 1, newfid: 2, wname: vec![b"leased".to_vec()] },
+            &mut handler,
+        );
+        let file_path = match reply {
+            Msg::Rwalk { wqid, .. } => wqid[0].path,
+            other => panic!("expected Rwalk, got {other:?}"),
+        };
+        let (reply, _) = server.handle_extended(
+            Msg::Topen { tag: 3, fid: 2, mode: OWRITE },
+            &mut handler,
+        );
+        assert!(matches!(reply, Msg::Ropen { .. }), "{reply:?}");
+        server.set_lease_generation(file_path, 5);
+        let handle = 2u64.to_le_bytes();
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Tsync { tag: 9, lease_generation: 4 },
+            handle,
+            &mut handler,
+        );
+        assert_eq!(
+            reply,
+            Msg::Rerror { tag: 9, ename: b"stale lease generation".to_vec() }
+        );
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Tsync { tag: 10, lease_generation: 6 },
+            handle,
+            &mut handler,
+        );
+        assert_eq!(
+            reply,
+            Msg::Rerror { tag: 10, ename: b"invalid lease generation".to_vec() }
+        );
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Tsync { tag: 11, lease_generation: 5 },
+            handle,
+            &mut handler,
+        );
+        assert_eq!(reply, Msg::Rsync { tag: 11 });
+        let (reply, _) = server.handle_extended(
+            Msg::Tclunk { tag: 12, fid: 2 },
+            &mut handler,
+        );
+        assert_eq!(reply, Msg::Rclunk { tag: 12 });
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Tsync { tag: 13, lease_generation: 5 },
+            handle,
+            &mut handler,
+        );
+        assert_eq!(reply, Msg::Rerror { tag: 13, ename: b"unknown fid".to_vec() });
     }
 }
