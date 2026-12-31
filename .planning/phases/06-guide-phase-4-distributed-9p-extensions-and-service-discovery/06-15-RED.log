@@ -958,3 +958,69 @@ error: test failed, to rerun pass `-p port --lib`
 
 Fixes: distinct LockNode for abandoned; borrowed snapshot iteration and explicit
 snapshot drops after PROC_TABLE; bounded eight-entry recent mount-point history.
+
+## x86_64 venue RED evidence (2026-12-31)
+
+### Interrupted read lost a partial frame (commit 4c754738)
+
+The canonical gate run at 4c754738's parent (capture c0615a, host log
+`target/gates/c0615a-keep/node-a.log`) showed the chain: `hangup`/`kill`
+notes interrupted exec reads on the root mount; the reader had already
+taken part of a reply frame from the pipe (PIPE_Q_CAP 4096 splits a frame),
+the interrupted read discarded those bytes, and the next reader parsed
+from the middle of the frame:
+
+    devmnt: clunk of fid 4269 failed: devmnt: TLV area length is not a multiple of 8
+    echo: '/amd64' devmnt: TLV area length is not a multiple of 8 (os error 1)
+    panicked at x86_64/src/runtime.rs:25:5: oom: Layout { size: 1988970724, ... }
+
+RED tests added in `port/src/devmnt.rs` (`stream_resume_tests`), run on the
+old tree before the fix:
+
+    an_interrupted_extended_read_resumes_the_partial_frame ... FAILED
+      the next reader resumes the partial frame: "devmnt: runt extended reply"
+    an_interrupted_plain_read_resumes_the_partial_frame ... FAILED
+      the next reader resumes the partial frame: "devmnt: reply exceeds negotiated msize"
+    an_extended_reply_over_msize_is_refused_before_the_body_is_read ... FAILED
+      left: "devmnt: eof mid-message"  right: "devmnt: extended reply exceeds negotiated msize"
+    a_partial_request_write_is_completed_before_the_next_frame ... FAILED
+      only Tread requests were sent  left: 44  right: 116
+
+### The setup wedge: a kproc spinning on mesh-cert-poll (commit 22a7be65)
+
+Setup-boot captures with the branch diagnostics (fresh capture names,
+`debug=wedge,proc`):
+
+- `b011` (`target/gates/c0615a-keep/b011/`): pid 111 mesh-export
+  state=Running on_cpu=true run_queued=false; pid 109 rc (exec child)
+  syscall=exec(7) with a queued Tread tag=2927 on mnt 1 /root
+  (send_complete=true); pipe side 1 waiters=[109]; fossilsrv pid 5
+  blocked in pread(50).
+- `b018` (`.../b018/`): adds `wedgedbg: ticks=31293 cpus=2 dump_cpu=1`
+  and `wedgedbg: spin cpu=0 lock=mesh-cert-poll`.  TICKS is frozen at
+  31293 while the sleepers hold sleep_until=31294 (= ticks+1): cpu 0 is
+  spinning in pid 111 with IRQs masked (kernel context), so cpu 0's tick
+  never runs and the sleepers never expire.
+- `b022` (`.../b022/`): adds `wedgedbg: park pid=110
+  note=devmnt: concurrent rpc this era`; mnt 1 shows reader_busy=true
+  (pid 109's exec holds the root mount's reader token waiting for
+  fossilsrv), queued=1 (tag=2925 Tread owner 109).
+
+Chain: pid 110 (mesh-export listener) holds `mesh-cert-poll` across
+`poll_publication` -> `stage_reload` -> the publication file read, which
+blocks in `devmnt`'s contention park (one tick); pid 111 (mesh-export
+watchdog) spins on the same MCS lock on cpu 0; the spin freezes TICKS and
+the block IRQ, so fossilsrv's disk pread, pid 109's exec and pid 110's
+one-tick park never complete.
+
+RED test added in `port/src/mesh/certified.rs`
+(`a_second_poller_parks_while_the_first_blocks_in_a_publication_read`),
+run on the old tree before the fix:
+
+    error[E0599]: no method named `poll_parks` found for struct
+    `std::sync::Arc<mesh::certified::ExportInstance>` in the current scope
+      --> port/src/mesh/certified.rs:6825:25
+
+The test drives two `step_successor` callers while a cfg(test) read hook
+blocks the first inside `stage_reload`'s file read and requires the
+second poller to park (parks > 0) rather than spin on the poll gate.
