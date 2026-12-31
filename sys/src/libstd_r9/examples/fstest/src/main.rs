@@ -737,6 +737,10 @@ impl DurabilityProbe {
 
     fn cutpoint(&self, cut: &str) {
         println!("fstest: durability-cutpoint {cut}");
+        let _ = io::stdout().flush();
+        // Park so the host can SIGKILL QEMU at this injection point before
+        // the guest advances to the next operation.
+        std::thread::sleep(Duration::from_millis(500));
     }
 
     fn finish(&self) {
@@ -885,6 +889,7 @@ fn durability_probe(raw: &str, fossil: &str) -> R {
     }
     durability_verify_file(&temp, &atomic_bytes, "atomic temp readback")?;
     probe.mark("temp-data");
+    probe.cutpoint("after-temp-flush-before-rename");
     go(fs::rename(&temp, &final_path))?;
     probe.cutpoint("after-rename-before-parent-sync");
     {
@@ -893,6 +898,7 @@ fn durability_probe(raw: &str, fossil: &str) -> R {
     }
     durability_verify_file(&final_path, &atomic_bytes, "atomic final readback")?;
     probe.mark("rename-parent");
+    probe.cutpoint("after-parent-sync");
     probe.cutpoint("before-intent");
 
     // (d) Fossil-backed WAL: intent barrier -> effect -> reply barrier.
@@ -903,6 +909,7 @@ fn durability_probe(raw: &str, fossil: &str) -> R {
     go(wal_file.sync_all())?;
     durability_verify_file(&wal_path, &intent, "wal intent readback")?;
     probe.mark("intent");
+    probe.cutpoint("after-intent-before-effect");
     go(wal_file.write_all(&effect))?;
     go(wal_file.sync_all())?;
     let mut prefix = intent.clone();
@@ -916,6 +923,7 @@ fn durability_probe(raw: &str, fossil: &str) -> R {
     whole.extend_from_slice(&reply);
     durability_verify_file(&wal_path, &whole, "wal reply readback")?;
     probe.mark("reply");
+    probe.cutpoint("after-reply-before-response");
     drop(wal_file);
 
     probe.finish();

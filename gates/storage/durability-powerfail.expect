@@ -158,33 +158,7 @@ proc send_line {line} {
 }
 
 proc cut_pattern {cut} {
-    switch -- $cut {
-        before-temp-data-flush {
-            return {fstest: durability-cutpoint before-temp-data-flush|fstest: durability-probe start}
-        }
-        after-temp-flush-before-rename {
-            return {fstest: durability-barrier (?:temp-data|temp-data-barrier|temp-flushed)|fstest: durability-cutpoint after-temp-flush-before-rename}
-        }
-        after-rename-before-parent-sync {
-            return {fstest: durability-cutpoint after-rename-before-parent-sync}
-        }
-        after-parent-sync {
-            return {fstest: durability-barrier (?:rename-parent|rename-parent-barrier|parent-synced)|fstest: durability-cutpoint after-parent-sync}
-        }
-        before-intent {
-            return {fstest: durability-cutpoint before-intent}
-        }
-        after-intent-before-effect {
-            return {fstest: durability-barrier (?:intent|intent-durable)|fstest: durability-cutpoint after-intent-before-effect}
-        }
-        after-effect-before-reply {
-            return {fstest: durability-cutpoint after-effect-before-reply}
-        }
-        after-reply-before-response {
-            return {fstest: durability-barrier (?:reply|reply-durable)|fstest: durability-cutpoint after-reply-before-response}
-        }
-    }
-    return {fstest: durability-cutpoint $cut}
+    return "fstest: durability-cutpoint $cut"
 }
 
 exec rm -f $env(R9_DURABILITY_LOG)
