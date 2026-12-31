@@ -76,6 +76,7 @@ export KERNDATE="${KERNDATE:-$(date +%s)}"
 mkdir -p "$R9_GATE_OUT"
 WORK=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
 R9_RUN_TAG="r9dur-x64-$$-$(date +%s)"
+# shellcheck disable=SC2329
 cleanup() {
     status=$?
     pkill -f "[q]emu-system-x86_64.*${R9_RUN_TAG}" 2>/dev/null || true
