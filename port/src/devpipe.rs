@@ -685,3 +685,26 @@ fn write_stat_record(
     w.string(b"glenda"); // muid — the fourth string statcheck walks
     Ok(w.finish())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wedge_snapshot_names_bytes_flags_and_waiters() {
+        let mut pipe = Pipe::from_snapshot(b"request", b"reply", false, true).unwrap();
+        pipe.qref = [2, 1];
+        pipe.q[0].waiters = vec![41, 42];
+        pipe.q[1].wwaiters = vec![73];
+        let snapshot = pipe.debug_snapshot();
+        assert_eq!(snapshot.qref, [2, 1]);
+        assert_eq!(snapshot.queues[0].queued, 7);
+        assert_eq!(snapshot.queues[0].waiters, [41, 42]);
+        assert!(!snapshot.queues[0].closed);
+        assert!(snapshot.queues[0].hungup);
+        assert_eq!(snapshot.queues[1].queued, 5);
+        assert_eq!(snapshot.queues[1].writers, [73]);
+        assert!(snapshot.queues[1].closed);
+        assert!(!snapshot.queues[1].hungup);
+    }
+}

@@ -275,8 +275,12 @@ mod tests {
         }
         assert_eq!(rq.len_for_cpu(0), 3);
         assert_eq!(rq.total_len(), 3);
+        assert!(rq.contains_pid(8, 2));
+        assert!(!rq.contains_pid(10, 2));
         assert_eq!(rq.pop_or_steal(0, 2), Some(7));
         assert_eq!(rq.pop_or_steal(0, 2), Some(8));
+        assert!(!rq.contains_pid(8, 2));
+        assert!(rq.contains_pid(9, 2));
         assert_eq!(rq.pop_or_steal(0, 2), Some(9));
         assert_eq!(rq.pop_or_steal(0, 2), None);
         assert_eq!(rq.total_len(), 0);
