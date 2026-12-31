@@ -2254,7 +2254,13 @@ impl Mnt {
         let rtag = u16::from_le_bytes(reply[5..7].try_into().unwrap());
         if rtype == RERROR {
             let mut cur = RepCur::new(&reply[7..]);
-            return Err(cur.string().map_or(ESERVER, |ename| server_words(&ename)));
+            return Err(cur.string().map_or(ESERVER, |ename| {
+                let mapped = server_words(&ename);
+                if mapped == ESERVER {
+                    println!("devmnt: unknown Rerror: {}", core::str::from_utf8(&ename).unwrap_or("<non-utf8>"));
+                }
+                mapped
+            }));
         }
         if rtag != expect_tag {
             println!("devmnt: reply tag {rtag} is not the outstanding tag {expect_tag}");
