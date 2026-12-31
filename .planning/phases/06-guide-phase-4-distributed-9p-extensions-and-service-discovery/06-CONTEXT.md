@@ -10,8 +10,9 @@ owner's 2026-12-06 ordering (`09-CONTEXT.md` D-21); see the **2026-12-10
 Alignment Addendum** at the end of this file.  One decision reaches beyond
 this phase: the Rust std for r9 (Phase 9's `libstd_r9`) is built FIRST,
 and factotum is its first consumer (D-03).  **Decided again:** 2026-12-31 — the
-owner answered eleven questions on the review's open items (D-17 to
-D-27); see the **2026-12-31 Addendum** at the end of this file.
+owner answered eleven questions on the review's open items and four
+follow-up design questions (D-17 to D-31); see the **2026-12-31 Addendum**
+at the end of this file.
 
 Research: `06-RESEARCH.md` beside this file (five read-only passes over
 `main` at `23b863f` plus the records commit).
@@ -452,7 +453,7 @@ Between 2026-11-29 and 2026-12-10, three major things changed:
   the first Wave 1 plan remains a Wave 1 planning detail.
 
 
-## 2026-12-31 Addendum — The Review's Open Items (Owner Decisions D-17 to D-27)
+## 2026-12-31 Addendum — The Review's Open Items (Owner Decisions D-17 to D-31)
 
 **Asked and answered 2026-12-31**, after the review of `a32aaeb0`
 (`docs/rbac-quota-tests/r9-review-a32aaeb0-182953e4.md`) and the landing
@@ -545,6 +546,41 @@ single-path, as the protocol doc describes the feature.  Today the
 certified server advertises fenced writes alone.  *(Chosen over the
 roadmap.)*
 
+**D-28 — An interrupted mutation is reconciled with its backend.**  When
+recovery finds a durable operation intent but no stored reply, the server
+asks the backend whether that exact operation committed.  It stores and
+returns the established answer, or establishes that no effect occurred
+before allowing a fresh attempt; it never guesses and never blindly
+reapplies.  *(Chosen over returning outcome-unknown until an external
+actor intervenes, and over automatic reapplication.)*  The reconciliation
+contract is part of the backend interface, not a collection of per-op
+guesses in the export dispatcher.
+
+**D-29 — Every AEAD mutation carries an operation id.**  The requirement
+is not confined to certified exports: any `9P2000.aead` request that can
+mutate backend data or metadata carries `EXT_OPERATION_ID`.  Read-only
+and control traffic need not carry it.  A compound names its whole script
+with one id on the outer frame.  *(Chosen against limiting the requirement
+to certified mutations.)*
+
+**D-30 — A domain allowance includes stateful FID slots.**  Bytes,
+operations and time alone would leave `max_stateful_fids` bypassable by
+moving to another serving node.  Each lease therefore carries a bounded
+FID grant too, and its return or expiry releases the unused slots.
+
+**D-31 — The domain-state service is replicated by consensus.**  It is
+not one authoritative process with backups.  A replicated log commits
+allowance leases, meter snapshots, detached sessions and migration
+handoffs through a quorum; every replica keeps durable local state.
+Ordinary mutation intents and replies commit locally first and replicate
+in batches, so D-18's local data path gains no consensus round trip;
+cross-node adoption waits for the operation journal's required replicated
+high-water mark.  A serving node without a current quorum-backed lease
+follows D-19.  *(Chosen against a single durable authority.)*  Membership,
+election, log and snapshot formats, and the exact service API are plan
+contracts; no existing FROST operator-signing ceremony is to be mistaken
+for a running consensus protocol.
+
 **Settled by the code or the protocol, so not asked:**
 
 - **Q6:** the registry's shared meter table is the only one;
@@ -568,3 +604,7 @@ roadmap.)*
   path does not call the file server's reclaim engine there either.
 - **Q3** since `0c106182`: a lease refusal in a compound answers 13; only
   a quota refusal still answers 5.
+
+**Execution draft:** `06-D17-D27-PLAN.md` turns D-17 through D-31 into the
+proposed `06-16` through `06-24` dependency-ordered work packages.  It is
+for owner review before those plans are split and executed.
