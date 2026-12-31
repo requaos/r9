@@ -622,6 +622,27 @@ pub struct MntDebugSnapshot {
     pub pipe: Option<devpipe::PipeDebugSnapshot>,
 }
 
+/// Progress through one frame read from a byte-stream transport.  A blocking
+/// read can end with a note or a deadline after the peer has delivered part
+/// of the frame; keeping the bytes already read lets the next reader finish
+/// the frame instead of parsing from its middle.
+#[derive(Default)]
+struct PartialFrame {
+    hdr: [u8; 4],
+    hdr_got: usize,
+    body: Vec<u8>,
+    body_got: usize,
+}
+
+impl PartialFrame {
+    fn reset(&mut self) {
+        self.hdr = [0; 4];
+        self.hdr_got = 0;
+        self.body.clear();
+        self.body_got = 0;
+    }
+}
+
 /// The outstanding-rpc registry entry (the donor's queued Mntrpc's
 /// completed half): the tag awaited and the slot the routed reply
 /// lands in.  `Some` in `reply` IS the done flag (the donor's
@@ -1324,6 +1345,63 @@ impl StreamCredit for LocalExtShared {
     }
 }
 
+/// Whole-frame writes over a byte-stream transport.  A note or a full pipe
+/// can end a write after the transport accepted part of the frame; the
+/// remainder is kept here and finished before the next frame starts, so the
+/// server never reads a truncated frame followed by another one's bytes.
+struct ResumableWriteIo {
+    raw: Box<dyn MntIo>,
+    pending: Vec<u8>,
+    at: usize,
+}
+
+impl ResumableWriteIo {
+    fn new(raw: Box<dyn MntIo>) -> ResumableWriteIo {
+        ResumableWriteIo { raw, pending: Vec::new(), at: 0 }
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<u64> {
+        if self.at < self.pending.len() {
+            let n = self.raw.write_msg(&self.pending[self.at..])? as usize;
+            self.at += n;
+            if self.at < self.pending.len() {
+                return Err("interrupted");
+            }
+            self.pending.clear();
+            self.at = 0;
+        }
+        let n = self.raw.write_msg(buf)? as usize;
+        if n >= buf.len() {
+            return Ok(n as u64);
+        }
+        self.pending = buf[n..].to_vec();
+        self.at = 0;
+        Err("interrupted")
+    }
+}
+
+impl MntIo for ResumableWriteIo {
+    fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+        self.write_all(buf)
+    }
+
+    fn write_msg_ext(&mut self, buf: &[u8], _obinary: bool) -> Result<u64> {
+        self.write_all(buf)
+    }
+
+    fn write_msg_opts(&mut self, buf: &[u8], _obinary: bool, _opts: MntWriteOpts) -> Result<u64> {
+        self.write_all(buf)
+    }
+
+    fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
+        Err("devmnt: write half cannot read")
+    }
+
+    fn close_chan(&mut self) {
+        self.raw.close_chan();
+    }
+}
+
 struct LocalExtWriteIo {
     raw: Box<dyn MntIo>,
     shared: Arc<LocalExtShared>,
@@ -1432,63 +1510,94 @@ impl MntIo for LocalExtWriteIo {
 struct LocalExtReadIo {
     raw: Box<dyn MntIo>,
     shared: Arc<LocalExtShared>,
+    msize: u32,
     pending: Vec<u8>,
     at: usize,
     pending_exts: VecDeque<chan_tlv::WireExtensions>,
+    /// Bytes of the frame currently being read from the raw stream.  A
+    /// blocking read can end with a note or a deadline after the peer has
+    /// delivered part of the frame; keeping the progress lets the next
+    /// reader finish the frame instead of parsing from its middle.
+    hdr: [u8; HEADER_LEN],
+    hdr_got: usize,
+    rest: Vec<u8>,
+    rest_got: usize,
 }
 
 impl LocalExtReadIo {
-    fn new(raw: Box<dyn MntIo>, shared: Arc<LocalExtShared>) -> LocalExtReadIo {
-        LocalExtReadIo { raw, shared, pending: Vec::new(), at: 0, pending_exts: VecDeque::new() }
+    fn new(raw: Box<dyn MntIo>, shared: Arc<LocalExtShared>, msize: u32) -> LocalExtReadIo {
+        LocalExtReadIo {
+            raw,
+            shared,
+            msize,
+            pending: Vec::new(),
+            at: 0,
+            pending_exts: VecDeque::new(),
+            hdr: [0u8; HEADER_LEN],
+            hdr_got: 0,
+            rest: Vec::new(),
+            rest_got: 0,
+        }
     }
 
-    fn read_exact(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<usize> {
-        let mut got = 0usize;
-        while got < buf.len() {
-            let n = self.raw.read_deadline(&mut buf[got..], timeout_ms)? as usize;
-            if n == 0 {
-                return Ok(got);
-            }
-            got += n;
-        }
-        Ok(got)
+    fn reset_partial(&mut self) {
+        self.hdr = [0u8; HEADER_LEN];
+        self.hdr_got = 0;
+        self.rest.clear();
+        self.rest_got = 0;
     }
 
     fn fill_one(&mut self, timeout_ms: u64) -> Result<bool> {
-        let mut hdr = [0u8; HEADER_LEN];
-        let got = self.read_exact(&mut hdr, timeout_ms)?;
-        if got == 0 {
-            return Ok(false);
+        while self.hdr_got < HEADER_LEN {
+            let n = self.raw.read_deadline(&mut self.hdr[self.hdr_got..], timeout_ms)? as usize;
+            if n == 0 {
+                let eof = self.hdr_got != 0;
+                self.reset_partial();
+                return if eof { Err("devmnt: eof mid-header") } else { Ok(false) };
+            }
+            self.hdr_got += n;
         }
-        if got < HEADER_LEN {
-            return Err("devmnt: eof mid-header");
-        }
-        let header = wire::Header::decode(&hdr);
+        let header = wire::Header::decode(&self.hdr);
         let size = header.size as usize;
         if size < HEADER_LEN {
+            self.reset_partial();
             return Err("devmnt: runt extended reply");
+        }
+        if size > self.msize as usize {
+            self.reset_partial();
+            return Err("devmnt: extended reply exceeds negotiated msize");
         }
         let ext_len = header.ext_len as usize;
         if ext_len % 8 != 0 {
+            self.reset_partial();
             return Err("devmnt: TLV area length is not a multiple of 8");
         }
         if (header.ext_mask == 0) != (ext_len == 0) {
+            self.reset_partial();
             return Err("devmnt: ExtMask disagrees with TLV length");
         }
         if size < HEADER_LEN.saturating_add(ext_len) {
+            self.reset_partial();
             return Err("devmnt: TLV area runs past the packet");
         }
         let rest_len = size - HEADER_LEN;
-        let mut rest = alloc::vec![0u8; rest_len];
-        let got_rest = self.read_exact(&mut rest, timeout_ms)?;
-        if got_rest != rest_len {
-            return Err("devmnt: eof mid-message");
+        if self.rest.len() != rest_len {
+            self.rest = alloc::vec![0u8; rest_len];
+            self.rest_got = 0;
         }
+        while self.rest_got < rest_len {
+            let n = self.raw.read_deadline(&mut self.rest[self.rest_got..], timeout_ms)? as usize;
+            if n == 0 {
+                self.reset_partial();
+                return Err("devmnt: eof mid-message");
+            }
+            self.rest_got += n;
+        }
+        let rest = core::mem::take(&mut self.rest);
+        self.reset_partial();
         let exts = chan_tlv::parse(header.ext_mask, &rest[..ext_len])?;
-        let wire_exts = chan_tlv::WireExtensions {
-            mask: header.ext_mask,
-            tlvs: rest[..ext_len].to_vec(),
-        };
+        let wire_exts =
+            chan_tlv::WireExtensions { mask: header.ext_mask, tlvs: rest[..ext_len].to_vec() };
         let body = &rest[ext_len..];
         wire::FrameFlags::validate(header.flags)?;
         if wire::opcode_name(header.typ).is_none() {
@@ -1525,8 +1634,17 @@ impl MntIo for LocalExtReadIo {
     fn read_deadline(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<u64> {
         let mut done = 0usize;
         while done < buf.len() {
-            if self.at >= self.pending.len() && !self.fill_one(timeout_ms)? {
-                break;
+            if self.at >= self.pending.len() {
+                match self.fill_one(timeout_ms) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        if done > 0 {
+                            return Ok(done as u64);
+                        }
+                        return Err(e);
+                    }
+                }
             }
             let take = (self.pending.len() - self.at).min(buf.len() - done);
             if take > 0 {
@@ -1848,6 +1966,9 @@ pub struct Mnt {
     /// The outstanding-rpc registry (the donor's mnt->queue).
     queue: Lock<VecDeque<Arc<MntSlot>>>,
     abandoned: Lock<VecDeque<MntAbandonedEntry>>,
+    /// The partial frame a read was in when a note or deadline ended it
+    /// (see PartialFrame).  Only the reader token's holder touches it.
+    read_partial: Lock<PartialFrame>,
     mount_points: Lock<Vec<Vec<u8>>>,
     debug_pipe: Lock<Option<Arc<Lock<devpipe::Pipe>>>>,
     /// Server-pushed callbacks (tags 0x8000..=0xFFFE), in arrival order.
@@ -2224,40 +2345,60 @@ impl Mnt {
     /// header and the body would let a second reader mis-frame the
     /// stream: the first rework attempt's boot race, eliminated
     /// structurally).
-    fn frame_one(io: &mut MntIoBox, msize: u32, timeout_ms: u64) -> Result<AuthenticatedFrame> {
-        let mut hdr = [0u8; 4];
-        let mut got = 0usize;
-        while got < 4 {
-            let n = io.0.read_deadline(&mut hdr[got..4], timeout_ms)? as usize;
+    ///
+    /// `partial` carries the bytes already read of the frame across a
+    /// read that ended with a note or a deadline: the peer has sent the
+    /// head of a reply it will finish, so the next reader resumes the
+    /// frame instead of parsing from its middle.
+    fn frame_one(
+        io: &mut MntIoBox,
+        msize: u32,
+        timeout_ms: u64,
+        partial: &mut PartialFrame,
+    ) -> Result<AuthenticatedFrame> {
+        while partial.hdr_got < 4 {
+            let n = io.0.read_deadline(&mut partial.hdr[partial.hdr_got..4], timeout_ms)? as usize;
             if n == 0 {
-                return Err("devmnt: eof waiting for a reply");
+                let eof = partial.hdr_got != 0;
+                partial.reset();
+                return if eof {
+                    Err("devmnt: eof mid-header")
+                } else {
+                    Err("devmnt: eof waiting for a reply")
+                };
             }
-            got += n;
+            partial.hdr_got += n;
         }
-        let size = u32::from_le_bytes(hdr) as usize;
+        let size = u32::from_le_bytes(partial.hdr) as usize;
         // mntchk: the claimed size is untrusted until it passes
         // BOTH bounds — never read (or trust) a body the claim doesn't
         // cover, never read more than the negotiated msize.
         if size < 7 {
+            partial.reset();
             println!("devmnt: runt reply message ({size} bytes)");
             return Err("devmnt: runt reply message");
         }
         if size > msize as usize {
+            partial.reset();
             println!("devmnt: reply claims {size} bytes over msize {msize}");
             return Err("devmnt: reply exceeds negotiated msize");
         }
-        let mut msg = Vec::with_capacity(size);
-        msg.extend_from_slice(&hdr);
-        let mut body = alloc::vec![0u8; size - 4];
-        let mut gotb = 0usize;
-        while gotb < body.len() {
-            let n = io.0.read_deadline(&mut body[gotb..], timeout_ms)? as usize;
+        if partial.body.len() != size - 4 {
+            partial.body = alloc::vec![0u8; size - 4];
+            partial.body_got = 0;
+        }
+        while partial.body_got < partial.body.len() {
+            let n = io.0.read_deadline(&mut partial.body[partial.body_got..], timeout_ms)? as usize;
             if n == 0 {
+                partial.reset();
                 return Err("devmnt: eof mid-message");
             }
-            gotb += n;
+            partial.body_got += n;
         }
-        msg.extend_from_slice(&body);
+        let mut msg = Vec::with_capacity(size);
+        msg.extend_from_slice(&partial.hdr);
+        msg.extend_from_slice(&partial.body);
+        partial.reset();
         let extensions = io.0.take_extensions().unwrap_or_default();
         Ok(AuthenticatedFrame { frame: msg, extensions })
     }
@@ -2393,12 +2534,36 @@ impl Mnt {
             if let Some(r) = mine.take() {
                 return Ok(r);
             }
-            let frame = Self::frame_one(io, self.msize, deadline)?;
+            let frame = self.frame_one_resumable(io, deadline)?;
             let frame_type = frame.frame[4];
             let rtag = u16::from_le_bytes(frame.frame[5..7].try_into().unwrap());
             if !self.route_frame(frame, rtag) {
                 // A late reply must not fail an unrelated RPC.
                 self.unexpected_reply(frame_type, rtag);
+            }
+        }
+    }
+
+    /// Frame one whole reply, keeping the partial progress in the session
+    /// across a read that ended with a note or a deadline.  The reader
+    /// token serializes callers, so the take/put sections never contend
+    /// and the blocking read itself holds no lock.
+    fn frame_one_resumable(
+        &self,
+        io: &mut MntIoBox,
+        timeout_ms: u64,
+    ) -> Result<AuthenticatedFrame> {
+        let mut partial = {
+            let node = LockNode::new();
+            let mut guard = self.read_partial.lock(&node);
+            core::mem::take(&mut *guard)
+        };
+        match Self::frame_one(io, self.msize, timeout_ms, &mut partial) {
+            Ok(frame) => Ok(frame),
+            Err(e) => {
+                let node = LockNode::new();
+                *self.read_partial.lock(&node) = partial;
+                Err(e)
             }
         }
     }
@@ -2689,7 +2854,7 @@ impl Mnt {
                 if !matches!(reader.0.poll_idle(), Ok(true)) {
                     break;
                 }
-                let frame = match Self::frame_one(&mut reader, self.msize, 1) {
+                let frame = match self.frame_one_resumable(&mut reader, 1) {
                     Ok(frame) => frame,
                     Err(_) => break,
                 };
@@ -2988,6 +3153,7 @@ impl Mnt {
         io_w: Box<dyn MntIo>,
         offer: u32,
     ) -> Result<Mnt> {
+        let io_w: Box<dyn MntIo> = Box::new(ResumableWriteIo::new(io_w));
         match Self::negotiate_dialect(io_r, io_w, offer, Dialect::LocalExt)? {
             Negotiated::Extended(mnt) | Negotiated::Plain(mnt) => Ok(mnt),
             Negotiated::Aead(_) => Err("devmnt: local negotiation returned a sealed session"),
@@ -3002,7 +3168,7 @@ impl Mnt {
     ) -> Mnt {
         let volatility = Arc::new(Volatility::new());
         let shared = Arc::new(LocalExtShared::new(Arc::clone(&volatility), features));
-        let io_r = MntIoBox(Box::new(LocalExtReadIo::new(io_r, Arc::clone(&shared))));
+        let io_r = MntIoBox(Box::new(LocalExtReadIo::new(io_r, Arc::clone(&shared), msize)));
         let io_w = MntIoBox(Box::new(LocalExtWriteIo::new(io_w, Arc::clone(&shared))));
         let mut mnt = Self::plain_session(io_r, io_w, msize, VERSION_AEAD_LOCAL.to_vec());
         mnt.extended = true;
@@ -3022,6 +3188,7 @@ impl Mnt {
             alloc: Lock::new("mntalloc", MntAlloc { next_fid: 1, next_tag: 1 }),
             queue: Lock::new("mntqueue", VecDeque::new()),
             abandoned: Lock::new("mnt-abandoned", VecDeque::new()),
+            read_partial: Lock::new("mnt-read-partial", PartialFrame::default()),
             mount_points: Lock::new("mnt-points", Vec::new()),
             debug_pipe: Lock::new("mnt-debug-pipe", None),
             callbacks: Lock::new("mntcallback", VecDeque::new()),
@@ -3135,6 +3302,10 @@ impl Mnt {
         let Some(mut writer) = self.io_w.enter() else {
             return Err("devmnt: rebind while a write is active");
         };
+        {
+            let node = LockNode::new();
+            self.read_partial.lock(&node).reset();
+        }
         let (transport, session, raw_r, raw_w, extra) = prepare()?;
         if session.msize() != self.msize {
             return Err("devmnt: rebind changed negotiated msize");
@@ -3938,6 +4109,10 @@ impl Mnt {
         let Some(mut writer) = self.io_w.enter() else {
             return Err("devmnt: rebind while a write is active");
         };
+        {
+            let node = LockNode::new();
+            self.read_partial.lock(&node).reset();
+        }
         reader.0.close_chan();
         writer.0.close_chan();
         *reader = MntIoBox(io_r);
@@ -4260,7 +4435,8 @@ impl Mnt {
         if w != tversion.len() {
             return Err("devmnt: short write on the 9P connection");
         }
-        let rversion = Self::frame_one(&mut io_r, offer, 0)?.frame;
+        let mut partial = PartialFrame::default();
+        let rversion = Self::frame_one(&mut io_r, offer, 0, &mut partial)?.frame;
         Self::check_reply(&rversion, RVERSION, NOTAG)?;
         let (msize, version, epoch, server_mask) =
             match msg::decode_body(wire::RVERSION, &rversion[7..]) {
@@ -7374,5 +7550,270 @@ mod push_tests {
             expected_hash = expected_hash.wrapping_mul(0x0100_0193);
         }
         assert_eq!(staged.content_hash(), expected_hash);
+    }
+}
+
+/// A mount's wire stream is a byte stream: a note or a deadline can end a
+/// blocking read after the peer has already delivered part of a frame.  The
+/// partial bytes are the head of a reply the server will finish sending, so
+/// the next reader must resume the frame rather than parse from its middle.
+/// A partially written request must likewise be finished before the next
+/// frame reaches the wire.
+#[cfg(test)]
+mod stream_resume_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    enum RawStep {
+        Bytes(Vec<u8>),
+        Err(&'static str),
+    }
+
+    struct ScriptIo {
+        steps: Mutex<VecDeque<RawStep>>,
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl ScriptIo {
+        fn new(steps: Vec<RawStep>) -> ScriptIo {
+            ScriptIo { steps: Mutex::new(steps.into()), sent: Arc::new(Mutex::new(Vec::new())) }
+        }
+    }
+
+    impl MntIo for ScriptIo {
+        fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+            self.sent.lock().unwrap().push(buf.to_vec());
+            Ok(buf.len() as u64)
+        }
+        fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
+            self.read_deadline(buf, 0)
+        }
+        fn read_deadline(&mut self, buf: &mut [u8], _timeout_ms: u64) -> Result<u64> {
+            let mut steps = self.steps.lock().unwrap();
+            let Some(step) = steps.front_mut() else { return Ok(0) };
+            match step {
+                RawStep::Err(e) => {
+                    let e = *e;
+                    steps.pop_front();
+                    Err(e)
+                }
+                RawStep::Bytes(bytes) => {
+                    let n = buf.len().min(bytes.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    if n == bytes.len() {
+                        steps.pop_front();
+                    } else {
+                        bytes.drain(..n);
+                    }
+                    Ok(n as u64)
+                }
+            }
+        }
+    }
+
+    struct SinkIo;
+
+    impl MntIo for SinkIo {
+        fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+            Ok(buf.len() as u64)
+        }
+        fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    fn rread_body(data: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(data);
+        body
+    }
+
+    fn plain_frame(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&((7 + body.len()) as u32).to_le_bytes());
+        frame.push(typ);
+        frame.extend_from_slice(&tag.to_le_bytes());
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    fn extended_frame(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
+        let header = wire::Header {
+            size: (HEADER_LEN + body.len()) as u32,
+            typ,
+            tag,
+            flags: if body.is_empty() { 0 } else { wire::FrameFlags::HAS_PAYLOAD },
+            fid_handle: [0; 8],
+            seq: 0,
+            ext_mask: 0,
+            ext_len: 0,
+        };
+        let mut hdr = [0u8; HEADER_LEN];
+        header.encode(&mut hdr);
+        let mut frame = hdr.to_vec();
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    #[test]
+    fn an_interrupted_extended_read_resumes_the_partial_frame() {
+        let first = extended_frame(RREAD, 1, &rread_body(b"first"));
+        let second = extended_frame(RREAD, 2, &rread_body(b"second"));
+        let split = 10;
+        let io = ScriptIo::new(vec![
+            RawStep::Bytes(first[..split].to_vec()),
+            RawStep::Err("interrupted"),
+            RawStep::Bytes(first[split..].to_vec()),
+            RawStep::Bytes(second),
+        ]);
+        let mnt = Mnt::local_ext_session(Box::new(io), Box::new(SinkIo), 8192, 0);
+        assert_eq!(mnt.read(1, 0, 4096), Err("interrupted"));
+        let data = mnt.read(1, 0, 4096).expect("the next reader resumes the partial frame");
+        assert_eq!(data, b"second");
+    }
+
+    #[test]
+    fn an_interrupted_plain_read_resumes_the_partial_frame() {
+        let first = plain_frame(RREAD, 1, &rread_body(b"first"));
+        let second = plain_frame(RREAD, 2, &rread_body(b"second"));
+        let split = 2;
+        let io = ScriptIo::new(vec![
+            RawStep::Bytes(first[..split].to_vec()),
+            RawStep::Err("interrupted"),
+            RawStep::Bytes(first[split..].to_vec()),
+            RawStep::Bytes(second),
+        ]);
+        let mnt = Mnt::plain_session(
+            MntIoBox(Box::new(io)),
+            MntIoBox(Box::new(SinkIo)),
+            8192,
+            VERSION9P.to_vec(),
+        );
+        assert_eq!(mnt.read(1, 0, 4096), Err("interrupted"));
+        let data = mnt.read(1, 0, 4096).expect("the next reader resumes the partial frame");
+        assert_eq!(data, b"second");
+    }
+
+    #[test]
+    fn an_extended_reply_over_msize_is_refused_before_the_body_is_read() {
+        let mut hdr = [0u8; HEADER_LEN];
+        wire::Header {
+            size: 100_000,
+            typ: RREAD,
+            tag: 1,
+            flags: 0,
+            fid_handle: [0; 8],
+            seq: 0,
+            ext_mask: 0,
+            ext_len: 0,
+        }
+        .encode(&mut hdr);
+        let io = ScriptIo::new(vec![RawStep::Bytes(hdr.to_vec())]);
+        let mnt = Mnt::local_ext_session(Box::new(io), Box::new(SinkIo), 8192, 0);
+        let err = mnt.read(1, 0, 4096).expect_err("an oversized extended reply is refused");
+        assert_eq!(err, "devmnt: extended reply exceeds negotiated msize");
+    }
+
+    struct WireServer {
+        state: Arc<Mutex<WireState>>,
+    }
+
+    struct WireState {
+        wire: Vec<u8>,
+        reply: Vec<u8>,
+        reply_at: usize,
+        writes: usize,
+    }
+
+    impl MntIo for WireServer {
+        fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+            let mut state = self.state.lock().unwrap();
+            state.writes += 1;
+            // Tversion fits the fresh pipe; later frames meet a pipe with
+            // four bytes of room per wake, as a full PIPE_Q_CAP does.
+            let take = if state.writes == 1 { buf.len() } else { buf.len().min(4) };
+            state.wire.extend_from_slice(&buf[..take]);
+            Ok(take as u64)
+        }
+        fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
+            let mut state = self.state.lock().unwrap();
+            if state.reply_at >= state.reply.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(state.reply.len() - state.reply_at);
+            buf[..n].copy_from_slice(&state.reply[state.reply_at..state.reply_at + n]);
+            state.reply_at += n;
+            Ok(n as u64)
+        }
+    }
+
+    fn wire_server() -> (Arc<Mutex<WireState>>, WireServer) {
+        let mut body = Vec::new();
+        msg::encode_body(
+            &Msg::Rversion {
+                msize: 8192,
+                version: VERSION_AEAD_LOCAL.to_vec(),
+                epoch: None,
+                feature_mask: None,
+            },
+            &mut body,
+        )
+        .unwrap();
+        let reply = plain_frame(RVERSION, NOTAG, &body);
+        let state =
+            Arc::new(Mutex::new(WireState { wire: Vec::new(), reply, reply_at: 0, writes: 0 }));
+        (Arc::clone(&state), WireServer { state })
+    }
+
+    struct ReadHalf(Arc<Mutex<WireState>>);
+
+    impl MntIo for ReadHalf {
+        fn write_msg(&mut self, _buf: &[u8]) -> Result<u64> {
+            Ok(0)
+        }
+        fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
+            let mut state = self.0.lock().unwrap();
+            if state.reply_at >= state.reply.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(state.reply.len() - state.reply_at);
+            buf[..n].copy_from_slice(&state.reply[state.reply_at..state.reply_at + n]);
+            state.reply_at += n;
+            Ok(n as u64)
+        }
+    }
+
+    #[test]
+    fn a_partial_request_write_is_completed_before_the_next_frame() {
+        let (state, io) = wire_server();
+        let io_r = ReadHalf(Arc::clone(&state));
+        let mnt = Mnt::negotiate_local(Box::new(io_r), Box::new(io), 8192)
+            .expect("the Tversion fits and the local extended session opens");
+        for _ in 0..80 {
+            let _ = mnt.read(1, 0, 1);
+        }
+        let state = state.lock().unwrap();
+        let wire = &state.wire;
+        // Skip the Tversion frame, then every complete request frame must
+        // be whole and in tag order; only the last frame may still be
+        // arriving, and even it must start with its own size prefix.
+        let tversion_len = u32::from_le_bytes(wire[0..4].try_into().unwrap()) as usize;
+        let mut at = tversion_len;
+        let mut tags = Vec::new();
+        while wire.len() - at >= 4 {
+            let size = u32::from_le_bytes(wire[at..at + 4].try_into().unwrap()) as usize;
+            assert!(size >= HEADER_LEN + 7, "a request frame must be a whole extended frame");
+            if wire.len() - at < size {
+                break;
+            }
+            assert_eq!(wire[at + 4], TREAD, "only Tread requests were sent");
+            let tag = u16::from_le_bytes(wire[at + 5..at + 7].try_into().unwrap());
+            tags.push(tag);
+            at += size;
+        }
+        assert!(tags.len() >= 2, "at least two request frames must have reached the wire");
+        assert!(tags.windows(2).all(|w| w[0] < w[1]), "whole frames reach the wire in order");
     }
 }
