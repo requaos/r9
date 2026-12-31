@@ -6,6 +6,8 @@ Repository: `/Users/neilskinner/code/r9-wt-canonical` (`feat/canonical-mesh-rbac
 Baseline: `6e8fe628fb0417704bebccdf46eb5da057343e1c` plus the dirty canonical cutover  
 Mode: planning only; no production code, documentation, tests, or git state changed by this plan
 
+> **2026-12-31 addendum (D-26, frozen by `06-16`):** Every statement below that keeps `LIVE_SWAP` rejected, disabled, or outside the contract is **superseded for the future ticketed `domstate` migration transaction only**. Ticketed certified `LIVE_SWAP` is accepted only inside a current `domstate` migration transaction; unticketed certified `LIVE_SWAP` remains rejected, plain detached rebind is not `LIVE_SWAP`, and prior execution records remain factual. See the [contract freeze plan](phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-16-PLAN.md) and [domstate contract](../docs/mesh/domstate.md).
+
 ## 1. Executive summary and confirmed owner direction
 
 The owner has now settled the two remaining functional parity choices:
@@ -17,7 +19,7 @@ The recommended architecture is:
 
 - Add explicit, mandatory `root=<absolute-tree>`, `mode=ro|rw` (default `ro`), and `telemetry=none|mesh` (default `none`) operands to canonical `#m/ctl export`; record a `NamespaceBlueprint` with reattachment provenance, reconstruct the caller-visible namespace under the mapped user, and use FID-aware, union/mount-aware kernel VFS operations rather than treating a root string, copied backend FID, or QID as sufficient confinement; do not shadow a real `/net/mesh` with an unconditional synthetic overlay.
 - Restore the legacy listener model—a persistent accept loop with a bounded worker set—but share only listener-wide trust, policy, quota, and lease state. Every connection gets its own Factotum RPC, credential binding, VFS/FID state, and sealed session. Backend work runs as the configured mapped user, not implicitly as hostowner.
-- Replace the current nonfunctional rebind promise with a real detached-session registry: a unique authenticated resume selector, full identity matching, bounded detached lifetime, and preservation of the same ExportSession/VFS, writable fids, leases, quota debt, and streams. `LIVE_SWAP` remains a separate migration concern.
+- Replace the current nonfunctional rebind promise with a real detached-session registry: a unique authenticated resume selector, full identity matching, bounded detached lifetime, and preservation of the same ExportSession/VFS, writable fids, leases, quota debt, and streams. `LIVE_SWAP` remains a separate migration concern. *(2026-12-31 addendum: superseded for the future ticketed `domstate` migration transaction only; `LIVE_SWAP` remains separate from ordinary rebind, unticketed certified `LIVE_SWAP` remains rejected, and earlier execution history is factual.)*
 - Keep the `rexexec` executable as a per-call service on fds 0/1 under the existing `listen` mechanism on TCP 17009; the raw admission aname remains `rexec`. Reuse the existing `cpu` protected-profile kind and `cpu_access` label. Add a generic canonical byte-session/admission handoff instead of duplicating `cpusrv` verification inside `nettools`.
 - Reuse the existing sealed `rx` application records unchanged: command, stdin, stdin EOF, stdout, stderr, and exit status, with a 65,536-byte record-body ceiling. No new transport magic, `r9cpu` exec mode, automatic replay, or legacy retry.
 - Replace legacy `capuse` identity switching with the canonical fixed mapped-service-account check. `rx -l user` is only a claimed-name assertion checked against that mapping, never permission to choose an arbitrary account.
@@ -108,7 +110,7 @@ The choice to implement both features is settled. The remaining decisions concer
 | OD-11 | Rexec quota semantics | Match canonical CPU admission: verify and use unified RBAC for identity, membership, and policy freshness, but do not invent a process quota by misusing FID, byte-I/O, or stream meters. Enforce the listener/session and record bounds directly. Applying GCRA to rexec stdio would be a separate contract with new units and semantics, not parity work. |
 | OD-12 | Resume selector and detached lifetime | Require a unique authenticated detached-session selector with full export/origin/mapped/leaf/parent/peer matching and fresh grant/token checks. Freeze its exact encoding and retention timeout before implementation; do not use peer node alone or expose the raw old capability token. Active, ambiguous, wrong-export, expired, or wrong-identity resume fails. |
 | OD-13 | Quota and lease scopes | Prefer one meter registry per serving domain/authority, shared by that domain’s exports with full origin identity in the owner key; do not use an undifferentiated cross-domain global table. Retain one lease hub per export/lease domain using at least `(dev,devno,qid.path)`; if the same remote object must coordinate across mounts/exports, require a server-stable backend object identity because local mount identity is insufficient. |
-| OD-14 | Ordinary rebind versus migration | Plain rebind/resume is required. Keep `TRECLAIM(LIVE_SWAP)` disabled unless its separate migration authorization/state-transfer contract is approved; do not bundle it into ordinary mount parity. |
+| OD-14 | Ordinary rebind versus migration | Plain rebind/resume is required. Keep `TRECLAIM(LIVE_SWAP)` disabled unless its separate migration authorization/state-transfer contract is approved; do not bundle it into ordinary mount parity. **2026-12-31 addendum (D-26, frozen by `06-16`): superseded for the future ticketed `domstate` migration transaction only — ticketed certified `LIVE_SWAP` is accepted inside a current `domstate` transaction; unticketed certified `LIVE_SWAP` remains rejected and plain rebind is not `LIVE_SWAP`.** |
 | OD-15 | Rexec client revocation guard | Make server-side per-packet/idle witnessed-publication guards mandatory. The initial `rx` CLI has no independent trusted publication inputs, so client completion relies on server revocation closing the sealed channel plus any guard actually returned by the protected-profile handoff; do not claim independent client CRL checking. If independent client publication guards are required, freeze separate trust inputs/API first. |
 
 If any recommendation is rejected, amend this plan and the contract before implementation. Do not let individual agents choose alternate syntax or trust semantics.
@@ -428,7 +430,7 @@ No new mount-side root selector is needed:
 - writable 9P replies and Rerrors propagate through the existing mount driver without fallback;
 - each mount is an independent canonical session and counts toward the listener cap;
 - rebind presents the OD-12 authenticated detached-session selector after fresh canonical auth; the old worker is fenced before the same server session/VFS is adopted and open writable FIDs/streams resume;
-- wrong-export, wrong-identity, active, ambiguous, expired, old-token, or peer-node-only adoption fails without mutating mount state; `LIVE_SWAP` remains rejected;
+- wrong-export, wrong-identity, active, ambiguous, expired, old-token, or peer-node-only adoption fails without mutating mount state; `LIVE_SWAP` remains rejected; *(2026-12-31 addendum: superseded for the future ticketed `domstate` migration transaction only; unticketed `LIVE_SWAP` remains rejected and ordinary rebind is not `LIVE_SWAP`.)*
 - remove hardcoded `glenda` from generic MAEAD setup/`devmnt::attach`, require exact rebind arity on both forms, and bind mount records/rebind permission to the mapped user;
 - rebind during active I/O either quiesces through the documented path or fails cleanly without an apparently usable mismatched mount;
 - credential/reference changes require a new mount/authentication ceremony and never mutate an existing authenticated channel;
@@ -440,7 +442,7 @@ No new mount-side root selector is needed:
 - **Userland delegation:** a `#m` front end could delegate arbitrary trees to canonical `cpusrv import`/`exportfs`, gaining cleaner mapped-user custody. This still requires multi-connection, unified RBAC/quota, successor, and detached-rebind semantics without double enforcement. Make it the normative implementation if direct kernel workers cannot guarantee mapped-user custody before root/backend attach; do not present `cpusrv import` alone as `#m` parity.
 - **Fail-stop on every receipt change:** safe but does not meet the requested valid-successor/open-handle demotion target without a new owner narrowing.
 - **Multi-connection without rebind:** simpler, but requires explicitly rejecting/removing `rebind` and documenting lost open FIDs. Keeping the current verb while certified reclaim/adoption is impossible is not an acceptable end state.
-- **Client-selected `aname` subtree or migration `LIVE_SWAP`:** outside the recommended initial contract. Server-side `root=` is sufficient for arbitrary export; `LIVE_SWAP` needs a separate migration proof.
+- **Client-selected `aname` subtree or migration `LIVE_SWAP`:** outside the recommended initial contract. Server-side `root=` is sufficient for arbitrary export; `LIVE_SWAP` needs a separate migration proof. *(2026-12-31 addendum: superseded for the future ticketed `domstate` migration transaction only through the separate migration contract; still outside ordinary mount parity and unticketed `LIVE_SWAP` remains rejected.)*
 - **Legacy initial-mount retry count:** baseline made three attempts, but this is a reliability refinement rather than a security/operation prerequisite. Keep the current single canonical attempt unless the owner explicitly requests exact retry parity; never retry through a different auth format or leave a partially bound mount.
 
 ## 8. Recommended `rx`/`rexexec` architecture
@@ -573,7 +575,7 @@ WP-A must be complete before production edits. WP-B and WP-D can then run in par
 2. Share the OD-13 quota registry and lease hub, not peer identity or mutable VFS/FID state.
 3. Implement the bounded `NamespaceIndex`/`RenameGate`, atomic cross-connection rename metadata transitions, verified successor publication, Reloading linearization, identity/effective-set checks, and write-to-read lease downgrade.
 4. Implement the OD-12 detached-session selector/registry, certified plain-reclaim/adoption, persistent VFS state, expiry cleanup, exact rebind arity/user checks, and removal of hardcoded `glenda`.
-5. Prove open-handle demotion, debt rebase, lease/stateless fencing, revocation closure, writable rebind/reclaim/stream resume, and old-writer fencing while LIVE_SWAP stays rejected.
+5. Prove open-handle demotion, debt rebase, lease/stateless fencing, revocation closure, writable rebind/reclaim/stream resume, and old-writer fencing while LIVE_SWAP stays rejected. *(2026-12-31 addendum: the rejection clause is superseded for the future ticketed `domstate` migration transaction only; unticketed `LIVE_SWAP` remains rejected.)*
 6. Restore accurate export accept/mount counters, exporting/accepted notes, connection IDs, and stats-row cleanup without using unrelated global stats policy.
 
 **Exit:** all multi-connection, successor, revocation, quota, lease, status, and rebind matrix rows pass; one bad caller is nonfatal; fatal trust/root failure closes all.
@@ -715,7 +717,7 @@ cargo test --manifest-path tools/r9term/Cargo.toml --workspace
 - Aggregate quota BPS/IOPS/FID limits, commit/cancel/short-write reconciliation, debt rebase, and no reconnect reset.
 - Shared/exclusive lease conflicts, acknowledged write-to-read policy downgrade and timeout fencing, CRL/quota-only generation stability, stateless epoch, deferred cancellation, and old/new rebind writer fencing.
 - Valid successor ACL/quota update, membership/effective-set change, leaf/parent/UID revocation, receipt/clock/sequence rollback, missing/stale/mixed publication, and admitted-operation linearization during a mutation.
-- Rebind root and multiple same-QID FIDs, dirty ranges/stream offsets, fresh token, wrong export/identity/leaf/parent/peer/selector, active/ambiguous/expired sessions, detached cleanup, and old/new writer fencing; LIVE_SWAP remains rejected.
+- Rebind root and multiple same-QID FIDs, dirty ranges/stream offsets, fresh token, wrong export/identity/leaf/parent/peer/selector, active/ambiguous/expired sessions, detached cleanup, and old/new writer fencing; LIVE_SWAP remains rejected. *(2026-12-31 addendum: superseded for the future ticketed `domstate` migration transaction only; unticketed `LIVE_SWAP` remains rejected.)*
 - 32 active sessions plus backpressure, interleaved different credentials with no credential overwrite, same-peer independent mounts with no FID adoption, one bad caller nonfatal, root/trust fatal closes all.
 - `telemetry=none` inserts no artificial nodes; `telemetry=mesh` has correct owner/exporter-policy/read-only/snapshot behavior and every mutation attempt fails; real `/net/mesh` is not shadowed by default and no synthetic `#m/ctl` exists.
 - Old seam/fixed Noise/old policy/old credential/no-root export/versioned verbs rejected without announce or side effect.
@@ -916,7 +918,7 @@ If full parity cannot be completed:
 - [x] Unified RBAC and OD-13-scoped aggregate quota/debt apply to every operation and connection without cross-domain collisions.
 - [x] One retained lease-domain hub coordinates conflicts, acknowledged write-to-read downgrade, fencing, and stateless epochs across clients and rebinds.
 - [x] Valid successor policy/CRL handling, Reloading linearization, identity-change closure, and rollback/stale rejection pass.
-- [x] Authenticated unique detached-session resume preserves writable mount/FID/VFS/stream/lease/debt state and fences the old writer; LIVE_SWAP remains rejected.
+- [x] Authenticated unique detached-session resume preserves writable mount/FID/VFS/stream/lease/debt state and fences the old writer; LIVE_SWAP remains rejected. *(2026-12-31 addendum: the rejection statement is superseded for the future ticketed `domstate` migration transaction only; unticketed `LIVE_SWAP` remains rejected and the historical checklist record remains factual.)*
 - [x] `#M` remains separate and all legacy/no-root/fixed-seam forms are rejected.
 
 ### `rx`/`rexexec`
