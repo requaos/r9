@@ -1725,6 +1725,21 @@ EARLY
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
             '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-stream-rekey-a64";
           };
+          # Plan 06-23 (DIST-21): certified BulkPage multipath L2 live gate.
+          boot-r9-mesh-multipath-a64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-mesh-multipath-a64" ./nix/gates/mesh-multipath-a64.sh ''
+              export R9_MESH_VENUE=stream
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+            '' bootR9RuntimeInputs}/bin/boot-r9-mesh-multipath-a64";
+          };
+          # Plan 06-17 (DIST-17/DIST-18): forced QEMU power-cut durability gate.
+          boot-r9-durability-powerfail-a64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-durability-powerfail-a64" ./nix/gates/durability-powerfail-a64.sh ''
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+            '' bootR9RuntimeInputs}/bin/boot-r9-durability-powerfail-a64";
+          };
           # The concurrent-exporter check: B and C mount A at the same
           # time over the same vde_switch, so the announcer stays open and
           # each accepted connection gets its own worker.
@@ -1855,6 +1870,22 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-mesh-two-vm-x64";
+          };
+          # Plan 06-23 (DIST-21): certified BulkPage multipath L2 live gate.
+          boot-r9-mesh-multipath-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-mesh-multipath-x64" ./nix/gates/mesh-multipath-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-mesh-multipath-x64";
+          };
+          # Plan 06-17 (DIST-17/DIST-18): forced QEMU power-cut durability gate.
+          boot-r9-durability-powerfail-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-durability-powerfail-x64" ./nix/gates/durability-powerfail-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-durability-powerfail-x64";
           };
           # Plan 06-13 (DIST-09/10/11): the two-guest discovery, staged
           # lifecycle and roaming gate on the q35 ISO, with the meshscale
