@@ -545,6 +545,12 @@ Host: the x86_64 KVM host, `R9_ACCEL=kvm`, the tree `a32aaeb0` plus this branch.
 
 Logs (x86_64 host): `target/gates/x64-verify-1229/` — `canonical-fossil{2..13}/` (`node-{a,b}.log`, each run's root images under `run.*/nodes/`), `canonical-keep/` (the ISO form's last boot and its kept `boot.iso`), and the hand-driven probes under `probe-ce-a/` (`parse.sh`, `pair.sh`, `drygate.sh`).
 
+**06-15 follow-up (2026-12-31), host work only.** Branch `fix/06-15-canonical-gate` over `9d477937` adds the one-shot wedge autopsy and dropped-reply provenance described in `06-15-SUMMARY.md`: process CPU/run-queue/syscall/rendezvous state, mount RPC tag/type/owner/age/effective-timeout/send state, and pipe bytes/flags/waiters. Mount, pipe, and run-queue snapshots are taken before `PROC_TABLE`; only owned data is read while it is held. Both exact unexpected-reply sites retain their old line and, under `debug=wedge`, add mount identity and bounded abandoned-request history with the original exit error. The client sends no `Tflush`; an `interrupted` record is the note/dequeue/late-reply shape, not proof of server cancellation.
+
+Two deterministic lifecycle defects were fixed RED-first: a post-send reader-contention error returned without dequeuing (a late reply could silently route into an orphaned slot), and deadline-overflow validation happened after queue insertion (an unsent slot survived). Their RED failures and the venue error are in `06-15-RED.log`; `cargo xtask check` and the focused/full `port` tests pass. These fixes are not claimed as the cause of either historical gate sign.
+
+The follow-up host is `aarch64-darwin` with no `/dev/kvm`, and the old images/probe scripts are absent there. `R9_ACCEL=kvm nix run .#boot-r9-canonical-export-rexec-x64` exits before launch because that app is absent for `aarch64-darwin`. Thus there is still no surviving wedge capture, no new dropped-reply capture, no W1–W4 or D1/D2 classification, no 100/200-boot soak, and no final-tree KVM pass from this follow-up. The two passes above remain the historical gate result, not verification of the 06-15 tree. The branch is for the x86_64 venue to perform the capture-led work and two final `R9_ACCEL=kvm` runs with unique `R9_GATE_OUT` directories.
+
 ## LB-4 Step 7 — installer medium (2026-12-21)
 
 The two-stage installer medium landed as `boot-r9-installer` and
