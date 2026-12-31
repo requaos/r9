@@ -2011,6 +2011,10 @@ impl BurstDrainTarget for MntDrainTarget {
 
 static WEDGE_DEBUG: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+static DEQUEUE_AFTER_REMOVE: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
 pub fn set_wedge_debug(enabled: bool) {
     WEDGE_DEBUG.store(enabled, Ordering::Relaxed);
 }
@@ -2297,17 +2301,20 @@ impl Mnt {
     /// an abandoned rpc must hit the unexpected-tag arm, never a
     /// phantom owner).  Tolerant of an already-routed (removed) slot.
     fn dequeue(&self, slot: &Arc<MntSlot>, exit: MntSlotExit, error: &'static str) {
-        let removed = {
-            let node = LockNode::new();
-            let mut queue = self.queue.lock(&node);
-            let index = queue.iter().position(|candidate| Arc::ptr_eq(candidate, slot));
-            index.and_then(|index| queue.remove(index)).is_some()
+        let node = LockNode::new();
+        let mut queue = self.queue.lock(&node);
+        let Some(index) = queue.iter().position(|candidate| Arc::ptr_eq(candidate, slot)) else {
+            return;
         };
-        if !removed || !wedge_debug() {
+        queue.remove(index).expect("the slot index is present");
+        #[cfg(test)]
+        if let Some(hook) = DEQUEUE_AFTER_REMOVE.lock().unwrap().as_ref() {
+            hook();
+        }
+        if !wedge_debug() {
             return;
         }
         let entry = slot.abandoned_entry(crate::clock::now_ms(), exit, error);
-        let node = LockNode::new();
         let mut abandoned = self.abandoned.lock(&node);
         if abandoned.len() == 8 {
             abandoned.pop_front();
@@ -7288,6 +7295,22 @@ mod push_tests {
         assert_eq!(snapshot.abandoned.len(), 1);
         assert!(snapshot.abandoned[0].send_complete);
         assert_eq!(snapshot.abandoned[0].exit, MntSlotExit::ReaderContentionFailed);
+    }
+
+    #[test]
+    fn abandonment_is_published_before_the_queue_lock_is_released() {
+        let _serial = CONTENTION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mnt = Arc::new(session());
+        let slot = Arc::new(MntSlot::new(11, TREAD, 88, 0, 0));
+        mnt.queue.lock(&LockNode::new()).push_back(Arc::clone(&slot));
+        let probe = Arc::clone(&mnt);
+        *DEQUEUE_AFTER_REMOVE.lock().unwrap() = Some(Box::new(move || {
+            let node = LockNode::new();
+            let guard = probe.queue.try_lock(&node);
+            assert!(guard.is_none(), "a late reader can pass before the history is published");
+        }));
+        mnt.dequeue(&slot, MntSlotExit::ReadFailed, "injected read failure");
+        *DEQUEUE_AFTER_REMOVE.lock().unwrap() = None;
     }
 
     #[test]
