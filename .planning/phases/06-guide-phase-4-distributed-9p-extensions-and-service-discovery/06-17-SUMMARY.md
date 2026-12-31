@@ -3,7 +3,7 @@
 **Status (2026-12-31): IMPLEMENTATION COMPLETE; host/build verification green twice; a64 forced QEMU power-cut gate green twice; x64 live gate SKIPPED on this aarch64-darwin host (x86_64-linux venue only). `DIST-17`/`DIST-18` remain unticked for 06-24 closure. No push; owner review required before Wave 7.**
 
 - **Baseline:** `58289e55` (owner-approved 06-16 contract freeze).
-- **Verified head:** `0e8c13ff` on `planning/phase-6-decisions-d17-d27` (not pushed).
+- **Verified head:** `a0babd26` on `planning/phase-6-decisions-d17-d27`, rebased onto `origin/main` `9d477937` (not pushed).
 - **Plan/contract:** `06-17-PLAN.md`, `06-16-PLAN.md`, `docs/mesh/domstate.md`, `docs/architecture/storage-durability.md`.
 
 ## Delivered artifacts
@@ -20,7 +20,7 @@
 
 `06-17-RED.log` (captured at `58289e55` before implementation): `MemDevice`/`SparseDevice` flush returned `Ok(())` while volatile; `DurableBlockDevice`/`DurabilityCapability` absent; baseline `fsync`/`datasync` returned `Ok(())`; new integration test failed to compile (missing `port::devsd::SdDurability`/`sync`, `venti` dev-dep); existing devsd tests passed (24); gate dry-run failed explicitly. No existing assertion was weakened.
 
-## GREEN evidence — host/build twice at `0e8c13ff`
+## GREEN evidence — host/build twice at `a0babd26`
 
 Both consecutive runs executed all 17 commands from the plan with exit 0 and identical counts. Raw logs: `/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/wave6-verify-{1,2}.log`.
 
@@ -35,9 +35,9 @@ Both consecutive runs executed all 17 commands from the plan with exit 0 and ide
 | `cargo test --manifest-path sys/src/libstd_r9/examples/ventisrv/Cargo.toml --lib` | 21 passed | 21 passed |
 | `cargo test -p port --test aead_p0_resilience --test aead_p1_reliability --test aead_p2_multipath --test certified_export_parity --test certified_multipath` | 66 passed | 66 passed |
 | `cargo xtask test-9p` | 976 passed (78 result blocks) | 976 passed |
-| `cargo xtask test-user` | 1319 passed, 2 ignored (50 blocks) | 1319 passed, 2 ignored |
+| `cargo xtask test-user` | 1320 passed, 2 ignored (50 blocks) | 1320 passed, 2 ignored |
 | `cargo xtask check` / `clippy` | exit 0 | exit 0 |
-| `cargo xtask test` | 6111 passed, 0 failed, 11 ignored (288 blocks) | 6111 passed, 0 failed, 11 ignored |
+| `cargo xtask test` | 6112 passed, 0 failed, 11 ignored (288 blocks) | 6112 passed, 0 failed, 11 ignored |
 | `cargo xtask build --arch x86-64` | exit 0 | exit 0 |
 | `cargo xtask build --arch aarch64` | exit 0 | exit 0 |
 | `cargo xtask build --arch x86-64 --config q35cpu` | exit 0 | exit 0 |
@@ -51,7 +51,7 @@ Both consecutive runs executed all 17 commands from the plan with exit 0 and ide
 nix run .#boot-r9-durability-powerfail-a64
 ```
 
-- Logs: `.../opencode/durability-a64-live-19.log`, `.../opencode/durability-a64-live-20.log`; captures retained under `target/gates/durability-powerfail-a64/`.
+- Logs: `.../opencode/durability-a64-rebased-final-{1,2}.log`; matrix TSVs `.../opencode/durability-a64-rebased-matrix-{1,2}.tsv`; captures retained under `target/gates/durability-powerfail-a64/`.
 - Matrix copies: `.../opencode/durability-a64-matrix-{19,20}.tsv`; identical 16 data rows (2 cache legs × 8 cuts), SHA-256 `aeab36deb6e2dff00ca3263669a448ab5a70d193dcbf8d165f77c4ef1c510fd7` both runs.
 - Cache legs asserted by bind-time driver logs: `writeback` (`#S/sdF0: virtio-blk: 131072 sectors (64 MiB), a flush after every write`; CONFIG_WCE false, FLUSH true) and `writethrough` (`write-through`; CONFIG_WCE cleared).
 - Cut matrix: `before-temp-data-flush`, `after-temp-flush-before-rename`, `after-rename-before-parent-sync`, `after-parent-sync`, `before-intent`, `after-intent-before-effect`, `after-effect-before-reply`, `after-reply-before-response` on both legs; every cut boot was SIGKILLed at its named cutpoint and every fresh verify boot printed `fstest: durability-recover PASS` and exited 0.
@@ -71,9 +71,9 @@ This is QEMU/model forced-power-cut evidence only: no physical NVMe/SD or minime
 
 ## Integration fixes discovered by the live gate
 
-- Serviced/pumped readable lease-revoke callbacks before `Tsync` and adopted revoke generations in `devmnt`/`devpipe` (`ff86f7b8`, `87b97f86`); negotiated fenced sync on local extended mounts (`094a0cc8`) and classified non-fenced refusal as unsupported (`0ce43f86`).
-- Gate harness: patched a64 initrd into DTB and logged named cache features (`b25ec200`), distinguished echoed failure markers (`c26e1e93`), parked guest at each named cutpoint so host SIGKILL lands at the injection point (`ebf7ff33`), recorded full cache-mode line (`562b9f4f`).
-- Probe/verifier: validated raw records separately (`07bffc46`), fixed the 7-byte `R9DURv1` magic comparison (`ba027b33`), and validated each concatenated WAL record individually (`0e8c13ff`). Temporary diagnostic prints were removed before final verification.
+- Serviced/pumped readable lease-revoke callbacks before `Tsync` and adopted revoke generations in `devmnt`/`devpipe` (`2308757d`, `13e4bd43`); negotiated fenced sync on local extended mounts (`584796f6`) and classified non-fenced refusal as unsupported (`21ce1f30`).
+- Gate harness: patched a64 initrd into DTB and logged named cache features (`4056fb50`), distinguished echoed failure markers (`229b2bb7`), parked guest at each named cutpoint so host SIGKILL lands at the injection point (`7cdd76c9`), recorded full cache-mode line (`80d03307`).
+- Probe/verifier: validated raw records separately (`732291f2`), fixed the 7-byte `R9DURv1` magic comparison (`b17c0b82`), and validated each concatenated WAL record individually (`78e850a5`). Temporary diagnostic prints were removed before final verification.
 
 ## Ownership note
 
