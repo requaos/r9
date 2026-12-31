@@ -4220,7 +4220,7 @@ pub(crate) fn dump_proc_states() {
             );
         }
     }
-    for mnt in mounts {
+    for mnt in &mounts {
         println!(
             "wedgedbg: mnt id={} mount_count={} read_timeout_ms={} queued={}",
             mnt.id,
@@ -4235,7 +4235,7 @@ pub(crate) fn dump_proc_states() {
                 core::str::from_utf8(point).unwrap_or("?")
             );
         }
-        for slot in mnt.queue {
+        for slot in &mnt.queue {
             println!(
                 "wedgedbg: mnt-rpc tag={} request_type={} owner_pid={} age_ms={} effective_timeout_ms={} send_complete={}",
                 slot.tag,
@@ -4246,7 +4246,7 @@ pub(crate) fn dump_proc_states() {
                 slot.send_complete
             );
         }
-        if let Some(pipe) = mnt.pipe {
+        if let Some(pipe) = &mnt.pipe {
             println!("wedgedbg: pipe id={} qref={:?}", pipe.id, pipe.qref);
             for (side, queue) in pipe.queues.iter().enumerate() {
                 println!(
@@ -4261,6 +4261,9 @@ pub(crate) fn dump_proc_states() {
             }
         }
     }
+    drop(table);
+    drop(mounts);
+    drop(run_queued);
 }
 
 /// Pop the next pid off this CPU's run queue (stealing a neighbor's
