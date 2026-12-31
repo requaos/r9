@@ -230,6 +230,7 @@ pub const SERVER_WORDS: &[&str] = &[
     "bad 9P2000 version",
     "stale",
     "invalid lease generation",
+    "stale lease generation",
     "lease fence required",
     "durable sync failed",
     "sync unsupported",
@@ -558,6 +559,12 @@ impl MntIo for ChanIo {
         // Pipe/SSL reads block in the arch's park; the kernel keepalive
         // closes a silent peer and wakes this read.
         self.read_some(buf)
+    }
+    fn poll_idle(&mut self) -> Result<bool> {
+        match self.chan.dev {
+            DEV_PIPE => Ok(devpipe::readable(&self.chan)),
+            _ => Ok(false),
+        }
     }
     fn close_chan(&mut self) {
         crate::namec::close_chan(&self.chan);
@@ -4013,6 +4020,7 @@ impl Mnt {
             return Err("devmnt: sync unsupported: Tsync requires FEAT_BURST_FENCED_WRITES");
         }
         if revoke_lease_gen.is_none() {
+            self.poll_idle_callbacks();
             self.service_callbacks()?;
         }
         let volatility = self.volatility.as_ref();

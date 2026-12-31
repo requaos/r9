@@ -428,6 +428,19 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     Ok(nc)
 }
 
+/// Whether a read on `c` can make progress without blocking (queued bytes or
+/// a hung-up write side).  Used by the non-blocking idle callback pump.
+pub fn readable(c: &Chan) -> bool {
+    if c.qid.typ == QTDIR {
+        return false;
+    }
+    let Some(side) = end_of(c) else { return false };
+    let Some(pipe) = &c.pipe else { return false };
+    let node = LockNode::new();
+    let g = pipe.lock(&node);
+    !g.q[side].buf.is_empty() || g.q[side].hungup
+}
+
 /// Read a pipe chan.  The root dir serves the two-end stat-wire listing
 /// (donor devdirread over pipedir; the streaming-offset convention).  An
 /// end read ignores the offset argument (donor qread — pipes are
