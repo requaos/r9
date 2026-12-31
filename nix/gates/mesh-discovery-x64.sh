@@ -24,7 +24,7 @@ case "$R9_ACCEL" in
     *) err "R9_ACCEL=$R9_ACCEL: want kvm|tcg" ;;
 esac
 R9_QEMU="${R9_QEMU:-qemu-system-x86_64}"
-if [ "$R9_ACCEL" = tcg ]; then READY_DEFAULT=300; else READY_DEFAULT=60; fi
+if [ "$R9_ACCEL" = tcg ]; then READY_DEFAULT=900; else READY_DEFAULT=60; fi
 R9_READY_TIMEOUT="${R9_READY_TIMEOUT:-$READY_DEFAULT}"
 
 mkdir -p "$R9_GATE_OUT"

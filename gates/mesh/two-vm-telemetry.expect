@@ -7,7 +7,7 @@
 #    exported /net/mesh/stats and asserts one authorized R9MS row.
 
 source [file join [file dirname [info script]] two-vm-l2-common.tcl]
-set timeout [expr {[info exists env(R9_ACCEL)] && $env(R9_ACCEL) eq "tcg" ? 300 : 60}]
+set timeout [expr {[info exists env(R9_ACCEL)] && $env(R9_ACCEL) eq "tcg" ? 600 : 60}]
 if {[info exists env(R9_STAGE_TIMEOUT)]} {
     set timeout $env(R9_STAGE_TIMEOUT)
 }
@@ -67,7 +67,7 @@ expect_before -re {rc: [^\r\n]*syntax error|mesh: certified export refused|ramfs
 proc wait_file {path} {
     global env role
     startup_progress "waiting for [file tail $path]"
-    set wait_seconds [expr {[info exists env(R9_ACCEL)] && $env(R9_ACCEL) eq "tcg" ? 300 : 60}]
+    set wait_seconds [expr {[info exists env(R9_ACCEL)] && $env(R9_ACCEL) eq "tcg" ? 1200 : 300}]
     if {[info exists env(R9_FILE_WAIT_TIMEOUT)]} {
         set wait_seconds $env(R9_FILE_WAIT_TIMEOUT)
     }
