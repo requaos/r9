@@ -695,3 +695,128 @@ failures:
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 753 filtered out; finished in 0.00s
 
 error: test failed, to rerun pass `-p port --lib`
+    Blocking waiting for file lock on artifact directory
+   Compiling port v0.1.0 (/Users/neilskinner/code/r9-06-15-canonical-gate/port)
+warning: unused imports: `ExportSession` and `ServerBootstrapDriver`
+  --> port/src/mesh.rs:31:23
+   |
+31 | use crate::exportfs::{ExportSession, RbacPolicyHandle, ServerBootstrapDriver};
+   |                       ^^^^^^^^^^^^^                    ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `MigWireError` and `ProcSnapHeader`
+ --> port/src/principal_tests.rs:4:54
+  |
+4 | use crate::migration_wire::{MAX_SNAP_BYTES, MigArch, MigWireError, ProcSnapHeader};
+  |                                                      ^^^^^^^^^^^^  ^^^^^^^^^^^^^^
+
+warning: variable does not need to be mutable
+    --> port/src/aead_loop.rs:2531:9
+     |
+2531 |     let mut client = ClientSealed::new(
+     |         ----^^^^^^
+     |         |
+     |         help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `attach_path` is never used
+   --> port/src/exportfs.rs:421:4
+    |
+421 | fn attach_path(aname: &[u8]) -> Vec<u8> {
+    |    ^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: methods `child_scope` and `scope_quota` are never used
+    --> port/src/exportfs.rs:3679:8
+     |
+1980 | impl ExportSession {
+     | ------------------ methods in this implementation
+...
+3679 |     fn child_scope(&self, parent: u16, name: &[u8]) -> u16 {
+     |        ^^^^^^^^^^^
+...
+3687 |     fn scope_quota(
+     |        ^^^^^^^^^^^
+
+warning: function `reply_volatility` is never used
+    --> port/src/exportfs.rs:6445:15
+     |
+6445 | pub(crate) fn reply_volatility<'a>(
+     |               ^^^^^^^^^^^^^^^^
+
+warning: static `STATS_QUOTA_TABLE` is never used
+   --> port/src/mesh.rs:469:8
+    |
+469 | static STATS_QUOTA_TABLE: Lock<Option<Arc<PrincipalMeterTable>>> =
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: function `stats_quota_table` is never used
+   --> port/src/mesh.rs:472:4
+    |
+472 | fn stats_quota_table() -> Arc<PrincipalMeterTable> {
+    |    ^^^^^^^^^^^^^^^^^
+
+warning: function `stats_register_from_session` is never used
+   --> port/src/mesh.rs:483:4
+    |
+483 | fn stats_register_from_session(
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `StatsRowGuard` is never constructed
+   --> port/src/mesh.rs:505:8
+    |
+505 | struct StatsRowGuard {
+    |        ^^^^^^^^^^^^^
+
+warning: static `NEXT_CLIENT_ID` is never used
+    --> port/src/mesh.rs:2029:8
+     |
+2029 | static NEXT_CLIENT_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+     |        ^^^^^^^^^^^^^^
+
+warning: function `read_frame` is never used
+    --> port/src/mesh.rs:2283:4
+     |
+2283 | fn read_frame(io: &mut dyn MntIo, msize: u32) -> Result<Vec<u8>> {
+     |    ^^^^^^^^^^
+
+warning: function `read_exact` is never used
+    --> port/src/mesh.rs:2296:4
+     |
+2296 | fn read_exact(io: &mut dyn MntIo, buf: &mut [u8]) -> Result<()> {
+     |    ^^^^^^^^^^
+
+warning: function `write_frame` is never used
+    --> port/src/mesh.rs:2308:4
+     |
+2308 | fn write_frame(io: &mut dyn MntIo, frame: &[u8]) -> Result<()> {
+     |    ^^^^^^^^^^^
+
+warning: function `registered_count` is never used
+    --> port/src/mesh.rs:2678:15
+     |
+2678 | pub(crate) fn registered_count(mnt: &Arc<Mnt>) -> usize {
+     |               ^^^^^^^^^^^^^^^^
+
+warning: `port` (lib test) generated 15 warnings (run `cargo fix --lib -p port --tests` to apply 3 suggestions)
+    Finished `test` profile [optimized + debuginfo] target(s) in 17.43s
+     Running unittests src/lib.rs (target/debug/deps/port-8bafbc4679b85222)
+
+running 1 test
+
+thread 'devmnt::push_tests::abandonment_is_published_before_the_queue_lock_is_released' (3060520) panicked at port/src/devmnt.rs:7311:13:
+a late reader can pass before the history is published
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test devmnt::push_tests::abandonment_is_published_before_the_queue_lock_is_released ... FAILED
+
+failures:
+
+failures:
+    devmnt::push_tests::abandonment_is_published_before_the_queue_lock_is_released
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 754 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p port --lib`
