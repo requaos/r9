@@ -2874,7 +2874,12 @@ fn build_with(secret: Key, table: Arc<FidTable>, client_id: u32) -> Result<Loopb
     });
 
     let mnt = finish_mount(io_r, io_w, 0, secret)?;
-    let root = crate::devmnt::attach(&mnt, b"")?;
+    // The loopback is built on the boot path, before any process exists:
+    // devmnt::attach would read the calling process's user through
+    // devcons::current_user and panic ("user read with no current process").
+    // Its synthetic server ignores the attach user, so it attaches with the
+    // fixed user the pre-canonical attach used.
+    let root = crate::devmnt::attach_as(&mnt, b"glenda", b"")?;
     Ok(Loopback { root, table, reads })
 }
 
