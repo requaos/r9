@@ -189,7 +189,7 @@ for leg in $LEGS; do
         expect "$R9_DRIVER" > "$R9_GATE_OUT/${leg}-${cut}-cut.out" 2>&1 \
             || { tail -40 "$R9_GATE_OUT/${leg}-${cut}-cut.out" >&2; err "cut boot FAILED for $leg/$cut (capture: $cut_log)"; }
         after=$(hash_file "$raw")
-        mode=$(grep -o '#S/sdF0: virtio-blk: [^\r]*' "$cut_log" | head -1 | tr -d '\r' | sed 's/[[:space:]]*$//' || true)
+        mode=$(tr -d '\r' < "$cut_log" | grep -m1 -o '#S/sdF0: virtio-blk: .*' | sed 's/[[:space:]]*$//' || true)
         [ -n "$mode" ] || mode="unknown"
         export R9_DURABILITY_PHASE=verify R9_DURABILITY_LOG="$verify_log"
         echo "-- verify $leg/$cut"
