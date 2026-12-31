@@ -12,7 +12,7 @@ use r9_domstate::client::{
     CheckpointStore, LocalQuotaClient, MAX_SAFE_WINDOW,
 };
 use r9_domstate::{Error as DomError, Id};
-use venti::blockdev::{BlockDevice, DevError, DurableBlockDevice, require_durable};
+use venti::blockdev::{DevError, DurableBlockDevice, require_durable};
 
 const CHECKPOINT_LEN: usize = 192;
 const CHECKPOINT_OFFSET: u64 = 0;
@@ -118,7 +118,7 @@ impl DomainQuotaClient {
 mod tests {
     use super::*;
     use r9_domstate::client::LocalCheckpoint;
-    use venti::blockdev::DurabilityCapability;
+    use venti::blockdev::{BlockDevice, DurabilityCapability};
 
     struct WriteThroughMem(Vec<u8>);
 

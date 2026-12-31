@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use crate::record::{
     Error, Id, OperationRecord, ReplyStatus, Result, ServiceCommand, ServiceReply, ServiceRequest,
-    ZERO_HASH,
+    MAX_JOURNAL_BATCH_RECORDS, ZERO_HASH,
 };
 
 pub const CHECKPOINT_MAGIC: &[u8; 8] = b"R9DSCHK1";
@@ -243,6 +243,27 @@ pub struct LocalQuotaClient {
     pub restore_charged: bool,
     pub pending_backups: VecDeque<Vec<OperationRecord>>,
     pub backup_sent: u64,
+    pub backup_request_seq: u64,
+}
+
+fn batch_identity(batch: &[OperationRecord]) -> Result<(Id, Id, u64)> {
+    let first = batch.first().ok_or_else(|| Error::new("client: empty backup batch"))?;
+    let (export_id, logical_session_id, session_version) = match first {
+        OperationRecord::Intent(rec) => (rec.export_id, rec.logical_session_id, rec.session_version),
+        OperationRecord::Completion(rec) => (rec.export_id, rec.logical_session_id, rec.session_version),
+        OperationRecord::Fence(rec) => (rec.export_id, rec.logical_session_id, rec.session_version),
+    };
+    for record in batch {
+        let identity = match record {
+            OperationRecord::Intent(rec) => (rec.export_id, rec.logical_session_id, rec.session_version),
+            OperationRecord::Completion(rec) => (rec.export_id, rec.logical_session_id, rec.session_version),
+            OperationRecord::Fence(rec) => (rec.export_id, rec.logical_session_id, rec.session_version),
+        };
+        if identity != (export_id, logical_session_id, session_version) {
+            return Err(Error::new("client: mixed backup batch session/export/version"));
+        }
+    }
+    Ok((export_id, logical_session_id, session_version))
 }
 
 impl LocalQuotaClient {
@@ -314,17 +335,69 @@ impl LocalQuotaClient {
         Ok(raw)
     }
 
-    pub fn enqueue_backup(&mut self, batch: Vec<OperationRecord>) {
-        if batch.len() <= 64 {
-            self.pending_backups.push_back(batch);
+    pub fn enqueue_backup(&mut self, batch: Vec<OperationRecord>) -> Result<()> {
+        if batch.len() > MAX_JOURNAL_BATCH_RECORDS {
+            return Err(Error::new("client: backup batch too large"));
         }
+        let _ = batch_identity(&batch)?;
+        self.pending_backups.push_back(batch);
+        Ok(())
     }
 
     pub fn flush_backup(&mut self, transport: &mut impl ServiceTransport) -> Result<usize> {
+        self.flush_backup_at(transport, 0)
+    }
+
+    /// Replicate queued operation batches asynchronously. A batch stays queued
+    /// until the service acknowledges its committed high-water mark.
+    pub fn flush_backup_at(
+        &mut self,
+        transport: &mut impl ServiceTransport,
+        now_unix_ms: u64,
+    ) -> Result<usize> {
         let mut sent = 0usize;
-        while let Some(batch) = self.pending_backups.pop_front() {
-            let _ = transport.call(None, &alloc::vec![0u8]);
-            let _ = batch;
+        while let Some(batch) = self.pending_backups.front().cloned() {
+            let (export_id, logical_session_id, session_version) = batch_identity(&batch)?;
+            let Some(checkpoint) = self.checkpoint.as_ref() else {
+                return Err(Error::new("client: no active allowance"));
+            };
+            let serving_node_id = checkpoint.serving_node_id;
+            let start_high_water_mark = checkpoint.backed_up_hwm;
+            self.backup_request_seq = self.backup_request_seq.wrapping_add(1).max(1);
+            let mut request_id = [0u8; 16];
+            request_id[0..8].copy_from_slice(&serving_node_id[0..8]);
+            request_id[8..16].copy_from_slice(&self.backup_request_seq.to_le_bytes());
+            let request = ServiceRequest {
+                request_id,
+                now_unix_ms,
+                command: ServiceCommand::OperationBackup {
+                    export_id,
+                    logical_session_id,
+                    session_version,
+                    start_high_water_mark,
+                    records: batch,
+                },
+            };
+            let reply_raw = transport.call(None, &request.encode()).map_err(Error::new)?;
+            let reply = ServiceReply::decode(&reply_raw)?;
+            if reply.request_id != request_id {
+                return Err(Error::new("client: backup reply request id mismatch"));
+            }
+            if reply.status != ReplyStatus::Ok {
+                return Err(Error::new("client: operation backup refused"));
+            }
+            if reply.payload.len() < 12 {
+                return Err(Error::new("client: operation backup reply truncated"));
+            }
+            let hwm = u64::from_le_bytes(reply.payload[0..8].try_into().unwrap());
+            let Some(checkpoint) = self.checkpoint.as_mut() else {
+                return Err(Error::new("client: no active allowance"));
+            };
+            if hwm < checkpoint.backed_up_hwm {
+                return Err(Error::new("client: operation backup high-water regressed"));
+            }
+            checkpoint.backed_up_hwm = hwm;
+            self.pending_backups.pop_front();
             sent += 1;
             self.backup_sent += 1;
         }

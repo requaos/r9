@@ -66,6 +66,7 @@ pub fn expected_scope(domain: &Id, cluster_id: &Id) -> String {
 #[derive(Clone, Debug)]
 pub struct DiscoveryState {
     pub config_digest: Hash,
+    pub voters: [Id; 3],
     pub endpoints: [Endpoint; 3],
     pub last_hint_endpoints: Option<[Endpoint; 3]>,
     pub beacon_health: bool,
@@ -76,6 +77,7 @@ impl DiscoveryState {
     pub fn from_config(config: &StaticConfig) -> Self {
         Self {
             config_digest: config.config_digest,
+            voters: config.voters,
             endpoints: config.endpoints,
             last_hint_endpoints: None,
             beacon_health: true,
@@ -103,10 +105,7 @@ impl DiscoveryState {
     }
 
     pub fn leader_endpoint(&self, leader: Id) -> Option<u16> {
-        let config_voters = |idx: usize| -> u16 { idx as u16 };
-        let _ = leader;
-        let _ = config_voters;
-        None
+        self.voters.iter().position(|voter| *voter == leader).map(|idx| idx as u16)
     }
 }
 

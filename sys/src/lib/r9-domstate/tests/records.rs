@@ -375,11 +375,17 @@ fn requests_and_replies_roundtrip_bounded_and_reject_corruption() {
 struct CountingTransport {
     calls: usize,
     redirects: usize,
+    fail_next: bool,
+    backup_hwm: u64,
 }
 impl ServiceTransport for CountingTransport {
     fn call(&mut self, hint: Option<u16>, request: &[u8]) -> Result<Vec<u8>, &'static str> {
         self.calls += 1;
         let req = ServiceRequest::decode(request).map_err(|_| "bad request")?;
+        if self.fail_next {
+            self.fail_next = false;
+            return Err("transport outage");
+        }
         if self.redirects > 0 {
             self.redirects -= 1;
             let reply = ServiceReply {
@@ -393,13 +399,24 @@ impl ServiceTransport for CountingTransport {
             return Ok(reply.encode());
         }
         let _ = hint;
+        let payload = match req.command {
+            ServiceCommand::OperationBackup { start_high_water_mark, records, .. } => {
+                let hwm = start_high_water_mark + records.len() as u64;
+                self.backup_hwm = hwm;
+                let mut payload = Vec::with_capacity(12);
+                payload.extend_from_slice(&hwm.to_le_bytes());
+                payload.extend_from_slice(&(records.len() as u32).to_le_bytes());
+                payload
+            }
+            _ => b"ok".to_vec(),
+        };
         let reply = ServiceReply {
             request_id: req.request_id,
             status: ReplyStatus::Ok,
             current_term: 1,
             leader: None,
             leader_endpoint_index: None,
-            payload: b"ok".to_vec(),
+            payload,
         };
         Ok(reply.encode())
     }
@@ -450,13 +467,24 @@ fn client_redirect_checkpoint_liability_and_backup_separation() {
     assert_eq!(after.remaining_ops, 80);
     assert!(after.generation > restored.generation);
 
-    // Local admission never enters the backup path.
-    let mut transport = CountingTransport { calls: 0, redirects: 0 };
-    local.enqueue_backup(vec![OperationRecord::Intent(sample_intent())]);
+    // Local admission never enters the backup path; queued batches survive an outage.
+    let mut transport = CountingTransport { calls: 0, redirects: 0, fail_next: false, backup_hwm: 0 };
+    local.enqueue_backup(vec![OperationRecord::Intent(sample_intent())]).unwrap();
+    assert!(local.enqueue_backup(Vec::new()).is_err());
     local.admit(10, 1).unwrap();
     assert_eq!(transport.calls, 0);
     assert_eq!(local.flush_backup(&mut transport).unwrap(), 1);
     assert_eq!(transport.calls, 1);
+    assert_eq!(local.checkpoint.as_ref().unwrap().backed_up_hwm, 6);
+    assert!(local.pending_backups.is_empty());
+    local.enqueue_backup(vec![OperationRecord::Completion(sample_completion())]).unwrap();
+    transport.fail_next = true;
+    assert!(local.flush_backup(&mut transport).is_err());
+    assert_eq!(local.pending_backups.len(), 1, "outage retains the unacknowledged batch");
+    assert_eq!(local.backup_sent, 1);
+    assert_eq!(local.flush_backup(&mut transport).unwrap(), 1);
+    assert_eq!(local.checkpoint.as_ref().unwrap().backed_up_hwm, 7);
+    assert_eq!(local.backup_sent, 2);
 
     // Cross-node adoption requires a present local journal and committed backup hwm.
     assert!(!local.cross_node_adoptable(8));
@@ -516,7 +544,7 @@ fn client_redirect_checkpoint_liability_and_backup_separation() {
         meter_generation: 5,
         next_request_seq: 0,
     };
-    let mut redirect = CountingTransport { calls: 0, redirects: 1 };
+    let mut redirect = CountingTransport { calls: 0, redirects: 1, fail_next: false, backup_hwm: 0 };
     let reply = client
         .call(
             1_800_000_000_000,

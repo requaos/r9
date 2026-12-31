@@ -171,8 +171,11 @@ fn service_authenticated_api_dedup_redirect_and_discovery() {
 
     // Discovery loss does not alter static endpoints or quorum membership.
     let before = cluster.nodes[leader].discovery.resolve_endpoints();
+    let leader_id = cluster.nodes[leader].node.local_id();
+    assert_eq!(cluster.nodes[leader].discovery.leader_endpoint(leader_id), Some(leader as u16));
     cluster.nodes[leader].discovery.discovery_outage();
     assert_eq!(cluster.nodes[leader].discovery.resolve_endpoints(), before);
+    assert_eq!(cluster.nodes[leader].discovery.leader_endpoint(leader_id), Some(leader as u16));
     assert!(!cluster.nodes[leader].discovery.beacon_health);
     assert_eq!(before, cluster.config.endpoints);
 }
