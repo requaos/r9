@@ -52,7 +52,7 @@ pub fn decode_error_kind(code: i32) -> ErrorKind {
         // A directory that still holds entries cannot be removed.
         _ if msg.contains("not empty") => ErrorKind::DirectoryNotEmpty,
         // What no device of r9's kernel does: wstat (every device today), create (paqfs, among others).
-        _ if msg.contains("not implement") || msg.contains("has no create") => {
+        _ if msg.contains("not implement") || msg.contains("unsupported") || msg.contains("has no create") => {
             ErrorKind::Unsupported
         }
         _ if msg.contains("timeout") || msg.contains("timed out") => ErrorKind::TimedOut,
