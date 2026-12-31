@@ -1,0 +1,290 @@
+# Plan 06-16 RED evidence — captured 2026-12-31 before adding docs/protocols/fixtures/d17-d31-contract-v1.json and docs/mesh/domstate.md
+
+WORKTREE: /private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records
+BASELINE: bba2e8b287381f14a75f7cb35450c3cc423e09d2
+
+$ python3 -m unittest tools.tests.test_check_d17_contract -v
+test_accepts_negated_dynamic_membership_language (tools.tests.test_check_d17_contract.D17ContractTests.test_accepts_negated_dynamic_membership_language) ... ok
+test_accepts_negated_false_durability_language (tools.tests.test_check_d17_contract.D17ContractTests.test_accepts_negated_false_durability_language) ... ok
+test_blake3_matches_official_vectors (tools.tests.test_check_d17_contract.D17ContractTests.test_blake3_matches_official_vectors) ... ok
+test_certified_offer_and_old_live_swap_statements_superseded (tools.tests.test_check_d17_contract.D17ContractTests.test_certified_offer_and_old_live_swap_statements_superseded) ... ERROR
+test_clock_cadence_and_retention_bounds (tools.tests.test_check_d17_contract.D17ContractTests.test_clock_cadence_and_retention_bounds) ... ERROR
+test_compound_equota_zero_effect_contract (tools.tests.test_check_d17_contract.D17ContractTests.test_compound_equota_zero_effect_contract) ... ERROR
+test_every_named_matrix_row_has_owner_and_venue (tools.tests.test_check_d17_contract.D17ContractTests.test_every_named_matrix_row_has_owner_and_venue) ... FAIL
+test_lease_session_operation_migration_vectors (tools.tests.test_check_d17_contract.D17ContractTests.test_lease_session_operation_migration_vectors) ... ERROR
+test_mutator_classification_is_complete (tools.tests.test_check_d17_contract.D17ContractTests.test_mutator_classification_is_complete) ... ERROR
+test_operation_id_golden_record (tools.tests.test_check_d17_contract.D17ContractTests.test_operation_id_golden_record) ... ERROR
+test_raft_current_term_noop_and_barrier_vectors (tools.tests.test_check_d17_contract.D17ContractTests.test_raft_current_term_noop_and_barrier_vectors) ... ERROR
+test_rejects_bad_fixture_vectors (tools.tests.test_check_d17_contract.D17ContractTests.test_rejects_bad_fixture_vectors) ... ERROR
+test_rejects_bad_membership_signer_digest_sequence (tools.tests.test_check_d17_contract.D17ContractTests.test_rejects_bad_membership_signer_digest_sequence) ... ERROR
+test_rejects_bad_operation_id_length_and_padding (tools.tests.test_check_d17_contract.D17ContractTests.test_rejects_bad_operation_id_length_and_padding) ... ok
+test_rejects_dynamic_membership_affirmative_language (tools.tests.test_check_d17_contract.D17ContractTests.test_rejects_dynamic_membership_affirmative_language) ... ok
+test_rejects_false_durability_affirmative_language (tools.tests.test_check_d17_contract.D17ContractTests.test_rejects_false_durability_affirmative_language) ... FAIL
+test_rejects_missing_duplicate_matrix_rows (tools.tests.test_check_d17_contract.D17ContractTests.test_rejects_missing_duplicate_matrix_rows) ... ok
+test_rejects_wrong_feature_and_reply_echo (tools.tests.test_check_d17_contract.D17ContractTests.test_rejects_wrong_feature_and_reply_echo) ... ok
+test_rejects_zero_operation_id (tools.tests.test_check_d17_contract.D17ContractTests.test_rejects_zero_operation_id) ... ok
+test_static_membership_signature_and_digest_vectors (tools.tests.test_check_d17_contract.D17ContractTests.test_static_membership_signature_and_digest_vectors) ... ERROR
+
+======================================================================
+ERROR: test_certified_offer_and_old_live_swap_statements_superseded (tools.tests.test_check_d17_contract.D17ContractTests.test_certified_offer_and_old_live_swap_statements_superseded)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 328, in test_certified_offer_and_old_live_swap_statements_superseded
+    data = fixture()
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 24, in fixture
+    return MODULE.load_fixture(FIXTURE_PATH)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 1507, in load_fixture
+    require(path.is_file(), f"missing fixture {path}")
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 90, in require
+    raise ContractError(message)
+check_d17_contract.ContractError: missing fixture /private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/docs/protocols/fixtures/d17-d31-contract-v1.json
+
+======================================================================
+ERROR: test_clock_cadence_and_retention_bounds (tools.tests.test_check_d17_contract.D17ContractTests.test_clock_cadence_and_retention_bounds)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 268, in test_clock_cadence_and_retention_bounds
+    data = fixture()
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 24, in fixture
+    return MODULE.load_fixture(FIXTURE_PATH)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 1507, in load_fixture
+    require(path.is_file(), f"missing fixture {path}")
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 90, in require
+    raise ContractError(message)
+check_d17_contract.ContractError: missing fixture /private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/docs/protocols/fixtures/d17-d31-contract-v1.json
+
+======================================================================
+ERROR: test_compound_equota_zero_effect_contract (tools.tests.test_check_d17_contract.D17ContractTests.test_compound_equota_zero_effect_contract)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 108, in test_compound_equota_zero_effect_contract
+    data = fixture()
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 24, in fixture
+    return MODULE.load_fixture(FIXTURE_PATH)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 1507, in load_fixture
+    require(path.is_file(), f"missing fixture {path}")
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 90, in require
+    raise ContractError(message)
+check_d17_contract.ContractError: missing fixture /private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/docs/protocols/fixtures/d17-d31-contract-v1.json
+
+======================================================================
+ERROR: test_lease_session_operation_migration_vectors (tools.tests.test_check_d17_contract.D17ContractTests.test_lease_session_operation_migration_vectors)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 201, in test_lease_session_operation_migration_vectors
+    data = fixture()
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 24, in fixture
+    return MODULE.load_fixture(FIXTURE_PATH)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 1507, in load_fixture
+    require(path.is_file(), f"missing fixture {path}")
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 90, in require
+    raise ContractError(message)
+check_d17_contract.ContractError: missing fixture /private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/docs/protocols/fixtures/d17-d31-contract-v1.json
+
+======================================================================
+ERROR: test_mutator_classification_is_complete (tools.tests.test_check_d17_contract.D17ContractTests.test_mutator_classification_is_complete)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 81, in test_mutator_classification_is_complete
+    data = fixture()
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 24, in fixture
+    return MODULE.load_fixture(FIXTURE_PATH)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 1507, in load_fixture
+    require(path.is_file(), f"missing fixture {path}")
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 90, in require
+    raise ContractError(message)
+check_d17_contract.ContractError: missing fixture /private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/docs/protocols/fixtures/d17-d31-contract-v1.json
+
+======================================================================
+ERROR: test_operation_id_golden_record (tools.tests.test_check_d17_contract.D17ContractTests.test_operation_id_golden_record)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 52, in test_operation_id_golden_record
+    data = fixture()
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 24, in fixture
+    return MODULE.load_fixture(FIXTURE_PATH)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 1507, in load_fixture
+    require(path.is_file(), f"missing fixture {path}")
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 90, in require
+    raise ContractError(message)
+check_d17_contract.ContractError: missing fixture /private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/docs/protocols/fixtures/d17-d31-contract-v1.json
+
+======================================================================
+ERROR: test_raft_current_term_noop_and_barrier_vectors (tools.tests.test_check_d17_contract.D17ContractTests.test_raft_current_term_noop_and_barrier_vectors)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 165, in test_raft_current_term_noop_and_barrier_vectors
+    data = fixture()
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 24, in fixture
+    return MODULE.load_fixture(FIXTURE_PATH)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 1507, in load_fixture
+    require(path.is_file(), f"missing fixture {path}")
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 90, in require
+    raise ContractError(message)
+check_d17_contract.ContractError: missing fixture /private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/docs/protocols/fixtures/d17-d31-contract-v1.json
+
+======================================================================
+ERROR: test_rejects_bad_fixture_vectors (tools.tests.test_check_d17_contract.D17ContractTests.test_rejects_bad_fixture_vectors)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 446, in test_rejects_bad_fixture_vectors
+    data = fixture()
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 24, in fixture
+    return MODULE.load_fixture(FIXTURE_PATH)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 1507, in load_fixture
+    require(path.is_file(), f"missing fixture {path}")
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 90, in require
+    raise ContractError(message)
+check_d17_contract.ContractError: missing fixture /private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/docs/protocols/fixtures/d17-d31-contract-v1.json
+
+======================================================================
+ERROR: test_rejects_bad_membership_signer_digest_sequence (tools.tests.test_check_d17_contract.D17ContractTests.test_rejects_bad_membership_signer_digest_sequence)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 432, in test_rejects_bad_membership_signer_digest_sequence
+    data = fixture()
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 24, in fixture
+    return MODULE.load_fixture(FIXTURE_PATH)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 1507, in load_fixture
+    require(path.is_file(), f"missing fixture {path}")
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 90, in require
+    raise ContractError(message)
+check_d17_contract.ContractError: missing fixture /private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/docs/protocols/fixtures/d17-d31-contract-v1.json
+
+======================================================================
+ERROR: test_static_membership_signature_and_digest_vectors (tools.tests.test_check_d17_contract.D17ContractTests.test_static_membership_signature_and_digest_vectors)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 131, in test_static_membership_signature_and_digest_vectors
+    data = fixture()
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 24, in fixture
+    return MODULE.load_fixture(FIXTURE_PATH)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 1507, in load_fixture
+    require(path.is_file(), f"missing fixture {path}")
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/check-d17-contract.py", line 90, in require
+    raise ContractError(message)
+check_d17_contract.ContractError: missing fixture /private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/docs/protocols/fixtures/d17-d31-contract-v1.json
+
+======================================================================
+FAIL: test_every_named_matrix_row_has_owner_and_venue (tools.tests.test_check_d17_contract.D17ContractTests.test_every_named_matrix_row_has_owner_and_venue)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 381, in test_every_named_matrix_row_has_owner_and_venue
+    text = domstate_text()
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 29, in domstate_text
+    raise AssertionError(f"missing document {DOMSTATE_PATH}")
+AssertionError: missing document /private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/docs/mesh/domstate.md
+
+======================================================================
+FAIL: test_rejects_false_durability_affirmative_language (tools.tests.test_check_d17_contract.D17ContractTests.test_rejects_false_durability_affirmative_language)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-16-records/tools/tests/test_check_d17_contract.py", line 503, in test_rejects_false_durability_affirmative_language
+    self.assertTrue(findings, line)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : fsync returns Ok(()) on all files.
+
+----------------------------------------------------------------------
+Ran 20 tests in 0.076s
+
+FAILED (failures=2, errors=10)
+exit_code=1
+
+$ python3 tools/check-d17-contract.py
+error: docs/protocols/fixtures/d17-d31-contract-v1.json: missing fixture
+error: docs/mesh/domstate.md: missing document
+error: docs/protocols/9p2000-aead.md: missing anchor (extension name): expected literal 'EXT_OPERATION_ID'
+error: docs/protocols/9p2000-aead.md: missing anchor (feature name): expected literal 'FEAT_OPERATION_ID'
+error: docs/protocols/9p2000-aead.md: missing anchor (feature bit 6): no match for /\bbit\s+6\b|1\s*<<\s*6/
+error: docs/protocols/9p2000-aead.md: missing anchor (fingerprint label): no match for /r9 aead op fingerprint\\0/
+error: docs/protocols/9p2000-aead.md: missing anchor (required error): expected literal 'operation id required'
+error: docs/protocols/9p2000-aead.md: missing anchor (unsupported error): expected literal 'operation id unsupported'
+error: docs/protocols/9p2000-aead.md: missing anchor (conflict error): expected literal 'operation id conflict'
+error: docs/protocols/9p2000-aead.md: missing anchor (journal full error): expected literal 'operation journal full'
+error: docs/protocols/9p2000-aead.md: missing anchor (Rcompound.status = 122): no match for /Rcompound\.status[^\n]{0,160}122|122[^\n]{0,80}Rcompound\.status/
+error: docs/protocols/9p2000-aead.md: missing anchor (COMPOUND_EQUOTA): expected literal 'COMPOUND_EQUOTA'
+error: docs/protocols/9p2000-aead.md: missing anchor (EDQUOT): expected literal 'EDQUOT'
+error: docs/protocols/9p2000-aead.md: missing anchor (NotApplied): expected literal 'NotApplied'
+error: docs/protocols/9p2000-aead.md: missing anchor (Applied): expected literal 'Applied'
+error: docs/protocols/9p2000-aead.md: missing anchor (RetryLater): expected literal 'RetryLater'
+error: docs/protocols/9p2000-aead.md: missing anchor (64 MiB): no match for /64\s*MiB/
+error: docs/protocols/9p2000-aead.md: missing anchor (certified offer 0x27): expected literal '0x27'
+error: docs/protocols/9p2000-aead.md: missing anchor (certified offer expression): no match for /FEAT_BURST_FENCED_WRITES\s*\|\s*FEAT_DATAGRAM_WINDOW\s*\|\s*FEAT_SACK_NACK\s*\|\s*FEAT_MULTIPATH/
+error: docs/protocols/9p2000-aead.md: missing anchor (domstate): expected literal 'domstate'
+error: docs/protocols/9p2000-aead.md: missing anchor (link to ../mesh/domstate.md): no match for /\]\(\.\./mesh/domstate\.md(?:#[^)]*)?\)/
+error: docs/mesh/rbac-and-quotas.md: missing anchor (domain allowance): expected phrase 'domain allowance'
+error: docs/mesh/rbac-and-quotas.md: missing anchor (DomainQuotaClient): expected literal 'DomainQuotaClient'
+error: docs/mesh/rbac-and-quotas.md: missing anchor (FID headroom): expected literal 'FID headroom'
+error: docs/mesh/rbac-and-quotas.md: missing anchor (RateRingSnapshot): expected literal 'RateRingSnapshot'
+error: docs/mesh/rbac-and-quotas.md: missing anchor (set_quota_scales): expected literal 'set_quota_scales'
+error: docs/mesh/rbac-and-quotas.md: missing anchor (set_rbac_policy): expected literal 'set_rbac_policy'
+error: docs/mesh/rbac-and-quotas.md: missing anchor (domstate): expected literal 'domstate'
+error: docs/mesh/rbac-and-quotas.md: missing anchor (one outstanding lease per owner per serving node): expected phrase 'one outstanding lease per owner per serving node'
+error: docs/mesh/rbac-and-quotas.md: missing anchor (crash liability): expected phrase 'crash liability'
+error: docs/mesh/rbac-and-quotas.md: missing anchor (anonymous children 0..=31): no match for /0\s*\.\.?=\s*31/
+error: docs/r9-mesh-service-discovery.md: missing anchor (domstate): expected literal 'domstate'
+error: docs/r9-mesh-service-discovery.md: missing anchor (res_class domstate): no match for /res_class[^\n]{0,80}domstate/
+error: docs/r9-mesh-service-discovery.md: missing anchor (cluster_id): expected literal 'cluster_id'
+error: docs/r9-mesh-service-discovery.md: missing anchor (svc://domstate/): expected literal 'svc://domstate/'
+error: docs/r9-mesh-service-discovery.md: missing anchor (discovery supplies endpoints only, not membership/quorum): expected negated statement containing 'membership' and 'quorum'
+error: docs/r9-mesh-service-discovery.md: missing anchor (endpoints only): expected phrase 'endpoints only' or equivalent
+error: docs/r9-mesh-service-discovery.md: missing anchor (persisted endpoints): no match for /persist\w*[^.]{0,160}endpoint|endpoint\w*[^.]{0,160}persist/
+error: docs/architecture/live-process-migration.md: missing anchor (domstate): expected literal 'domstate'
+error: docs/architecture/live-process-migration.md: missing anchor (MigrationPrepare): expected literal 'MigrationPrepare'
+error: docs/architecture/live-process-migration.md: missing anchor (ticketed): expected literal 'ticketed'
+error: docs/architecture/live-process-migration.md: missing anchor (source fencing): no match for /source fencing|fence(?:s|d|ing)?\s+(?:the\s+)?(?:old\s+)?source/
+error: docs/architecture/live-process-migration.md: missing anchor (no unrelated lease revokes): no match for /(?:no|without|zero)\s+unrelated\s+lease\s+revok/
+error: docs/architecture/security.md: missing anchor (domstate): expected literal 'domstate'
+error: docs/architecture/security.md: missing anchor (EXT_OPERATION_ID): expected literal 'EXT_OPERATION_ID'
+error: docs/architecture/security.md: missing anchor (FEAT_MULTIPATH): expected literal 'FEAT_MULTIPATH'
+error: docs/architecture/security.md: missing anchor (LIVE_SWAP ticketed): no match for /LIVE_SWAP[^.\n]{0,160}ticket|ticket[^.\n]{0,160}LIVE_SWAP/
+error: docs/reference/decisions.md: missing anchor (dated decision 2026-12-31): expected literal '2026-12-31'
+error: docs/reference/decisions.md: missing anchor (domstate): expected literal 'domstate'
+error: docs/reference/decisions.md: missing anchor (EXT_OPERATION_ID): expected literal 'EXT_OPERATION_ID'
+error: docs/reference/decisions.md: missing anchor (FEAT_OPERATION_ID): expected literal 'FEAT_OPERATION_ID'
+error: docs/reference/decisions.md: missing anchor (COMPOUND_EQUOTA): expected literal 'COMPOUND_EQUOTA'
+error: docs/reference/decisions.md: missing anchor (reconcile terms): expected phrase 'reconcile'
+error: docs/reference/glossary.md: missing anchor (domstate): expected literal 'domstate'
+error: docs/reference/glossary.md: missing anchor (EXT_OPERATION_ID): expected literal 'EXT_OPERATION_ID'
+error: docs/reference/glossary.md: missing anchor (FEAT_OPERATION_ID): expected literal 'FEAT_OPERATION_ID'
+error: docs/reference/glossary.md: missing anchor (COMPOUND_EQUOTA): expected literal 'COMPOUND_EQUOTA'
+error: docs/reference/glossary.md: missing anchor (reconcile terms): expected phrase 'reconcile'
+error: .planning/CANONICAL-MESH-RBAC-CONTRACT.md: missing anchor (domstate): expected literal 'domstate'
+error: .planning/CANONICAL-MESH-RBAC-CONTRACT.md: missing anchor (ticketed LIVE_SWAP): no match for /LIVE_SWAP[^\n]{0,200}ticket|ticket[^\n]{0,200}LIVE_SWAP/
+error: .planning/CANONICAL-MESH-RBAC-CONTRACT.md:431: unmarked LIVE_SWAP rejection statement (needs ticketed/unticketed or superseded D-26 context)
+error: .planning/CANONICAL-MESH-RBAC-CONTRACT.md: missing anchor (unticketed rejected): expected phrase 'unticketed'
+error: .planning/CANONICAL-EXPORT-REXEC-FULL-PARITY-PLAN.md: missing anchor (superseded D-26 marker near OD-14)
+error: .planning/CANONICAL-EXPORT-REXEC-FULL-PARITY-PLAN.md: missing anchor (superseded marker): no match for /superseded|superseded/
+error: .planning/CANONICAL-EXPORT-REXEC-FULL-PARITY-PLAN.md: missing anchor (superseded-for-future-D-26-transaction-only marker): no match for /superseded[^\n]{0,120}D-26[^\n]{0,120}transaction|D-26[^\n]{0,120}superseded[^\n]{0,120}transaction/
+error: .planning/CANONICAL-EXPORT-REXEC-FULL-PARITY-PLAN.md:431: unmarked LIVE_SWAP rejection statement (needs ticketed/unticketed or superseded D-26 context)
+error: .planning/CANONICAL-EXPORT-REXEC-FULL-PARITY-PLAN.md:576: unmarked LIVE_SWAP rejection statement (needs ticketed/unticketed or superseded D-26 context)
+error: .planning/CANONICAL-EXPORT-REXEC-FULL-PARITY-PLAN.md:718: unmarked LIVE_SWAP rejection statement (needs ticketed/unticketed or superseded D-26 context)
+error: .planning/CANONICAL-EXPORT-REXEC-FULL-PARITY-PLAN.md:919: unmarked LIVE_SWAP rejection statement (needs ticketed/unticketed or superseded D-26 context)
+error: .planning/CANONICAL-EXPORT-REXEC-FULL-PARITY-PLAN.md: missing anchor (unticketed rejection): expected phrase 'unticketed'
+error: .planning/phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-D17-D27-PLAN.md: missing anchor (fixture reference): expected literal 'docs/protocols/fixtures/d17-d31-contract-v1.json'
+error: .planning/phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-D17-D27-PLAN.md: missing anchor (frozen note): expected phrase 'frozen'
+d17 contract check: 72 error(s)
+checker_sha256=227ed3587d909878e00ce9927ef0af613ca5918ed355e677f706b63db6d57826
+fixture_sha256=missing
+contract_digest_sha256=227ed3587d909878e00ce9927ef0af613ca5918ed355e677f706b63db6d57826
+exit_code=1
