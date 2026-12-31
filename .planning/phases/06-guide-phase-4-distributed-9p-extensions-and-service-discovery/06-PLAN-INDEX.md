@@ -44,6 +44,7 @@
 | `06-12` | 3 | `06-11` | `DIST-09` (prereq) | Kernel multicast RX (`netif`/`devether`/`devip` v4+v6), `devip` background poll `kproc` (idle ARP/NDP/ICMP/RA), `VIRTIO_ISR_CONFIG` link-change IRQ + `linkgen`, `ipifc remove` stale-socket/ARP flush + IPv6 link-local/SLAAC, `meshscale=` boot token (D-13), `factotum` `MeshBeaconV1` Ed25519 sign/verify RPC | Host + net-smoke multicast, idle-L2 & link-flap tests |
 | `06-13` | 3 | `06-12` | `DIST-09`, `DIST-10`, `DIST-11` | `examples/beacon` & `examples/discover` (`#![forbid(unsafe_code)]`, `libstd_r9`), 208B signed `MeshBeaconV1` with dynamic local-IP / peer-endpoint rebind (`#M` `rebind`), overlay relay, `/srv/{node_hex}_…` + `/n/dom/…`, 30s/330s multi-path lifecycle | **DONE (host evidence, `7f8bbb15`/`fa944a80`)** — Owner Stop 3 cleared 2026-12-13; the live 2-VM mount leg is an open harness defect (CI deferred) |
 | `06-14` | 4 | `06-13` | `DIST-16` | `ds/src/aead_pager.rs` (`#![forbid(unsafe_code)]`), `port/src/pager_bridge.rs`, `{x86_64,aarch64}/src/aead_fault.rs`, §15.C pins 6–8, Phase 6 closing records | Final 2-VM demand-paged exec + **OWNER STOP 4** (`06-OWNER-STOP-4.md`) |
+| `06-15` | set aside | the canonical gate (`boot-r9-canonical-export-rexec-x64`) | — (a defect chase) | **SET ASIDE 2026-12-30, not started** — the setup wedge at the exporter's announce and the root mount's dropped replies: the evidence, four hypotheses for the wedge and two for the drops, the steps | the canonical gate twice under KVM |
 
 ---
 
