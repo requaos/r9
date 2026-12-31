@@ -322,7 +322,7 @@ impl MntIo for RewindIo<'_> {
         self.inner.read_deadline(buf, timeout_ms)
     }
 
-    fn source_endpoint(&self) -> Option<Endpoint> {
+    fn source_endpoint(&mut self) -> Option<Endpoint> {
         self.inner.source_endpoint()
     }
 
@@ -1200,6 +1200,7 @@ pub(crate) struct ClientSealed {
     tokens: Lock<Vec<(u32, [u8; 32])>>,
     sealed_reads: Lock<Vec<PendingPage>>,
     routes: Lock<Option<RouteTable>>,
+    markers: core::sync::atomic::AtomicU32,
     me: Lock<Weak<ClientSealed>>,
 }
 
@@ -1229,6 +1230,7 @@ impl ClientSealed {
             tokens: Lock::new("aeadloop-client-tokens", Vec::new()),
             sealed_reads: Lock::new("aeadloop-client-sealed-reads", Vec::new()),
             routes: Lock::new("aeadloop-client-routes", None),
+            markers: core::sync::atomic::AtomicU32::new(0),
             me: Lock::new("aeadloop-client-me", Weak::new()),
         }
     }
@@ -1255,7 +1257,69 @@ impl ClientSealed {
         let node = LockNode::new();
         let mut routes = self.routes.lock(&node);
         *routes = if active { Some(table) } else { None };
+        self.markers.store(0, core::sync::atomic::Ordering::Relaxed);
         active
+    }
+
+    fn emit_send_markers(&self, affinity: Option<(AffinityKey, u8)>, non_bulk_primary: bool) {
+        let mut lines = Vec::new();
+        {
+            let node = LockNode::new();
+            let routes = self.routes.lock(&node);
+            let Some(table) = routes.as_ref() else { return };
+            let infos = table.routes();
+            let route0 = infos.iter().find(|r| r.id == 0).map(|r| r.counters.sent).unwrap_or(0);
+            let route1 = infos.iter().find(|r| r.id == 1).map(|r| r.counters.sent).unwrap_or(0);
+            let mut flags = self.markers.load(core::sync::atomic::Ordering::Relaxed);
+            if let Some((key, route)) = affinity {
+                if flags & 1 == 0 && route0 > 0 && route1 > 0 {
+                    flags |= 1;
+                    lines.push(alloc::format!(
+                        "mesh: multipath round-robin route0={} route1={}",
+                        route0,
+                        route1
+                    ));
+                }
+                if flags & 2 == 0 && flags & 1 != 0 {
+                    flags |= 2;
+                    let id = match key {
+                        AffinityKey::Stream(id) => id,
+                        AffinityKey::Rpc(tag) => u32::from(tag),
+                    };
+                    lines.push(alloc::format!(
+                        "mesh: multipath affinity stream={} route={}",
+                        id,
+                        route
+                    ));
+                }
+            }
+            if non_bulk_primary && flags & 4 != 0 && flags & 8 == 0 {
+                flags |= 8;
+                lines.push(alloc::string::String::from(
+                    "mesh: multipath metadata-control primary",
+                ));
+            }
+            self.markers.store(flags, core::sync::atomic::Ordering::Relaxed);
+        }
+        for line in lines {
+            crate::println!("{}", line);
+        }
+    }
+
+    fn emit_failover_marker(&self, old: u8, new: u8) {
+        let mut line = None;
+        let flags = self.markers.load(core::sync::atomic::Ordering::Relaxed);
+        if flags & 4 == 0 {
+            self.markers.store(flags | 4, core::sync::atomic::Ordering::Relaxed);
+            line = Some(alloc::format!(
+                "mesh: multipath failover route={}->{} inner=identical",
+                old,
+                new
+            ));
+        }
+        if let Some(line) = line {
+            crate::println!("{}", line);
+        }
     }
 
     fn routes_enabled(&self) -> bool {
@@ -1868,7 +1932,8 @@ impl SealedTransport for ClientSealed {
         };
         let write_node = LockNode::new();
         let Some(mut writer) = raw_w.try_lock(&write_node) else { return 0 };
-        let packets = {
+        let mut failovers = Vec::new();
+        let packets: Vec<(Option<(u8, Endpoint)>, Vec<u8>)> = {
             let session_node = LockNode::new();
             let Some(mut session) = self.session.try_lock(&session_node) else { return 0 };
             let route_node = LockNode::new();
@@ -1887,10 +1952,11 @@ impl SealedTransport for ClientSealed {
                     match timer.kind {
                         crate::chan::transport::TimerPacketKind::StandaloneAck => {
                             let Some(primary) = table.primary_route() else { return 0 };
+                            let Some(endpoint) = table.endpoint_of(primary) else { return 0 };
                             if let Some(datagram) =
                                 table.wrap(primary, MeshLane::Metadata, path_epoch, &inner)
                             {
-                                routed.push(datagram);
+                                routed.push((Some((primary, endpoint)), datagram));
                             }
                         }
                         crate::chan::transport::TimerPacketKind::TimeoutRetransmit
@@ -1898,6 +1964,7 @@ impl SealedTransport for ClientSealed {
                             let Some(header) = inner_header(&inner) else { return 0 };
                             let timeout = timer.kind
                                 == crate::chan::transport::TimerPacketKind::TimeoutRetransmit;
+                            let old_route = table.sent_route(header.seq);
                             let route_id = if multipath {
                                 table
                                     .retransmit_route(header.seq, timeout, &retained, now)
@@ -1906,10 +1973,18 @@ impl SealedTransport for ClientSealed {
                                 table.primary_route()
                             };
                             let Some(route_id) = route_id else { return 0 };
+                            if multipath
+                                && timeout
+                                && let Some(old) = old_route
+                                && old != route_id
+                            {
+                                failovers.push((old, route_id));
+                            }
+                            let Some(endpoint) = table.endpoint_of(route_id) else { return 0 };
                             if let Some(datagram) =
                                 table.wrap(route_id, MeshLane::BulkPage, path_epoch, &inner)
                             {
-                                routed.push(datagram);
+                                routed.push((Some((route_id, endpoint)), datagram));
                             }
                         }
                     }
@@ -1917,19 +1992,23 @@ impl SealedTransport for ClientSealed {
                 routed
             } else {
                 match session.poll_timers(now) {
-                    Ok(packets) => packets,
+                    Ok(packets) => packets.into_iter().map(|packet| (None, packet)).collect(),
                     Err(_) => return 0,
                 }
             }
         };
-        if packets.is_empty() {
-            return 0;
-        }
         let mut written = 0usize;
-        for packet in &packets {
-            if matches!(writer.write_msg(packet), Ok(n) if n as usize == packet.len()) {
+        for (dest, packet) in &packets {
+            let wrote = match dest {
+                Some((route_id, endpoint)) => writer.write_routed(*route_id, *endpoint, packet),
+                None => writer.write_msg(packet),
+            };
+            if matches!(wrote, Ok(n) if n as usize == packet.len()) {
                 written += 1;
             }
+        }
+        for (old, new) in failovers {
+            self.emit_failover_marker(old, new);
         }
         written
     }
@@ -2224,6 +2303,7 @@ impl MntIo for SealedWriteIo {
             lease_fence,
             ..crate::chan::tlv::Exts::default()
         };
+        let mut route_target: Option<(u8, Endpoint, Option<AffinityKey>, bool)> = None;
         let packet = {
             let node = LockNode::new();
             let mut session = self.sealed.session.lock(&node);
@@ -2253,7 +2333,10 @@ impl MntIo for SealedWriteIo {
                     });
                 }
             }
-            let lane = if typ == wire::TSTREAM {
+            let routes_enabled = self.sealed.routes_enabled();
+            let lane = if typ == wire::TSTREAM
+                || (routes_enabled && matches!(typ, wire::TREAD | wire::TWRITE))
+            {
                 MeshLane::BulkPage
             } else if matches!(
                 typ,
@@ -2263,7 +2346,6 @@ impl MntIo for SealedWriteIo {
             } else {
                 MeshLane::Control
             };
-            let routes_enabled = self.sealed.routes_enabled();
             if routes_enabled {
                 let multipath = lane == MeshLane::BulkPage
                     && session.features() & FEAT_MULTIPATH != 0;
@@ -2281,17 +2363,23 @@ impl MntIo for SealedWriteIo {
                         .map_err(|_| "aeadloop: client seal failed")?;
                     let header = inner_header(&inner).ok_or("aeadloop: short sealed frame")?;
                     table.record_sealed(key, header.seq, route_id, now());
-                    table
+                    let endpoint = table.endpoint_of(route_id).ok_or("aeadloop: no route endpoint")?;
+                    let datagram = table
                         .wrap(route_id, lane, session.generation() as u16, &inner)
-                        .ok_or("aeadloop: route wrap failed")?
+                        .ok_or("aeadloop: route wrap failed")?;
+                    route_target = Some((route_id, endpoint, Some(key), true));
+                    datagram
                 } else {
                     let route_id = table.primary_route().ok_or("aeadloop: no primary route")?;
                     let inner = session
                         .seal_lane(lane, typ, tag, handle, &exts, &wire_body, now())
                         .map_err(|_| "aeadloop: client seal failed")?;
-                    table
+                    let endpoint = table.endpoint_of(route_id).ok_or("aeadloop: no route endpoint")?;
+                    let datagram = table
                         .wrap(route_id, lane, session.generation() as u16, &inner)
-                        .ok_or("aeadloop: route wrap failed")?
+                        .ok_or("aeadloop: route wrap failed")?;
+                    route_target = Some((route_id, endpoint, None, false));
+                    datagram
                 }
             } else {
                 session
@@ -2331,7 +2419,11 @@ impl MntIo for SealedWriteIo {
         let write_res = {
             let node = LockNode::new();
             let mut inner = self.inner.lock(&node);
-            inner.write_msg(&packet)
+            if let Some((route_id, endpoint, _, _)) = route_target {
+                inner.write_routed(route_id, endpoint, &packet)
+            } else {
+                inner.write_msg(&packet)
+            }
         };
         let written = match write_res {
             Ok(w) => w as usize,
@@ -2347,6 +2439,9 @@ impl MntIo for SealedWriteIo {
             let _ = self.sealed.take_pending_fid(tag);
             self.sealed.stream_reads.lock(&LockNode::new()).remove(&tag);
             return Err("aeadloop: short sealed write on the loopback");
+        }
+        if let Some((route_id, _, key, bulk)) = route_target {
+            self.sealed.emit_send_markers(key.map(|key| (key, route_id)), !bulk);
         }
         Ok(buf.len() as u64)
     }

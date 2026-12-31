@@ -753,53 +753,129 @@ fn abort_local(sel: stack::CoreSel, local: &[u8; 16]) {
 /// entries; not-found → the donor's "lifc not found" arm maps to a
 /// plain error.
 pub(crate) fn remove(id: usize, args: &[&[u8]]) -> Result<()> {
-    let node = LockNode::new();
-    let mut guard = IFC.lock(&node);
-    let Some(ifc) = guard.for_conv_mut(id) else {
-        return Err("ipifc not yet bound to device");
-    };
-    if args.len() != 2 {
-        return Err("bad arg in system call");
-    }
-    let ip = parse_ip(args[0]).ok_or("bad ip address syntax")?;
-    let mask = parse_ipmask(args[1]).ok_or("bad ip address syntax")?;
-    let Some(pos) = ifc.lifcs.iter().position(|l| l.local == ip && l.mask == mask) else {
-        return Err("devip: no such local address");
-    };
-    let lifc = ifc.lifcs.remove(pos);
-    let sel = sel_of(ifc);
-    remove_address(&lifc, ifc.ifindex);
-    // smoltcp's address list drops the address too (only when it was
-    // PUSHED — an absorbed or tentative lifc never reached smoltcp) —
-    // on the ifc's own core for either address family.
-    if !lifc.absorbed && !lifc.tentative {
+    let (sel, abort, removed_local) = {
         let node = LockNode::new();
-        let mut g = stack::STACK.lock(&node);
-        if let Some(core) = g.core_mut(sel) {
-            if is_v4(&lifc.local) {
-                let v4 = v4_of(&lifc.local).unwrap();
-                core.iface.update_ip_addrs(|addrs| {
-                    if let Some(i) = addrs.iter().position(|a| {
-                        matches!(a, IpCidr::Ipv4(c) if c.address().octets() == v4)
-                    }) {
-                        addrs.remove(i);
+        let mut guard = IFC.lock(&node);
+        let Some(ifc) = guard.for_conv_mut(id) else {
+            return Err("ipifc not yet bound to device");
+        };
+        if args.len() != 2 {
+            return Err("bad arg in system call");
+        }
+        let ip = parse_ip(args[0]).ok_or("bad ip address syntax")?;
+        let mask = parse_ipmask(args[1]).ok_or("bad ip address syntax")?;
+        let Some(pos) = ifc.lifcs.iter().position(|l| l.local == ip && l.mask == mask) else {
+            return Err("devip: no such local address");
+        };
+        let lifc = ifc.lifcs.remove(pos);
+        let sel = sel_of(ifc);
+        let removed_local = lifc.local;
+        remove_address(&lifc, ifc.ifindex);
+        let remaining_v4 = ifc
+            .lifcs
+            .iter()
+            .find(|l| !l.absorbed && !l.tentative && is_v4(&l.local))
+            .and_then(|l| v4_of(&l.local));
+        // smoltcp's address list drops the address too (only when it was
+        // PUSHED — an absorbed or tentative lifc never reached smoltcp) —
+        // on the ifc's own core for either address family.
+        if !lifc.absorbed && !lifc.tentative {
+            let node = LockNode::new();
+            let mut g = stack::STACK.lock(&node);
+            if let Some(core) = g.core_mut(sel) {
+                if is_v4(&lifc.local) {
+                    let v4 = v4_of(&lifc.local).unwrap();
+                    core.iface.update_ip_addrs(|addrs| {
+                        if let Some(i) = addrs.iter().position(|a| {
+                            matches!(a, IpCidr::Ipv4(c) if c.address().octets() == v4)
+                        }) {
+                            addrs.remove(i);
+                        }
+                    });
+                } else {
+                    core.iface.update_ip_addrs(|addrs| {
+                        if let Some(i) = addrs.iter().position(|a| {
+                            matches!(a, IpCidr::Ipv6(c) if c.address().octets() == lifc.local)
+                        }) {
+                            addrs.remove(i);
+                        }
+                    });
+                }
+                // update_ip_addrs flushes smoltcp's neighbor cache; re-seed
+                // surviving peers before releasing STACK so the remaining
+                // endpoints keep talking without an ARP blackout.
+                if let (Some(ifindex), Some(local_v4), Some(mac)) =
+                    (ifc.ifindex, remaining_v4, core.dev.mac())
+                {
+                    let removed_v4 = v4_of(&removed_local);
+                    let mut restored = 0usize;
+                    for (peer_ip, peer_mac) in super::arp::resolved_v4_if(ifindex) {
+                        if peer_ip == local_v4
+                            || Some(peer_ip) == removed_v4
+                            || peer_mac == mac
+                        {
+                            continue;
+                        }
+                        restore_arp_neighbor(ifindex, mac, local_v4, peer_ip, peer_mac);
+                        restored += 1;
                     }
-                });
-            } else {
-                core.iface.update_ip_addrs(|addrs| {
-                    if let Some(i) = addrs.iter().position(|a| {
-                        matches!(a, IpCidr::Ipv6(c) if c.address().octets() == lifc.local)
-                    }) {
-                        addrs.remove(i);
+                    if restored > 0 {
+                        let now = stack::instant_now();
+                        for _ in 0..stack::RX_DRIVE_CAP {
+                            match core.iface.poll_ingress_single(
+                                now,
+                                &mut core.dev,
+                                &mut core.sockets,
+                            ) {
+                                smoltcp::iface::PollIngressSingleResult::None => break,
+                                _ => {}
+                            }
+                        }
                     }
-                });
+                }
             }
         }
-    }
-    if !lifc.absorbed && !lifc.tentative && sel.ifindex().is_some() {
-        abort_local(sel, &lifc.local);
+        (
+            sel,
+            !lifc.absorbed && !lifc.tentative && sel.ifindex().is_some(),
+            removed_local,
+        )
+    };
+    if abort {
+        abort_local(sel, &removed_local);
     }
     Ok(())
+}
+
+fn restore_arp_neighbor(
+    ifindex: usize,
+    local_mac: [u8; 6],
+    local_ip: [u8; 4],
+    peer_ip: [u8; 4],
+    peer_mac: [u8; 6],
+) {
+    use smoltcp::wire::{
+        ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol,
+        EthernetRepr, Ipv4Address,
+    };
+    let repr = ArpRepr::EthernetIpv4 {
+        operation: ArpOperation::Reply,
+        source_hardware_addr: EthernetAddress(peer_mac),
+        source_protocol_addr: Ipv4Address::from(peer_ip),
+        target_hardware_addr: EthernetAddress(local_mac),
+        target_protocol_addr: Ipv4Address::from(local_ip),
+    };
+    let mut frame = [0u8; 14 + 28];
+    let mut ef = EthernetFrame::new_unchecked(&mut frame[..]);
+    EthernetRepr {
+        src_addr: EthernetAddress(peer_mac),
+        dst_addr: EthernetAddress(local_mac),
+        ethertype: EthernetProtocol::Arp,
+    }
+    .emit(&mut ef);
+    let mut pkt = ArpPacket::new_unchecked(ef.payload_mut());
+    repr.emit(&mut pkt);
+    crate::netif::rx_ingress_if(ifindex, &frame);
 }
 
 /// The ipifc ctl dispatch (ipifcctl, ipifc.c:758-795): unknown verb →
@@ -1079,6 +1155,59 @@ fn find_local_ip_on(ifc: &Ifc, raddr: &[u8; 16]) -> [u8; 16] {
         }
     }
     first.or(first_ll).unwrap_or(IP_NOADDR)
+}
+
+/// Usable local unicast source addresses on the interface selected for
+/// `raddr`, primary first.  Multipath route indices pick successive entries so
+/// independent routes can leave from distinct local addresses.
+pub(crate) fn local_sources_for(raddr: &[u8; 16]) -> Vec<[u8; 16]> {
+    let primary = find_local_ip(raddr);
+    let node = LockNode::new();
+    let guard = IFC.lock(&node);
+    let mut same = Vec::new();
+    let mut other = Vec::new();
+    let mut link_local = Vec::new();
+    let mut found = false;
+    for ifc in core::iter::once(&guard.loopback).chain(guard.ethers.iter()).flatten() {
+        if !ifc.lifcs.iter().any(|l| !l.absorbed && !l.tentative && l.local == primary) {
+            continue;
+        }
+        found = true;
+        for l in &ifc.lifcs {
+            if l.absorbed || l.tentative || l.local == IP_NOADDR {
+                continue;
+            }
+            if is_v4(&l.local) != is_v4(raddr) {
+                continue;
+            }
+            if l.local == primary {
+                continue;
+            }
+            if mask_ip(raddr, &l.mask) == mask_ip(&l.local, &l.mask) {
+                same.push(l.local);
+            } else if !is_v4(&l.local) && is_v6_link_local(&l.local) {
+                link_local.push(l.local);
+            } else {
+                other.push(l.local);
+            }
+        }
+        break;
+    }
+    let mut out = Vec::new();
+    if found && primary != IP_NOADDR {
+        out.push(primary);
+    }
+    for addr in same.into_iter().chain(other).chain(link_local) {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+pub(crate) fn local_source_for_route(raddr: &[u8; 16], route_id: usize) -> [u8; 16] {
+    let sources = local_sources_for(raddr);
+    sources.get(route_id).copied().or_else(|| sources.first().copied()).unwrap_or(IP_NOADDR)
 }
 
 /// The core owning an explicitly configured local address, if any.

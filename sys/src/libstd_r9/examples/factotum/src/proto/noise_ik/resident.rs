@@ -333,6 +333,11 @@ impl Profile for Resident {
             u64::MAX
         }
     }
+    fn local_node_id(&self) -> Result<[u8; 16], String> {
+        let credential = ParsedCredential::from_bytes(&self.credential).map_err(|_| REFUSED)?;
+        Ok(credential.leaf().fields.node_id().0)
+    }
+
     fn client(&self) -> Option<Client<'_>> {
         (self.role == SegmentRole::Client).then(|| Client {
             local: self.local(),

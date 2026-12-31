@@ -400,6 +400,24 @@ pub(crate) fn flush_if(ifindex: usize) {
     g.entries.retain(|e| e.ifindex != ifindex);
 }
 
+/// Completed IPv4 neighbor-view entries on `ifindex` (ip, mac).
+pub(crate) fn resolved_v4_if(ifindex: usize) -> Vec<([u8; 4], [u8; 6])> {
+    let node = LockNode::new();
+    let g = ARP.lock(&node);
+    g.entries
+        .iter()
+        .filter(|e| e.ifindex == ifindex && e.ok)
+        .filter_map(|e| super::v4_of(&e.ip).map(|ip| (ip, e.mac)))
+        .collect()
+}
+
+/// Whether the view has a completed entry for `ip`.
+pub(crate) fn is_resolved(ip: &[u8; 16]) -> bool {
+    let node = LockNode::new();
+    let g = ARP.lock(&node);
+    g.entries.iter().any(|e| &e.ip == ip && e.ok)
+}
+
 /// Flush the view table (pin setup — the static survives across pins).
 #[cfg(test)]
 pub(crate) fn test_flush() {

@@ -809,7 +809,10 @@ pub fn drive_stack() {
             // cycle exists there).  Without the loop a write's drive would
             // leave the looped packet un-ingested until the NEXT drive —
             // with all procs blocked, that drive might never come.
-            loop {
+            // Also drain immediate egress work (fragments, burst sends)
+            // in this drive instead of waiting for the next timer tick.
+            let now_ticks = ticks_now();
+            for _ in 0..64 {
                 // Bounded ingress (P-D): at most RX_DRIVE_CAP packets
                 // per round.
                 for _ in 0..RX_DRIVE_CAP {
@@ -820,7 +823,11 @@ pub fn drive_stack() {
                     }
                 }
                 core.iface.poll_egress(now, &mut core.dev, &mut core.sockets);
-                if !core.dev.rx_pending() {
+                let immediate = core
+                    .iface
+                    .poll_at(now, &core.sockets)
+                    .is_some_and(|at| instant_to_ticks(at) <= now_ticks);
+                if !core.dev.rx_pending() && !immediate {
                     break;
                 }
             }

@@ -1886,12 +1886,15 @@ impl Session {
             return Ok(());
         }
         let scope = AckScope::bulk(direction, generation);
-        if let Ok(applied) = self.send.apply_ack(scope, ack, now) {
-            self.telemetry.retire_inflight(applied.retired_bytes);
-            if let Some(ms) = applied.rtt_sample_ms {
-                let us = ms.saturating_mul(1_000).min(u32::MAX as u64) as u32;
-                self.telemetry.record_rtt_us(now, us);
+        match self.send.apply_ack(scope, ack, now) {
+            Ok(applied) => {
+                self.telemetry.retire_inflight(applied.retired_bytes);
+                if let Some(ms) = applied.rtt_sample_ms {
+                    let us = ms.saturating_mul(1_000).min(u32::MAX as u64) as u32;
+                    self.telemetry.record_rtt_us(now, us);
+                }
             }
+            Err(_) => {}
         }
         if ack.nack_seq != u64::MAX {
             if let Ok(identity) = TransportIdentity::bulk(direction, generation, ack.nack_seq) {
@@ -2549,7 +2552,13 @@ impl Session {
         let size = self.frame_len(control.get(..4).ok_or(Closed)?.try_into().map_err(|_| Closed)?)?;
         if control.get(4) == Some(&wire::RREAD)
             && control.get(7).copied().is_some_and(wire::FrameFlags::is_page_aligned)
-            && let Ok((h, start, end, _)) = self.stage1_header_inner(MeshLane::BulkPage, control, size, false)
+            && let Ok((h, start, end, _)) = self.stage1_header_detailed_inner(
+                MeshLane::BulkPage,
+                control,
+                size,
+                self.recv_generation(),
+                false,
+            )
         {
             return Ok((MeshLane::BulkPage, h, end - start));
         }

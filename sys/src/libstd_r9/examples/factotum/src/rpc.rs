@@ -62,6 +62,7 @@ enum RpcVerb {
     Unknown,
     Segmented,
     Authinfo,
+    LocalNode,
     Read,
     Start,
     Write,
@@ -72,6 +73,7 @@ impl RpcVerb {
     fn classify(verb: &[u8]) -> Self {
         match verb {
             b"authinfo" => Self::Authinfo,
+            b"localnode" => Self::LocalNode,
             b"read" => Self::Read,
             b"start" => Self::Start,
             b"write" => Self::Write,
@@ -205,6 +207,8 @@ impl<E: Env> CoreCtx<'_, E> {
 /// result. The callback runs once, after the complete peer message arrives.
 pub type SegmentStart<E> =
     fn(&mut CoreCtx<'_, E>, &str, SegmentRole, &str) -> Result<Protocol, String>;
+pub type SegmentNode<E> =
+    fn(&mut CoreCtx<'_, E>, &str, &str) -> Result<[u8; 16], String>;
 pub type ClientFinish = Box<dyn FnOnce(&[u8]) -> Result<Vec<u8>, String> + Send>;
 pub type ServerFinish = Box<dyn FnOnce(&[u8]) -> Result<(Vec<u8>, Vec<u8>), String> + Send>;
 
@@ -569,6 +573,16 @@ pub fn rpc_read_with<E: Env>(
     out: &mut [u8],
     start: Option<SegmentStart<E>>,
 ) -> Result<usize, String> {
+    rpc_read_with_node(fss, ctx, out, start, None)
+}
+
+pub fn rpc_read_with_node<E: Env>(
+    fss: &mut FsState,
+    ctx: &mut CoreCtx<'_, E>,
+    out: &mut [u8],
+    start: Option<SegmentStart<E>>,
+    node: Option<SegmentNode<E>>,
+) -> Result<usize, String> {
     if out.len() < MIN_RPC_READ {
         fss.abort_segments();
         return Err("rpc read too small".to_string());
@@ -708,6 +722,28 @@ pub fn rpc_read_with<E: Env>(
             out[..3].copy_from_slice(b"ok ");
             fss.pending = false;
             Ok(3 + n)
+        }
+        RpcVerb::LocalNode => {
+            let Some(lookup) = node else {
+                return ret_string(fss, out, "error unknown verb");
+            };
+            let arg = String::from_utf8_lossy(&fss.rpc_arg).into_owned();
+            fss.pending = false;
+            match lookup(ctx, &fss.sysuser, &arg) {
+                Ok(id) => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    if out.len() < 3 + 32 {
+                        return Err("rpc read too small".to_string());
+                    }
+                    out[..3].copy_from_slice(b"ok ");
+                    for (i, byte) in id.iter().enumerate() {
+                        out[3 + 2 * i] = HEX[(byte >> 4) as usize];
+                        out[4 + 2 * i] = HEX[(byte & 0x0f) as usize];
+                    }
+                    Ok(35)
+                }
+                Err(_) => ret_string(fss, out, "error local node unavailable"),
+            }
         }
         RpcVerb::Attr => {
             let msg = format!("ok {}", fss.attr.fmt_attrs());

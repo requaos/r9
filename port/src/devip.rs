@@ -1260,6 +1260,73 @@ pub fn read_deadline(c: &mut Chan, buf: &mut [u8], timeout_ms: u64) -> Result<u6
     read(c, buf, u64::MAX)
 }
 
+/// Non-blocking or deadline-bounded read of one UDP datagram.  Returns
+/// `Ok(None)` when `timeout_ms` expires without a datagram.
+pub(crate) fn udp_read_deadline(
+    c: &mut Chan,
+    buf: &mut [u8],
+    timeout_ms: u64,
+) -> Result<Option<u64>> {
+    let path = c.qid.path;
+    if c.qid.typ == QTDIR || qtype(path) != QDATA
+        || Proto::from_index(qproto(path)) != Some(Proto::Udp)
+    {
+        return Err("devip: not a udp data channel");
+    }
+    let id = qconv(path) as usize;
+    let start = crate::clock::now_ms();
+    loop {
+        stack::drive_stack();
+        if let Some(n) = proto::udp_try_recv(id, buf)? {
+            return Ok(Some(n));
+        }
+        if timeout_ms == 0 {
+            return read(c, buf, u64::MAX).map(Some);
+        }
+        if crate::clock::now_ms().saturating_sub(start) >= timeout_ms {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        #[cfg(not(test))]
+        {
+            let _ = crate::kproc::sleep_ms(1);
+        }
+    }
+}
+
+pub(crate) fn local_source_for_route(raddr: &[u8; 16], route_id: usize) -> [u8; 16] {
+    ipifc::local_source_for_route(raddr, route_id)
+}
+
+/// Send a one-shot ARP request from `local` for `target` on the interface
+/// owning `local` (IPv4 Ethernet only; other families/loopback are no-ops).
+pub(crate) fn probe_arp(local: &[u8; 16], target: &[u8; 16]) -> Result<()> {
+    let (Some(src), Some(dst)) = (v4_of(local), v4_of(target)) else {
+        return Ok(());
+    };
+    let Some(sel) = ipifc::core_for_local(local) else { return Ok(()) };
+    if sel.ifindex().is_none() {
+        return Ok(());
+    }
+    let node = LockNode::new();
+    let mut g = stack::STACK.lock(&node);
+    if let Some(core) = g.core_mut(sel) {
+        core.dev.send_arp_request(src, dst);
+    }
+    drop(g);
+    stack::drive_stack();
+    Ok(())
+}
+
+/// Whether the neighbor view has resolved `target` (IPv4 ARP).
+pub(crate) fn arp_resolved(target: &[u8; 16]) -> bool {
+    if v4_of(target).is_none() {
+        return true;
+    }
+    arp::is_resolved(target)
+}
+
 pub(crate) fn is_tcp_data(c: &Chan) -> bool {
     let path = c.qid.path;
     c.dev == DEV_IP && c.qid.typ != QTDIR && qtype(path) == QDATA
