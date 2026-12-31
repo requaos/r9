@@ -54,6 +54,7 @@ mod nr {
     pub const AWAIT: usize = 47;
     pub const PREAD: usize = 50;
     pub const PWRITE: usize = 51;
+    pub const SYNC: usize = 52;
     pub const CHDIR: usize = 3;
     pub const DUP: usize = 5;
     pub const CREATE: usize = 22;
@@ -1125,6 +1126,12 @@ pub fn pwrite(fd: usize, buf: &[u8], off: usize) -> isize {
     // SAFETY: PWRITE takes four arguments; the slice is readable for `n`
     // bytes, exactly the length passed.
     unsafe { sys4(nr::PWRITE, fd, buf.as_ptr() as usize, n, off) }
+}
+
+/// `sync(2)`: complete the durable barrier for the open descriptor `fd`.
+pub fn sync(fd: usize) -> isize {
+    // SAFETY: SYNC takes one argument, the descriptor.
+    unsafe { sys1(nr::SYNC, fd) }
 }
 
 // The file system's.

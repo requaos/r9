@@ -706,14 +706,13 @@ impl File {
         FileAttr::of(&buf[..n])
     }
 
-    /// Plan 9 has no sync: a write has not returned before the file server
-    /// answered it.
+    /// Complete the durable barrier for this open file.
     pub fn fsync(&self) -> io::Result<()> {
-        Ok(())
+        cvt(raw::sync(self.fd)).map(|_| ())
     }
 
     pub fn datasync(&self) -> io::Result<()> {
-        Ok(())
+        cvt(raw::sync(self.fd)).map(|_| ())
     }
 
     // Plan 9 has no file locks.

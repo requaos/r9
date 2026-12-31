@@ -70,6 +70,7 @@ const MOUNT: u64 = 46;
 const AWAIT: u64 = 47;
 const PREAD: u64 = 50;
 const PWRITE: u64 = 51;
+const SYNC: u64 = 52;
 const NSEC: u64 = 53;
 
 use port::rfork::{
@@ -151,6 +152,7 @@ static DISPATCH: [Option<Handler>; 55] = {
     t[AWAIT as usize] = Some(sys_await);
     t[PREAD as usize] = Some(sys_pread);
     t[PWRITE as usize] = Some(sys_pwrite);
+    t[SYNC as usize] = Some(sys_sync);
     t[NSEC as usize] = Some(sys_nsec);
     t[SEGATTACH as usize] = Some(sys_segattach);
     t[SEGDETACH as usize] = Some(sys_segdetach);
@@ -543,6 +545,25 @@ fn sys_pread(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     }
     match result {
         Ok(read) => read,
+        Err(msg) => err(proc, msg),
+    }
+}
+
+/// SYNC(52): fd — the fd-based durability barrier.  Resolve exactly one
+/// open descriptor, ask its device to complete the barrier, and answer 0
+/// only after that barrier succeeded.
+fn sys_sync(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+    let Some(args) = sargs(frame, proc, 1) else {
+        return err(proc, "sync: bad argument block");
+    };
+    let fd = args[0] & 0xffff_ffff; // fd is an int
+    let Some(chan) = proc.fd_op_ref(fd) else {
+        return err(proc, "sync: bad fd");
+    };
+    let result = port::namec::sync_chan(&chan);
+    proc.fd_op_done(fd, chan);
+    match result {
+        Ok(()) => 0,
         Err(msg) => err(proc, msg),
     }
 }
@@ -3509,6 +3530,20 @@ mod tests {
         for n in [9u64, 10, 33, 36] {
             assert!(DISPATCH[n as usize].is_none(), "slot {n} must stay loud-None");
         }
+    }
+
+    /// SYNC(52) has its own slot and refuses an unopened fd loudly.
+    #[test]
+    fn sync_slot_carries_named_handler_and_refuses_bad_fd() {
+        assert!(DISPATCH[SYNC as usize].is_some(), "slot {SYNC} must carry a named handler");
+        let mut mock = MockStack::new("tsync");
+        let mut frame = Ureg::zeroed();
+        frame.bp = SYNC;
+        frame.sp = mock.base();
+        mock.put(8, 99);
+        dispatch_proc(frame.bp, &mut frame, mock.proc());
+        assert_eq!(frame.ax, u64::MAX);
+        assert_eq!(errstr_of(mock.proc()), "sync: bad fd");
     }
 
     /// SEGATTACH, SEGDETACH and SEGFREE have distinct wire slots. SEGFLUSH
