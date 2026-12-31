@@ -2375,15 +2375,46 @@ fn rebind_transport(id: u32, io_r: Box<dyn MntIo>, io_w: Box<dyn MntIo>) -> Resu
     }
     let params = alloc::format!("profile={profile}");
     let factotum = FactotumRpc::open(&auth.path, b"", b"")?;
-    crate::aead_loop::rebind_mount_protected(
-        &mnt,
-        io_r,
-        io_w,
-        0,
-        Box::new(factotum),
-        &params,
-        &owner,
-    )?;
+    let had_multipath = mnt.multipath_negotiated();
+    let had_routes = mnt.multipath_enabled();
+    let route_config = mnt.multipath_route_config();
+    if had_multipath || had_routes || route_config.is_some() {
+        let (local_node, endpoints) = route_config
+            .map(|config| (config.local_node, config.endpoints))
+            .unwrap_or(([0u8; 16], Vec::new()));
+        let options = crate::aead_loop::CertifiedClientOptions {
+            require_multipath: had_multipath || had_routes,
+            datagram_capable: true,
+            local_node,
+            endpoints,
+        };
+        crate::aead_loop::rebind_mount_protected_with_options(
+            &mnt,
+            io_r,
+            io_w,
+            0,
+            Box::new(factotum),
+            &params,
+            &owner,
+            &options,
+        )?;
+    } else {
+        crate::aead_loop::rebind_mount_protected(
+            &mnt,
+            io_r,
+            io_w,
+            0,
+            Box::new(factotum),
+            &params,
+            &owner,
+        )?;
+    }
+    if had_multipath && !mnt.multipath_negotiated() {
+        return Err("mesh: rebind dropped multipath features");
+    }
+    if had_routes {
+        mnt.require_multipath_routes()?;
+    }
     note("rebound", "transport swapped");
     Ok(())
 }

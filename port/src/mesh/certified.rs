@@ -3456,10 +3456,10 @@ impl ExportInstance {
         };
         let mut driver = ServerBootstrapDriver::segmented_with_feature_policy(
             epoch,
-            Default::default(),
+            crate::chan::transport::TransportConfig::datagram(crate::devmnt::DEFAULT_MSIZE),
             self.config.user_bytes(),
             crate::features::ServerFeaturePolicy {
-                supported: crate::features::FEAT_BURST_FENCED_WRITES,
+                supported: crate::features::CERTIFIED_SERVER_FEATURES,
             },
         );
         let deadline = unix_seconds()?.saturating_add(60);
@@ -3736,6 +3736,12 @@ impl ExportInstance {
         let pnode = LockNode::new();
         let mut pio_guard = pio_slot.lock(&pnode);
         let pio = pio_guard.as_mut().ok_or(DENIED)?;
+        if session.multipath_negotiated()
+            && !session.multipath_enabled()
+            && packet.get(4) == Some(&crate::chan::wire::TSTREAM)
+        {
+            return Err(DENIED);
+        }
         let replies = {
             let vfs = pio.vfs.as_mut().ok_or(DENIED)?;
             let agent = pio.agent.as_mut().ok_or(DENIED)?;
@@ -3789,6 +3795,180 @@ impl ExportInstance {
             }
         }
         Ok(replies)
+    }
+
+    /// Install authenticated multipath peer endpoints on one active
+    /// certified connection before the first BulkPage request or reply.
+    pub fn enable_multipath_routes(
+        &self,
+        connection_id: u32,
+        local_node: [u8; 16],
+        peer_node: [u8; 16],
+        endpoints: &[crate::mesh_route::Endpoint],
+    ) -> core::result::Result<bool, &'static str> {
+        let session_slot = {
+            let node = LockNode::new();
+            let active = self.active.lock(&node);
+            let slot = active.map.get(&connection_id).cloned().ok_or(DENIED)?;
+            let guard = slot.lock(&node);
+            let record = guard.as_ref().ok_or(DENIED)?;
+            if record.closed || record.fenced {
+                return Err(DENIED);
+            }
+            Arc::clone(&record.session)
+        };
+        let node = LockNode::new();
+        let mut session_guard = session_slot.lock(&node);
+        let session = session_guard.as_mut().ok_or(DENIED)?;
+        Ok(session.enable_multipath_routes(local_node, peer_node, endpoints))
+    }
+
+    /// Handle one routed datagram on an active certified connection.
+    pub fn step_routed_packet(
+        &self,
+        connection_id: u32,
+        src: crate::mesh_route::Endpoint,
+        datagram: &mut [u8],
+        now_ms: u64,
+    ) -> core::result::Result<Vec<crate::mesh_route::RoutedDatagram>, &'static str> {
+        let mut _admitted = None;
+        loop {
+            if let Some(admitted) = self.admission.try_admit() {
+                _admitted = Some(admitted);
+                break;
+            }
+            if let Some(reason) = self.fatal_reason() {
+                return Err(reason);
+            }
+            if self.admission.is_reloading() {
+                let awaiting_ack = {
+                    let active_node = LockNode::new();
+                    let active = self.active.lock(&active_node);
+                    match active.map.get(&connection_id) {
+                        Some(slot) => {
+                            let slot_node = LockNode::new();
+                            let guard = slot.lock(&slot_node);
+                            match guard.as_ref() {
+                                Some(record) => {
+                                    let session_node = LockNode::new();
+                                    let session = record.session.lock(&session_node);
+                                    session
+                                        .as_ref()
+                                        .is_some_and(|session| session.is_reloading_ack_only())
+                                }
+                                None => false,
+                            }
+                        }
+                        None => false,
+                    }
+                };
+                if awaiting_ack {
+                    break;
+                }
+            }
+            admission_wait_pause();
+        }
+        let (slot, session_slot, pio_slot) = {
+            let node = LockNode::new();
+            let active = self.active.lock(&node);
+            let slot = active.map.get(&connection_id).cloned().ok_or(DENIED)?;
+            let guard = slot.lock(&node);
+            let record = guard.as_ref().ok_or(DENIED)?;
+            if record.closed || record.fenced {
+                return Err(DENIED);
+            }
+            (
+                Arc::clone(&slot),
+                Arc::clone(&record.session),
+                Arc::clone(&record.pio),
+            )
+        };
+        let node = LockNode::new();
+        let mut session_guard = session_slot.lock(&node);
+        let session = session_guard.as_mut().ok_or(DENIED)?;
+        let pnode = LockNode::new();
+        let mut pio_guard = pio_slot.lock(&pnode);
+        let pio = pio_guard.as_mut().ok_or(DENIED)?;
+        let replies = {
+            let vfs = pio.vfs.as_mut().ok_or(DENIED)?;
+            let agent = pio.agent.as_mut().ok_or(DENIED)?;
+            session
+                .handle_routed_packet(src, datagram, &mut **vfs, now_ms, &mut **agent)
+                .map_err(|_| DENIED)?
+        };
+        if let Some(adopted) = session.take_adopted_vfs() {
+            pio.vfs = Some(adopted);
+        }
+        let mut client_id = session.client_id();
+        if client_id == 0
+            && let Some(lease) = &self.lease
+        {
+            session.set_lease(Arc::clone(lease), connection_id, export_now);
+            client_id = session.client_id();
+        }
+        let snapshots = session.fid_metadata_snapshot();
+        let session_lease = session.lease.clone();
+        drop(pio_guard);
+        drop(session_guard);
+        self.reconcile_session_index(connection_id, &snapshots);
+        if let Some(reason) = self.fatal_reason() {
+            self.shutdown(reason, now_ms);
+            return Err(reason);
+        }
+        if client_id != 0 {
+            let node = LockNode::new();
+            let mut guard = slot.lock(&node);
+            if let Some(record) = guard.as_mut() {
+                record.client_id = client_id;
+                {
+                    let cnode = LockNode::new();
+                    let mut map = self.client_map.lock(&cnode);
+                    map.insert(client_id, record.connection_id);
+                }
+                if let Some(lease) = session_lease.as_ref().or(self.lease.as_ref())
+                    && record.lease_client_id != Some(client_id)
+                {
+                    if let Some(old) = record.lease_client_id {
+                        lease.deregister(old);
+                    }
+                    let control: Arc<dyn crate::lease::LeaseControl> =
+                        Arc::new(ConnectionLeaseControl {
+                            session: Arc::clone(&session_slot),
+                            io_w: record.io_w.clone(),
+                        });
+                    lease.register(client_id, control);
+                    record.lease_client_id = Some(client_id);
+                }
+            }
+        }
+        Ok(replies)
+    }
+
+    /// Drive route-aware reliability timers for an active certified
+    /// connection, returning exact-inner datagrams wrapped with fresh shims.
+    pub fn poll_routed_reliability(
+        &self,
+        connection_id: u32,
+        now_ms: u64,
+    ) -> core::result::Result<Vec<crate::mesh_route::RoutedDatagram>, &'static str> {
+        let session_slot = {
+            let node = LockNode::new();
+            let active = self.active.lock(&node);
+            let slot = active.map.get(&connection_id).cloned().ok_or(DENIED)?;
+            let guard = slot.lock(&node);
+            let record = guard.as_ref().ok_or(DENIED)?;
+            if record.closed || record.fenced {
+                return Err(DENIED);
+            }
+            Arc::clone(&record.session)
+        };
+        let node = LockNode::new();
+        let mut session_guard = session_slot.lock(&node);
+        let session = session_guard.as_mut().ok_or(DENIED)?;
+        if !session.multipath_negotiated() {
+            return Ok(Vec::new());
+        }
+        session.poll_routed_reliability(now_ms).map_err(|_| DENIED)
     }
 
     /// Whole milliseconds until the connection's earliest held reply is
