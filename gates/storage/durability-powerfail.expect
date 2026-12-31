@@ -1,0 +1,308 @@
+#!/usr/bin/env expect -f
+# gates/storage/durability-powerfail.expect — forced power-cut gate driver.
+#
+# The gate runs one cut boot and one independent verify boot over a fresh
+# copy-on-write pair of raw images, for each cache leg and each cut point:
+#
+#   leg=writeback     QEMU drive cache=writeback, virtio CONFIG_WCE off so
+#                     the driver negotiates FLUSH (durability Flush)
+#   leg=writethrough  QEMU drive cache=writethrough, CONFIG_WCE offered and
+#                     cleared by the driver (durability WriteThrough)
+#
+# The driver log is checked for the bind-time cache mode and the
+# offered/negotiated feature line; a leg that silently negotiated the other
+# cache mode fails here.
+#
+# Guest probe contract (17-sys/fstest):
+#   fstest --durability-probe <raw-block-path> <fossil-mount-path>
+# prints `fstest: durability-barrier <phase>` after each acknowledged sync
+# and final `fstest: durability PASS <n>`.  The cut matrix needs markers at
+# the boundaries that are not barriers; those are `fstest:
+# durability-cutpoint <cut>` (or the corresponding barrier phase):
+#   before-temp-data-flush
+#   after-temp-flush-before-rename
+#   after-rename-before-parent-sync
+#   after-parent-sync
+#   before-intent
+#   after-intent-before-effect
+#   after-effect-before-reply
+#   after-reply-before-response
+#
+# Verify boot contract:
+#   fstest --durability-verify <raw-block-path> <fossil-mount-path>
+# is a fresh process/kernel independent reader; it prints
+# `fstest: durability-recover PASS <n>` and exits 0 only when the durable
+# raw sectors and Fossil namespace/WAL fixtures recover completely.
+#
+# Env contract:
+#   R9_DURABILITY_PHASE  cut|verify (required)
+#   R9_DURABILITY_CUT    one of the cut matrix names (required)
+#   R9_DURABILITY_LEG    writeback|writethrough (required)
+#   R9_DURABILITY_LOG    capture path (required)
+#   R9_DURABILITY_ROM    writeback runs with virtio config-wce=off,
+#                        writethrough with config-wce=on (script sets)
+#   R9_FSTEST            guest path to fstest (script sets)
+#   boot files: R9_KERNEL/R9_DTB/R9_INITRD (a64) or R9_ISO (x64)
+#   R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_MEM R9_RUN_TAG
+#   R9_DURABILITY_RAW_PATH    default #S/sdF0/data
+#   R9_DURABILITY_FOSSIL_PATH default #S/sdF1/data
+#   R9_DURABILITY_MOUNT_PATH  default /mnt
+#   R9_DURABILITY_BIND_RE     override optional; default derived from leg
+#   R9_DURABILITY_FEATURE_RE  override optional; offered/negotiated check
+#
+# exit 0 on a completed cut/verify; exit 1 names the failed stage; exit 2 on
+# a missing/bad env contract.  QEMU is killed with SIGKILL at the marker —
+# never a clean shutdown.
+
+set timeout 900
+match_max -d 65536
+
+foreach v {R9_DURABILITY_PHASE R9_DURABILITY_CUT R9_DURABILITY_LEG R9_DURABILITY_LOG R9_DURABILITY_RAW_IMAGE R9_DURABILITY_FOSSIL_IMAGE} {
+    if {![info exists env($v)] || $env($v) eq ""} {
+        puts stderr "durability-powerfail: \$$v unset"
+        exit 2
+    }
+}
+set phase $env(R9_DURABILITY_PHASE)
+if {$phase ni {cut verify}} {
+    puts stderr "durability-powerfail: R9_DURABILITY_PHASE=$phase: want cut|verify"
+    exit 2
+}
+set leg $env(R9_DURABILITY_LEG)
+if {$leg ni {writeback writethrough}} {
+    puts stderr "durability-powerfail: R9_DURABILITY_LEG=$leg: want writeback|writethrough"
+    exit 2
+}
+set cut $env(R9_DURABILITY_CUT)
+set cuts {
+    before-temp-data-flush
+    after-temp-flush-before-rename
+    after-rename-before-parent-sync
+    after-parent-sync
+    before-intent
+    after-intent-before-effect
+    after-effect-before-reply
+    after-reply-before-response
+}
+if {[lsearch -exact $cuts $cut] < 0} {
+    puts stderr "durability-powerfail: R9_DURABILITY_CUT=$cut: not in cut matrix"
+    exit 2
+}
+if {![info exists env(R9_ISO)] && (![info exists env(R9_KERNEL)] || ![info exists env(R9_DTB)] || ![info exists env(R9_INITRD)])} {
+    puts stderr "durability-powerfail: need R9_ISO (x64) or R9_KERNEL/R9_DTB/R9_INITRD (a64)"
+    exit 2
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-x86_64"}]
+set MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "q35"}]
+set CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
+set ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "kvm"}]
+set MEM [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "1024M"}]
+set TAG [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9dur-[pid]-[clock seconds]"}]
+set RAW_PATH [expr {[info exists env(R9_DURABILITY_RAW_PATH)] ? $env(R9_DURABILITY_RAW_PATH) : "#S/sdF0/data"}]
+set FOSSIL_PATH [expr {[info exists env(R9_DURABILITY_FOSSIL_PATH)] ? $env(R9_DURABILITY_FOSSIL_PATH) : "#S/sdF1/data"}]
+set MOUNT_PATH [expr {[info exists env(R9_DURABILITY_MOUNT_PATH)] ? $env(R9_DURABILITY_MOUNT_PATH) : "/mnt"}]
+set FSTEST [expr {[info exists env(R9_FSTEST)] ? $env(R9_FSTEST) : "/amd64/bin/fstest"}]
+set BIN [file dirname $FSTEST]
+
+if {$leg eq "writeback"} {
+    set cache_mode {a flush after every write}
+    set config_wce off
+    set drive_cache writeback
+} else {
+    set cache_mode {write-through}
+    set config_wce on
+    set drive_cache writethrough
+}
+if {[info exists env(R9_DURABILITY_BIND_RE)] && $env(R9_DURABILITY_BIND_RE) ne ""} {
+    set bind_unit0 $env(R9_DURABILITY_BIND_RE)
+    set bind_unit1 $env(R9_DURABILITY_BIND_RE)
+} else {
+    set bind_unit0 "#S/sdF0: virtio-blk: \[^\r\n\]*$cache_mode"
+    set bind_unit1 "#S/sdF1: virtio-blk: \[^\r\n\]*$cache_mode"
+}
+set feature_re [expr {[info exists env(R9_DURABILITY_FEATURE_RE)] && $env(R9_DURABILITY_FEATURE_RE) ne "" ? $env(R9_DURABILITY_FEATURE_RE) : {virtio-blk:[^\r\n]*(offered|negotiated)[^\r\n]*(CONFIG_WCE|FLUSH)|virtio-blk:[^\r\n]*(CONFIG_WCE|FLUSH)[^\r\n]*(offered|negotiated)}}]
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+    set timeout 5
+    expect {
+        eof {}
+        timeout {}
+    }
+    catch { wait }
+}
+
+proc fail {name why} {
+    puts stderr "durability-powerfail: FAIL ($name): $why"
+    cleanup
+    exit 1
+}
+
+proc stage {name re} {
+    expect {
+        -re $re { puts stderr "durability-powerfail: stage ok — $name" }
+        -re {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception from EL1|Unhandled interrupt|unhandled IRQ|pushword but no argv|init: (?:exec error|sleeping because exec failed)[^\r\n]*|device does not implement|not implement|bad fd|bad user buffer} {
+            fail $name "kernel fault/panic or unsupported-path refusal appeared"
+        }
+        eof { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+proc send_line {line} {
+    after 150
+    send -- $line
+    send -- "\r"
+}
+
+proc cut_pattern {cut} {
+    switch -- $cut {
+        before-temp-data-flush {
+            return {fstest: durability-cutpoint before-temp-data-flush|fstest: durability-probe start}
+        }
+        after-temp-flush-before-rename {
+            return {fstest: durability-barrier (?:temp-data|temp-data-barrier|temp-flushed)|fstest: durability-cutpoint after-temp-flush-before-rename}
+        }
+        after-rename-before-parent-sync {
+            return {fstest: durability-cutpoint after-rename-before-parent-sync}
+        }
+        after-parent-sync {
+            return {fstest: durability-barrier (?:rename-parent|rename-parent-barrier|parent-synced)|fstest: durability-cutpoint after-parent-sync}
+        }
+        before-intent {
+            return {fstest: durability-cutpoint before-intent}
+        }
+        after-intent-before-effect {
+            return {fstest: durability-barrier (?:intent|intent-durable)|fstest: durability-cutpoint after-intent-before-effect}
+        }
+        after-effect-before-reply {
+            return {fstest: durability-cutpoint after-effect-before-reply}
+        }
+        after-reply-before-response {
+            return {fstest: durability-barrier (?:reply|reply-durable)|fstest: durability-cutpoint after-reply-before-response}
+        }
+    }
+    return {fstest: durability-cutpoint $cut}
+}
+
+exec rm -f $env(R9_DURABILITY_LOG)
+
+set device_extra ""
+if {$config_wce eq "off"} {
+    set device_extra ",config-wce=off"
+}
+set disk_args [list \
+    -drive "if=none,file=$env(R9_DURABILITY_RAW_IMAGE),format=raw,id=dur0,cache=$drive_cache" \
+    -device "virtio-blk-pci-non-transitional,drive=dur0,addr=0x3$device_extra" \
+    -drive "if=none,file=$env(R9_DURABILITY_FOSSIL_IMAGE),format=raw,id=dur1,cache=$drive_cache" \
+    -device "virtio-blk-pci-non-transitional,drive=dur1,addr=0x4$device_extra"]
+
+if {[info exists env(R9_ISO)] && $env(R9_ISO) ne ""} {
+    spawn $QEMU -M $MACHINE -cpu $CPU -smp 2 -m $MEM -accel $ACCEL \
+        -cdrom $env(R9_ISO) {*}$disk_args -nographic -name $TAG
+} else {
+    spawn $QEMU -M $MACHINE -cpu $CPU -smp 2 -m $MEM -accel $ACCEL \
+        -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
+        -device loader,file=$env(R9_INITRD),addr=0x48000000 \
+        {*}$disk_args -nographic -name $TAG
+}
+set spawn_pid [exp_pid]
+match_max 524288
+log_file $env(R9_DURABILITY_LOG)
+
+stage banner {r9 from the Internet}
+stage prompt {% }
+log_file
+set f [open $env(R9_DURABILITY_LOG) r]
+fconfigure $f -translation binary
+set boot_capture [read $f]
+close $f
+log_file $env(R9_DURABILITY_LOG)
+foreach {name re} [list bind-unit0 $bind_unit0 bind-unit1 $bind_unit1 cache-features $feature_re] {
+    if {![regexp -- $re $boot_capture]} {
+        fail $name "driver log lacks the expected cache line/feature ($re)"
+    }
+    puts stderr "durability-powerfail: stage ok — $name"
+}
+
+# Every boot also proves the ordinary fstest path refuses durable sync on
+# ramfs; that pin is independent of the opt-in raw probe.
+send_line "$BIN/ramfs"
+stage ramfs-prompt {% }
+send_line "$FSTEST"
+stage fstest-ramfs-pass {fstest: PASS [0-9]+ checks}
+stage fstest-prompt {% }
+
+# Start/mount the Fossil filesystem.  The cut boot formats the fresh image;
+# the verify boot mounts the same image after the forced power cut.
+if {$phase eq "cut"} {
+    send_line "if(! $BIN/fossilsrv --dev '$FOSSIL_PATH' --format --budget 64 --post-srv fossil) echo DURABILITY-FOSSIL-FAIL"
+} else {
+    send_line "if(! $BIN/fossilsrv --dev '$FOSSIL_PATH' --budget 64 --post-srv fossil) echo DURABILITY-FOSSIL-FAIL"
+}
+expect {
+    -re {DURABILITY-FOSSIL-FAIL} { fail fossil-start "fossilsrv failed to post/format" }
+    -re {% } { puts stderr "durability-powerfail: stage ok — fossil-posted" }
+    -re {KERNEL PANIC|panicked at|bad fd|bad user buffer} { fail fossil-start "kernel fault starting fossilsrv" }
+    eof { fail fossil-start "qemu exited starting fossilsrv" }
+    timeout { fail fossil-start "timed out starting fossilsrv" }
+}
+send_line "if(! $BIN/mount -c /srv/fossil $MOUNT_PATH) echo DURABILITY-MOUNT-FAIL"
+expect {
+    -re {DURABILITY-MOUNT-FAIL} { fail mount "mounting the Fossil 9P service failed" }
+    -re {% } { puts stderr "durability-powerfail: stage ok — mount" }
+    -re {KERNEL PANIC|panicked at|bad fd|bad user buffer} { fail mount "kernel fault mounting Fossil" }
+    eof { fail mount "qemu exited mounting Fossil" }
+    timeout { fail mount "timed out mounting Fossil" }
+}
+
+if {$phase eq "cut"} {
+    send_line "$FSTEST --durability-probe '$RAW_PATH' $MOUNT_PATH"
+    set pat [cut_pattern $cut]
+    expect {
+        -re $pat {
+            puts stderr "durability-powerfail: cut ok — $cut at $leg marker (QEMU killed, no shutdown)"
+            cleanup
+            exit 0
+        }
+        -re {fstest: durability PASS [0-9]+} {
+            fail $cut "probe printed final PASS before the cut marker"
+        }
+        -re {fstest: FAIL[^\r\n]*|KERNEL PANIC|panicked at|bad fd|bad user buffer|device does not implement|not implement} {
+            fail $cut "probe refused or failed before the cut marker (capture: $env(R9_DURABILITY_LOG))"
+        }
+        eof { fail $cut "qemu exited before the cut marker" }
+        timeout { fail $cut "timed out waiting for cut marker ($pat)" }
+    }
+} else {
+    send_line "$FSTEST --durability-verify '$RAW_PATH' $MOUNT_PATH"
+    expect {
+        -re {fstest: durability-recover PASS [0-9]+} {
+            puts stderr "durability-powerfail: verify marker ok — $cut ($leg)"
+        }
+        -re {fstest: FAIL[^\r\n]*|KERNEL PANIC|panicked at|bad fd|bad user buffer|device does not implement|not implement} {
+            fail verify-$cut "independent reader refused/failed (capture: $env(R9_DURABILITY_LOG))"
+        }
+        eof { fail verify-$cut "qemu exited before recovery marker" }
+        timeout { fail verify-$cut "timed out waiting for durability-recover PASS" }
+    }
+    expect {
+        -re {process [0-9]+ exited: ""} {
+            puts stderr "durability-powerfail: stage ok — verify exit 0"
+        }
+        -re {process [0-9]+ exited: "[^"]+"} {
+            fail verify-$cut "verifier exited nonzero"
+        }
+        -re {KERNEL PANIC|panicked at|bad fd|bad user buffer} {
+            fail verify-$cut "kernel fault after recovery"
+        }
+        eof { fail verify-$cut "qemu exited before exit record" }
+        timeout { fail verify-$cut "timed out waiting for verifier exit" }
+    }
+    stage verify-prompt {% }
+    puts stderr "durability-powerfail: VERIFY PASS — $cut ($leg)"
+    cleanup
+    exit 0
+}
