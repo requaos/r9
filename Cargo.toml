@@ -5,6 +5,7 @@ members = ["aarch64", "x86_64", "port", "drivers", "riscv64", "xtask", "crypto",
 # roots; fossil consumes r9-rbac as a path dependency.
 exclude = [
     "sys/src/lib/r9-rbac",
+    "sys/src/lib/r9-domstate",
     "sys/src/lib/r9-roads",
     "sys/src/lib/r9-identity-store",
     "sys/src/lib/r9-identity-transport",

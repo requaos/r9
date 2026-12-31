@@ -399,3 +399,7 @@ Host test entry points include `cargo test --manifest-path sys/src/libstd_r9/exa
 - [Security architecture](security.md) — `RFNOLEGACY`, cleartext channel containment, certified identity, and unsafe-code boundaries.
 - [Virtualization and inference](virtualization-and-inference.md) — `#V`, `r9sl`, Wayland, and distributed inference boundaries.
 - [Minimega verification ledger](../minimega-experiments/VERIFICATION.md) — the pending cluster evidence class.
+
+## Plan 06-19 replicated migration records (host evidence)
+
+The canonical `R9DSMIG\0` codec and deterministic prepare/commit/abort state transitions (including session-version, fingerprint, node-incarnation, high-water, fencing, and retry checks) are implemented in `sys/src/lib/r9-domstate` and `sys/src/libstd_r9/examples/domstate/src/state.rs`. This is replicated transaction-record state only; certified `LIVE_SWAP` acceptance and live `migd` wiring remain `06-22` work.

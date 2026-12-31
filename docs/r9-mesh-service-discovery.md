@@ -267,3 +267,7 @@ Accordingly:
 - **Multi-hop:** relay/overlay behavior is host-tested at the state-machine/action level; full multi-hop shim forwarding is not claimed as live evidence.
 
 Supporting design rationale and the frozen contract are recorded in the [canonical mesh and RBAC contract](../.planning/CANONICAL-MESH-RBAC-CONTRACT.md) and [cutover execution record](../.planning/CANONICAL-MESH-RBAC-EXECUTION.md). The contract's beacon section resolves the prior beacon trust and admission questions; this page describes the resulting implementation.
+
+## Plan 06-19 discovery boundary (host evidence)
+
+`domstate` persists the authority-signed static membership endpoints and treats discovery/projection beacons as hints only; the service `DiscoveryState` in `sys/src/libstd_r9/examples/domstate/src/service.rs` keeps resolving persisted membership endpoints through a discovery outage. Authenticated service admission checks are modeled at the API boundary; the native daemon's live Noise/CRL listener wiring and four-VM witness gate remain explicitly unrun/unclaimed in plan `06-19`'s host stop.

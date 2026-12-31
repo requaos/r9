@@ -400,6 +400,12 @@ path = "/amd64/bin/discover"
 source = "rust"
 from = "target/std/x86_64/discover.elf"
 
+# Plan 06-19 (DIST-17/DIST-20): the replicated domstate service core.
+[[file]]
+path = "/amd64/bin/domstate"
+source = "rust"
+from = "target/std/x86_64/domstate.elf"
+
 # M5.4/M6.1: native mesh telemetry visualizer and live probe client.
 [[file]]
 path = "/amd64/bin/meshviz"

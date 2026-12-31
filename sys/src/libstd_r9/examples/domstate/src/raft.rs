@@ -966,11 +966,12 @@ impl<D: DurableBlockDevice, M: StateMachine> RaftNode<D, M> {
             bytes,
         )
         .map_err(storage_err)?;
+        let snapshot_digest = snapshot.digest;
         self.store.write_snapshot(snapshot).map_err(storage_err)?;
         let mut hard = self.store.hard_state().clone();
         hard.snapshot_index = hard.last_applied_index;
         hard.snapshot_term = entry.term;
-        hard.snapshot_hash = entry.entry_hash;
+        hard.snapshot_hash = snapshot_digest;
         self.store.persist_hard_state(hard).map_err(storage_err)?;
         let compact_through = self.store.hard_state().snapshot_index;
         self.store.compact_log(compact_through).map_err(storage_err)?;

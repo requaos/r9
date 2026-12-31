@@ -1,0 +1,6 @@
+#!/usr/bin/env expect -f
+# four-vm-domstate.expect — four-guest domstate service/client live gate scaffold (plan 06-19).
+# The host deterministic core/client is implemented; the live daemon listener and
+# four-guest authenticated provisioning fixture are not wired in this host stop.
+puts stderr "four-vm-domstate: live daemon transport/provisioning fixture not wired in plan 06-19 host stop"
+exit 2

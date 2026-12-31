@@ -12,6 +12,7 @@ publish = false
 [dependencies]
 crypto = { path = "../../../../../crypto" }
 venti = { path = "../../../../../venti" }
+r9-domstate = { path = "../../../lib/r9-domstate" }
 
 [profile.dev]
 panic = "abort"

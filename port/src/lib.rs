@@ -186,6 +186,8 @@ pub mod union;
 pub mod ring;
 #[forbid(unsafe_code)]
 pub mod proclog;
+#[forbid(unsafe_code)]
+pub mod domain_quota;
 #[forbid(unsafe_code)] pub mod devvirtioport;
 
 // Test arenas need raw pointers outside `allocator`'s unsafe-code ban.

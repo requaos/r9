@@ -627,3 +627,7 @@ cargo test --manifest-path sys/src/libstd_r9/examples/cpusrv/Cargo.toml
 cargo test --manifest-path sys/src/libstd_r9/examples/meshsession/Cargo.toml
 cargo test --manifest-path sys/src/libstd_r9/examples/nettools/Cargo.toml --test rexec_parity
 ```
+
+## Plan 06-19 implementation seam (host evidence)
+
+The serving-node quota client seam and canonical replicated allowance/session/journal/migration records now exist in `sys/src/lib/r9-domstate` and `port/src/domain_quota.rs`, with a deterministic `domstate` state machine in `sys/src/libstd_r9/examples/domstate/src/state.rs`. Local checkpoints charge the full uncheckpointed spend window on recovery; request admission still uses the existing kernel quota table until plan `06-20` switches the charge path. No live three-replica quota evidence is claimed by this host-only seam.

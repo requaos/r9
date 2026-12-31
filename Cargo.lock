@@ -644,6 +644,7 @@ dependencies = [
  "crypto",
  "ds",
  "miniz_oxide",
+ "r9-domstate",
  "r9-identity-store",
  "r9-identity-transport",
  "r9-rbac",
@@ -673,6 +674,14 @@ dependencies = [
 [[package]]
 name = "r9-desktop-config"
 version = "0.1.0"
+
+[[package]]
+name = "r9-domstate"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+]
 
 [[package]]
 name = "r9-identity-store"

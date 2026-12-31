@@ -17,6 +17,8 @@ pub mod raft;
 pub mod snapshot;
 pub mod storage;
 pub mod transport;
+pub mod state;
+pub mod service;
 
 pub type Id = [u8; 16];
 pub type Hash = [u8; 32];
