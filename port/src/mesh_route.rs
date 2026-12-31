@@ -706,6 +706,9 @@ impl RouteTable {
         if self.outstanding.is_busy(key.key_id()) {
             return Err(RouteSealError::StreamBusy);
         }
+        if !self.affinity.contains_key(&key) && self.outstanding.len() >= ROUTE_AFFINITY_MAX {
+            return Err(RouteSealError::StreamBusy);
+        }
         self.select_route(Some(key), now).ok_or(RouteSealError::NoHealthyRoute)
     }
 
