@@ -39,6 +39,7 @@ pub const USER_CORES: &[&str] = &[
     "exportfs",
     "factotum",
     "domctl",
+    "domstate",
     "beacon",
     "discover",
     "enrollsrv",
@@ -57,7 +58,7 @@ pub const USER_CORES: &[&str] = &[
 ];
 
 /// Standalone userland crates whose integration-test suites are registered deliberately.
-pub const USER_INTEGRATION_SUITES: &[&str] = &["meshviz", "r9-infer"];
+pub const USER_INTEGRATION_SUITES: &[&str] = &["meshviz", "r9-infer", "domstate"];
 
 /// Track M's Rust crates, each in the `tools/r9term/` workspace.
 pub const TRACK_M_CORES: &[&str] =
@@ -94,7 +95,7 @@ pub const CORE_SECONDS_LIMIT: f64 = 1.0;
 
 /// Measured exceptions for unit-test suites, keyed by core. Discover's exhaustive
 /// canonical-frame bit-flip test performs thousands of Ed25519 verifications.
-const TEST_SECONDS_OVERRIDES: &[(&str, f64)] = &[("discover", 2.0)];
+const TEST_SECONDS_OVERRIDES: &[(&str, f64)] = &[("discover", 2.0), ("domstate", 2.0)];
 const E2E_SECONDS_LIMIT: f64 = 30.0;
 
 /// What one command of the leg is.
@@ -438,7 +439,7 @@ mod tests {
                     assert_eq!(&shell.args[..3], ["build", "--bin", core], "{core}: its shell")
                 }
                 None => assert!(
-                    ["cmdlib", "r9-9p", "r9-plumb", "factotum", "meshsession"].contains(core)
+                    ["cmdlib", "r9-9p", "r9-plumb", "factotum", "meshsession", "domstate"].contains(core)
                         || [CAT, ECHO, LS, BIND, MOUNT, RC].contains(core),
                     "{core}: a library alone or r9-only shell has no host shell"
                 ),
@@ -466,6 +467,7 @@ mod tests {
                 "exportfs",
                 "factotum",
                 "domctl",
+                "domstate",
                 "beacon",
                 "discover",
                 "enrollsrv",
@@ -505,7 +507,7 @@ mod tests {
                 "plumb"
             ][..]
         );
-        assert_eq!(USER_INTEGRATION_SUITES, &["meshviz", "r9-infer"][..]);
+        assert_eq!(USER_INTEGRATION_SUITES, &["meshviz", "r9-infer", "domstate"][..]);
         assert_eq!(
             TRACK_M_CORES,
             &["r9term-proto", "r9term-draw", "r9term-vfs", "r9term-android-ffi"][..]

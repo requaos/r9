@@ -1,0 +1,20 @@
+[package]
+name = "domstate"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace — never a member of the kernel workspace.
+# Host unit tests run via `cargo xtask test-user`; this core has no r9 ELF64
+# shell in plan 06-18 (daemon staging belongs to 06-19).
+[workspace]
+
+[dependencies]
+crypto = { path = "../../../../../crypto" }
+venti = { path = "../../../../../venti" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"

@@ -1,0 +1,1483 @@
+=== 06-18 RED capture: 2026-12-31T17:52:10Z ===
+=== cargo test --manifest-path sys/src/libstd_r9/examples/domstate/Cargo.toml --test raft_core
+    Updating crates.io index
+     Locking 51 packages to latest Rust 1.95.0-nightly compatible versions
+      Adding blake3 v1.8.7 (available: v1.8.9)
+      Adding curve25519-dalek v4.1.2 (available: v4.1.4)
+      Adding ed25519-dalek v2.1.1 (available: v2.2.0)
+      Adding generic-array v0.14.7 (available: v0.14.9)
+      Adding sha2 v0.11.1 (available: v0.11.3)
+   Compiling typenum v1.20.1
+   Compiling version_check v0.9.5
+   Compiling proc-macro2 v1.0.113
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling cfg-if v1.0.5
+   Compiling libc v0.2.192
+   Compiling semver v1.0.28
+   Compiling platforms v3.12.0
+   Compiling cmov v0.5.4
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.18
+   Compiling subtle v2.6.1
+   Compiling cpufeatures v0.3.2
+   Compiling signature v2.2.0
+   Compiling rand_core v0.6.4
+   Compiling constant_time_eq v0.4.2
+   Compiling arrayvec v0.7.9
+   Compiling ds v0.1.0 (/Users/neilskinner/code/r9/ds)
+   Compiling ctutils v0.4.9
+   Compiling cc v1.16.0
+   Compiling rustc_version v0.4.1
+   Compiling ed25519 v2.2.3
+   Compiling structured-zstd v0.4.4
+   Compiling generic-array v0.14.7
+   Compiling curve25519-dalek v4.1.2
+   Compiling hybrid-array v0.4.16
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.3
+   Compiling inout v0.2.6
+   Compiling blake3 v1.8.7
+   Compiling digest v0.11.3
+   Compiling cipher v0.5.3
+   Compiling cpufeatures v0.2.17
+   Compiling hmac v0.13.0
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling chacha20 v0.10.2
+   Compiling sha2 v0.11.1
+   Compiling hkdf v0.13.0
+   Compiling syn v2.0.119
+   Compiling digest v0.10.7
+   Compiling sha2 v0.10.9
+   Compiling zeroize_derive v1.5.0
+   Compiling zeroize v1.9.2
+   Compiling ed25519-dalek v2.1.1
+   Compiling x25519-dalek v2.0.1
+   Compiling crypto v0.1.0 (/Users/neilskinner/code/r9/crypto)
+   Compiling venti v0.1.0 (/Users/neilskinner/code/r9/venti)
+   Compiling domstate v0.1.0 (/Users/neilskinner/code/r9/sys/src/libstd_r9/examples/domstate)
+error[E0432]: unresolved import `domstate::machine`
+ --> tests/common/mod.rs:8:15
+  |
+8 | use domstate::machine::StateMachine;
+  |               ^^^^^^^ could not find `machine` in `domstate`
+
+error[E0432]: unresolved import `domstate::membership`
+ --> tests/common/mod.rs:9:15
+  |
+9 | use domstate::membership::{
+  |               ^^^^^^^^^^ could not find `membership` in `domstate`
+
+error[E0432]: unresolved import `domstate::raft`
+  --> tests/common/mod.rs:12:15
+   |
+12 | use domstate::raft::{RaftNode, Role};
+   |               ^^^^ could not find `raft` in `domstate`
+
+error[E0432]: unresolved import `domstate::storage`
+  --> tests/common/mod.rs:13:15
+   |
+13 | use domstate::storage::{BlockDevice, ConsensusStore, DevError, DurableBlockDevice, DurabilityCapability};
+   |               ^^^^^^^ could not find `storage` in `domstate`
+
+error[E0432]: unresolved import `domstate::transport`
+  --> tests/common/mod.rs:14:15
+   |
+14 | use domstate::transport::{AuthenticatedMessage, RaftMessage, Transport};
+   |               ^^^^^^^^^ could not find `transport` in `domstate`
+
+error[E0432]: unresolved imports `domstate::Id`, `domstate::Result`
+  --> tests/common/mod.rs:15:16
+   |
+15 | use domstate::{Id, Result};
+   |                ^^  ^^^^^^ no `Result` in the root
+   |                |
+   |                no `Id` in the root
+   |
+   = help: consider importing one of these items instead:
+           std::fmt::Result
+           std::io::Result
+           std::result::Result
+           std::thread::Result
+           core::fmt::Result
+           core::result::Result
+           crypto::Result
+
+error[E0432]: unresolved import `domstate::codec`
+ --> tests/raft_core.rs:6:15
+  |
+6 | use domstate::codec::{HardState, HARD_STATE_LEN};
+  |               ^^^^^ could not find `codec` in `domstate`
+
+error[E0432]: unresolved import `domstate::membership`
+ --> tests/raft_core.rs:7:15
+  |
+7 | use domstate::membership::{
+  |               ^^^^^^^^^^ could not find `membership` in `domstate`
+
+error[E0432]: unresolved import `domstate::log`
+  --> tests/raft_core.rs:10:15
+   |
+10 | use domstate::log::{validate_log_chain, EntryKind, LogEntry, MAX_LOG_PAYLOAD};
+   |               ^^^ could not find `log` in `domstate`
+
+error[E0432]: unresolved import `domstate::machine`
+  --> tests/raft_core.rs:11:15
+   |
+11 | use domstate::machine::{ReplyCache, StateMachine};
+   |               ^^^^^^^ could not find `machine` in `domstate`
+
+error[E0432]: unresolved import `domstate::raft`
+  --> tests/raft_core.rs:12:15
+   |
+12 | use domstate::raft::{
+   |               ^^^^ could not find `raft` in `domstate`
+
+error[E0432]: unresolved import `domstate::snapshot`
+  --> tests/raft_core.rs:16:15
+   |
+16 | use domstate::snapshot::{Snapshot, MAX_LIVE_STATE, MAX_STATE_PAYLOAD};
+   |               ^^^^^^^^ could not find `snapshot` in `domstate`
+
+error[E0432]: unresolved import `domstate::storage`
+  --> tests/raft_core.rs:17:15
+   |
+17 | use domstate::storage::{
+   |               ^^^^^^^ could not find `storage` in `domstate`
+
+error[E0432]: unresolved import `domstate::transport`
+  --> tests/raft_core.rs:20:15
+   |
+20 | use domstate::transport::{AuthenticatedMessage, Transport};
+   |               ^^^^^^^^^ could not find `transport` in `domstate`
+
+error[E0432]: unresolved imports `domstate::Id`, `domstate::ZERO_HASH`, `domstate::ZERO_ID`
+  --> tests/raft_core.rs:21:16
+   |
+21 | use domstate::{Id, ZERO_HASH, ZERO_ID};
+   |                ^^  ^^^^^^^^^  ^^^^^^^ no `ZERO_ID` in the root
+   |                |   |
+   |                |   no `ZERO_HASH` in the root
+   |                no `Id` in the root
+
+error[E0432]: unresolved import `domstate::storage`
+   --> tests/raft_core.rs:242:15
+    |
+242 | use domstate::storage::WriteThroughDeviceForTest;
+    |               ^^^^^^^ could not find `storage` in `domstate`
+
+error[E0432]: unresolved import `domstate::storage`
+   --> tests/raft_core.rs:820:15
+    |
+820 | use domstate::storage::WriteThroughDeviceForTest;
+    |               ^^^^^^^ could not find `storage` in `domstate`
+
+error[E0433]: failed to resolve: could not find `membership` in `domstate`
+   --> tests/common/mod.rs:289:27
+    |
+289 |     endpoints: [domstate::membership::Endpoint; 3],
+    |                           ^^^^^^^^^^ could not find `membership` in `domstate`
+
+error[E0433]: failed to resolve: could not find `raft` in `domstate`
+   --> tests/common/mod.rs:751:27
+    |
+751 |     ) -> Result<domstate::raft::ProposalOutcome> {
+    |                           ^^^^ could not find `raft` in `domstate`
+
+error[E0433]: failed to resolve: could not find `raft` in `domstate`
+   --> tests/common/mod.rs:756:37
+    |
+756 |                 return Ok(domstate::raft::ProposalOutcome::Applied {
+    |                                     ^^^^ could not find `raft` in `domstate`
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:102:32
+    |
+102 |             _ => Err(domstate::Error::new("json: unexpected token")),
+    |                                ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+102 -             _ => Err(domstate::Error::new("json: unexpected token")),
+102 +             _ => Err(Error::new("json: unexpected token")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:107:34
+    |
+107 |             return Err(domstate::Error::new("json: expected literal"));
+    |                                  ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+107 -             return Err(domstate::Error::new("json: expected literal"));
+107 +             return Err(Error::new("json: expected literal"));
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:124:38
+    |
+124 |                 return Err(domstate::Error::new("json: expected colon"));
+    |                                      ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+124 -                 return Err(domstate::Error::new("json: expected colon"));
+124 +                 return Err(Error::new("json: expected colon"));
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:132:43
+    |
+132 |                 _ => return Err(domstate::Error::new("json: expected comma or brace")),
+    |                                           ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+132 -                 _ => return Err(domstate::Error::new("json: expected comma or brace")),
+132 +                 _ => return Err(Error::new("json: expected comma or brace")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:150:43
+    |
+150 |                 _ => return Err(domstate::Error::new("json: expected comma or bracket")),
+    |                                           ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+150 -                 _ => return Err(domstate::Error::new("json: expected comma or bracket")),
+150 +                 _ => return Err(Error::new("json: expected comma or bracket")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:156:34
+    |
+156 |             return Err(domstate::Error::new("json: expected string"));
+    |                                  ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+156 -             return Err(domstate::Error::new("json: expected string"));
+156 +             return Err(Error::new("json: expected string"));
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:182:63
+    |
+182 | ...                   _ => return Err(domstate::Error::new("json: bad unicode escape")),
+    |                                                 ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+182 -                                     _ => return Err(domstate::Error::new("json: bad unicode escape")),
+182 +                                     _ => return Err(Error::new("json: bad unicode escape")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:186:75
+    |
+186 | ...                   out.push(char::from_u32(code).ok_or(domstate::Error::new("json: bad unicode"))?);
+    |                                                                     ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+186 -                             out.push(char::from_u32(code).ok_or(domstate::Error::new("json: bad unicode"))?);
+186 +                             out.push(char::from_u32(code).ok_or(Error::new("json: bad unicode"))?);
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:188:51
+    |
+188 |                         _ => return Err(domstate::Error::new("json: bad escape")),
+    |                                                   ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+188 -                         _ => return Err(domstate::Error::new("json: bad escape")),
+188 +                         _ => return Err(Error::new("json: bad escape")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:191:43
+    |
+191 |                 0 => return Err(domstate::Error::new("json: unterminated string")),
+    |                                           ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+191 -                 0 => return Err(domstate::Error::new("json: unterminated string")),
+191 +                 0 => return Err(Error::new("json: unterminated string")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:205:36
+    |
+205 |             .map_err(|_| domstate::Error::new("json: bad number"))?;
+    |                                    ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+205 -             .map_err(|_| domstate::Error::new("json: bad number"))?;
+205 +             .map_err(|_| Error::new("json: bad number"))?;
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:206:59
+    |
+206 |         let n = text.parse::<i64>().map_err(|_| domstate::Error::new("json: number overflow"))?;
+    |                                                           ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+206 -         let n = text.parse::<i64>().map_err(|_| domstate::Error::new("json: number overflow"))?;
+206 +         let n = text.parse::<i64>().map_err(|_| Error::new("json: number overflow"))?;
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:604:34
+    |
+604 |             return Err(domstate::Error::new("test machine: bad snapshot"));
+    |                                  ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+604 -             return Err(domstate::Error::new("test machine: bad snapshot"));
+604 +             return Err(Error::new("test machine: bad snapshot"));
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:743:23
+    |
+743 |         Err(domstate::Error::new("cluster: no leader elected"))
+    |                       ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+743 -         Err(domstate::Error::new("cluster: no leader elected"))
+743 +         Err(Error::new("cluster: no leader elected"))
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:764:23
+    |
+764 |         Err(domstate::Error::new("cluster: command not committed"))
+    |                       ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+764 -         Err(domstate::Error::new("cluster: command not committed"))
+764 +         Err(Error::new("cluster: command not committed"))
+    |
+
+error[E0425]: cannot find type `Result` in crate `domstate`
+  --> tests/raft_core.rs:23:32
+   |
+23 | fn can_error(result: domstate::Result<impl std::fmt::Debug>) -> String {
+   |                                ^^^^^^ not found in `domstate`
+   |
+help: consider importing one of these items
+   |
+ 3 + use std::fmt::Result;
+   |
+ 3 + use std::io::Result;
+   |
+ 3 + use std::result::Result;
+   |
+ 3 + use std::thread::Result;
+   |
+   = and 3 other candidates
+help: if you import `Result`, refer to it directly
+   |
+23 - fn can_error(result: domstate::Result<impl std::fmt::Debug>) -> String {
+23 + fn can_error(result: Result<impl std::fmt::Debug>) -> String {
+   |
+
+error[E0422]: cannot find struct, variant or union type `RootPin` in this scope
+  --> tests/raft_core.rs:70:24
+   |
+70 |     let wrong_domain = RootPin { domain: crypto::identity::Domain([0xaa; 16]), ..pin };
+   |                        ^^^^^^^ not found in this scope
+   |
+help: consider importing this struct
+   |
+ 3 + use crypto::identity::RootPin;
+   |
+
+error[E0425]: cannot find type `Result` in crate `domstate`
+   --> tests/raft_core.rs:231:16
+    |
+231 | ) -> domstate::Result<()> {
+    |                ^^^^^^ not found in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::fmt::Result;
+    |
+  3 + use std::io::Result;
+    |
+  3 + use std::result::Result;
+    |
+  3 + use std::thread::Result;
+    |
+    = and 3 other candidates
+help: if you import `Result`, refer to it directly
+    |
+231 - ) -> domstate::Result<()> {
+231 + ) -> Result<()> {
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/raft_core.rs:235:30
+    |
+235 |         return Err(domstate::Error::new("invalid message: config_digest"));
+    |                              ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+235 -         return Err(domstate::Error::new("invalid message: config_digest"));
+235 +         return Err(Error::new("invalid message: config_digest"));
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/raft_core.rs:239:19
+    |
+239 |     Err(domstate::Error::new("invalid message"))
+    |                   ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+239 -     Err(domstate::Error::new("invalid message"))
+239 +     Err(Error::new("invalid message"))
+    |
+
+warning: unused import: `std::collections::BTreeMap`
+ --> tests/raft_core.rs:3:5
+  |
+3 | use std::collections::BTreeMap;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+Some errors have detailed explanations: E0422, E0425, E0432, E0433.
+For more information about an error, try `rustc --explain E0422`.
+warning: `domstate` (test "raft_core") generated 1 warning
+error: could not compile `domstate` (test "raft_core") due to 40 previous errors; 1 warning emitted
+=== cargo test --manifest-path sys/src/libstd_r9/examples/domstate/Cargo.toml --test raft_durability
+   Compiling domstate v0.1.0 (/Users/neilskinner/code/r9/sys/src/libstd_r9/examples/domstate)
+error[E0432]: unresolved import `domstate::machine`
+ --> tests/common/mod.rs:8:15
+  |
+8 | use domstate::machine::StateMachine;
+  |               ^^^^^^^ could not find `machine` in `domstate`
+
+error[E0432]: unresolved import `domstate::membership`
+ --> tests/common/mod.rs:9:15
+  |
+9 | use domstate::membership::{
+  |               ^^^^^^^^^^ could not find `membership` in `domstate`
+
+error[E0432]: unresolved import `domstate::raft`
+  --> tests/common/mod.rs:12:15
+   |
+12 | use domstate::raft::{RaftNode, Role};
+   |               ^^^^ could not find `raft` in `domstate`
+
+error[E0432]: unresolved import `domstate::storage`
+  --> tests/common/mod.rs:13:15
+   |
+13 | use domstate::storage::{BlockDevice, ConsensusStore, DevError, DurableBlockDevice, DurabilityCapability};
+   |               ^^^^^^^ could not find `storage` in `domstate`
+
+error[E0432]: unresolved import `domstate::transport`
+  --> tests/common/mod.rs:14:15
+   |
+14 | use domstate::transport::{AuthenticatedMessage, RaftMessage, Transport};
+   |               ^^^^^^^^^ could not find `transport` in `domstate`
+
+error[E0432]: unresolved imports `domstate::Id`, `domstate::Result`
+  --> tests/common/mod.rs:15:16
+   |
+15 | use domstate::{Id, Result};
+   |                ^^  ^^^^^^ no `Result` in the root
+   |                |
+   |                no `Id` in the root
+   |
+   = help: consider importing one of these items instead:
+           std::fmt::Result
+           std::io::Result
+           std::result::Result
+           std::thread::Result
+           core::fmt::Result
+           core::result::Result
+           crypto::Result
+
+error[E0433]: failed to resolve: could not find `membership` in `domstate`
+   --> tests/common/mod.rs:289:27
+    |
+289 |     endpoints: [domstate::membership::Endpoint; 3],
+    |                           ^^^^^^^^^^ could not find `membership` in `domstate`
+
+error[E0433]: failed to resolve: could not find `raft` in `domstate`
+   --> tests/common/mod.rs:751:27
+    |
+751 |     ) -> Result<domstate::raft::ProposalOutcome> {
+    |                           ^^^^ could not find `raft` in `domstate`
+
+error[E0433]: failed to resolve: could not find `raft` in `domstate`
+   --> tests/common/mod.rs:756:37
+    |
+756 |                 return Ok(domstate::raft::ProposalOutcome::Applied {
+    |                                     ^^^^ could not find `raft` in `domstate`
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:102:32
+    |
+102 |             _ => Err(domstate::Error::new("json: unexpected token")),
+    |                                ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+102 -             _ => Err(domstate::Error::new("json: unexpected token")),
+102 +             _ => Err(Error::new("json: unexpected token")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:107:34
+    |
+107 |             return Err(domstate::Error::new("json: expected literal"));
+    |                                  ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+107 -             return Err(domstate::Error::new("json: expected literal"));
+107 +             return Err(Error::new("json: expected literal"));
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:124:38
+    |
+124 |                 return Err(domstate::Error::new("json: expected colon"));
+    |                                      ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+124 -                 return Err(domstate::Error::new("json: expected colon"));
+124 +                 return Err(Error::new("json: expected colon"));
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:132:43
+    |
+132 |                 _ => return Err(domstate::Error::new("json: expected comma or brace")),
+    |                                           ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+132 -                 _ => return Err(domstate::Error::new("json: expected comma or brace")),
+132 +                 _ => return Err(Error::new("json: expected comma or brace")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:150:43
+    |
+150 |                 _ => return Err(domstate::Error::new("json: expected comma or bracket")),
+    |                                           ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+150 -                 _ => return Err(domstate::Error::new("json: expected comma or bracket")),
+150 +                 _ => return Err(Error::new("json: expected comma or bracket")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:156:34
+    |
+156 |             return Err(domstate::Error::new("json: expected string"));
+    |                                  ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+156 -             return Err(domstate::Error::new("json: expected string"));
+156 +             return Err(Error::new("json: expected string"));
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:182:63
+    |
+182 | ...                   _ => return Err(domstate::Error::new("json: bad unicode escape")),
+    |                                                 ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+182 -                                     _ => return Err(domstate::Error::new("json: bad unicode escape")),
+182 +                                     _ => return Err(Error::new("json: bad unicode escape")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:186:75
+    |
+186 | ...                   out.push(char::from_u32(code).ok_or(domstate::Error::new("json: bad unicode"))?);
+    |                                                                     ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+186 -                             out.push(char::from_u32(code).ok_or(domstate::Error::new("json: bad unicode"))?);
+186 +                             out.push(char::from_u32(code).ok_or(Error::new("json: bad unicode"))?);
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:188:51
+    |
+188 |                         _ => return Err(domstate::Error::new("json: bad escape")),
+    |                                                   ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+188 -                         _ => return Err(domstate::Error::new("json: bad escape")),
+188 +                         _ => return Err(Error::new("json: bad escape")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:191:43
+    |
+191 |                 0 => return Err(domstate::Error::new("json: unterminated string")),
+    |                                           ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+191 -                 0 => return Err(domstate::Error::new("json: unterminated string")),
+191 +                 0 => return Err(Error::new("json: unterminated string")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:205:36
+    |
+205 |             .map_err(|_| domstate::Error::new("json: bad number"))?;
+    |                                    ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+205 -             .map_err(|_| domstate::Error::new("json: bad number"))?;
+205 +             .map_err(|_| Error::new("json: bad number"))?;
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:206:59
+    |
+206 |         let n = text.parse::<i64>().map_err(|_| domstate::Error::new("json: number overflow"))?;
+    |                                                           ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+206 -         let n = text.parse::<i64>().map_err(|_| domstate::Error::new("json: number overflow"))?;
+206 +         let n = text.parse::<i64>().map_err(|_| Error::new("json: number overflow"))?;
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:604:34
+    |
+604 |             return Err(domstate::Error::new("test machine: bad snapshot"));
+    |                                  ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+604 -             return Err(domstate::Error::new("test machine: bad snapshot"));
+604 +             return Err(Error::new("test machine: bad snapshot"));
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:743:23
+    |
+743 |         Err(domstate::Error::new("cluster: no leader elected"))
+    |                       ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+743 -         Err(domstate::Error::new("cluster: no leader elected"))
+743 +         Err(Error::new("cluster: no leader elected"))
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:764:23
+    |
+764 |         Err(domstate::Error::new("cluster: command not committed"))
+    |                       ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+764 -         Err(domstate::Error::new("cluster: command not committed"))
+764 +         Err(Error::new("cluster: command not committed"))
+    |
+
+Some errors have detailed explanations: E0432, E0433.
+For more information about an error, try `rustc --explain E0432`.
+error: could not compile `domstate` (test "raft_durability") due to 24 previous errors
+=== cargo test --manifest-path sys/src/libstd_r9/examples/domstate/Cargo.toml --test raft_deterministic
+   Compiling domstate v0.1.0 (/Users/neilskinner/code/r9/sys/src/libstd_r9/examples/domstate)
+error[E0432]: unresolved import `domstate::machine`
+ --> tests/common/mod.rs:8:15
+  |
+8 | use domstate::machine::StateMachine;
+  |               ^^^^^^^ could not find `machine` in `domstate`
+
+error[E0432]: unresolved import `domstate::membership`
+ --> tests/common/mod.rs:9:15
+  |
+9 | use domstate::membership::{
+  |               ^^^^^^^^^^ could not find `membership` in `domstate`
+
+error[E0432]: unresolved import `domstate::raft`
+  --> tests/common/mod.rs:12:15
+   |
+12 | use domstate::raft::{RaftNode, Role};
+   |               ^^^^ could not find `raft` in `domstate`
+
+error[E0432]: unresolved import `domstate::storage`
+  --> tests/common/mod.rs:13:15
+   |
+13 | use domstate::storage::{BlockDevice, ConsensusStore, DevError, DurableBlockDevice, DurabilityCapability};
+   |               ^^^^^^^ could not find `storage` in `domstate`
+
+error[E0432]: unresolved import `domstate::transport`
+  --> tests/common/mod.rs:14:15
+   |
+14 | use domstate::transport::{AuthenticatedMessage, RaftMessage, Transport};
+   |               ^^^^^^^^^ could not find `transport` in `domstate`
+
+error[E0432]: unresolved imports `domstate::Id`, `domstate::Result`
+  --> tests/common/mod.rs:15:16
+   |
+15 | use domstate::{Id, Result};
+   |                ^^  ^^^^^^ no `Result` in the root
+   |                |
+   |                no `Id` in the root
+   |
+   = help: consider importing one of these items instead:
+           std::fmt::Result
+           std::io::Result
+           std::result::Result
+           std::thread::Result
+           core::fmt::Result
+           core::result::Result
+           crypto::Result
+
+error[E0433]: failed to resolve: could not find `membership` in `domstate`
+   --> tests/common/mod.rs:289:27
+    |
+289 |     endpoints: [domstate::membership::Endpoint; 3],
+    |                           ^^^^^^^^^^ could not find `membership` in `domstate`
+
+error[E0433]: failed to resolve: could not find `raft` in `domstate`
+   --> tests/common/mod.rs:751:27
+    |
+751 |     ) -> Result<domstate::raft::ProposalOutcome> {
+    |                           ^^^^ could not find `raft` in `domstate`
+
+error[E0433]: failed to resolve: could not find `raft` in `domstate`
+   --> tests/common/mod.rs:756:37
+    |
+756 |                 return Ok(domstate::raft::ProposalOutcome::Applied {
+    |                                     ^^^^ could not find `raft` in `domstate`
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:102:32
+    |
+102 |             _ => Err(domstate::Error::new("json: unexpected token")),
+    |                                ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+102 -             _ => Err(domstate::Error::new("json: unexpected token")),
+102 +             _ => Err(Error::new("json: unexpected token")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:107:34
+    |
+107 |             return Err(domstate::Error::new("json: expected literal"));
+    |                                  ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+107 -             return Err(domstate::Error::new("json: expected literal"));
+107 +             return Err(Error::new("json: expected literal"));
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:124:38
+    |
+124 |                 return Err(domstate::Error::new("json: expected colon"));
+    |                                      ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+124 -                 return Err(domstate::Error::new("json: expected colon"));
+124 +                 return Err(Error::new("json: expected colon"));
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:132:43
+    |
+132 |                 _ => return Err(domstate::Error::new("json: expected comma or brace")),
+    |                                           ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+132 -                 _ => return Err(domstate::Error::new("json: expected comma or brace")),
+132 +                 _ => return Err(Error::new("json: expected comma or brace")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:150:43
+    |
+150 |                 _ => return Err(domstate::Error::new("json: expected comma or bracket")),
+    |                                           ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+150 -                 _ => return Err(domstate::Error::new("json: expected comma or bracket")),
+150 +                 _ => return Err(Error::new("json: expected comma or bracket")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:156:34
+    |
+156 |             return Err(domstate::Error::new("json: expected string"));
+    |                                  ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+156 -             return Err(domstate::Error::new("json: expected string"));
+156 +             return Err(Error::new("json: expected string"));
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:182:63
+    |
+182 | ...                   _ => return Err(domstate::Error::new("json: bad unicode escape")),
+    |                                                 ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+182 -                                     _ => return Err(domstate::Error::new("json: bad unicode escape")),
+182 +                                     _ => return Err(Error::new("json: bad unicode escape")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:186:75
+    |
+186 | ...                   out.push(char::from_u32(code).ok_or(domstate::Error::new("json: bad unicode"))?);
+    |                                                                     ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+186 -                             out.push(char::from_u32(code).ok_or(domstate::Error::new("json: bad unicode"))?);
+186 +                             out.push(char::from_u32(code).ok_or(Error::new("json: bad unicode"))?);
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:188:51
+    |
+188 |                         _ => return Err(domstate::Error::new("json: bad escape")),
+    |                                                   ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+188 -                         _ => return Err(domstate::Error::new("json: bad escape")),
+188 +                         _ => return Err(Error::new("json: bad escape")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:191:43
+    |
+191 |                 0 => return Err(domstate::Error::new("json: unterminated string")),
+    |                                           ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+191 -                 0 => return Err(domstate::Error::new("json: unterminated string")),
+191 +                 0 => return Err(Error::new("json: unterminated string")),
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:205:36
+    |
+205 |             .map_err(|_| domstate::Error::new("json: bad number"))?;
+    |                                    ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+205 -             .map_err(|_| domstate::Error::new("json: bad number"))?;
+205 +             .map_err(|_| Error::new("json: bad number"))?;
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:206:59
+    |
+206 |         let n = text.parse::<i64>().map_err(|_| domstate::Error::new("json: number overflow"))?;
+    |                                                           ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+206 -         let n = text.parse::<i64>().map_err(|_| domstate::Error::new("json: number overflow"))?;
+206 +         let n = text.parse::<i64>().map_err(|_| Error::new("json: number overflow"))?;
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:604:34
+    |
+604 |             return Err(domstate::Error::new("test machine: bad snapshot"));
+    |                                  ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+604 -             return Err(domstate::Error::new("test machine: bad snapshot"));
+604 +             return Err(Error::new("test machine: bad snapshot"));
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:743:23
+    |
+743 |         Err(domstate::Error::new("cluster: no leader elected"))
+    |                       ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+743 -         Err(domstate::Error::new("cluster: no leader elected"))
+743 +         Err(Error::new("cluster: no leader elected"))
+    |
+
+error[E0433]: failed to resolve: could not find `Error` in `domstate`
+   --> tests/common/mod.rs:764:23
+    |
+764 |         Err(domstate::Error::new("cluster: command not committed"))
+    |                       ^^^^^ could not find `Error` in `domstate`
+    |
+help: consider importing one of these items
+    |
+  3 + use std::error::Error;
+    |
+  3 + use std::fmt::Error;
+    |
+  3 + use std::io::Error;
+    |
+  3 + use core::error::Error;
+    |
+    = and 4 other candidates
+help: if you import `Error`, refer to it directly
+    |
+764 -         Err(domstate::Error::new("cluster: command not committed"))
+764 +         Err(Error::new("cluster: command not committed"))
+    |
+
+Some errors have detailed explanations: E0432, E0433.
+For more information about an error, try `rustc --explain E0432`.
+error: could not compile `domstate` (test "raft_deterministic") due to 24 previous errors
