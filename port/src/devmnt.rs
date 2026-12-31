@@ -2009,6 +2009,7 @@ impl BurstDrainTarget for MntDrainTarget {
     }
 }
 
+const DEBUG_HISTORY_CAP: usize = 8;
 static WEDGE_DEBUG: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
@@ -2315,8 +2316,10 @@ impl Mnt {
             return;
         }
         let entry = slot.abandoned_entry(crate::clock::now_ms(), exit, error);
-        let mut abandoned = self.abandoned.lock(&node);
-        if abandoned.len() == 8 {
+        // Nested MCS acquisitions need distinct nodes.
+        let abandoned_node = LockNode::new();
+        let mut abandoned = self.abandoned.lock(&abandoned_node);
+        if abandoned.len() == DEBUG_HISTORY_CAP {
             abandoned.pop_front();
         }
         abandoned.push_back(entry);
@@ -3956,6 +3959,9 @@ impl Mnt {
         let node = LockNode::new();
         let mut points = self.mount_points.lock(&node);
         if !points.iter().any(|point| point == mount_point) {
+            if points.len() == DEBUG_HISTORY_CAP {
+                points.remove(0);
+            }
             points.push(mount_point.to_vec());
         }
     }
@@ -7311,6 +7317,17 @@ mod push_tests {
         }));
         mnt.dequeue(&slot, MntSlotExit::ReadFailed, "injected read failure");
         *DEQUEUE_AFTER_REMOVE.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn mount_point_history_is_bounded_and_keeps_the_latest() {
+        let mnt = session();
+        for index in 0..10 {
+            mnt.set_mount_point(format!("/mnt/{index}").as_bytes());
+        }
+        let snapshot = mnt.debug_snapshot();
+        assert_eq!(snapshot.mount_points.len(), 8);
+        assert!(snapshot.mount_points.iter().any(|point| point == b"/mnt/9"));
     }
 
     #[test]
