@@ -2599,7 +2599,11 @@ fn bind_one(
     let offered_hi = common.read32(virtio::CFG_DEVICE_FEATURE);
     let offered = (u64::from(offered_hi) << 32) | u64::from(offered_lo);
     let neg = (u64::from(negotiated.hi) << 32) | u64::from(negotiated.lo);
-    println!("virtio-blk: features offered {offered:#x} negotiated {neg:#x}");
+    println!(
+        "virtio-blk: features offered {offered:#x} negotiated {neg:#x} CONFIG_WCE {} FLUSH {}",
+        negotiated.has(virtio::VIRTIO_BLK_F_CONFIG_WCE),
+        negotiated.has(virtio::VIRTIO_BLK_F_FLUSH)
+    );
 
     let flush_after_write = blk_cache_policy(&negotiated)?;
     if negotiated.has(virtio::VIRTIO_BLK_F_CONFIG_WCE) && device.length < 33 {
