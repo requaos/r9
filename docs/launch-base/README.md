@@ -67,6 +67,7 @@ LB-4 (the family moves, then desktop.nix)  ◄───────────�
 
 ### The venue (`LB-3`)
 * Host-side Nix only, never an r9 option (the Rust-mirror rule does not reach it): `accel`, `cpu`, `smp`, `memory`, `firmware` (`bios` | `uefi` | `virt`), `gpu` (`none` | `2d` | `gl` | `venus`), `display`, `network`, `disks`, `qemuArgs`, `require` (today's `R9_REQUIRE`).
+* A single-guest plan may carry `domain = { enable = true; dom; user; uid; groups; clients = [ { role; name; user; uid; groups; } ]; }`: r9-vm mints the canonical mesh domain on the host (meshsetup create for the service account, the client invites, `driver-fixtures.sh stage`) and stages the protected-profile and publication fixtures into the node's image at `/mesh` (the image is rebuilt with them as `extraFiles` through `R9_VM_MESH_FIXTURES`); the node's activation reads `/mesh` for its certified services (the smoke-x64 cpu leg's certified `cpu serve`, seated as the service account with `cpusrv seat`).
 * Today's `R9_*` environment overrides set the same fields, so CI matrices keep working. The `boot-r9-<series>` app names are one-line aliases; CI job names and pass markers do not change.
 
 ---
