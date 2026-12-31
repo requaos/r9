@@ -65,13 +65,14 @@ fn fixture_state() -> MeshVizState {
 fn complete_fixture_scene_is_deterministic_ordered_and_presented_once() {
     let state = fixture_state();
     let (geometry, plan) = state.coverage_plan_for(viewport());
-    let (_, plan_again) = state.coverage_plan_for(viewport());
+    // A second state: the same state would answer from its cached plan.
+    let (_, plan_again) = fixture_state().coverage_plan_for(viewport());
     assert_eq!(plan, plan_again, "coverage plan must be deterministic");
     assert!(!plan.tiles.is_empty());
     assert!(plan.tiles.len() <= meshviz::layout::MAX_TILES_PER_GRAPH);
 
     let scene = state.build_scene();
-    let scene_again = state.build_scene();
+    let scene_again = fixture_state().build_scene();
     assert_eq!(scene, scene_again, "complete scene must be deterministic");
     assert_eq!(scene.oracle_digest(), scene_again.oracle_digest());
     assert!(scene.is_ordered());
@@ -246,4 +247,80 @@ fn synthetic_tile(base: &GeneratedTile, node: u32) -> GeneratedTile {
         mask,
         digest,
     }
+}
+
+/// What `coverage_plan_for` must answer whatever its cache holds: the plan
+/// built from the state's own requests, with no cache in the way.
+fn independent_plan(
+    state: &MeshVizState,
+    viewport: Rectangle,
+) -> meshviz::layout::GraphCoveragePlan {
+    use meshviz::layout::{EdgeCurveRequest, NodeMaskRequest, build_coverage_plan};
+
+    let (geometry, _) = state.coverage_plan_for(viewport);
+    let snapshot = state.layout_snapshot_for(geometry.canvas);
+    let curves: Vec<EdgeCurveRequest> = snapshot
+        .edges
+        .iter()
+        .map(|(key, edge)| EdgeCurveRequest {
+            key: *key,
+            curve: edge.curve,
+            halo: state.graph.edge(key).is_some_and(|sample| sample.halo_active()),
+            core_radius_px: 2,
+            halo_radius_px: 7,
+        })
+        .collect();
+    let nodes: Vec<NodeMaskRequest> = snapshot
+        .nodes
+        .iter()
+        .map(|(id, center)| NodeMaskRequest { id: *id, center: *center, radius_px: 5 })
+        .collect();
+    build_coverage_plan(&curves, &nodes, geometry.canvas)
+}
+
+#[test]
+fn a_reused_coverage_plan_is_always_the_one_the_state_calls_for() {
+    use meshviz::layout::{EDGE_FLAG_REKEYING, EdgeSample};
+
+    let mut state = fixture_state();
+    let viewports = [
+        viewport(),
+        Rectangle::from_coords(0, 0, 640, 480),
+        Rectangle::from_coords(-20, -20, 900, 700),
+    ];
+    for viewport in viewports {
+        for _ in 0..3 {
+            let (_, plan) = state.coverage_plan_for(viewport);
+            assert_eq!(plan, independent_plan(&state, viewport));
+        }
+    }
+
+    // A selection is no input of the plan.
+    let (_, before) = state.coverage_plan_for(viewport());
+    state.select_edge(state.graph.edges.keys().next().copied());
+    let (_, selected) = state.coverage_plan_for(viewport());
+    assert_eq!(selected, before);
+    assert_eq!(selected, independent_plan(&state, viewport()));
+
+    // Steps of the layout move the nodes: each frame's plan and scene are the state's.
+    for _ in 0..5 {
+        state.layout.step(&state.graph);
+        let (_, plan) = state.coverage_plan_for(viewport());
+        assert_eq!(plan, independent_plan(&state, viewport()));
+        assert_eq!(state.build_scene_for(viewport()), state.build_scene_for(viewport()));
+    }
+
+    // A new edge with its own flags.
+    let mut rekeying = EdgeSample::fixture(1, 9, 2, 4);
+    rekeying.flags = EDGE_FLAG_REKEYING;
+    state.insert_edge(rekeying);
+    let (_, grown) = state.coverage_plan_for(viewport());
+    assert_eq!(grown, independent_plan(&state, viewport()));
+    assert!(grown.total_segments > before.total_segments, "the new edge adds its curve");
+
+    // The public fields can change under the cache.
+    state.clear_graph();
+    let (_, empty) = state.coverage_plan_for(viewport());
+    assert_eq!(empty, independent_plan(&state, viewport()));
+    assert!(empty.tiles.is_empty());
 }

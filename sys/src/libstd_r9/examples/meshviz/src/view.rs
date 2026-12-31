@@ -2,6 +2,8 @@
 
 //! Retained meshviz UI state, complete-scene model, inspector, and scheduler.
 
+use std::cell::{Ref, RefCell};
+
 use r9_draw::{Color, Point, Rectangle};
 use r9_gpui::{
     AtlasKind, AtlasRect, AtlasTile, FrameLayout, FrameLayoutSource, FramePipeline,
@@ -237,12 +239,25 @@ pub fn chrome_geometry(screen: Rectangle) -> ChromeGeometry {
     ChromeGeometry { screen, header, canvas: canvas.canonical(), inspector: inspector.canonical() }
 }
 
+/// The coverage plan of the last frame and exactly what it was built from.
+/// A frame whose viewport, layout and edge flags are equal to these reuses
+/// the plan instead of rasterising every tile again.
+#[derive(Clone, Debug)]
+struct CoverageCache {
+    viewport: Rectangle,
+    curves: Vec<EdgeCurveRequest>,
+    nodes: Vec<NodeMaskRequest>,
+    geometry: ChromeGeometry,
+    plan: GraphCoveragePlan,
+}
+
 #[derive(Clone, Debug)]
 pub struct MeshVizState {
     pub graph: GraphModel,
     pub layout: GraphLayout,
     pub selected_edge: Option<EdgeKey>,
     pub viewport: Rectangle,
+    coverage: RefCell<Option<CoverageCache>>,
 }
 
 impl MeshVizState {
@@ -252,6 +267,7 @@ impl MeshVizState {
             layout: GraphLayout::new(),
             selected_edge: None,
             viewport: viewport.canonical(),
+            coverage: RefCell::new(None),
         };
         state.sync_layout();
         state
@@ -383,15 +399,15 @@ impl MeshVizState {
         self.layout.snapshot(&self.graph, canvas)
     }
 
-    pub fn coverage_plan_for(&self, viewport: Rectangle) -> (ChromeGeometry, GraphCoveragePlan) {
+    /// The plan for `viewport`, built again only when what it depends on
+    /// has changed since the last frame.  Held borrowed for the caller.
+    fn cached_coverage(&self, viewport: Rectangle) -> Ref<'_, CoverageCache> {
         let geometry = chrome_geometry(viewport);
         let snapshot = self.layout_snapshot_for(geometry.canvas);
         let mut curves = Vec::with_capacity(snapshot.edges.len());
         for (key, edge) in &snapshot.edges {
-            let (halo, core_radius_px, halo_radius_px) = self
-                .graph
-                .edge(key)
-                .map_or((false, 2, 7), |sample| (sample.halo_active(), 2, 7));
+            let (halo, core_radius_px, halo_radius_px) =
+                self.graph.edge(key).map_or((false, 2, 7), |sample| (sample.halo_active(), 2, 7));
             curves.push(EdgeCurveRequest {
                 key: *key,
                 curve: edge.curve,
@@ -405,8 +421,24 @@ impl MeshVizState {
             .iter()
             .map(|(id, point)| NodeMaskRequest { id: *id, center: *point, radius_px: 5 })
             .collect();
-        let plan = build_coverage_plan(&curves, &nodes, geometry.canvas);
-        (geometry, plan)
+        {
+            let mut cache = self.coverage.borrow_mut();
+            if !cache.as_ref().is_some_and(|cached| {
+                cached.viewport == viewport && cached.curves == curves && cached.nodes == nodes
+            }) {
+                let plan = build_coverage_plan(&curves, &nodes, geometry.canvas);
+                *cache = Some(CoverageCache { viewport, curves, nodes, geometry, plan });
+            }
+        }
+        // Borrowed and set: nothing unwinds between the two borrows.
+        Ref::map(self.coverage.borrow(), |cached| {
+            cached.as_ref().expect("the coverage cache was just set")
+        })
+    }
+
+    pub fn coverage_plan_for(&self, viewport: Rectangle) -> (ChromeGeometry, GraphCoveragePlan) {
+        let cached = self.cached_coverage(viewport);
+        (cached.geometry, cached.plan.clone())
     }
 
     pub fn build_scene(&self) -> SceneModel {
@@ -420,7 +452,8 @@ impl MeshVizState {
     pub fn build_scene_for(&self, viewport: Rectangle) -> SceneModel {
         let geometry = chrome_geometry(viewport);
         let snapshot = self.layout_snapshot_for(geometry.canvas);
-        let (_, plan) = self.coverage_plan_for(viewport);
+        let cached = self.cached_coverage(viewport);
+        let plan = &cached.plan;
         let mut model = SceneModel::new(geometry.screen, COLOR_BACKGROUND);
 
         model.push(SceneInstruction::solid(
