@@ -161,6 +161,8 @@ pub struct QuotaRuntime<T: ServiceTransport, S: CheckpointStore> {
     next_seq: u64,
     last_checkpoint_ms: Option<u64>,
     events: Vec<String>,
+    clock: Option<fn() -> u64>,
+    sleep: Option<fn(u64)>,
 }
 
 impl<T: ServiceTransport, S: CheckpointStore> QuotaRuntime<T, S> {
@@ -180,7 +182,17 @@ impl<T: ServiceTransport, S: CheckpointStore> QuotaRuntime<T, S> {
             next_seq: 1,
             last_checkpoint_ms: None,
             events: Vec::new(),
+            clock: None,
+            sleep: None,
         }
+    }
+
+    /// Supply the wall clock (unix milliseconds) and a sleep function used
+    /// while a clean-shutdown return waits out a clock-rollback refusal.
+    pub fn with_clock(mut self, clock: fn() -> u64, sleep: fn(u64)) -> Self {
+        self.clock = Some(clock);
+        self.sleep = Some(sleep);
+        self
     }
 
     pub fn client(&self) -> Arc<DomainQuotaClient> {
@@ -490,27 +502,63 @@ impl<T: ServiceTransport, S: CheckpointStore> QuotaRuntime<T, S> {
             }
         }
         for view in active {
-            let request_id = self.next_id(b"r9 quota return\0", node);
+            let mut request_id = self.next_id(b"r9 quota return\0", node);
             let mut returned = false;
-            for _ in 0..3 {
+            let mut last_error = "";
+            let mut attempt_now = now;
+            let mut attempt = 0u32;
+            loop {
                 match self.client.return_to_service(
                     &mut self.transport,
                     request_id,
                     view.lease_id,
                     view.owner,
-                    now,
+                    attempt_now,
                 ) {
                     Ok(_) => {
                         returned = true;
                         break;
                     }
-                    Err(err) if terminal_service_error(err.0) => break,
-                    Err(_) => {}
+                    Err(err) => {
+                        last_error = err.0;
+                        if err.0 == "domain quota: no quorum" || err.0 == "domain quota: invalid" {
+                            // Not committed under this request id: either the
+                            // service had no quorum, or another serving node's
+                            // newer timestamp made this return a clock
+                            // rollback. Refresh the id and wait for this
+                            // node's clock to pass that timestamp.
+                            attempt += 1;
+                            if attempt >= RETURN_ATTEMPTS {
+                                break;
+                            }
+                            if let Some(sleep) = self.sleep {
+                                sleep(RETURN_RETRY_MS);
+                            }
+                            attempt_now = match self.clock {
+                                Some(clock) => Self::now_ms(clock()),
+                                None => attempt_now.saturating_add(RETURN_RETRY_MS),
+                            };
+                            request_id = self.next_id(b"r9 quota return\0", node);
+                        } else if terminal_service_error(err.0) {
+                            break;
+                        } else {
+                            attempt += 1;
+                            if attempt >= RETURN_ATTEMPTS {
+                                break;
+                            }
+                            if let Some(sleep) = self.sleep {
+                                sleep(RETURN_RETRY_MS);
+                            }
+                            if let Some(clock) = self.clock {
+                                attempt_now = Self::now_ms(clock());
+                            }
+                        }
+                    }
                 }
             }
             self.events.push(format!(
-                "quota-runtime: return owner={}:{} lease={:02x?} ok={}",
-                view.owner.kind, view.owner.uid, view.lease_id[0], returned
+                "quota-runtime: return owner={}:{} lease={:02x?} ok={} err={}",
+                view.owner.kind, view.owner.uid, view.lease_id[0], returned, last_error
             ));
         }
     }
@@ -526,6 +574,10 @@ fn terminal_service_error(message: &str) -> bool {
             | "domain quota: journal full"
     )
 }
+
+/// Bounded clean-shutdown return retries (each waits `RETURN_RETRY_MS`).
+const RETURN_ATTEMPTS: u32 = 40;
+const RETURN_RETRY_MS: u64 = 250;
 
 /// Type-erased worker control held by a listener/agent.
 pub trait QuotaLifecycle: Send {

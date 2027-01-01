@@ -3041,6 +3041,12 @@ impl ExportInstance {
             transport,
             node_cfg.grant,
             checkpoint,
+        )
+        .with_clock(
+            || unix_seconds().unwrap_or(0).saturating_mul(1000),
+            |ms| {
+                let _ = crate::kproc::sleep_ms(ms);
+            },
         );
         let quota_domain = Some(node_domain);
         let quota_runtime = Some(

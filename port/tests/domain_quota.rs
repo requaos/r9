@@ -801,6 +801,82 @@ fn runtime_acquires_renews_checkpoints_and_returns_cleanly() {
 }
 
 #[test]
+fn runtime_shutdown_return_waits_out_a_clock_rollback_and_refreshes_the_id() {
+    use port::quota_runtime::{QuotaGrant, QuotaRuntime};
+    use r9_domstate::client::MemoryCheckpointStore;
+
+    // Two serving nodes have slightly skewed guest clocks: a node whose clock
+    // is behind the last committed timestamp is answered "invalid" (clock
+    // rollback) for its return.  Shutdown must refresh the request id, wait
+    // for its own clock to pass the other node's timestamp, and commit.
+    static CLOCK: Mutex<u64> = Mutex::new(0);
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    fn clock() -> u64 {
+        *CLOCK.lock().unwrap()
+    }
+    fn sleep(ms: u64) {
+        *CLOCK.lock().unwrap() += ms;
+    }
+    struct SkewedService {
+        ledger: Arc<Mutex<Ledger>>,
+        floor: u64,
+        seen_ids: Vec<Id>,
+        rejected: usize,
+    }
+    impl ServiceTransport for SkewedService {
+        fn call(&mut self, _hint: Option<u16>, request: &[u8]) -> Result<Vec<u8>, &'static str> {
+            let req = ServiceRequest::decode(request).map_err(|_| "bad request")?;
+            self.seen_ids.push(req.request_id);
+            if matches!(req.command, ServiceCommand::AllowanceReturn { .. })
+                && req.now_unix_ms < self.floor
+            {
+                self.rejected += 1;
+                return Ok(ServiceReply {
+                    request_id: req.request_id,
+                    status: ReplyStatus::Invalid,
+                    current_term: 1,
+                    leader: None,
+                    leader_endpoint_index: None,
+                    payload: b"clock rollback".to_vec(),
+                }
+                .encode());
+            }
+            let mut ledger = self.ledger.lock().unwrap();
+            ledger.calls += 1;
+            let reply = ledger.apply(&req);
+            Ok(reply.encode())
+        }
+    }
+
+    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *CLOCK.lock().unwrap() = 1_000;
+    let (ledger, _tx) = fixture(Limits::new(10_000, 1_000, 16));
+    let client = Arc::new(DomainQuotaClient::with_node(id(0x31), node_id(0), 1));
+    let owner = mk_owner(42);
+    assert!(client.charge(owner, 1, 1, 1_000).is_err());
+    let service = SkewedService { ledger, floor: 20_500, seen_ids: Vec::new(), rejected: 0 };
+    let mut runtime = QuotaRuntime::new(
+        Arc::clone(&client),
+        service,
+        QuotaGrant::new(1_000, 100, 2),
+        Some(MemoryCheckpointStore::default()),
+    )
+    .with_clock(clock, sleep);
+    runtime.step(1_000);
+    assert!(client.lease_view(owner, 1_000).is_some());
+    *CLOCK.lock().unwrap() = 20_000;
+    runtime.shutdown(20_000);
+    let rejected = runtime.transport_mut().rejected;
+    let ids = runtime.transport_mut().seen_ids.clone();
+    assert_eq!(rejected, 2, "two rollback refusals before the clock catches up");
+    let returns: Vec<Id> = ids.iter().copied().collect();
+    assert!(returns.len() >= 3);
+    assert!(returns.windows(2).all(|pair| pair[0] != pair[1]), "each retry uses a fresh id");
+    let events = runtime.drain_events();
+    assert!(events.iter().any(|e| e.contains("return") && e.contains("ok=true")), "{events:?}");
+}
+
+#[test]
 fn runtime_outage_retries_same_request_id_and_renewal_resumes() {
     use port::quota_runtime::{QuotaGrant, QuotaRuntime};
     use r9_domstate::client::{MemoryCheckpointStore, ServiceTransport};

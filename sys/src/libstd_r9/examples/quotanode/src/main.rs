@@ -579,7 +579,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         incarnation,
     ));
     let transport = DomstateTransport::new_with_clock(fixture, StdLinkFactory::default(), clock_secs).with_random(std_random_u64);
-    let mut runtime = QuotaRuntime::new(Arc::clone(&client), transport, grant, checkpoint);
+    let mut runtime = QuotaRuntime::new(Arc::clone(&client), transport, grant, checkpoint)
+        .with_clock(now_unix_ms, |ms| thread::sleep(Duration::from_millis(ms)));
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
     let worker = thread::spawn(move || {
