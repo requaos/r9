@@ -78,3 +78,31 @@ Venue note: the domstate gate's vde socket path must stay short. With a nested
 the same gate passes from `target/gates/ds-x64/run{1,2}/` (68-byte socket path).
 
 `DIST-17`/`DIST-20` remain unticked until `06-24` closure.
+
+## Quota gate results (2027-01-01, native x86_64 Linux KVM venue)
+
+`boot-r9-domstate-quota-x64` (the 06-20 six-guest, two-serving-node quota
+gate) passed twice consecutively from the clean checkout at `4adb09b1`
+(`R9_ACCEL=kvm`, short `R9_GATE_OUT`; captures
+`target/gates/q64-f1/` and `target/gates/q64-f2/` in the
+`/home/req/code/wt-quota` worktree).
+
+- The witness scenario emitted every marker through `quota-witness: PASS`,
+  and both serving logs carried `quota-node: serving`, `quota-runtime:
+  acquire`, `renew`, `checkpoint`, `checkpoint ... shutdown=true`,
+  `return ... ok=true`, and `quota-node: shutdown complete`.
+- **Intermittent defect found and fixed (`4adb09b1`):** the service rejects a
+  write whose `now_unix_ms` is below `last_unix_ms` as `Invalid` (clock
+  rollback). The two serving guests have slightly skewed clocks, so their
+  concurrent shutdown returns raced on that check: the node whose clock was
+  behind got `domain quota: invalid`, which `QuotaRuntime::shutdown` treated
+  as terminal and logged `return ... ok=false` (seen in ~1 of 3 runs). The
+  shutdown return now refreshes the request id and waits on a caller-supplied
+  clock/sleep until this node's clock passes the other node's timestamp,
+  mirroring `step()`'s existing invalid/no-quorum retry; quotanode and the
+  kernel quota worker supply real time and sleep, and the return event
+  carries the last error. A host test with a skewed-clock transport pins it.
+  The first clean run's node log shows the retry engaging and committing:
+  `return ... ok=true err=domain quota: invalid`.
+
+`DIST-17`/`DIST-19` remain unticked until `06-24` closure.
