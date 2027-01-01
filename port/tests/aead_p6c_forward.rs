@@ -1344,3 +1344,69 @@ fn relay_chain_deducts_each_hop_and_drops_expired_before_origin() {
         "expired multi-hop request never reaches the origin VFS"
     );
 }
+
+
+#[test]
+fn aead_forwarding_operation_identity_versioned_and_legacy_quarantine() {
+    let _serial = serial();
+    let id = identity(8010, 0xc5, 0xd5, 15);
+    let mut setup = setup_proxy(id, &[0u8; 16]);
+    let lease = setup.lease;
+    let key1 = port::operation::OperationKey {
+        export_id: [0xe1; 16],
+        logical_session_id: [0xe2; 16],
+        operation_id: [0x11; 16],
+    };
+    let key2 = port::operation::OperationKey {
+        export_id: [0xe1; 16],
+        logical_session_id: [0xe2; 16],
+        operation_id: [0x22; 16],
+    };
+    let fp1 = [0xb1; 32];
+    let fp2 = [0xb2; 32];
+    assert_eq!(
+        setup
+            .proxy
+            .write_with_lease_operation(setup.file.path, 0, b"AAAA", lease, key1, fp1)
+            .expect("op write1"),
+        4
+    );
+    assert_eq!(
+        setup
+            .proxy
+            .write_with_lease_operation(setup.file.path, 4, b"BB", lease, key2, fp2)
+            .expect("op write2"),
+        2
+    );
+    let saved = setup.proxy.export_state();
+    assert_eq!(saved.version, port::forward::FORWARD_RECOVERY_VERSION);
+    assert_eq!(saved.entries.len(), 2);
+    assert_eq!(saved.entries[0].write.operation_key, Some(key1));
+    assert_eq!(saved.entries[0].write.operation_fingerprint, Some(fp1));
+    assert_eq!(saved.entries[1].write.operation_key, Some(key2));
+    assert_eq!(saved.entries[1].write.operation_fingerprint, Some(fp2));
+    // Adjacent operation-tagged writes stay separate operations and retain
+    // their exact IDs/fingerprints through batching.
+    let batch = setup.proxy.preview_batch().expect("batch");
+    assert_eq!(batch.ops.len(), 2, "distinct operation IDs must not coalesce");
+    assert_eq!(batch.ops[0].operation_key, Some(key1));
+    assert_eq!(batch.ops[0].operation_fingerprint, Some(fp1));
+    assert_eq!(batch.ops[1].operation_key, Some(key2));
+    assert_eq!(batch.ops[1].operation_fingerprint, Some(fp2));
+
+    // Version-1 recovery records lacking operation identity quarantine on
+    // restore and are never replayed under a fresh ID.
+    let mut legacy = saved.clone();
+    legacy.version = 1;
+    for entry in &mut legacy.entries {
+        entry.write.operation_key = None;
+        entry.write.operation_fingerprint = None;
+    }
+    let (state2, session2, _hub2) = fixture_parts(id, &[0u8; 16]);
+    let upstream2 = make_upstream(Arc::clone(&state2), session2, id);
+    let restarted = ForwardVfs::restore(upstream2, legacy).expect("restore legacy");
+    assert_eq!(restarted.quarantined().len(), 2);
+    assert!(restarted.quarantined().iter().all(|q| q.reason.contains("legacy")));
+    assert!(restarted.preview_batch().is_none());
+    assert!(restarted.sticky_error().is_none(), "quarantined legacy writes need no replay");
+}

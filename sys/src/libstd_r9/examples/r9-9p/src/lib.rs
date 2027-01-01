@@ -20,6 +20,8 @@
 #![allow(unexpected_cfgs)]
 
 pub mod client;
+pub mod journal;
+pub mod operation;
 mod ext;
 mod fcall;
 mod frame;
@@ -33,7 +35,9 @@ pub use ext::{
     ExtFrame, decode_ext_frame, decode_ext_msg, encode_ext_frame, encode_ext_msg,
 };
 pub use fcall::{
-    EXT_HEADER_LEN, EXT_IO_HDR_SZ, FID_CURRENT, HEADER_LEN, IO_HDR_SZ, MAX_STRING, MAX_WELEM,
+    EXT_HEADER_LEN, EXT_IO_HDR_SZ, FEAT_BURST_FENCED_WRITES, FEAT_DATAGRAM_WINDOW,
+    FEAT_KNOWN, FEAT_MULTIPATH, FEAT_OPERATION_ID, FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS,
+    FEAT_SACK_NACK, FID_CURRENT, HEADER_LEN, IO_HDR_SZ, MAX_STRING, MAX_WELEM,
     Msg, NOFID, NOTAG, Qid, STREAM_CREDIT, STREAM_DATA, STREAM_FIN, STREAM_OPEN_READ,
     STREAM_OPEN_WRITE, STREAM_PARAM_LEN, StreamParamBlock, Type, VERSION, VERSION_EXTENDED,
     VolatilityClass,

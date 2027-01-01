@@ -30,10 +30,14 @@ pub const JOURNAL_RECORD_BYTES: usize = JOURNAL_BLOCK_SIZE * JOURNAL_RECORD_BLOC
 /// Fixed record header length.
 pub const JOURNAL_HEADER_LEN: usize = 128;
 /// Largest payload one record can carry.
-pub const MAX_RECORD_PAYLOAD: usize = JOURNAL_RECORD_BYTES - JOURNAL_HEADER_LEN;
+pub const MAX_RECORD_PAYLOAD: usize = JOURNAL_RECORD_BYTES - JOURNAL_HEADER_V2_LEN;
 
-/// On-disk format version.
-pub const JOURNAL_VERSION: u32 = 1;
+/// On-disk format version (v2 carries operation key/fingerprint).
+pub const JOURNAL_VERSION: u32 = 2;
+/// Legacy version-1 record/superblock version.
+pub const JOURNAL_VERSION_V1: u32 = 1;
+/// v2 record header length before the payload.
+pub const JOURNAL_HEADER_V2_LEN: usize = 192;
 /// Superblock magic.
 pub const JOURNAL_SUPER_MAGIC: [u8; 8] = *b"R9BSUP01";
 /// Record magic.
@@ -120,6 +124,10 @@ pub struct JournalRecord {
     pub offset: u64,
     /// Payload bytes.
     pub data: Vec<u8>,
+    /// Stable operation key carried unchanged through recovery/retry.
+    pub operation_key: Option<crate::operation::OperationKey>,
+    /// 32-byte request fingerprint paired with `operation_key`.
+    pub operation_fingerprint: Option<[u8; 32]>,
 }
 
 /// One quarantined undrained range exposed by the recovery interface.
@@ -368,7 +376,7 @@ fn decode_superblock(
         return Err(BurstError::Corrupt);
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().expect("4"));
-    if version != JOURNAL_VERSION {
+    if !matches!(version, JOURNAL_VERSION | JOURNAL_VERSION_V1) {
         return Err(BurstError::Corrupt);
     }
     let block_size = u32::from_le_bytes(bytes[12..16].try_into().expect("4"));
@@ -431,12 +439,21 @@ fn encode_record(record: &JournalRecord, commit_marker: u32) -> core::result::Re
     out[36..40].copy_from_slice(&(record.data.len() as u32).to_le_bytes());
     out[40..48].copy_from_slice(&record.qid_path.to_le_bytes());
     out[48..56].copy_from_slice(&record.offset.to_le_bytes());
-    out[JOURNAL_HEADER_LEN..JOURNAL_HEADER_LEN + record.data.len()].copy_from_slice(&record.data);
-    let mut hasher_input = Vec::with_capacity(64 + record.data.len());
-    hasher_input.extend_from_slice(&out[..64]);
+    if let Some(key) = &record.operation_key {
+        out[56..72].copy_from_slice(&key.export_id);
+        out[72..88].copy_from_slice(&key.logical_session_id);
+        out[88..104].copy_from_slice(&key.operation_id);
+    }
+    if let Some(fp) = &record.operation_fingerprint {
+        out[104..136].copy_from_slice(fp);
+    }
+    out[JOURNAL_HEADER_V2_LEN..JOURNAL_HEADER_V2_LEN + record.data.len()]
+        .copy_from_slice(&record.data);
+    let mut hasher_input = Vec::with_capacity(136 + record.data.len());
+    hasher_input.extend_from_slice(&out[..136]);
     hasher_input.extend_from_slice(&record.data);
     let sum = crypto::mac::blake3_hash(&hasher_input);
-    out[64..96].copy_from_slice(&sum);
+    out[136..168].copy_from_slice(&sum);
     Ok(out)
 }
 
@@ -444,6 +461,7 @@ enum RecordSlot {
     Empty,
     Uncommitted,
     Valid(JournalRecord),
+    Legacy(JournalRecord),
     Corrupt,
 }
 
@@ -458,9 +476,6 @@ fn decode_record(bytes: &[u8]) -> RecordSlot {
         return RecordSlot::Corrupt;
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().expect("4"));
-    if version != JOURNAL_VERSION {
-        return RecordSlot::Corrupt;
-    }
     let marker = u32::from_le_bytes(bytes[12..16].try_into().expect("4"));
     if marker == 0 {
         return RecordSlot::Uncommitted;
@@ -474,42 +489,102 @@ fn decode_record(bytes: &[u8]) -> RecordSlot {
     let payload_len = u32::from_le_bytes(bytes[36..40].try_into().expect("4")) as usize;
     let qid_path = u64::from_le_bytes(bytes[40..48].try_into().expect("8"));
     let offset = u64::from_le_bytes(bytes[48..56].try_into().expect("8"));
+    if !matches!(version, JOURNAL_VERSION | JOURNAL_VERSION_V1) {
+        return RecordSlot::Corrupt;
+    }
+    let header_len = if version == JOURNAL_VERSION { JOURNAL_HEADER_V2_LEN } else { JOURNAL_HEADER_LEN };
     if seq == 0
         || client_id == 0
         || lease_generation == 0
         || payload_len == 0
         || payload_len > MAX_RECORD_PAYLOAD
         || offset.checked_add(payload_len as u64).is_none()
+        || header_len + payload_len > JOURNAL_RECORD_BYTES
     {
         return RecordSlot::Corrupt;
     }
-    if bytes[56..64].iter().any(|&b| b != 0)
-        || bytes[96..JOURNAL_HEADER_LEN].iter().any(|&b| b != 0)
-        || bytes[JOURNAL_HEADER_LEN + payload_len..].iter().any(|&b| b != 0)
-    {
+    if bytes[header_len + payload_len..].iter().any(|&b| b != 0) {
         return RecordSlot::Corrupt;
     }
-    let payload = &bytes[JOURNAL_HEADER_LEN..JOURNAL_HEADER_LEN + payload_len];
-    let mut hasher_input = Vec::with_capacity(64 + payload_len);
-    hasher_input.extend_from_slice(&bytes[..64]);
-    hasher_input.extend_from_slice(payload);
-    let expected = crypto::mac::blake3_hash(&hasher_input);
+    let (operation_key, operation_fingerprint) = if version == JOURNAL_VERSION {
+        if bytes[168..JOURNAL_HEADER_V2_LEN].iter().any(|&b| b != 0) {
+            return RecordSlot::Corrupt;
+        }
+        let key_bytes = &bytes[56..104];
+        let fp_bytes = &bytes[104..136];
+        let has_key = key_bytes.iter().any(|&b| b != 0);
+        let has_fp = fp_bytes.iter().any(|&b| b != 0);
+        if has_key != has_fp {
+            return RecordSlot::Corrupt;
+        }
+        if has_key {
+            let mut export_id = [0u8; 16];
+            let mut logical_session_id = [0u8; 16];
+            let mut operation_id = [0u8; 16];
+            export_id.copy_from_slice(&key_bytes[0..16]);
+            logical_session_id.copy_from_slice(&key_bytes[16..32]);
+            operation_id.copy_from_slice(&key_bytes[32..48]);
+            let key = crate::operation::OperationKey {
+                export_id,
+                logical_session_id,
+                operation_id,
+            };
+            if !key.valid() {
+                return RecordSlot::Corrupt;
+            }
+            let mut fp = [0u8; 32];
+            fp.copy_from_slice(fp_bytes);
+            if !fp.iter().any(|&b| b != 0) {
+                return RecordSlot::Corrupt;
+            }
+            (Some(key), Some(fp))
+        } else {
+            (None, None)
+        }
+    } else {
+        // Legacy v1 layout: reserved header bytes and checksum over [..64]+payload.
+        if bytes[56..64].iter().any(|&b| b != 0)
+            || bytes[96..JOURNAL_HEADER_LEN].iter().any(|&b| b != 0)
+        {
+            return RecordSlot::Corrupt;
+        }
+        (None, None)
+    };
+    let payload = &bytes[header_len..header_len + payload_len];
+    let expected = if version == JOURNAL_VERSION {
+        let mut input = Vec::with_capacity(136 + payload_len);
+        input.extend_from_slice(&bytes[..136]);
+        input.extend_from_slice(payload);
+        crypto::mac::blake3_hash(&input)
+    } else {
+        let mut input = Vec::with_capacity(64 + payload_len);
+        input.extend_from_slice(&bytes[..64]);
+        input.extend_from_slice(payload);
+        crypto::mac::blake3_hash(&input)
+    };
+    let checksum_at = if version == JOURNAL_VERSION { 136 } else { 64 };
     let mut diff = 0u8;
     for i in 0..32 {
-        diff |= expected[i] ^ bytes[64 + i];
+        diff |= expected[i] ^ bytes[checksum_at + i];
     }
     if diff != 0 {
         return RecordSlot::Corrupt;
     }
-    RecordSlot::Valid(JournalRecord {
+    let record = JournalRecord {
         seq,
         identity: LeaseIdentity { client_id, lease_generation },
         qid_path,
         offset,
         data: payload.to_vec(),
-    })
+        operation_key,
+        operation_fingerprint,
+    };
+    if version == JOURNAL_VERSION_V1 {
+        RecordSlot::Legacy(record)
+    } else {
+        RecordSlot::Valid(record)
+    }
 }
-
 struct StoredEntry {
     record: JournalRecord,
     durable: bool,
@@ -552,7 +627,15 @@ impl JournalState {
         Ok(())
     }
 
-    fn append(&mut self, identity: LeaseIdentity, qid_path: u64, offset: u64, data: &[u8]) -> core::result::Result<u64, BurstError> {
+    fn append(
+        &mut self,
+        identity: LeaseIdentity,
+        qid_path: u64,
+        offset: u64,
+        data: &[u8],
+        operation_key: Option<crate::operation::OperationKey>,
+        operation_fingerprint: Option<[u8; 32]>,
+    ) -> core::result::Result<u64, BurstError> {
         if data.is_empty() {
             return Err(BurstError::EmptyWrite);
         }
@@ -575,12 +658,17 @@ impl JournalState {
         if self.entries.keys().any(|&existing| self.geometry.slot_for_seq(existing) == slot) {
             return Err(BurstError::Full);
         }
+        if operation_key.is_some() != operation_fingerprint.is_some() {
+            return Err(BurstError::InvalidIdentity);
+        }
         let record = JournalRecord {
             seq,
             identity,
             qid_path,
             offset,
             data: data.to_vec(),
+            operation_key,
+            operation_fingerprint,
         };
         let lba = self.geometry.record_lba(seq);
         let uncommitted = encode_record(&record, 0)?;
@@ -792,6 +880,25 @@ impl BurstBuffer {
                         StoredEntry { record, durable: false, quarantine_error: None },
                     );
                 }
+                RecordSlot::Legacy(record) => {
+                    if geometry.slot_for_seq(record.seq) != slot {
+                        corrupt_records += 1;
+                        continue;
+                    }
+                    if record.seq <= watermark || entries.contains_key(&record.seq) {
+                        continue;
+                    }
+                    entries.insert(
+                        record.seq,
+                        StoredEntry {
+                            record,
+                            durable: false,
+                            quarantine_error: Some(
+                                "burst recovery: legacy record missing operation identity",
+                            ),
+                        },
+                    );
+                }
             }
         }
         let max_record_seq = entries.keys().next_back().copied().unwrap_or(watermark);
@@ -839,7 +946,33 @@ impl BurstBuffer {
     ) -> core::result::Result<u64, BurstError> {
         let node = LockNode::new();
         let mut state = self.inner.lock(&node);
-        state.append(identity, qid_path, offset, data)
+        state.append(identity, qid_path, offset, data, None, None)
+    }
+
+    /// Append one version-2 record carrying the stable operation key and
+    /// 32-byte request fingerprint unchanged through recovery/retry.
+    pub fn append_write_with_operation(
+        &self,
+        identity: LeaseIdentity,
+        qid_path: u64,
+        offset: u64,
+        data: &[u8],
+        operation_key: crate::operation::OperationKey,
+        operation_fingerprint: [u8; 32],
+    ) -> core::result::Result<u64, BurstError> {
+        if !operation_key.valid() {
+            return Err(BurstError::InvalidIdentity);
+        }
+        let node = LockNode::new();
+        let mut state = self.inner.lock(&node);
+        state.append(
+            identity,
+            qid_path,
+            offset,
+            data,
+            Some(operation_key),
+            Some(operation_fingerprint),
+        )
     }
 
     /// Next bounded drain batch in sequence order.  Batches never cross
@@ -880,7 +1013,11 @@ impl BurstBuffer {
                     ));
                 }
                 Some((identity, qid, records, bytes)) => {
-                    if entry.record.identity != *identity || entry.record.qid_path != *qid {
+                    if entry.record.identity != *identity
+                        || entry.record.qid_path != *qid
+                        || entry.record.operation_key
+                            != records.first().and_then(|r| r.operation_key)
+                    {
                         break;
                     }
                     if records.len() >= max_records || bytes.saturating_add(len) > max_bytes {

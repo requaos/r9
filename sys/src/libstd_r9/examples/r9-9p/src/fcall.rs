@@ -43,13 +43,16 @@ pub const FEAT_RAS_CALLBACKS: u32 = 1 << 3;
 pub const FEAT_PAGE_MANIFEST: u32 = 1 << 4;
 /// Feature bit: generation-fenced burst writes and durable `Tsync`.
 pub const FEAT_BURST_FENCED_WRITES: u32 = 1 << 5;
+/// Feature bit: durable operation ID and backend reconciliation.
+pub const FEAT_OPERATION_ID: u32 = 1 << 6;
 /// Every defined feature bit; unknown bits are ignored during negotiation.
 pub const FEAT_KNOWN: u32 = FEAT_DATAGRAM_WINDOW
     | FEAT_SACK_NACK
     | FEAT_MULTIPATH
     | FEAT_RAS_CALLBACKS
     | FEAT_PAGE_MANIFEST
-    | FEAT_BURST_FENCED_WRITES;
+    | FEAT_BURST_FENCED_WRITES
+    | FEAT_OPERATION_ID;
 
 /// `Tack`: a standalone BulkPage transport acknowledgement request.
 pub const TACK: u8 = 142;

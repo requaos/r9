@@ -1122,3 +1122,94 @@ fn assert_eq_stats(buffer: &Arc<BurstBuffer>, records: usize, bytes: usize) {
     assert_eq!(stats.max_bytes, 8);
 }
 
+
+
+#[test]
+fn aead_burst_operation_identity_survives_recovery_and_legacy_quarantines() {
+    let _serial = serial();
+    let cfg = BurstConfig::new();
+    let disk = SimDisk::new(64);
+    let journal = BurstBuffer::format(as_dev(&disk), cfg.clone()).expect("format");
+    let id = lease_identity();
+    let key1 = port::operation::OperationKey {
+        export_id: [0xe1; 16],
+        logical_session_id: [0xe2; 16],
+        operation_id: [0x11; 16],
+    };
+    let key2 = port::operation::OperationKey {
+        export_id: [0xe1; 16],
+        logical_session_id: [0xe2; 16],
+        operation_id: [0x22; 16],
+    };
+    let fp1 = [0xa1; 32];
+    let fp2 = [0xa2; 32];
+    assert_eq!(
+        journal
+            .append_write_with_operation(id, 30, 0, b"one", key1, fp1)
+            .expect("record1"),
+        1
+    );
+    assert_eq!(
+        journal
+            .append_write_with_operation(id, 30, 3, b"two", key2, fp2)
+            .expect("record2"),
+        2
+    );
+    disk.crash();
+    drop(journal);
+    let (recovered, report) = BurstBuffer::open(as_dev(&disk), cfg.clone()).expect("reopen");
+    assert_eq!(report.recovered_seqs, vec![1, 2]);
+    let pending = recovered.pending_for_qid(30);
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].operation_key, Some(key1));
+    assert_eq!(pending[0].operation_fingerprint, Some(fp1));
+    assert_eq!(pending[1].operation_key, Some(key2));
+    assert_eq!(pending[1].operation_fingerprint, Some(fp2));
+    // Distinct operation IDs never coalesce into one drain batch.
+    let batch = recovered.next_drain_batch().expect("batch1");
+    assert_eq!(batch.records.len(), 1);
+    assert_eq!(batch.records[0].operation_key, Some(key1));
+    assert_eq!(recovered.mark_durable_for_qid(30, 1).expect("durable"), 1);
+    let batch2 = recovered.next_drain_batch().expect("batch2");
+    assert_eq!(batch2.records.len(), 1);
+    assert_eq!(batch2.records[0].operation_key, Some(key2));
+    drop(recovered);
+
+    // A recovered version-1 (ID-less) record is quarantined, never assigned a
+    // fresh operation ID or drained.
+    let disk_legacy = SimDisk::new(64);
+    let journal = BurstBuffer::format(as_dev(&disk_legacy), cfg.clone()).expect("format");
+    drop(journal);
+    let payload = b"old";
+    let mut rec = vec![0u8; BLOCK * 2];
+    rec[0..8].copy_from_slice(b"R9BREC01");
+    rec[8..12].copy_from_slice(&1u32.to_le_bytes());
+    rec[12..16].copy_from_slice(&0x434D_4954u32.to_le_bytes());
+    rec[16..24].copy_from_slice(&1u64.to_le_bytes());
+    rec[24..32].copy_from_slice(&7u64.to_le_bytes());
+    rec[32..36].copy_from_slice(&1u32.to_le_bytes());
+    rec[36..40].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    rec[40..48].copy_from_slice(&200u64.to_le_bytes());
+    rec[128..128 + payload.len()].copy_from_slice(payload);
+    let mut input: Vec<u8> = Vec::new();
+    input.extend_from_slice(&rec[..64]);
+    input.extend_from_slice(payload);
+    let sum = crypto::mac::blake3_hash(&input);
+    rec[64..96].copy_from_slice(&sum);
+    disk_legacy.set_stable_block(2, &rec[..BLOCK].try_into().unwrap());
+    disk_legacy.set_stable_block(3, &rec[BLOCK..].try_into().unwrap());
+    disk_legacy.crash();
+    let (legacy, report) =
+        BurstBuffer::open(as_dev(&disk_legacy), cfg).expect("open legacy");
+    assert!(report.recovered >= 1);
+    assert!(legacy.pending_for_qid(200).is_empty());
+    let q = legacy.quarantined();
+    assert_eq!(q.len(), 1);
+    assert_eq_legacy(q[0].error);
+    assert_eq!(q[0].offset, 0);
+    assert_eq!(q[0].len, 3);
+}
+
+fn assert_eq_legacy(error: &str) {
+    assert!(error.contains("legacy") || error.contains("operation identity"), "error={error}");
+}

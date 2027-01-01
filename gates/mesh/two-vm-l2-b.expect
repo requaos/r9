@@ -102,13 +102,21 @@ if {$expect_mode eq "refused"} {
 }
 
 # A failed ctl write can still leave a usable binding. Require success before exec.
-send "$mount_cmd && echo MOUNT-OK\r"
-expect {
-    -re {\nMOUNT-OK\r} { }
-    -re {\n% |mesh: mount did not complete} { puts stderr "$client_id: mount failed"; cleanup; exit 1 }
-    timeout { puts stderr "$client_id: TIMEOUT mount"; cleanup; exit 1 }
-    eof { puts stderr "$client_id: EOF mount"; exit 1 }
+# Retry the mount while the serving node's quota worker asynchronously acquires
+# its first local allowance from the domstate replicas.
+set mounted 0
+for {set attempt 0} {$attempt < 30} {incr attempt} {
+    send "$mount_cmd && echo MOUNT-OK\r"
+    expect {
+        -re {\nMOUNT-OK\r} { set mounted 1 }
+        -re {\n% |mesh: mount did not complete} { }
+        timeout { puts stderr "$client_id: TIMEOUT mount"; cleanup; exit 1 }
+        eof { puts stderr "$client_id: EOF mount"; exit 1 }
+    }
+    if {$mounted} { break }
+    after 400
 }
+if {!$mounted} { puts stderr "$client_id: mount failed"; cleanup; exit 1 }
 stage $client_id mounted {\n% }
 send "cd $target; $env(R9_BIN)\r"
 stage $client_id bulkpage-exec {mesh: bulkpage exec staged mount=[0-9]+ pages=[0-9]+}

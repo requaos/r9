@@ -211,6 +211,17 @@ fn signed_credential(
 }
 
 pub fn generate_fixture(out: &Path) -> Result<(), String> {
+    generate_fixture_with_endpoints(out, false)
+}
+
+/// Generate the live fixture with either the canonical two-guest L2 endpoints
+/// (`169.254.9.11-13`) or loopback endpoints (`127.0.0.11-13`) for local
+/// multi-replica fixtures in a single guest.
+pub fn generate_fixture_loopback(out: &Path) -> Result<(), String> {
+    generate_fixture_with_endpoints(out, true)
+}
+
+fn generate_fixture_with_endpoints(out: &Path, loopback: bool) -> Result<(), String> {
     fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let root_seed: [u8; 32] = random_array()?;
     let domain = Domain::from_name(DOMAIN_NAME);
@@ -255,7 +266,11 @@ pub fn generate_fixture(out: &Path) -> Result<(), String> {
     let mut endpoints = [Endpoint { addr_family: 0, port: 0, net_addr: [0; 16] }; VOTERS];
     for (i, node) in nodes.iter().enumerate() {
         voters[i] = node.id;
-        let octets = [169, 254, 9, (11 + i) as u8];
+        let octets = if loopback {
+            [127, 0, 0, (11 + i) as u8]
+        } else {
+            [169, 254, 9, (11 + i) as u8]
+        };
         endpoints[i] = Endpoint {
             addr_family: 4,
             port: PORT,

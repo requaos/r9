@@ -5589,13 +5589,10 @@ impl Mnt {
             return Err("devmnt: a stream open names read or write");
         }
         let (cursor, credit) = self.stream_control(fid, stream_id, open, offset, 0)?;
-        if cursor != offset {
-            return Err("devmnt: stream open cursor mismatch");
-        }
         let node = LockNode::new();
         self.streams
             .lock(&node)
-            .insert((fid, stream_id), StreamSend { credit, committed: offset, opened_at: offset, flags });
+            .insert((fid, stream_id), StreamSend { credit, committed: cursor, opened_at: cursor, flags });
         Ok(credit)
     }
 

@@ -98,6 +98,10 @@ pub mod quota_transport;
 #[forbid(unsafe_code)]
 pub mod quota_runtime;
 #[forbid(unsafe_code)]
+pub mod operation;
+#[forbid(unsafe_code)]
+pub mod operation_journal;
+#[forbid(unsafe_code)]
 pub mod elf;
 #[forbid(unsafe_code)]
 pub mod errstr;

@@ -535,7 +535,7 @@ const _: [usize; 6] = [
 
 // --- Plan 06-03 (DIST-13): the advisory ExtMask zone -----------------------
 
-/// An unknown advisory-zone record (bits 10 and 11) is skipped cleanly after
+/// An unknown advisory-zone record (bits 10 and 12) is skipped cleanly after
 /// its header, order, reserved and padding checks; the known records still parse.
 #[test]
 fn aead_tlv_advisory_zone_record_is_skipped() {
@@ -544,17 +544,17 @@ fn aead_tlv_advisory_zone_record_is_skipped() {
     area.extend_from_slice(&[0, 0, 8, 0]);
     area.extend_from_slice(&5_000_000u64.to_le_bytes());
     area.extend_from_slice(&[0, 0, 0, 0]);
-    // Unknown advisory records, bits 11 and 12 (bit 9 is the typed manifest,
-    // bit 10 is the typed resume selector).
-    area.extend_from_slice(&[11, 0, 4, 0, 0xA5, 0x5A, 0x00, 0x00]);
+    // Unknown advisory records, bits 12 and 13 (bits 9, 10 and 11 are typed
+    // manifest/resume-selector/operation-ID records).
     area.extend_from_slice(&[12, 0, 0, 0, 0, 0, 0, 0]);
+    area.extend_from_slice(&[13, 0, 4, 0, 0xA5, 0x5A, 0x00, 0x00]);
 
-    let exts = tlv::parse(EXT_DEADLINE | (1 << 11) | (1 << 12), &area)
+    let exts = tlv::parse(EXT_DEADLINE | (1 << 12) | (1 << 13), &area)
         .expect("an unknown advisory record must be skipped, not refused");
     assert_eq!(exts.deadline, Some(5_000_000), "the known deadline still parses");
     assert_eq!(
         exts.skipped_advisory_mask,
-        (1 << 11) | (1 << 12),
+        (1 << 12) | (1 << 13),
         "only the unassigned advisory bits are reported skipped"
     );
 }
@@ -879,18 +879,18 @@ fn aead_tlv_page_manifest_advisory_and_worst_case_accounting() {
     r9_tlv::encode(&exts, &mut area);
     assert_eq!(&area[16..16 + 32], &build_record(8, &r9_tlv::SackNack::default().to_bytes())[..]);
     assert_eq!(&area[48..], &manifest_record[..]);
-    area.extend_from_slice(&[11, 0, 0, 0, 0, 0, 0, 0]);
-    area.extend_from_slice(&[12, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
+    area.extend_from_slice(&[12, 0, 0, 0, 0, 0, 0, 0]);
+    area.extend_from_slice(&[13, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
     let mask = r9_tlv::EXT_DEADLINE
         | r9_tlv::EXT_SACK_NACK
         | r9_tlv::EXT_PAGE_MANIFEST
-        | (1 << 11)
-        | (1 << 12);
+        | (1 << 12)
+        | (1 << 13);
     let back = r9_tlv::parse(mask, &area).unwrap();
     assert_eq!(back.deadline, Some(5_000_000));
     assert_eq!(back.sack_nack, Some(r9_tlv::SackNack::default()));
     assert_eq!(back.page_manifest, Some(manifest));
-    assert_eq!(back.skipped_advisory_mask, (1 << 11) | (1 << 12));
+    assert_eq!(back.skipped_advisory_mask, (1 << 12) | (1 << 13));
     assert_eq!(
         back.mask(),
         r9_tlv::EXT_DEADLINE | r9_tlv::EXT_SACK_NACK | r9_tlv::EXT_PAGE_MANIFEST

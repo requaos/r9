@@ -278,6 +278,25 @@ impl<S: Read + Write> Client<S> {
         Ok(count)
     }
 
+    /// Write to a fid with explicit request extensions (operation ID).
+    pub fn write_ext(
+        &mut self,
+        fid: u32,
+        offset: i64,
+        data: &[u8],
+        exts: &Exts,
+    ) -> Result<u32, Error> {
+        let tag = self.next_tag();
+        let (reply, _) = self.call_ext(
+            Msg::Twrite { tag, fid, offset, data: data.to_vec() },
+            exts,
+        )?;
+        let Msg::Rwrite { count, .. } = reply else {
+            return Err(Error::Protocol(String::from("expected Rwrite")));
+        };
+        Ok(count)
+    }
+
     /// Stat a fid.
     pub fn stat(&mut self, fid: u32) -> Result<Stat, Error> {
         let tag = self.next_tag();

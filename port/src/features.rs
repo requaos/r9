@@ -19,6 +19,8 @@ pub const FEAT_RAS_CALLBACKS: FeatureMask = 1 << 3;
 pub const FEAT_PAGE_MANIFEST: FeatureMask = 1 << 4;
 /// Generation-fenced burst writes and durable `Tsync`.
 pub const FEAT_BURST_FENCED_WRITES: FeatureMask = 1 << 5;
+/// Durable operation IDs and backend reconciliation for AEAD mutations.
+pub const FEAT_OPERATION_ID: FeatureMask = 1 << 6;
 
 /// Every defined feature bit.
 pub const FEAT_KNOWN: FeatureMask = FEAT_DATAGRAM_WINDOW
@@ -26,7 +28,8 @@ pub const FEAT_KNOWN: FeatureMask = FEAT_DATAGRAM_WINDOW
     | FEAT_MULTIPATH
     | FEAT_RAS_CALLBACKS
     | FEAT_PAGE_MANIFEST
-    | FEAT_BURST_FENCED_WRITES;
+    | FEAT_BURST_FENCED_WRITES
+    | FEAT_OPERATION_ID;
 
 /// The bits the current build actually implements.  Phases flip their own
 /// bits only when the feature is present and gated; P0 advertises none.
@@ -38,6 +41,10 @@ pub const CERTIFIED_SERVER_FEATURES: FeatureMask = FEAT_BURST_FENCED_WRITES
     | FEAT_DATAGRAM_WINDOW
     | FEAT_SACK_NACK
     | FEAT_MULTIPATH;
+
+/// Certified offer with the durable operation journal available.
+pub const CERTIFIED_SERVER_FEATURES_OPERATION_ID: FeatureMask =
+    CERTIFIED_SERVER_FEATURES | FEAT_OPERATION_ID;
 
 /// True when every prerequisite of each set bit is present.
 pub fn prerequisites_satisfied(mask: FeatureMask) -> bool {

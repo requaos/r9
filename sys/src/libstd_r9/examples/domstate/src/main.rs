@@ -10,7 +10,13 @@ fn main() {
     let result = match args.first().map(String::as_str) {
         Some("fixture") => {
             match args.iter().position(|arg| arg == "--out").and_then(|i| args.get(i + 1)) {
-                Some(out) => domstate::live::generate_fixture(std::path::Path::new(out)),
+                Some(out) => {
+                    if args.iter().any(|arg| arg == "--loopback") {
+                        domstate::live::generate_fixture_loopback(std::path::Path::new(out))
+                    } else {
+                        domstate::live::generate_fixture(std::path::Path::new(out))
+                    }
+                }
                 None => Err("fixture: --out required".to_string()),
             }
         }

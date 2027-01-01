@@ -219,6 +219,76 @@ fn compound_ext(
 }
 
 #[test]
+fn stream_reopen_adopts_persisted_server_cursor_and_credit() {
+    let mut server = ServerBootstrapDriver::new(0, TransportConfig::default());
+    let mut factotum = MockFactotum;
+    let client = ClientBootstrapDriver::new(Role::Client, TransportConfig::default());
+    let (mut server_session, mut client_session) = plain_exchange(&mut server, &mut factotum, client);
+    let mut vfs = SimpleVfs::new();
+    let qid = vfs.add_file(b"hello", b"hello");
+    let handle = stream_handle(qid);
+    let (reply, credit) = stream_rpc(
+        &mut client_session,
+        &mut server_session,
+        &mut vfs,
+        handle,
+        77,
+        msg::STREAM_OPEN_WRITE,
+        0,
+        0,
+        Vec::new(),
+    );
+    assert!(matches!(reply, Msg::Rstream { chunk_seq: 0, .. }), "open: {reply:?}");
+    assert!(credit > 0);
+    let (reply, _) = stream_rpc(
+        &mut client_session,
+        &mut server_session,
+        &mut vfs,
+        handle,
+        77,
+        msg::STREAM_OPEN_WRITE | msg::STREAM_DATA,
+        0,
+        5,
+        b"hello".to_vec(),
+    );
+    assert!(matches!(reply, Msg::Rstream { chunk_seq: 5, .. }), "write: {reply:?}");
+    // Reopen asking for a stale offset: the server returns its persisted
+    // cursor/credit without resetting stream state.
+    let (reply, credit) = stream_rpc(
+        &mut client_session,
+        &mut server_session,
+        &mut vfs,
+        handle,
+        77,
+        msg::STREAM_OPEN_WRITE,
+        2,
+        0,
+        Vec::new(),
+    );
+    match reply {
+        Msg::Rstream { chunk_seq, data, .. } => {
+            assert_eq!(chunk_seq, 5, "server cursor is authoritative");
+            assert!(data.is_empty());
+        }
+        other => panic!("reopen: {other:?}"),
+    }
+    assert!(credit > 0);
+    let (reply, _) = stream_rpc(
+        &mut client_session,
+        &mut server_session,
+        &mut vfs,
+        handle,
+        77,
+        msg::STREAM_OPEN_WRITE | msg::STREAM_DATA,
+        5,
+        1,
+        b"!".to_vec(),
+    );
+    assert!(matches!(reply, Msg::Rstream { chunk_seq: 6, .. }), "suffix write: {reply:?}");
+    assert_eq!(vfs.content_of(qid.path).unwrap(), b"hello!");
+}
+
+#[test]
 fn compound_walk_open_read_clunk_uses_current_fid() {
     let mut server = ServerBootstrapDriver::new(0, TransportConfig::default());
     let mut factotum = MockFactotum;

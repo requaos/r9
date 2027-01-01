@@ -496,6 +496,9 @@ dependencies = [
 [[package]]
 name = "r9-9p"
 version = "0.1.0"
+dependencies = [
+ "crypto",
+]
 
 [[package]]
 name = "rand_core"

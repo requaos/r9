@@ -5,10 +5,18 @@ use std::sync::{Arc, Mutex};
 use crate::ext::{decode_ext_msg, encode_ext_msg, HAS_PAYLOAD};
 use crate::fcall::{
     EXT_HEADER_LEN, EXT_IO_HDR_SZ, FEAT_BURST_FENCED_WRITES, FEAT_DATAGRAM_WINDOW, FEAT_KNOWN,
-    FEAT_MULTIPATH, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK, FID_CURRENT, HEADER_LEN, IO_HDR_SZ, Msg,
-    NOFID, Qid, RAS_EVENT_BODY_LEN, RasAck, RasAckStatus, RasEvent, STREAM_CREDIT, STREAM_DATA,
-    STREAM_FIN, STREAM_OPEN_READ, STREAM_OPEN_WRITE, VERSION, VERSION_EXTENDED, VolatilityClass,
-    is_server_callback_tag, validate_lease_ack_status,
+    FEAT_MULTIPATH, FEAT_OPERATION_ID, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK, FID_CURRENT,
+    HEADER_LEN, IO_HDR_SZ, Msg, NOFID, Qid, RAS_EVENT_BODY_LEN, RasAck, RasAckStatus, RasEvent,
+    STREAM_CREDIT, STREAM_DATA, STREAM_FIN, STREAM_OPEN_READ, STREAM_OPEN_WRITE, VERSION,
+    VERSION_EXTENDED, VolatilityClass, is_server_callback_tag, validate_lease_ack_status,
+};
+use crate::journal::{
+    BeginOutcome, LookupOutcome, OperationJournal, OperationKey, ReconcileOutcome,
+};
+use crate::operation::{
+    OperationClass, ERR_INVALID, ERR_UNSUPPORTED, canonical_compound, canonical_generic,
+    canonical_open, canonical_remove, canonical_write, classify_compound_ops, classify_message,
+    fingerprint, validate_operation_record,
 };
 use crate::frame::{read_message, write_message};
 use crate::stat::{DMDIR, Stat};
@@ -513,6 +521,37 @@ pub trait Handler {
         Err("sync unsupported".into())
     }
 
+    /// Whether this handler implements the operation-ID idempotency /
+    /// reconciliation contract for AEAD mutations.
+    fn operation_idempotent(&self) -> bool {
+        false
+    }
+
+    /// Reserve a backend association before applying the mutation effect.
+    fn begin_operation(
+        &mut self,
+        _key: &OperationKey,
+        _backend_token: [u8; 16],
+        _canonical: &[u8],
+    ) -> Result<()> {
+        Err(ERR_UNSUPPORTED.into())
+    }
+
+    /// Record the applied semantic reply atomically.
+    fn finish_operation(
+        &mut self,
+        _key: &OperationKey,
+        _reply_type: u8,
+        _semantic_reply: &[u8],
+    ) -> Result<()> {
+        Err(ERR_UNSUPPORTED.into())
+    }
+
+    /// Authoritatively reconcile an unresolved operation.
+    fn reconcile_operation(&mut self, _key: &OperationKey) -> ReconcileOutcome {
+        ReconcileOutcome::RetryLater
+    }
+
     /// The client acknowledged a `Tlease_revoke`.
     fn lease_acked(&mut self, _qid_path: u64, _lease_gen: u64, _client_status: u8) {}
 
@@ -627,6 +666,10 @@ pub struct Server<H: Handler> {
     pending_callbacks: BTreeMap<u16, PendingServerCallback>,
     callbacks: VecDeque<Msg>,
     next_cb_tag: u16,
+    export_id: [u8; 16],
+    logical_session_id: [u8; 16],
+    session_version: u64,
+    journal: OperationJournal,
 }
 
 impl<H: Handler> Default for Server<H> {
@@ -656,6 +699,10 @@ impl<H: Handler> Server<H> {
             pending_callbacks: BTreeMap::new(),
             callbacks: VecDeque::new(),
             next_cb_tag: CALLBACK_TAG_FIRST,
+            export_id: [0xe1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            logical_session_id: [0xe2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            session_version: 1,
+            journal: OperationJournal::new(),
         }
     }
 
@@ -691,6 +738,31 @@ impl<H: Handler> Server<H> {
     /// The feature bits negotiated on this session.
     pub fn negotiated_features(&self) -> u32 {
         self.features
+    }
+
+    pub fn export_id(&self) -> [u8; 16] {
+        self.export_id
+    }
+
+    pub fn logical_session_id(&self) -> [u8; 16] {
+        self.logical_session_id
+    }
+
+    pub fn set_operation_identity(&mut self, export_id: [u8; 16], logical_session_id: [u8; 16]) -> Result<()> {
+        if export_id == [0u8; 16] || logical_session_id == [0u8; 16] {
+            return Err("operation identity invalid".into());
+        }
+        self.export_id = export_id;
+        self.logical_session_id = logical_session_id;
+        Ok(())
+    }
+
+    pub fn operation_journal(&self) -> &OperationJournal {
+        &self.journal
+    }
+
+    pub fn session_version(&self) -> u64 {
+        self.session_version
     }
 
     /// The current lease generation tracked for `qid_path`, when any.
@@ -897,6 +969,8 @@ impl<H: Handler> Server<H> {
         self.next_cb_tag = CALLBACK_TAG_FIRST;
         self.extended = false;
         self.features = 0;
+        self.journal = OperationJournal::new();
+        self.session_version = self.session_version.saturating_add(1).max(1);
     }
 
     fn next_callback_tag(&mut self) -> u16 {
@@ -959,7 +1033,247 @@ impl<H: Handler> Server<H> {
         self.step_ext_handle(handler, message, request_exts, [0u8; 8])
     }
 
+    fn operation_class_for_message(&self, message: &Msg) -> Option<OperationClass> {
+        match message {
+            Msg::Tcompound { op_stream, .. } => {
+                let mut ops: Vec<Msg> = Vec::new();
+                let mut rest = op_stream.as_slice();
+                while !rest.is_empty() {
+                    if rest.len() < 7 {
+                        return None;
+                    }
+                    let size = u32::from_le_bytes(rest[..4].try_into().ok()?) as usize;
+                    if size < 7 || size > rest.len() {
+                        return None;
+                    }
+                    let Some((msg, took)) = Msg::decode(&rest[..size]) else {
+                        return None;
+                    };
+                    if took != size {
+                        return None;
+                    }
+                    ops.push(msg);
+                    rest = &rest[size..];
+                }
+                Some(classify_compound_ops(&ops))
+            }
+            Msg::Tclunk { fid, .. } => {
+                let can_orclose = match self.fids.get(fid) {
+                    Some(fid) if fid.omode >= 0 => (fid.omode as u8) & ORCLOSE != 0,
+                    Some(_) => false,
+                    None => true,
+                };
+                Some(classify_message(message, can_orclose))
+            }
+            _ => Some(classify_message(message, false)),
+        }
+    }
+
+    fn operation_canonical(
+        &self,
+        message: &Msg,
+        fid_handle: [u8; 8],
+        request_exts: &Exts,
+    ) -> Option<Vec<u8>> {
+        let fid_num = match message {
+            Msg::Topen { fid, .. }
+            | Msg::Tcreate { fid, .. }
+            | Msg::Twrite { fid, .. }
+            | Msg::Tremove { fid, .. }
+            | Msg::Twstat { fid, .. }
+            | Msg::Tclunk { fid, .. } => Some(*fid),
+            Msg::Tstream { fid_handle, .. } => {
+                u32::try_from(u64::from_le_bytes(*fid_handle)).ok()
+            }
+            _ => None,
+        };
+        let qid_path = fid_num
+            .and_then(|fid| self.fids.get(&fid).map(|fid| fid.qid.path))
+            .unwrap_or(0);
+        let handle = if fid_handle != [0u8; 8] {
+            fid_handle
+        } else {
+            let mut h = [0u8; 8];
+            h[..4].copy_from_slice(&fid_num.unwrap_or(0).to_le_bytes());
+            h
+        };
+        let format = match request_exts.obinary {
+            true => 1,
+            false => 0,
+        };
+        match message {
+            Msg::Topen { mode, .. } => Some(canonical_open(
+                &self.export_id,
+                &self.logical_session_id,
+                &handle,
+                (0, 0, qid_path),
+                *mode,
+                format,
+            )),
+            Msg::Twrite { offset, data, .. } => {
+                let mode = fid_num
+                    .and_then(|fid| self.fids.get(&fid))
+                    .map(|fid| fid.omode as u8)
+                    .unwrap_or(0);
+                Some(canonical_write(
+                    &self.export_id,
+                    &self.logical_session_id,
+                    &handle,
+                    (0, 0, qid_path),
+                    mode,
+                    format,
+                    *offset as u64,
+                    data,
+                ))
+            }
+            Msg::Tremove { .. } => Some(canonical_remove(
+                &self.export_id,
+                &self.logical_session_id,
+                &handle,
+                (0, 0, qid_path),
+            )),
+            Msg::Tcompound { op_stream, .. } => Some(canonical_compound(
+                &self.export_id,
+                &self.logical_session_id,
+                op_stream,
+                [0u8; 4],
+            )),
+            _ => {
+                let extra = message.encode_body_vec()?;
+                Some(canonical_generic(
+                    &self.export_id,
+                    &self.logical_session_id,
+                    &handle,
+                    (0, 0, qid_path),
+                    &extra,
+                ))
+            }
+        }
+    }
+
+    fn replay_userland_reply(semantic: &[u8], tag: u16) -> Option<Msg> {
+        let (typ, body) = semantic.split_first()?;
+        Msg::decode_body(*typ, tag, body)
+    }
+
     fn step_ext_handle(
+        &mut self,
+        handler: &mut H,
+        message: Msg,
+        request_exts: &Exts,
+        fid_handle: [u8; 8],
+    ) -> (Msg, Exts) {
+        let tag = message.tag();
+        let refusal = |ename: &str| {
+            (Msg::Rerror { tag, ename: ename.as_bytes().to_vec() }, Exts::default())
+        };
+        let Some(class) = self.operation_class_for_message(&message) else {
+            return refusal(ERR_INVALID);
+        };
+        if request_exts.operation_id.is_some() && self.features & FEAT_OPERATION_ID == 0 {
+            return refusal(ERR_UNSUPPORTED);
+        }
+        if self.features & FEAT_OPERATION_ID != 0 {
+            if let Err(ename) =
+                validate_operation_record(self.features, class, request_exts.operation_id)
+            {
+                return refusal(ename);
+            }
+        }
+        let Some(operation_id) = request_exts.operation_id else {
+            return self.step_ext_execute(handler, message, request_exts, fid_handle);
+        };
+        if class != OperationClass::Required {
+            return refusal(ERR_INVALID);
+        }
+        if !handler.operation_idempotent() {
+            return refusal(ERR_UNSUPPORTED);
+        }
+        let opcode = message.kind().number();
+        let Some(canonical) = self.operation_canonical(&message, fid_handle, request_exts) else {
+            return refusal(ERR_INVALID);
+        };
+        let fp = fingerprint(opcode, &canonical);
+        let key = OperationKey {
+            export_id: self.export_id,
+            logical_session_id: self.logical_session_id,
+            operation_id,
+        };
+        match self.journal.lookup(key, fp) {
+            Ok(LookupOutcome::Completed(semantic)) => {
+                if let Some(reply) = Self::replay_userland_reply(&semantic, tag) {
+                    return (reply, Exts::default());
+                }
+                return refusal(ERR_INVALID);
+            }
+            Ok(LookupOutcome::InFlight) => match handler.reconcile_operation(&key) {
+                ReconcileOutcome::NotApplied => {
+                    self.journal.remove_unresolved(&key);
+                }
+                ReconcileOutcome::Applied(reply) => {
+                    if let Ok(Some(_)) =
+                        self.journal.reconcile_unresolved(&key, &ReconcileOutcome::Applied(reply.clone()))
+                        && let Some(msg) = Self::replay_userland_reply(&reply, tag)
+                    {
+                        return (msg, Exts::default());
+                    }
+                    return refusal(ERR_INVALID);
+                }
+                ReconcileOutcome::RetryLater => {
+                    self.journal.fence_local(&key);
+                    return refusal("operation journal: session fenced");
+                }
+            },
+            Ok(LookupOutcome::None) => {}
+            Err(ename) => return refusal(ename),
+        }
+        let reply_budget = self.msize.max(4096).min(16 * 1024 * 1024);
+        match self.journal.begin(key, fp, reply_budget) {
+            Ok(BeginOutcome::Execute) => {}
+            Ok(BeginOutcome::Completed(semantic)) => {
+                if let Some(reply) = Self::replay_userland_reply(&semantic, tag) {
+                    return (reply, Exts::default());
+                }
+                return refusal(ERR_INVALID);
+            }
+            Ok(BeginOutcome::InFlight) => return refusal("operation id conflict"),
+            Err(ename) => return refusal(ename),
+        }
+        let mut token = [0u8; 16];
+        for (i, slot) in token.iter_mut().enumerate() {
+            *slot = canonical.get(i % canonical.len().max(1)).copied().unwrap_or(1) ^ (i as u8).wrapping_mul(17);
+        }
+        if token == [0u8; 16] {
+            token[0] = 1;
+        }
+        if let Err(ename) = handler.begin_operation(&key, token, &canonical) {
+            self.journal.remove_unresolved(&key);
+            return refusal(&ename);
+        }
+        let (reply, reply_exts) = self.step_ext_execute(handler, message, request_exts, fid_handle);
+        if matches!(reply, Msg::Rerror { .. }) {
+            self.journal.remove_unresolved(&key);
+            return (reply, reply_exts);
+        }
+        let Some(body) = reply.encode_body_vec() else {
+            self.journal.remove_unresolved(&key);
+            return refusal(ERR_INVALID);
+        };
+        if let Err(ename) = handler.finish_operation(&key, reply.kind().number(), &body) {
+            self.journal.fence_local(&key);
+            return refusal(&ename);
+        }
+        let mut semantic = Vec::with_capacity(1 + body.len());
+        semantic.push(reply.kind().number());
+        semantic.extend_from_slice(&body);
+        if self.journal.complete(&key, &semantic).is_err() {
+            self.journal.fence_local(&key);
+            return refusal("operation journal: session fenced");
+        }
+        (reply, reply_exts)
+    }
+
+    fn step_ext_execute(
         &mut self,
         handler: &mut H,
         message: Msg,
@@ -1484,7 +1798,8 @@ impl<H: Handler> Server<H> {
         let mut compound_exts = Exts { obinary: request_exts.obinary, ..Exts::default() };
         let inner_exts = Exts { obinary: request_exts.obinary, ..Exts::default() };
         for message in ops {
-            let (reply, reply_exts) = self.step_ext(handler, message, &inner_exts);
+            let (reply, reply_exts) =
+                self.step_ext_execute(handler, message, &inner_exts, [0u8; 8]);
             if reply_exts.qid_volatility.is_some() {
                 compound_exts.qid_volatility = reply_exts.qid_volatility;
             }
@@ -4542,5 +4857,204 @@ mod p5a_fenced_sync_tests {
             rest = &rest[size..];
         }
         assert_eq!(replies.last(), Some(&Msg::Rsync { tag: 42 }));
+    }
+}
+
+#[cfg(test)]
+mod operation_id_tests {
+    use super::*;
+    use crate::fcall::{
+        FEAT_OPERATION_ID, Msg, NOFID, NOTAG, Qid, VERSION_EXTENDED,
+    };
+    use crate::journal::{OperationKey, ReconcileOutcome};
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct OpFs {
+        opens: BTreeMap<OperationKey, Vec<u8>>,
+        writes: BTreeMap<OperationKey, Vec<u8>>,
+        open_calls: usize,
+        write_calls: usize,
+    }
+
+    impl Handler for OpFs {
+        type Aux = ();
+        fn attach(&mut self, fid: &mut Fid<()>, _uname: &[u8], _aname: &[u8]) -> Result<Qid> {
+            fid.qid = Qid::new(Qid::QTDIR, 0, 1);
+            Ok(fid.qid)
+        }
+        fn walk1(&mut self, fid: &mut Fid<()>, name: &[u8]) -> Result<Qid> {
+            if name == b"hello" {
+                fid.qid = Qid::new(Qid::QTFILE, 0, 2);
+                Ok(fid.qid)
+            } else {
+                Err("file does not exist".into())
+            }
+        }
+        fn open(&mut self, fid: &mut Fid<()>, _mode: u8) -> Result<(Qid, u32)> {
+            self.open_calls += 1;
+            Ok((fid.qid, 0))
+        }
+        fn write(&mut self, _fid: &mut Fid<()>, _offset: i64, data: &[u8]) -> Result<u32> {
+            self.write_calls += 1;
+            Ok(data.len() as u32)
+        }
+        fn read(&mut self, _fid: &mut Fid<()>, _offset: i64, _buf: &mut [u8]) -> Result<usize> {
+            Ok(0)
+        }
+        fn operation_idempotent(&self) -> bool {
+            true
+        }
+        fn begin_operation(
+            &mut self,
+            _key: &OperationKey,
+            _backend_token: [u8; 16],
+            _canonical: &[u8],
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn finish_operation(
+            &mut self,
+            key: &OperationKey,
+            reply_type: u8,
+            semantic_reply: &[u8],
+        ) -> Result<()> {
+            let mut semantic = Vec::with_capacity(1 + semantic_reply.len());
+            semantic.push(reply_type);
+            semantic.extend_from_slice(semantic_reply);
+            if reply_type == 113 {
+                self.opens.insert(*key, semantic);
+            } else {
+                self.writes.insert(*key, semantic);
+            }
+            Ok(())
+        }
+        fn reconcile_operation(&mut self, key: &OperationKey) -> ReconcileOutcome {
+            if let Some(reply) = self.opens.get(key).or_else(|| self.writes.get(key)) {
+                ReconcileOutcome::Applied(reply.clone())
+            } else {
+                ReconcileOutcome::NotApplied
+            }
+        }
+    }
+
+    fn attached() -> (Server<OpFs>, OpFs) {
+        let mut server = Server::new();
+        server.set_supported_features(FEAT_OPERATION_ID);
+        let mut handler = OpFs::default();
+        let (rv, _) = server.step_ext(
+            &mut handler,
+            Msg::TversionFeature {
+                tag: NOTAG,
+                msize: 8192,
+                version: VERSION_EXTENDED.to_vec(),
+                feature_mask: FEAT_OPERATION_ID,
+            },
+            &Exts::default(),
+        );
+        assert!(matches!(rv, Msg::RversionFeature { feature_mask, .. } if feature_mask == FEAT_OPERATION_ID));
+        let (ra, _) = server.step_ext(
+            &mut handler,
+            Msg::Tattach {
+                tag: 1,
+                fid: 1,
+                afid: NOFID,
+                uname: b"glenda".to_vec(),
+                aname: Vec::new(),
+            },
+            &Exts::default(),
+        );
+        assert!(matches!(ra, Msg::Rattach { .. }));
+        let (rw, _) = server.step_ext(
+            &mut handler,
+            Msg::Twalk { tag: 2, fid: 1, newfid: 2, wname: vec![b"hello".to_vec()] },
+            &Exts::default(),
+        );
+        assert!(matches!(rw, Msg::Rwalk { .. }));
+        (server, handler)
+    }
+
+    #[test]
+    fn userland_operation_ids_require_replay_conflict_and_converge() {
+        let (mut server, mut handler) = attached();
+        let op = [0x41u8; 16];
+        let (missing, _) = server.step_ext(
+            &mut handler,
+            Msg::Topen { tag: 3, fid: 2, mode: OWRITE },
+            &Exts::default(),
+        );
+        assert_eq!(missing, Msg::Rerror { tag: 3, ename: b"operation id required".to_vec() });
+        assert_eq!(handler.open_calls, 0);
+
+        let ext = Exts { operation_id: Some(op), ..Exts::default() };
+        let (opened, _) = server.step_ext(
+            &mut handler,
+            Msg::Topen { tag: 4, fid: 2, mode: OWRITE },
+            &ext,
+        );
+        assert!(matches!(opened, Msg::Ropen { .. }), "open: {opened:?}");
+        assert_eq!(handler.open_calls, 1);
+        // Same ID, new tag: semantic replay, no handler call.
+        let (replayed, _) = server.step_ext(
+            &mut handler,
+            Msg::Topen { tag: 5, fid: 2, mode: OWRITE },
+            &ext,
+        );
+        assert!(matches!(replayed, Msg::Ropen { tag: 5, .. }), "replay: {replayed:?}");
+        assert_eq!(handler.open_calls, 1);
+        let (conflict, _) = server.step_ext(
+            &mut handler,
+            Msg::Topen { tag: 6, fid: 2, mode: OREAD },
+            &ext,
+        );
+        assert_eq!(conflict, Msg::Rerror { tag: 6, ename: b"operation id conflict".to_vec() });
+
+        let write_op = [0x42u8; 16];
+        let write_ext = Exts { operation_id: Some(write_op), ..Exts::default() };
+        for tag in [7, 8] {
+            let (reply, _) = server.step_ext(
+                &mut handler,
+                Msg::Twrite { tag, fid: 2, offset: 0, data: b"once".to_vec() },
+                &write_ext,
+            );
+            assert_eq!(reply, Msg::Rwrite { tag, count: 4 });
+        }
+        assert_eq!(handler.write_calls, 1, "replayed write must not call handler again");
+
+        // Recognized operation ID without negotiated feature refuses.
+        let mut old = Server::<OpFs>::new();
+        let mut old_handler = OpFs::default();
+        let (rv, _) = old.step_ext(
+            &mut old_handler,
+            Msg::TversionFeature {
+                tag: NOTAG,
+                msize: 8192,
+                version: VERSION_EXTENDED.to_vec(),
+                feature_mask: 0,
+            },
+            &Exts::default(),
+        );
+        assert!(matches!(rv, Msg::RversionFeature { feature_mask: 0, .. }));
+        let (ra, _) = old.step_ext(
+            &mut old_handler,
+            Msg::Tattach {
+                tag: 1,
+                fid: 1,
+                afid: NOFID,
+                uname: b"glenda".to_vec(),
+                aname: Vec::new(),
+            },
+            &Exts::default(),
+        );
+        assert!(matches!(ra, Msg::Rattach { .. }));
+        let (old_reply, _) = old.step_ext(
+            &mut old_handler,
+            Msg::Topen { tag: 9, fid: 1, mode: OREAD },
+            &ext,
+        );
+        assert_eq!(
+            old_reply,
+            Msg::Rerror { tag: 9, ename: b"operation id unsupported".to_vec() }
+        );
     }
 }

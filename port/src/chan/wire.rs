@@ -12,11 +12,11 @@
 //! module stays inside `port`'s per-module forbid.
 
 use crate::features::{
-    FEAT_BURST_FENCED_WRITES, FEAT_PAGE_MANIFEST, FEAT_SACK_NACK, FeatureMask,
+    FEAT_BURST_FENCED_WRITES, FEAT_OPERATION_ID, FEAT_PAGE_MANIFEST, FEAT_SACK_NACK, FeatureMask,
 };
 
 use super::{
-    EXT_KNOWN, EXT_LEASE_FENCE, EXT_MANDATORY_MASK, EXT_PAGE_MANIFEST, EXT_RESUME_SELECTOR,
+    EXT_KNOWN, EXT_LEASE_FENCE, EXT_MANDATORY_MASK, EXT_OPERATION_ID, EXT_PAGE_MANIFEST, EXT_RESUME_SELECTOR,
     EXT_SACK_NACK, EXT_STATELESS_CAP, HEADER_LEN, HEADER_MAC_LEN, MAX_MSIZE_CEILING,
     MESH_ROUTE_HDR_LEN, MIN_PACKET_LEN, NOTAG, OFF_EXTLEN, OFF_EXTMASK, OFF_FIDHANDLE, OFF_FLAGS,
     OFF_SEQ, OFF_SIZE, OFF_TAG, OFF_TYPE, PAYLOAD_MAC_LEN,
@@ -172,6 +172,7 @@ pub fn data_capacity_for_features(
     volatile: bool,
     features: FeatureMask,
 ) -> u32 {
+    let operation_id = [1u8; super::tlv::LEN_OPERATION_ID];
     let exts = super::tlv::Exts {
         qid_volatility: volatile.then_some(super::tlv::QidVolatility {
             class: 0x80, lease_gen: 0, granted_mode: 0,
@@ -179,6 +180,9 @@ pub fn data_capacity_for_features(
         lease_fence: (features & FEAT_BURST_FENCED_WRITES != 0
             && matches!(typ, TWRITE | TSTREAM))
             .then_some(super::tlv::LeaseFence::default()),
+        operation_id: (features & FEAT_OPERATION_ID != 0
+            && matches!(typ, TWRITE | TSTREAM))
+            .then_some(&operation_id),
         stream_prio: (typ == RSTREAM).then_some(0),
         ..Default::default()
     };
@@ -592,6 +596,38 @@ pub fn check_header_with_features(
         && !matches!(header.typ, TATTACH | RATTACH)
     {
         return Err("chan: EXT_RESUME_SELECTOR only rides Tattach/Rattach");
+    }
+    if header.ext_mask & EXT_OPERATION_ID != 0 {
+        if features & FEAT_OPERATION_ID == 0 {
+            return Err("operation id unsupported");
+        }
+        if matches!(
+            header.typ,
+            RVERSION
+                | RAUTH
+                | RATTACH
+                | RERROR
+                | RFLUSH
+                | RWALK
+                | ROPEN
+                | RCREATE
+                | RREAD
+                | RWRITE
+                | RCLUNK
+                | RREMOVE
+                | RSTAT
+                | RWSTAT
+                | RCOMPOUND
+                | RSTREAM
+                | RLEASE_ACK
+                | RRECLAIM
+                | RREKEY
+                | RFAULT_ACK
+                | RACK
+                | RSYNC
+        ) {
+            return Err("operation id invalid");
+        }
     }
     Ok(())
 }

@@ -25,6 +25,7 @@ use alloc::vec::Vec;
 
 use crypto::key::Key;
 use crypto::lane::MeshLane;
+use crypto::mac::Blake3;
 use ds::clientset::ClientSet;
 use ds::gcra::{CachedFeedbackCell, ClassFeedbackScales};
 use crypto::identity::{
@@ -47,7 +48,16 @@ use crate::chan::transport::{
 use crate::devmnt::{FactotumExchange, FactotumRpcChan, MntAuthError, MntIo};
 use crate::features::{
     FeatureMask, ServerFeaturePolicy, FEAT_BURST_FENCED_WRITES, FEAT_DATAGRAM_WINDOW,
-    FEAT_MULTIPATH, FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK,
+    FEAT_MULTIPATH, FEAT_OPERATION_ID, FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK,
+};
+use crate::operation::{
+    canonical_compound, canonical_generic, canonical_open, canonical_remove, canonical_write,
+    classify_compound_ops, classify_message, fingerprint, validate_operation_record,
+    OperationId, OperationKey, ERR_CONFLICT, ERR_INVALID, ERR_UNSUPPORTED,
+};
+use crate::operation_journal::{
+    BeginResult, MemoryJournalIo, OperationHeader, OperationJournal, OperationJournalIo,
+    ReconcileOutcome,
 };
 use crate::ras::{OpenFormat, RasEvent};
 use crate::lease::{LeaseBroker, LeaseControl, LeaseError, LeaseObjectId};
@@ -267,6 +277,7 @@ struct FidMeta {
     validated_perms: PermMask,
     validated_quota_id: Option<QuotaProfileId>,
     opened: bool,
+    open_mode: u8,
     principal_uid: Option<Uid>,
     verified_identity: Option<VerifiedIdentity>,
     anonymous_child: Option<u8>,
@@ -391,6 +402,7 @@ enum FidAction {
     },
     Open {
         fid: u32,
+        mode: u8,
         perms: PermMask,
         seq: u64,
         validated: PermMask,
@@ -400,6 +412,7 @@ enum FidAction {
         fid: u32,
         path: Vec<u8>,
         scope_id: u16,
+        mode: u8,
         open_req_perms: PermMask,
         seq: u64,
         validated: PermMask,
@@ -594,6 +607,61 @@ fn eval_policy_permission(
 /// Bound compound operations and interpret them iteratively on the kernel stack.
 pub const MAX_COMPOUND_OPS: usize = 16;
 
+fn decode_compound_ops(op_stream: &[u8]) -> Option<Vec<(u16, Msg)>> {
+    let mut ops = Vec::new();
+    let mut rest = op_stream;
+    while !rest.is_empty() {
+        if rest.len() < 7 {
+            return None;
+        }
+        let size = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        if size < 7 || size > rest.len() {
+            return None;
+        }
+        let typ = rest[4];
+        let tag = u16::from_le_bytes([rest[5], rest[6]]);
+        let message = msg::decode_body(typ, &rest[7..size]).ok()?;
+        ops.push((tag, message));
+        rest = &rest[size..];
+    }
+    Some(ops)
+}
+
+struct PreparedOperation {
+    key: OperationKey,
+    header: OperationHeader,
+    opcode: u16,
+    object: (u32, u32, u64),
+    reservation_id: [u8; 16],
+    canonical: Vec<u8>,
+    reply_budget: usize,
+}
+
+fn decode_replayed_compound(semantic: &[u8]) -> CompoundOutcome {
+    if let Some((wire::RCOMPOUND, body)) = decode_semantic_reply(semantic) {
+        if let Ok(Msg::Rcompound { num_completed, status, result_stream }) =
+            msg::decode_body(wire::RCOMPOUND, body)
+        {
+            return CompoundOutcome {
+                num_completed,
+                status,
+                result_stream,
+                reply_fid: None,
+                volatile: None,
+                error: None,
+            };
+        }
+    }
+    CompoundOutcome {
+        num_completed: 0,
+        status: COMPOUND_EIO,
+        result_stream: Vec::new(),
+        reply_fid: None,
+        volatile: None,
+        error: None,
+    }
+}
+
 /// Internal result of a prefix-atomic compound script, including the fid
 /// whose handle-producing reply (if any) rides the Rcompound outer handle.
 struct CompoundOutcome {
@@ -602,6 +670,18 @@ struct CompoundOutcome {
     result_stream: Vec<u8>,
     reply_fid: Option<u32>,
     volatile: Option<QidVolatility>,
+    error: Option<&'static str>,
+}
+
+fn compound_error(ename: &'static str) -> CompoundOutcome {
+    CompoundOutcome {
+        num_completed: 0,
+        status: COMPOUND_EIO,
+        result_stream: Vec::new(),
+        reply_fid: None,
+        volatile: None,
+        error: Some(ename),
+    }
 }
 
 /// A plain (single-fid) `Treclaim`: `handle[8] epoch[2] token[32]`.
@@ -616,6 +696,8 @@ pub const COMPOUND_EIO: u16 = 5;
 /// An op's write fence or open lease was refused (RFC §4.4's words, as the
 /// plain `Twrite` and `Tread` answer them).
 pub const COMPOUND_EACCES: u16 = 13;
+/// Whole-compound quota or allowance refusal (`EDQUOT`).
+pub const COMPOUND_EQUOTA: u16 = 122;
 
 /// The current boot stage.
 pub fn boot_stage() -> u8 {
@@ -700,6 +782,10 @@ impl StreamEngine {
         self.wakeups
     }
 
+    pub(crate) fn credit_of(&self, stream_id: u32) -> Option<u32> {
+        self.streams.get(&stream_id).map(|stream| stream.credit)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.streams.is_empty()
     }
@@ -742,12 +828,23 @@ impl StreamEngine {
         };
         let open = flags & (msg::STREAM_OPEN_READ | msg::STREAM_OPEN_WRITE);
         if open != 0 && flags & (msg::STREAM_DATA | msg::STREAM_CREDIT) == 0 {
-            if let Some(existing) = self.streams.get(stream_id) {
-                if fid.is_some()
-                    && (existing.fid != fid || existing.object != object)
+            if let Some(existing) = self.streams.get_mut(stream_id) {
+                if existing.qid.path != qid.path
+                    || (fid.is_some() && (existing.fid != fid || existing.object != object))
                 {
                     return Err("stream already open");
                 }
+                if flags & msg::STREAM_OPEN_READ != 0 {
+                    existing.readable = true;
+                }
+                if flags & msg::STREAM_OPEN_WRITE != 0 {
+                    existing.writable = true;
+                }
+                return Ok(StreamReply {
+                    data: Vec::new(),
+                    credit: existing.credit,
+                    committed: existing.committed,
+                });
             }
             self.streams.insert(
                 *stream_id,
@@ -1377,6 +1474,60 @@ pub trait ExportVfs {
         Ok(())
     }
     fn release_open_reservation(&mut self, _fid: u32, _qid: &Qid) {}
+
+    // ---- Operation-ID idempotency / reconciliation contract ------------
+    /// Whether this backend can atomically associate `(export_id,
+    /// logical_session_id, operation_id)` with a mutation and reconcile it.
+    fn mutation_support(&self) -> MutationSupport {
+        MutationSupport::Unsupported
+    }
+    /// Record the intent association before applying the backend effect.
+    fn begin_operation(&mut self, _ctx: &BackendOperation<'_>) -> core::result::Result<(), &'static str> {
+        Err(ERR_UNSUPPORTED)
+    }
+    /// Atomically record the semantic reply for an applied operation.
+    fn finish_operation(
+        &mut self,
+        _ctx: &BackendOperation<'_>,
+        _reply_type: u8,
+        _semantic_reply: &[u8],
+    ) -> core::result::Result<(), &'static str> {
+        Err(ERR_UNSUPPORTED)
+    }
+    /// Authoritatively reconcile one unresolved operation.
+    fn reconcile_operation(&mut self, _key: &OperationKey) -> ReconcileOutcome {
+        ReconcileOutcome::RetryLater
+    }
+}
+
+/// Mutable-backend idempotency capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MutationSupport {
+    /// AEAD mutations under `FEAT_OPERATION_ID` refuse before effect.
+    Unsupported,
+    /// The backend implements begin/finish/reconcile for operation keys.
+    Idempotent,
+}
+
+/// Operation context handed to an idempotent backend.
+#[derive(Clone, Copy, Debug)]
+pub struct BackendOperation<'a> {
+    pub key: OperationKey,
+    pub backend_token: [u8; 16],
+    pub opcode: u16,
+    pub canonical_operation: &'a [u8],
+}
+
+fn encode_semantic_reply(reply_type: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(reply_type);
+    out.extend_from_slice(body);
+    out
+}
+
+fn decode_semantic_reply(raw: &[u8]) -> Option<(u8, &[u8])> {
+    let (typ, body) = raw.split_first()?;
+    Some((*typ, body))
 }
 
 /// A tiny in-memory tree used by the host pins.
@@ -1389,6 +1540,9 @@ pub struct SimpleVfs {
     sync_fail: bool,
     sync_count: u64,
     synced_qids: Vec<u64>,
+    operation_results: BTreeMap<OperationKey, Vec<u8>>,
+    operation_pending: Option<OperationKey>,
+    write_calls: u64,
 }
 
 impl SimpleVfs {
@@ -1403,6 +1557,9 @@ impl SimpleVfs {
             sync_fail: false,
             sync_count: 0,
             synced_qids: Vec::new(),
+            operation_results: BTreeMap::new(),
+            operation_pending: None,
+            write_calls: 0,
         }
     }
 
@@ -1428,6 +1585,16 @@ impl SimpleVfs {
         self.sync_fail = fail;
     }
 
+    /// Current bytes of a simple file (host test inspection seam).
+    pub fn content_of(&self, qid_path: u64) -> Option<&[u8]> {
+        self.by_id(qid_path).map(|(_, bytes)| bytes.as_slice())
+    }
+
+    /// Number of backend write calls (idempotency/replay proof).
+    pub fn write_calls(&self) -> u64 {
+        self.write_calls
+    }
+
     /// Number of durable hook invocations.
     pub fn sync_count(&self) -> u64 {
         self.sync_count
@@ -1446,6 +1613,30 @@ impl SimpleVfs {
 impl ExportVfs for SimpleVfs {
     fn root_qid(&self) -> Qid {
         self.root
+    }
+    fn mutation_support(&self) -> MutationSupport {
+        MutationSupport::Idempotent
+    }
+    fn begin_operation(&mut self, ctx: &BackendOperation<'_>) -> core::result::Result<(), &'static str> {
+        self.operation_pending = Some(ctx.key);
+        Ok(())
+    }
+    fn finish_operation(
+        &mut self,
+        ctx: &BackendOperation<'_>,
+        reply_type: u8,
+        semantic_reply: &[u8],
+    ) -> core::result::Result<(), &'static str> {
+        self.operation_results
+            .insert(ctx.key, encode_semantic_reply(reply_type, semantic_reply));
+        self.operation_pending = None;
+        Ok(())
+    }
+    fn reconcile_operation(&mut self, key: &OperationKey) -> ReconcileOutcome {
+        match self.operation_results.get(key) {
+            Some(reply) => ReconcileOutcome::Applied(reply.clone()),
+            None => ReconcileOutcome::NotApplied,
+        }
     }
     fn walk(&mut self, from: &Qid, name: &[u8]) -> core::result::Result<Qid, &'static str> {
         if from.path != self.root.path {
@@ -1479,6 +1670,7 @@ impl ExportVfs for SimpleVfs {
     }
     fn write(&mut self, qid: &Qid, offset: u64, data: &[u8]) -> core::result::Result<u32, &'static str> {
         const MAX_SIMPLE_FILE_BYTES: usize = 64 * 1024 * 1024;
+        self.write_calls = self.write_calls.saturating_add(1);
         let (_, bytes) = self.entries.values_mut().find(|(q, _)| q.path == qid.path).ok_or("exportfs: no such file")?;
         let start = usize::try_from(offset).map_err(|_| "exportfs: offset")?;
         let end = start.checked_add(data.len()).ok_or("exportfs: offset")?;
@@ -1862,6 +2054,12 @@ impl ServerBootstrapDriver {
                         fid_metadata_hook: None,
                         rename_coordinator: None,
                         reloading_ack_only: false,
+                        export_id: derive_operation_id(b"r9 export id\0", cap, peer, self.epoch),
+                        logical_session_id: derive_operation_id(b"r9 logical session id\0", cap, peer, self.epoch),
+                        session_version: 1,
+                        operation_journal: OperationJournal::new(),
+                        operation_io: alloc::boxed::Box::new(MemoryJournalIo::default()),
+                        operation_require_id: false,
                     })
                 });
                 if self.require_certified {
@@ -1945,6 +2143,7 @@ struct DeferredRequest {
     policy_seq: u64,
     stream_bulk_layout: Option<ds::bulk::Layout>,
     congestion: bool,
+    operation_id: Option<OperationId>,
 }
 
 enum QuotaAdmission {
@@ -1958,6 +2157,21 @@ enum QuotaAdmission {
         policy_seq: u64,
     },
     Rejected(&'static str),
+}
+
+fn derive_operation_id(label: &[u8], cap: [u8; 32], peer: Option<[u8; 16]>, epoch: u16) -> [u8; 16] {
+    let mut h = Blake3::new();
+    h.update(label);
+    h.update(&cap);
+    h.update(&peer.unwrap_or([0u8; 16]));
+    h.update(&epoch.to_le_bytes());
+    let digest = h.finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    if id == [0u8; 16] {
+        id[0] = 1;
+    }
+    id
 }
 
 /// One sealed server session.
@@ -2006,12 +2220,126 @@ pub struct ExportSession {
     fid_metadata_hook: Option<Arc<dyn FidMetadataHook>>,
     rename_coordinator: Option<Arc<dyn RenameCoordinator>>,
     reloading_ack_only: bool,
+    export_id: [u8; 16],
+    logical_session_id: [u8; 16],
+    session_version: u64,
+    operation_journal: OperationJournal,
+    operation_io: alloc::boxed::Box<dyn OperationJournalIo>,
+    operation_require_id: bool,
 }
 
 impl ExportSession {
     /// The negotiated msize.
     pub fn msize(&self) -> u32 {
         self.msize
+    }
+
+    /// Stable service-issued export identity used in operation scope.
+    pub fn export_id(&self) -> [u8; 16] {
+        self.export_id
+    }
+
+    /// Stable logical session identity preserved across rebind/adoption.
+    pub fn logical_session_id(&self) -> [u8; 16] {
+        self.logical_session_id
+    }
+
+    /// Fencing session version (initial 1; increments on adoption).
+    pub fn session_version(&self) -> u64 {
+        self.session_version
+    }
+
+    /// Provision explicit nonzero stable operation identities (operator seam).
+    pub fn set_operation_identity(
+        &mut self,
+        export_id: [u8; 16],
+        logical_session_id: [u8; 16],
+    ) -> core::result::Result<(), &'static str> {
+        if export_id == [0u8; 16] || logical_session_id == [0u8; 16] {
+            return Err("operation identity invalid");
+        }
+        self.export_id = export_id;
+        self.logical_session_id = logical_session_id;
+        Ok(())
+    }
+
+    /// The durable operation journal for this session.
+    pub fn operation_journal(&self) -> &OperationJournal {
+        &self.operation_journal
+    }
+
+    /// Mutable access for recovery/inspection tests.
+    pub fn operation_journal_mut(&mut self) -> &mut OperationJournal {
+        &mut self.operation_journal
+    }
+
+    /// Replace the journal backend (durable block journal or fault double).
+    pub fn set_operation_journal_io(&mut self, io: alloc::boxed::Box<dyn OperationJournalIo>) {
+        self.operation_io = io;
+    }
+
+    /// Replay durable operation records into this fresh session (rebind /
+    /// restart recovery) while keeping the stable identity scope.
+    pub fn replay_operation_journal(
+        &mut self,
+        records: &[Vec<u8>],
+        io: alloc::boxed::Box<dyn OperationJournalIo>,
+    ) -> core::result::Result<(), &'static str> {
+        let journal = OperationJournal::replay(records)?;
+        if !journal.scope_matches(self.export_id, self.logical_session_id) {
+            return Err("operation journal: scope mismatch");
+        }
+        self.operation_journal = journal;
+        self.operation_io = io;
+        Ok(())
+    }
+
+    /// Access the active journal I/O backend.
+    pub fn operation_journal_io_mut(&mut self) -> &mut dyn OperationJournalIo {
+        &mut *self.operation_io
+    }
+
+    /// Require operation IDs for mutations even without negotiated bit 6.
+    pub fn set_operation_require_id(&mut self, required: bool) {
+        self.operation_require_id = required;
+    }
+
+    /// Whether mutation IDs are currently enforced.
+    pub fn operation_ids_active(&self) -> bool {
+        self.negotiated_features & FEAT_OPERATION_ID != 0 || self.operation_require_id
+    }
+
+    fn clunk_requires_operation(&self, fid: u32) -> bool {
+        match self.fid_meta.get(&fid) {
+            Some(meta) if meta.opened => meta.open_mode & 0x40 != 0,
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    fn validate_operation_message(
+        &self,
+        message: &Msg,
+        record: Option<OperationId>,
+    ) -> core::result::Result<Option<OperationId>, &'static str> {
+        let class = match message {
+            Msg::Tclunk { fid } => {
+                classify_message(message, self.clunk_requires_operation(*fid))
+            }
+            Msg::Tcompound { op_stream, .. } => {
+                let ops = decode_compound_ops(op_stream).ok_or("bad compound")?;
+                classify_compound_ops(&ops)
+            }
+            _ => classify_message(message, false),
+        };
+        if record.is_some() && self.negotiated_features & FEAT_OPERATION_ID == 0 {
+            return Err(ERR_UNSUPPORTED);
+        }
+        if self.operation_ids_active() {
+            validate_operation_record(self.negotiated_features, class, record)
+        } else {
+            Ok(None)
+        }
     }
 
     /// The feature mask negotiated in the cleartext version exchange.
@@ -2316,6 +2644,7 @@ impl ExportSession {
         self.install_adopted_multipath(old_routes);
         self.streams.ceiling = msize.min(self.streams.base_ceiling);
         self.generation = 0;
+        self.session_version = self.session_version.saturating_add(1).max(1);
         self.note_state_change();
         self.cancel_all_deferred(Self::quota_now_ns(crate::clock::now_ms()));
         Ok(())
@@ -2369,6 +2698,7 @@ impl ExportSession {
             return Err("exportfs: multipath downgrade refused");
         }
         let old_routes = self.multipath_routes();
+        let inherit_require_id = fresh.operation_require_id;
         let ExportSession {
             mut session,
             msize,
@@ -2410,6 +2740,10 @@ impl ExportSession {
         self.install_adopted_multipath(old_routes);
         self.streams.ceiling = msize.min(self.streams.base_ceiling);
         self.generation = 0;
+        self.session_version = self.session_version.saturating_add(1).max(1);
+        if inherit_require_id {
+            self.operation_require_id = true;
+        }
         self.note_state_change();
         self.cancel_all_deferred(Self::quota_now_ns(crate::clock::now_ms()));
         Ok(())
@@ -2492,6 +2826,14 @@ impl ExportSession {
             for meta in self.fid_meta.values_mut() {
                 meta.owner_client_id = self.client_id;
             }
+        }
+        self.operation_journal = detached.operation_journal;
+        self.operation_io = detached.operation_io;
+        self.export_id = detached.export_id;
+        self.logical_session_id = detached.logical_session_id;
+        self.session_version = detached.session_version.saturating_add(1).max(1);
+        if detached.operation_require_id {
+            self.operation_require_id = true;
         }
         self.state_generation = self.state_generation.max(detached.state_generation);
         self.resume_selector = None;
@@ -3935,6 +4277,7 @@ impl ExportSession {
             validated_perms: PermMask::EMPTY,
             validated_quota_id: Some(QuotaProfileId::UNLIMITED),
             opened: false,
+            open_mode: 0,
             principal_uid: self.principal_uid,
             verified_identity: self.verified_identity.clone(),
             anonymous_child: self.anonymous_child,
@@ -4140,7 +4483,7 @@ impl ExportSession {
                 let base = self.checked_fid(*fid)?;
                 let perms = open_perms(*mode);
                 let (seq, validated, quota_id) = self.check_fid_perm(&base, perms)?;
-                Ok(FidAction::Open { fid: *fid, perms, seq, validated, quota_id })
+                Ok(FidAction::Open { fid: *fid, mode: *mode, perms, seq, validated, quota_id })
             }
             Msg::Tcreate { fid, name, mode, .. } => {
                 let base = self.checked_fid(*fid)?;
@@ -4160,6 +4503,7 @@ impl ExportSession {
                     fid: *fid,
                     path,
                     scope_id,
+                    mode: *mode,
                     open_req_perms,
                     seq,
                     validated: child_perms,
@@ -4565,6 +4909,7 @@ impl ExportSession {
                     validated_perms: PermMask::EMPTY,
                     validated_quota_id: Some(QuotaProfileId::UNLIMITED),
                     opened: false,
+                    open_mode: 0,
                     principal_uid: self.principal_uid,
                     verified_identity: self.verified_identity.clone(),
                     anonymous_child: self.anonymous_child,
@@ -4640,6 +4985,7 @@ impl ExportSession {
                         validated_perms: perms,
                         validated_quota_id: quota_id,
                         opened,
+                        open_mode: 0,
                         principal_uid: principal,
                         verified_identity: verified,
                         anonymous_child: self.anonymous_child,
@@ -4656,12 +5002,13 @@ impl ExportSession {
                 );
                 self.note_state_change();
             }
-            FidAction::Open { fid, perms, seq, validated, quota_id } => {
+            FidAction::Open { fid, mode, perms, seq, validated, quota_id } => {
                 let Some(qid) = self.fids.get(&fid).copied() else { return };
                 if let Some(meta) = self.fid_meta.get_mut(&fid) {
                     meta.qid = qid;
                     meta.object_id = ExportObjectId::from_qid(&qid);
                     meta.opened = true;
+                    meta.open_mode = mode;
                     meta.open_req_perms = perms;
                     meta.validated_policy_seq = seq;
                     meta.validated_perms = validated;
@@ -4673,6 +5020,7 @@ impl ExportSession {
                 fid,
                 path,
                 scope_id,
+                mode,
                 open_req_perms,
                 seq,
                 validated,
@@ -4692,6 +5040,7 @@ impl ExportSession {
                         validated_perms: validated,
                         validated_quota_id: quota_id,
                         opened: true,
+                        open_mode: mode,
                         principal_uid,
                         verified_identity,
                         anonymous_child: self.anonymous_child,
@@ -4989,6 +5338,7 @@ impl ExportSession {
         header_handle: [u8; 8],
         soft_mount: bool,
         precharged: Option<ChargeReceipt>,
+        operation_id: Option<OperationId>,
         vfs: &mut dyn ExportVfs,
         now: u64,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
@@ -4996,6 +5346,9 @@ impl ExportSession {
             return Err(MntAuthError::Protocol);
         };
         self.check_certified(message).map_err(|_| MntAuthError::Protocol)?;
+        if let Err(ename) = self.validate_operation_message(message, operation_id) {
+            return self.stream_error(tag, ename, now);
+        }
         vfs.set_request_deadline(exts.deadline, now);
         let mut stream_meta: Option<FidMeta> = None;
         let mut stream_fid: Option<u32> = None;
@@ -5093,6 +5446,54 @@ impl ExportSession {
         } == VolatilityClass::Volatile;
         if volatile && exts.bulk_layout.is_some() {
             return Err(MntAuthError::Protocol);
+        }
+        let stream_mutating = flags & msg::STREAM_DATA != 0 && !data.is_empty();
+        let prepared: Option<PreparedOperation> = if stream_mutating
+            && let Some(op_id) = operation_id
+            && self.operation_ids_active()
+        {
+            let object = match (&stream_meta, stream_fid) {
+                (Some(meta), Some(_)) => meta.object_id,
+                _ => ExportObjectId::from_qid(&qid),
+            };
+            let format = stream_fid
+                .and_then(|fid| self.open_formats.get(&fid).copied())
+                .unwrap_or(OpenFormat::Ascii);
+            match self.prepare_stream_operation(
+                message,
+                *fid_handle,
+                stream_fid,
+                qid,
+                object,
+                format,
+                op_id,
+            ) {
+                Ok(prepared) => Some(prepared),
+                Err(ename) => return self.stream_error(tag, ename, now),
+            }
+        } else {
+            None
+        };
+        if let Some(prep) = &prepared {
+            match self
+                .operation_journal
+                .lookup(&prep.key, prep.header.request_fingerprint)
+            {
+                Ok(crate::operation_journal::OperationLookup::Completed(semantic)) => {
+                    return self.replay_stream_reply(tag, *stream_id, &semantic, now);
+                }
+                Ok(crate::operation_journal::OperationLookup::InFlight) => {
+                    match self.resolve_unresolved_operation(prep, vfs) {
+                        Ok(Some(semantic)) => {
+                            return self.replay_stream_reply(tag, *stream_id, &semantic, now);
+                        }
+                        Ok(None) => {}
+                        Err(ename) => return self.stream_error(tag, ename, now),
+                    }
+                }
+                Ok(crate::operation_journal::OperationLookup::None) => {}
+                Err(ename) => return self.stream_error(tag, ename, now),
+            }
         }
         let mut quota_charge: Option<ChargeReceipt> = precharged;
         let quota_now_ns = Self::quota_now_ns(now);
@@ -5193,6 +5594,7 @@ impl ExportSession {
                                         policy_seq,
                                         stream_bulk_layout: exts.bulk_layout,
                                         congestion,
+                                        operation_id: exts.operation_id.copied(),
                                     };
                                     if !self.defer_request(entry) {
                                         self.rollback_receipt(receipt, quota_now_ns);
@@ -5216,6 +5618,62 @@ impl ExportSession {
                 Err(ename) => return self.stream_error(tag, ename, now),
             }
         }
+        let mut stream_active_operation = false;
+        let mut stream_intent_token = [0u8; 16];
+        if let Some(prep) = &prepared {
+            if vfs.mutation_support() != MutationSupport::Idempotent {
+                if let Some(receipt) = quota_charge {
+                    self.rollback_receipt(receipt, quota_now_ns);
+                }
+                return self.stream_error(tag, ERR_UNSUPPORTED, now);
+            }
+            match self.operation_journal.begin(
+                &mut *self.operation_io,
+                prep.header,
+                prep.opcode,
+                prep.object,
+                prep.reservation_id,
+                b"",
+                &prep.canonical,
+                prep.reply_budget,
+            ) {
+                Ok(BeginResult::Execute { backend_token, .. }) => {
+                    stream_intent_token = backend_token;
+                    let ctx = BackendOperation {
+                        key: prep.key,
+                        backend_token,
+                        opcode: prep.opcode,
+                        canonical_operation: &prep.canonical,
+                    };
+                    if let Err(ename) = vfs.begin_operation(&ctx) {
+                        self.operation_journal.remove_unresolved(&prep.key);
+                        if let Some(receipt) = quota_charge {
+                            self.rollback_receipt(receipt, quota_now_ns);
+                        }
+                        return self.stream_error(tag, ename, now);
+                    }
+                    stream_active_operation = true;
+                }
+                Ok(BeginResult::Completed(semantic)) => {
+                    if let Some(receipt) = quota_charge {
+                        self.rollback_receipt(receipt, quota_now_ns);
+                    }
+                    return self.replay_stream_reply(tag, *stream_id, &semantic, now);
+                }
+                Ok(BeginResult::InFlight) => {
+                    if let Some(receipt) = quota_charge {
+                        self.rollback_receipt(receipt, quota_now_ns);
+                    }
+                    return self.stream_error(tag, ERR_CONFLICT, now);
+                }
+                Err(ename) => {
+                    if let Some(receipt) = quota_charge {
+                        self.rollback_receipt(receipt, quota_now_ns);
+                    }
+                    return self.stream_error(tag, ename, now);
+                }
+            }
+        }
         let stream_result = match (stream_fid, stream_meta.as_ref()) {
             (Some(fid), Some(meta)) => {
                 let object = meta.object_id;
@@ -5227,6 +5685,49 @@ impl ExportSession {
         };
         match stream_result {
             Ok(reply) => {
+                if stream_active_operation && let Some(prep) = &prepared {
+                    let semantic_reply = Msg::Rstream {
+                        stream_id: *stream_id,
+                        chunk_seq: reply.committed,
+                        data: reply.data.clone(),
+                    };
+                    let body = match msg_body(&semantic_reply) {
+                        Ok(body) => body,
+                        Err(_) => {
+                            return self.stream_error(tag, "invalid reply", now);
+                        }
+                    };
+                    let ctx = BackendOperation {
+                        key: prep.key,
+                        backend_token: stream_intent_token,
+                        opcode: prep.opcode,
+                        canonical_operation: &prep.canonical,
+                    };
+                    if vfs.finish_operation(&ctx, wire::RSTREAM, &body).is_err() {
+                        self.operation_journal.fence_local(&prep.key);
+                        return self.stream_error(tag, "operation journal: session fenced", now);
+                    }
+                    let semantic = encode_semantic_reply(wire::RSTREAM, &body);
+                    let actual = if data.is_empty() {
+                        reply.data.len() as u64
+                    } else {
+                        reply.committed.saturating_sub(*offset)
+                    };
+                    if self
+                        .operation_journal
+                        .complete(
+                            &mut *self.operation_io,
+                            &prep.key,
+                            actual,
+                            1,
+                            0,
+                            &semantic,
+                        )
+                        .is_err()
+                    {
+                        return self.stream_error(tag, "operation journal: session fenced", now);
+                    }
+                }
                 let manifest = if *flags & msg::STREAM_DATA != 0
                     && data.is_empty()
                     && !reply.data.is_empty()
@@ -5274,6 +5775,11 @@ impl ExportSession {
                 Ok(frames)
             }
             Err(ename) => {
+                if stream_active_operation
+                    && let Some(prep) = &prepared
+                {
+                    self.operation_journal.remove_unresolved(&prep.key);
+                }
                 if let Some(receipt) = quota_charge {
                     self.rollback_receipt(receipt, quota_now_ns);
                 }
@@ -5338,8 +5844,15 @@ impl ExportSession {
         op_stream: &[u8],
         vfs: &mut dyn ExportVfs,
     ) -> (u16, u16, Vec<u8>) {
-        let outcome =
-            self.handle_compound_at(num_ops, op_stream, vfs, 0, OpenFormat::Ascii, None);
+        let outcome = self.handle_compound_at(
+            num_ops,
+            op_stream,
+            vfs,
+            0,
+            OpenFormat::Ascii,
+            None,
+            None,
+        );
         (outcome.num_completed, outcome.status, outcome.result_stream)
     }
 
@@ -5354,6 +5867,7 @@ impl ExportSession {
         now: u64,
         open_format: OpenFormat,
         lease_fence: Option<LeaseFence>,
+        operation_id: Option<OperationId>,
     ) -> CompoundOutcome {
         let fail = |completed: u16, status: u16, results: Vec<u8>| CompoundOutcome {
             num_completed: completed,
@@ -5361,6 +5875,7 @@ impl ExportSession {
             result_stream: results,
             reply_fid: None,
             volatile: None,
+            error: None,
         };
         if num_ops as usize > MAX_COMPOUND_OPS {
             return fail(0, COMPOUND_EINVAL, Vec::new());
@@ -5439,12 +5954,407 @@ impl ExportSession {
         if self.certified.is_some() && self.check_certified_current().is_err() {
             return fail(0, COMPOUND_EIO, Vec::new());
         }
+        let quota_now_ns = Self::quota_now_ns(now);
+        let mut compound_prep: Option<(OperationKey, OperationHeader, [u8; 16], Vec<u8>)> = None;
+        if let Some(op_id) = operation_id
+            && self.operation_ids_active()
+        {
+            if vfs.mutation_support() != MutationSupport::Idempotent {
+                return compound_error(ERR_UNSUPPORTED);
+            }
+            let canonical = canonical_compound(
+                &self.export_id,
+                &self.logical_session_id,
+                op_stream,
+                [0u8; 4],
+            );
+            let request_fingerprint = fingerprint(wire::TCOMPOUND, &canonical);
+            let key = OperationKey {
+                export_id: self.export_id,
+                logical_session_id: self.logical_session_id,
+                operation_id: op_id,
+            };
+            let header = OperationHeader {
+                kind: 1,
+                export_id: self.export_id,
+                logical_session_id: self.logical_session_id,
+                operation_id: op_id,
+                session_version: self.session_version.max(1),
+                request_fingerprint,
+            };
+            match self.operation_journal.lookup(&key, request_fingerprint) {
+                Ok(crate::operation_journal::OperationLookup::Completed(semantic)) => {
+                    return decode_replayed_compound(&semantic);
+                }
+                Ok(crate::operation_journal::OperationLookup::InFlight) => {
+                    match vfs.reconcile_operation(&key) {
+                        ReconcileOutcome::NotApplied => {
+                            self.operation_journal.remove_unresolved(&key);
+                        }
+                        ReconcileOutcome::Applied(reply) => {
+                            match self.operation_journal.reconcile_unresolved(
+                                &mut *self.operation_io,
+                                &key,
+                                &ReconcileOutcome::Applied(reply.clone()),
+                            ) {
+                                Ok(_) => return decode_replayed_compound(&reply),
+                                Err(_) => {
+                                    return compound_error("operation journal: session fenced");
+                                }
+                            }
+                        }
+                        ReconcileOutcome::RetryLater => {
+                            self.operation_journal.fence_local(&key);
+                            return compound_error("operation journal: session fenced");
+                        }
+                    }
+                }
+                Ok(crate::operation_journal::OperationLookup::None) => {}
+                Err(ename) => return compound_error(ename),
+            }
+            let mut rh = Blake3::new();
+            rh.update(b"r9 operation quota reservation\0");
+            rh.update(&self.export_id);
+            rh.update(&self.logical_session_id);
+            rh.update(&op_id);
+            let rdig = rh.finalize();
+            let mut reservation_id = [0u8; 16];
+            reservation_id.copy_from_slice(&rdig[..16]);
+            if reservation_id == [0u8; 16] {
+                reservation_id[0] = 1;
+            }
+            compound_prep = Some((key, header, reservation_id, canonical));
+        }
+        let saved_fids = self.fids.clone();
+        let saved_meta = self.fid_meta.clone();
+        let saved_formats = self.open_formats.clone();
+        // Simulate the implicit FID_CURRENT cleanup without touching the
+        // backend or hooks; restore the saved state after preflight so a
+        // quota refusal leaves FID_CURRENT untouched.
+        self.fids.remove(&crate::chan::FID_CURRENT);
+        self.fid_meta.remove(&crate::chan::FID_CURRENT);
+        self.open_formats.remove(&crate::chan::FID_CURRENT);
+        let mut actions: Vec<Option<FidAction>> = Vec::with_capacity(ops.len());
+        let mut receipts: Vec<Option<ChargeReceipt>> = Vec::with_capacity(ops.len());
+        let mut quota_refused = false;
+        let mut preflight_stopped = false;
+        for (_, message) in &ops {
+            if preflight_stopped {
+                actions.push(None);
+                receipts.push(None);
+                continue;
+            }
+            let action = match self.rbac_action(message) {
+                Ok(action) => action,
+                Err(_) => {
+                    preflight_stopped = true;
+                    actions.push(None);
+                    receipts.push(None);
+                    continue;
+                }
+            };
+            let receipt = match self.quota_admit(message, now, false, None) {
+                QuotaAdmission::None => None,
+                QuotaAdmission::Allowed { receipt } => Some(receipt),
+                QuotaAdmission::Paced { receipt, now_ns, .. } => {
+                    self.rollback_receipt(receipt, now_ns);
+                    quota_refused = true;
+                    break;
+                }
+                QuotaAdmission::Rejected(_) => {
+                    quota_refused = true;
+                    break;
+                }
+            };
+            receipts.push(receipt);
+            self.simulate_compound_action(&action);
+            actions.push(Some(action));
+        }
+        self.fids = saved_fids;
+        self.fid_meta = saved_meta;
+        self.open_formats = saved_formats;
+        if quota_refused {
+            for receipt in receipts.into_iter().flatten() {
+                self.rollback_receipt(receipt, quota_now_ns);
+            }
+            return fail(0, COMPOUND_EQUOTA, Vec::new());
+        }
+
+        let mut compound_operation: Option<(OperationKey, OperationHeader, [u8; 16], [u8; 16], Vec<u8>)> = None;
+        if let Some((key, header, reservation_id, canonical)) = compound_prep {
+            let reply_budget = (self.msize as usize).saturating_add(4096).min(16 * 1024 * 1024);
+            match self.operation_journal.begin(
+                &mut *self.operation_io,
+                header,
+                wire::TCOMPOUND as u16,
+                (0, 0, 0),
+                reservation_id,
+                b"",
+                &canonical,
+                reply_budget,
+            ) {
+                Ok(BeginResult::Execute { backend_token, .. }) => {
+                    let ctx = BackendOperation {
+                        key,
+                        backend_token,
+                        opcode: wire::TCOMPOUND as u16,
+                        canonical_operation: &canonical,
+                    };
+                    if vfs.begin_operation(&ctx).is_err() {
+                        self.operation_journal.remove_unresolved(&key);
+                        for receipt in receipts.into_iter().flatten() {
+                            self.rollback_receipt(receipt, quota_now_ns);
+                        }
+                        return compound_error(ERR_UNSUPPORTED);
+                    }
+                    compound_operation = Some((key, header, reservation_id, backend_token, canonical));
+                }
+                Ok(BeginResult::Completed(semantic)) => {
+                    for receipt in receipts.into_iter().flatten() {
+                        self.rollback_receipt(receipt, quota_now_ns);
+                    }
+                    return decode_replayed_compound(&semantic);
+                }
+                Ok(BeginResult::InFlight) => {
+                    for receipt in receipts.into_iter().flatten() {
+                        self.rollback_receipt(receipt, quota_now_ns);
+                    }
+                    return compound_error(ERR_CONFLICT);
+                }
+                Err(ename) => {
+                    for receipt in receipts.into_iter().flatten() {
+                        self.rollback_receipt(receipt, quota_now_ns);
+                    }
+                    return compound_error(ename);
+                }
+            }
+        }
+
         self.clunk_current(vfs);
+        let outcome = self.execute_compound_plan(
+            ops,
+            actions,
+            receipts,
+            vfs,
+            now,
+            open_format,
+            lease_fence,
+        );
+        if let Some((key, _header, _reservation, backend_token, canonical)) = compound_operation {
+            let reply = Msg::Rcompound {
+                num_completed: outcome.num_completed,
+                status: outcome.status,
+                result_stream: outcome.result_stream.clone(),
+            };
+            let body = match msg_body(&reply) {
+                Ok(body) => body,
+                Err(_) => {
+                    self.operation_journal.fence_local(&key);
+                    return fail(0, COMPOUND_EIO, Vec::new());
+                }
+            };
+            let ctx = BackendOperation {
+                key,
+                backend_token,
+                opcode: wire::TCOMPOUND as u16,
+                canonical_operation: &canonical,
+            };
+            if vfs.finish_operation(&ctx, wire::RCOMPOUND, &body).is_err() {
+                self.operation_journal.fence_local(&key);
+                return fail(0, COMPOUND_EIO, Vec::new());
+            }
+            let semantic = encode_semantic_reply(wire::RCOMPOUND, &body);
+            if self
+                .operation_journal
+                .complete(
+                    &mut *self.operation_io,
+                    &key,
+                    outcome.result_stream.len() as u64,
+                    u64::from(outcome.num_completed),
+                    0,
+                    &semantic,
+                )
+                .is_err()
+            {
+                return fail(0, COMPOUND_EIO, Vec::new());
+            }
+        }
+        outcome
+    }
+
+    fn simulate_compound_action(&mut self, action: &FidAction) {
+        match action {
+            FidAction::Attach { fid, path, scope_id } => {
+                let qid = Qid { path: 1, vers: 0, typ: 0 };
+                self.fids.entry(*fid).or_insert(qid);
+                self.fid_meta.insert(
+                    *fid,
+                    FidMeta {
+                        path: path.clone(),
+                        scope_id: *scope_id,
+                        open_req_perms: PermMask::EMPTY,
+                        validated_policy_seq: 0,
+                        validated_perms: PermMask::EMPTY,
+                        validated_quota_id: Some(QuotaProfileId::UNLIMITED),
+                        opened: false,
+                        open_mode: 0,
+                        principal_uid: self.principal_uid,
+                        verified_identity: self.verified_identity.clone(),
+                        anonymous_child: self.anonymous_child,
+                        owner_client_id: self.client_id,
+                        qid,
+                        object_id: ExportObjectId::from_qid(&qid),
+                        volatility: VolatilityClass::Immutable,
+                        lease_mode: 0,
+                        lease_generation: 0,
+                        handle: self.peek_handle(*fid),
+                        quota_fid_token: None,
+                        quota_domain_fid: None,
+                    },
+                );
+            }
+            FidAction::Walk {
+                fid,
+                newfid,
+                path,
+                scope_id,
+                open_req_perms,
+                seq,
+                perms,
+                quota_id,
+                principal_uid,
+                verified_identity,
+            } => {
+                let base_qid = self.fids.get(fid).copied().unwrap_or(Qid { path: 1, vers: 0, typ: 0 });
+                self.fids.insert(*newfid, base_qid);
+                self.fid_meta.insert(
+                    *newfid,
+                    FidMeta {
+                        path: path.clone(),
+                        scope_id: *scope_id,
+                        open_req_perms: *open_req_perms,
+                        validated_policy_seq: *seq,
+                        validated_perms: *perms,
+                        validated_quota_id: *quota_id,
+                        opened: false,
+                        open_mode: 0,
+                        principal_uid: *principal_uid,
+                        verified_identity: verified_identity.clone(),
+                        anonymous_child: self.anonymous_child,
+                        owner_client_id: self.client_id,
+                        qid: base_qid,
+                        object_id: ExportObjectId::from_qid(&base_qid),
+                        volatility: VolatilityClass::Immutable,
+                        lease_mode: 0,
+                        lease_generation: 0,
+                        handle: self.peek_handle(*newfid),
+                        quota_fid_token: None,
+                        quota_domain_fid: None,
+                    },
+                );
+            }
+            FidAction::Open { fid, mode, perms, seq, validated, quota_id } => {
+                if let Some(meta) = self.fid_meta.get_mut(fid) {
+                    meta.opened = true;
+                    meta.open_mode = *mode;
+                    meta.open_req_perms = *perms;
+                    meta.validated_policy_seq = *seq;
+                    meta.validated_perms = *validated;
+                    meta.validated_quota_id = *quota_id;
+                }
+            }
+            FidAction::Create {
+                fid,
+                path,
+                scope_id,
+                mode,
+                open_req_perms,
+                seq,
+                validated,
+                quota_id,
+                principal_uid,
+                verified_identity,
+            } => {
+                let qid = self.fids.get(fid).copied().unwrap_or(Qid { path: 1, vers: 0, typ: 0 });
+                self.fid_meta.insert(
+                    *fid,
+                    FidMeta {
+                        path: path.clone(),
+                        scope_id: *scope_id,
+                        open_req_perms: *open_req_perms,
+                        validated_policy_seq: *seq,
+                        validated_perms: *validated,
+                        validated_quota_id: *quota_id,
+                        opened: true,
+                        open_mode: *mode,
+                        principal_uid: *principal_uid,
+                        verified_identity: verified_identity.clone(),
+                        anonymous_child: self.anonymous_child,
+                        owner_client_id: self.client_id,
+                        qid,
+                        object_id: ExportObjectId::from_qid(&qid),
+                        volatility: VolatilityClass::Immutable,
+                        lease_mode: 0,
+                        lease_generation: 0,
+                        handle: self.peek_handle(*fid),
+                        quota_fid_token: None,
+                        quota_domain_fid: None,
+                    },
+                );
+            }
+            FidAction::Touch { fid, seq, validated, quota_id } => {
+                if let Some(meta) = self.fid_meta.get_mut(fid) {
+                    meta.validated_policy_seq = *seq;
+                    meta.validated_perms = *validated;
+                    meta.validated_quota_id = *quota_id;
+                }
+            }
+            FidAction::Wstat { fid, old_path, rename, seq, validated, quota_id } => {
+                if let Some(meta) = self.fid_meta.get_mut(fid) {
+                    let _ = old_path;
+                    if let Some((new_path, dest_scope)) = rename {
+                        meta.path = new_path.clone();
+                        meta.scope_id = *dest_scope;
+                    }
+                    meta.validated_policy_seq = *seq;
+                    meta.validated_perms = *validated;
+                    meta.validated_quota_id = *quota_id;
+                }
+            }
+            FidAction::Remove { fid } => {
+                self.fids.remove(fid);
+                self.fid_meta.remove(fid);
+                self.open_formats.remove(fid);
+            }
+            FidAction::None => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_compound_plan(
+        &mut self,
+        ops: Vec<(u16, Msg)>,
+        mut actions: Vec<Option<FidAction>>,
+        mut receipts: Vec<Option<ChargeReceipt>>,
+        vfs: &mut dyn ExportVfs,
+        now: u64,
+        open_format: OpenFormat,
+        lease_fence: Option<LeaseFence>,
+    ) -> CompoundOutcome {
+        let fail = |completed: u16, status: u16, results: Vec<u8>| CompoundOutcome {
+            num_completed: completed,
+            status,
+            result_stream: results,
+            reply_fid: None,
+            volatile: None,
+            error: None,
+        };
         let mut results = Vec::new();
         let mut completed = 0u16;
         let mut reply_fid: Option<u32> = None;
         let mut volatile: Option<QidVolatility> = None;
-        for (tag, message) in ops.into_iter() {
+        let quota_now_ns = Self::quota_now_ns(now);
+        for (idx, (tag, message)) in ops.into_iter().enumerate() {
             if let Msg::Tread { fid, .. } = &message {
                 if let Some(qid) = self.fids.get(fid).copied() {
                     let class = match self.fid_meta.get(fid) {
@@ -5461,30 +6371,14 @@ impl ExportSession {
                 }
             }
             let is_remove = matches!(&message, Msg::Tremove { .. });
-            let action = match self.rbac_action(&message) {
-                Ok(action) => action,
-                Err(ename) => {
-                    if is_remove
-                        && let Msg::Tremove { fid } = &message
-                        && self.fids.contains_key(fid)
-                    {
-                        self.abandon_remove_fid(*fid, vfs);
-                    }
-                    self.clunk_current(vfs);
-                    let status = match ename {
-                        "no such file" | "bad fid" | "fid in use" => COMPOUND_ENOENT,
-                        _ => COMPOUND_EIO,
-                    };
-                    return fail(completed, status, results);
-                }
-            };
-            let quota_now_ns = Self::quota_now_ns(now);
-            let quota_charge: Option<ChargeReceipt> =
-                match self.quota_admit(&message, now, false, None) {
-                    QuotaAdmission::None => None,
-                    QuotaAdmission::Allowed { receipt } => Some(receipt),
-                    QuotaAdmission::Paced { receipt, .. } => {
-                        self.rollback_receipt(receipt, quota_now_ns);
+            let action = match actions.get_mut(idx).and_then(Option::take) {
+                Some(action) => action,
+                None => match self.rbac_action(&message) {
+                    Ok(action) => action,
+                    Err(ename) => {
+                        for receipt in receipts.iter_mut().skip(idx).filter_map(Option::take) {
+                            self.rollback_receipt(receipt, quota_now_ns);
+                        }
                         if is_remove
                             && let Msg::Tremove { fid } = &message
                             && self.fids.contains_key(fid)
@@ -5492,23 +6386,15 @@ impl ExportSession {
                             self.abandon_remove_fid(*fid, vfs);
                         }
                         self.clunk_current(vfs);
-                        return fail(completed, COMPOUND_EIO, results);
+                        let status = match ename {
+                            "no such file" | "bad fid" | "fid in use" => COMPOUND_ENOENT,
+                            _ => COMPOUND_EIO,
+                        };
+                        return fail(completed, status, results);
                     }
-                    QuotaAdmission::Rejected(_) => {
-                        if is_remove
-                            && let Msg::Tremove { fid } = &message
-                            && self.fids.contains_key(fid)
-                        {
-                            self.abandon_remove_fid(*fid, vfs);
-                        }
-                    self.clunk_current(vfs);
-                    return fail(completed, COMPOUND_EIO, results);
-                }
+                },
             };
-            // The plain path's two lease checks, on the op they read.  A
-            // compound's write is fenced by the compound's own frame, and a
-            // read or write against a lease this holder no longer has is
-            // refused here as `Tread` and `Twrite` are refused above.
+            let quota_charge = receipts.get_mut(idx).and_then(Option::take);
             let refused = match &message {
                 Msg::Twrite { fid, .. } => {
                     let fence = if self.negotiated_features & FEAT_BURST_FENCED_WRITES != 0 {
@@ -5523,6 +6409,9 @@ impl ExportSession {
             };
             if let Some(_ename) = refused {
                 if let Some(receipt) = quota_charge {
+                    self.rollback_receipt(receipt, quota_now_ns);
+                }
+                for receipt in receipts.iter_mut().skip(idx + 1).filter_map(Option::take) {
                     self.rollback_receipt(receipt, quota_now_ns);
                 }
                 self.clunk_current(vfs);
@@ -5580,6 +6469,9 @@ impl ExportSession {
                             if let Some(receipt) = quota_charge {
                                 self.rollback_receipt(receipt, quota_now_ns);
                             }
+                            for receipt in receipts.iter_mut().skip(idx + 1).filter_map(Option::take) {
+                                self.rollback_receipt(receipt, quota_now_ns);
+                            }
                             self.clunk_current(vfs);
                             return fail(completed, COMPOUND_EIO, results);
                         }
@@ -5589,6 +6481,9 @@ impl ExportSession {
                 }
                 Err(ename) => {
                     if let Some(receipt) = quota_charge {
+                        self.rollback_receipt(receipt, quota_now_ns);
+                    }
+                    for receipt in receipts.iter_mut().skip(idx + 1).filter_map(Option::take) {
                         self.rollback_receipt(receipt, quota_now_ns);
                     }
                     if is_remove
@@ -5612,9 +6507,9 @@ impl ExportSession {
             result_stream: results,
             reply_fid,
             volatile,
+            error: None,
         }
     }
-
     fn clunk_current(&mut self, vfs: &mut dyn ExportVfs) {
         let fid = crate::chan::FID_CURRENT;
         if let Some(qid) = self.fids.remove(&fid) {
@@ -6039,6 +6934,7 @@ impl ExportSession {
         } else {
             tlv::parse(ext_mask, &tlvs).map_err(|_| MntAuthError::Protocol)?
         };
+        let request_operation_id = parsed_exts.operation_id.copied();
         if let Some(scope) = &self.certified {
             let plain_reclaim = typ == wire::TRECLAIM
                 && body.len() == PLAIN_RECLAIM_LEN
@@ -6074,6 +6970,14 @@ impl ExportSession {
             Ok(message) => message,
             Err(_) => return Err(MntAuthError::Protocol),
         };
+        if !matches!(message, Msg::Tstream { .. } | Msg::Tcompound { .. }) {
+            match self.validate_operation_message(&message, request_operation_id) {
+                Ok(_) => {}
+                Err(ename) => {
+                    return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]);
+                }
+            }
+        }
         if self.reloading_ack_only && !matches!(message, Msg::RleaseAck { .. }) {
             return Ok(alloc::vec![self.seal_error(tag, handle, "export reloading", now)?]);
         }
@@ -6231,12 +7135,27 @@ impl ExportSession {
             } else {
                 tlv::parse(ext_mask, &tlvs).unwrap_or_default()
             };
+            if let Err(ename) = self.validate_operation_message(&message, frame_exts.operation_id.copied()) {
+                return Ok(alloc::vec![self.seal_error_lane(MeshLane::Metadata, tag, handle, ename, now)?]);
+            }
             vfs.set_request_deadline(frame_exts.deadline, now);
             let lease_fence = (self.negotiated_features & FEAT_BURST_FENCED_WRITES != 0)
                 .then_some(frame_exts.lease_fence)
                 .flatten();
-            let outcome =
-                self.handle_compound_at(*num_ops, op_stream, vfs, now, request_format, lease_fence);
+            let outcome = self.handle_compound_at(
+                *num_ops,
+                op_stream,
+                vfs,
+                now,
+                request_format,
+                lease_fence,
+                frame_exts.operation_id.copied(),
+            );
+            if let Some(ename) = outcome.error {
+                return Ok(alloc::vec![
+                    self.seal_error_lane(MeshLane::Metadata, tag, handle, ename, now)?
+                ]);
+            }
             let volatile = outcome.volatile;
             let reply = Msg::Rcompound {
                 num_completed: outcome.num_completed,
@@ -6276,6 +7195,7 @@ impl ExportSession {
                 handle,
                 soft_mount,
                 None,
+                request_operation_id,
                 vfs,
                 now,
             );
@@ -6371,9 +7291,274 @@ impl ExportSession {
             soft_mount,
             deadline_ns,
             None,
+            request_operation_id,
             now,
             vfs,
         );
+    }
+
+    fn prepare_operation_message(
+        &self,
+        message: &Msg,
+        operation_id: OperationId,
+        request_format: OpenFormat,
+        vfs: &mut dyn ExportVfs,
+    ) -> core::result::Result<PreparedOperation, &'static str> {
+        let (fid, opcode) = match message {
+            Msg::Topen { fid, .. } => (Some(*fid), wire::TOPEN),
+            Msg::Tcreate { fid, .. } => (Some(*fid), wire::TCREATE),
+            Msg::Twrite { fid, .. } => (Some(*fid), wire::TWRITE),
+            Msg::Tremove { fid, .. } => (Some(*fid), wire::TREMOVE),
+            Msg::Twstat { fid, .. } => (Some(*fid), wire::TWSTAT),
+            Msg::Tclunk { fid, .. } => (Some(*fid), wire::TCLUNK),
+            Msg::Tstream { .. } => (None, wire::TSTREAM),
+            _ => return Err(ERR_INVALID),
+        };
+        let qid = fid.and_then(|fid| self.fids.get(&fid).copied());
+        let object = match (fid, qid) {
+            (Some(fid), Some(qid)) => vfs.object_identity(fid, &qid),
+            (_, Some(qid)) => ExportObjectId::from_qid(&qid),
+            _ => ExportObjectId::default(),
+        };
+        let handle = match fid {
+            Some(fid) => self
+                .fid_meta
+                .get(&fid)
+                .map(|meta| meta.handle.to_wire())
+                .unwrap_or_else(|| self.peek_handle(fid).to_wire()),
+            None => [0u8; 8],
+        };
+        let format_byte = match request_format {
+            OpenFormat::Ascii => 0,
+            OpenFormat::Binary { .. } => 1,
+        };
+        let canonical = match message {
+            Msg::Topen { mode, .. } => canonical_open(
+                &self.export_id,
+                &self.logical_session_id,
+                &handle,
+                object,
+                *mode,
+                format_byte,
+            ),
+            Msg::Twrite { offset, data, fid, .. } => {
+                let mode = self.fid_meta.get(fid).map(|meta| meta.open_mode).unwrap_or(0);
+                let format = self
+                    .open_formats
+                    .get(fid)
+                    .map(|format| match format {
+                        OpenFormat::Ascii => 0,
+                        OpenFormat::Binary { .. } => 1,
+                    })
+                    .unwrap_or(format_byte);
+                canonical_write(
+                    &self.export_id,
+                    &self.logical_session_id,
+                    &handle,
+                    object,
+                    mode,
+                    format,
+                    *offset,
+                    data,
+                )
+            }
+            Msg::Tremove { .. } => canonical_remove(
+                &self.export_id,
+                &self.logical_session_id,
+                &handle,
+                object,
+            ),
+            _ => {
+                let mut extra = Vec::new();
+                msg::encode_body(message, &mut extra).map_err(|_| "encode failed")?;
+                canonical_generic(
+                    &self.export_id,
+                    &self.logical_session_id,
+                    &handle,
+                    object,
+                    &extra,
+                )
+            }
+        };
+        let request_fingerprint = fingerprint(opcode as u8, &canonical);
+        let key = OperationKey {
+            export_id: self.export_id,
+            logical_session_id: self.logical_session_id,
+            operation_id,
+        };
+        let header = OperationHeader {
+            kind: 1,
+            export_id: self.export_id,
+            logical_session_id: self.logical_session_id,
+            operation_id,
+            session_version: self.session_version.max(1),
+            request_fingerprint,
+        };
+        let mut rh = Blake3::new();
+        rh.update(b"r9 operation quota reservation\0");
+        rh.update(&self.export_id);
+        rh.update(&self.logical_session_id);
+        rh.update(&operation_id);
+        let rdig = rh.finalize();
+        let mut reservation_id = [0u8; 16];
+        reservation_id.copy_from_slice(&rdig[..16]);
+        if reservation_id == [0u8; 16] {
+            reservation_id[0] = 1;
+        }
+        let reply_budget = (self.msize as usize).saturating_add(4096).min(16 * 1024 * 1024);
+        Ok(PreparedOperation {
+            key,
+            header,
+            opcode: opcode as u16,
+            object: (object.dev, object.devno, object.qid_path),
+            reservation_id,
+            canonical,
+            reply_budget,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_stream_operation(
+        &self,
+        message: &Msg,
+        fid_handle: [u8; 8],
+        fid: Option<u32>,
+        _qid: Qid,
+        object: ExportObjectId,
+        format: OpenFormat,
+        operation_id: OperationId,
+    ) -> core::result::Result<PreparedOperation, &'static str> {
+        let Msg::Tstream { stream_id, flags, offset, count, data, .. } = message else {
+            return Err(ERR_INVALID);
+        };
+        let handle = fid
+            .and_then(|fid| self.fid_meta.get(&fid).map(|meta| meta.handle.to_wire()))
+            .unwrap_or(fid_handle);
+        let format_byte = match format {
+            OpenFormat::Ascii => 0,
+            OpenFormat::Binary { .. } => 1,
+        };
+        let mut extra = Vec::with_capacity(22 + data.len());
+        extra.extend_from_slice(&stream_id.to_le_bytes());
+        extra.extend_from_slice(&flags.to_le_bytes());
+        extra.extend_from_slice(&offset.to_le_bytes());
+        extra.extend_from_slice(&count.to_le_bytes());
+        extra.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        extra.extend_from_slice(data);
+        extra.push(format_byte);
+        let canonical = canonical_generic(
+            &self.export_id,
+            &self.logical_session_id,
+            &handle,
+            object,
+            &extra,
+        );
+        let request_fingerprint = fingerprint(wire::TSTREAM, &canonical);
+        let key = OperationKey {
+            export_id: self.export_id,
+            logical_session_id: self.logical_session_id,
+            operation_id,
+        };
+        let header = OperationHeader {
+            kind: 1,
+            export_id: self.export_id,
+            logical_session_id: self.logical_session_id,
+            operation_id,
+            session_version: self.session_version.max(1),
+            request_fingerprint,
+        };
+        let mut rh = Blake3::new();
+        rh.update(b"r9 operation quota reservation\0");
+        rh.update(&self.export_id);
+        rh.update(&self.logical_session_id);
+        rh.update(&operation_id);
+        let rdig = rh.finalize();
+        let mut reservation_id = [0u8; 16];
+        reservation_id.copy_from_slice(&rdig[..16]);
+        if reservation_id == [0u8; 16] {
+            reservation_id[0] = 1;
+        }
+        let reply_budget = (self.msize as usize).saturating_add(4096).min(16 * 1024 * 1024);
+        Ok(PreparedOperation {
+            key,
+            header,
+            opcode: wire::TSTREAM as u16,
+            object: (object.dev, object.devno, object.qid_path),
+            reservation_id,
+            canonical,
+            reply_budget,
+        })
+    }
+
+    fn replay_stream_reply(
+        &mut self,
+        tag: u16,
+        stream_id: u32,
+        semantic: &[u8],
+        now: u64,
+    ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        let Some((wire::RSTREAM, body)) = decode_semantic_reply(semantic) else {
+            return self.stream_error(tag, "invalid semantic reply", now);
+        };
+        let credit = self.streams.credit_of(stream_id).unwrap_or(0);
+        let exts = Exts {
+            stream_prio: Some((2u32 << 30) | credit),
+            ..Exts::default()
+        };
+        let frame = self
+            .seal_lane_outbound(
+                MeshLane::BulkPage,
+                wire::RSTREAM,
+                tag,
+                [0u8; 8],
+                &exts,
+                body,
+                now,
+            )
+            .map_err(|_| MntAuthError::Protocol)?;
+        Ok(alloc::vec![frame])
+    }
+
+    fn replay_semantic_reply(
+        &mut self,
+        tag: u16,
+        handle: [u8; 8],
+        semantic: &[u8],
+        now: u64,
+    ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        let Some((reply_type, body)) = decode_semantic_reply(semantic) else {
+            return Ok(alloc::vec![self.seal_error(tag, handle, "invalid semantic reply", now)?]);
+        };
+        let frame = self
+            .session
+            .seal(reply_type, tag, handle, &Exts::default(), body, now)
+            .map_err(|_| MntAuthError::Protocol)?;
+        Ok(alloc::vec![frame])
+    }
+
+    fn resolve_unresolved_operation(
+        &mut self,
+        prep: &PreparedOperation,
+        vfs: &mut dyn ExportVfs,
+    ) -> core::result::Result<Option<Vec<u8>>, &'static str> {
+        match vfs.reconcile_operation(&prep.key) {
+            ReconcileOutcome::NotApplied => {
+                self.operation_journal.remove_unresolved(&prep.key);
+                Ok(None)
+            }
+            ReconcileOutcome::Applied(reply) => {
+                let settled = self.operation_journal.reconcile_unresolved(
+                    &mut *self.operation_io,
+                    &prep.key,
+                    &ReconcileOutcome::Applied(reply),
+                )?;
+                Ok(settled)
+            }
+            ReconcileOutcome::RetryLater => {
+                self.operation_journal.fence_local(&prep.key);
+                Err("operation journal: session fenced")
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6389,10 +7574,50 @@ impl ExportSession {
         soft_mount: bool,
         deadline_ns: Option<u64>,
         precharged: Option<ChargeReceipt>,
+        operation_id: Option<OperationId>,
         now: u64,
         vfs: &mut dyn ExportVfs,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
         vfs.set_request_deadline(deadline_ns, now);
+        let prepared: Option<PreparedOperation> = match operation_id {
+            Some(op_id) if self.operation_ids_active() => match self.prepare_operation_message(
+                &message,
+                op_id,
+                request_format,
+                vfs,
+            ) {
+                Ok(prepared) => Some(prepared),
+                Err(ename) => {
+                    return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]);
+                }
+            },
+            _ => None,
+        };
+        if let Some(prep) = &prepared {
+            match self
+                .operation_journal
+                .lookup(&prep.key, prep.header.request_fingerprint)
+            {
+                Ok(crate::operation_journal::OperationLookup::Completed(semantic)) => {
+                    return self.replay_semantic_reply(tag, handle, &semantic, now);
+                }
+                Ok(crate::operation_journal::OperationLookup::InFlight) => {
+                    match self.resolve_unresolved_operation(prep, vfs) {
+                        Ok(Some(semantic)) => {
+                            return self.replay_semantic_reply(tag, handle, &semantic, now);
+                        }
+                        Ok(None) => {}
+                        Err(ename) => {
+                            return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]);
+                        }
+                    }
+                }
+                Ok(crate::operation_journal::OperationLookup::None) => {}
+                Err(ename) => {
+                    return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]);
+                }
+            }
+        }
         let open_fid = match &message {
             Msg::Topen { fid, .. } | Msg::Tcreate { fid, .. } => Some(*fid),
             _ => None,
@@ -6485,6 +7710,7 @@ impl ExportSession {
                         policy_seq,
                         stream_bulk_layout: None,
                         congestion: false,
+                        operation_id,
                     };
                     if !self.defer_request(entry) {
                         self.rollback_receipt(receipt, now_ns);
@@ -6518,6 +7744,78 @@ impl ExportSession {
             }
             _ => None,
         };
+        let mut active_operation = false;
+        let mut intent_token = [0u8; 16];
+        if let Some(prep) = &prepared {
+            if vfs.mutation_support() != MutationSupport::Idempotent {
+                if let Some(receipt) = quota_charge {
+                    self.rollback_receipt(receipt, quota_now_ns);
+                }
+                if let Some(fid) = remove_target
+                    && self.fids.contains_key(&fid)
+                {
+                    self.abandon_remove_fid(fid, vfs);
+                }
+                return Ok(alloc::vec![self.seal_error(tag, handle, ERR_UNSUPPORTED, now)?]);
+            }
+            let begin = self.operation_journal.begin(
+                &mut *self.operation_io,
+                prep.header,
+                prep.opcode,
+                prep.object,
+                prep.reservation_id,
+                b"",
+                &prep.canonical,
+                prep.reply_budget,
+            );
+            match begin {
+                Ok(BeginResult::Execute { backend_token, .. }) => {
+                    intent_token = backend_token;
+                    active_operation = true;
+                }
+                Ok(BeginResult::Completed(semantic)) => {
+                    if let Some(receipt) = quota_charge {
+                        self.rollback_receipt(receipt, quota_now_ns);
+                    }
+                    return self.replay_semantic_reply(tag, handle, &semantic, now);
+                }
+                Ok(BeginResult::InFlight) => {
+                    if let Some(receipt) = quota_charge {
+                        self.rollback_receipt(receipt, quota_now_ns);
+                    }
+                    return Ok(alloc::vec![self.seal_error(tag, handle, ERR_CONFLICT, now)?]);
+                }
+                Err(ename) => {
+                    if let Some(receipt) = quota_charge {
+                        self.rollback_receipt(receipt, quota_now_ns);
+                    }
+                    if let Some(fid) = remove_target
+                        && self.fids.contains_key(&fid)
+                    {
+                        self.abandon_remove_fid(fid, vfs);
+                    }
+                    return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]);
+                }
+            }
+            let ctx = BackendOperation {
+                key: prep.key,
+                backend_token: intent_token,
+                opcode: prep.opcode,
+                canonical_operation: &prep.canonical,
+            };
+            if let Err(ename) = vfs.begin_operation(&ctx) {
+                self.operation_journal.remove_unresolved(&prep.key);
+                if let Some(receipt) = quota_charge {
+                    self.rollback_receipt(receipt, quota_now_ns);
+                }
+                if let Some(fid) = remove_target
+                    && self.fids.contains_key(&fid)
+                {
+                    self.abandon_remove_fid(fid, vfs);
+                }
+                return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]);
+            }
+        }
         let (reply_type, reply) = match self.execute_operation(
             &message,
             action,
@@ -6528,6 +7826,11 @@ impl ExportSession {
         ) {
             Ok(pair) => pair,
             Err(ename) => {
+                if active_operation
+                    && let Some(prep) = &prepared
+                {
+                    self.operation_journal.remove_unresolved(&prep.key);
+                }
                 if let Msg::Tremove { fid } = &message
                     && self.fids.contains_key(fid)
                 {
@@ -6563,12 +7866,60 @@ impl ExportSession {
         let body = match msg_body(&reply) {
             Ok(body) => body,
             Err(err) => {
+                if active_operation
+                    && let Some(prep) = &prepared
+                {
+                    let _ = self.operation_journal.complete(
+                        &mut *self.operation_io,
+                        &prep.key,
+                        0,
+                        1,
+                        0,
+                        &encode_semantic_reply(wire::RERROR, b""),
+                    );
+                }
                 if let Some(receipt) = quota_charge {
                     self.rollback_receipt(receipt, quota_now_ns);
                 }
                 return Err(err);
             }
         };
+        if active_operation && let Some(prep) = &prepared {
+            let ctx = BackendOperation {
+                key: prep.key,
+                backend_token: intent_token,
+                opcode: prep.opcode,
+                canonical_operation: &prep.canonical,
+            };
+            if let Err(_ename) = vfs.finish_operation(&ctx, reply_type, &body) {
+                self.operation_journal.fence_local(&prep.key);
+                return Ok(alloc::vec![
+                    self.seal_error(tag, handle, "operation journal: session fenced", now)?
+                ]);
+            }
+            let semantic = encode_semantic_reply(reply_type, &body);
+            let actual_bytes = match &reply {
+                Msg::Rwrite { count } => u64::from(*count),
+                Msg::Rread { data } => data.len() as u64,
+                _ => 0,
+            };
+            if self
+                .operation_journal
+                .complete(
+                    &mut *self.operation_io,
+                    &prep.key,
+                    actual_bytes,
+                    1,
+                    0,
+                    &semantic,
+                )
+                .is_err()
+            {
+                return Ok(alloc::vec![
+                    self.seal_error(tag, handle, "operation journal: session fenced", now)?
+                ]);
+            }
+        }
         let cap_token = self.cap_token;
         let reply_fid = match &reply {
             Msg::Rattach { .. } | Msg::Rwalk { .. } | Msg::Rcreate { .. } => new_fid,
@@ -6741,6 +8092,7 @@ impl ExportSession {
                     entry.handle,
                     false,
                     if entry.congestion { None } else { Some(entry.receipt) },
+                    entry.operation_id,
                     vfs,
                     now,
                 )?
@@ -6756,6 +8108,7 @@ impl ExportSession {
                     false,
                     None,
                     Some(entry.receipt),
+                    entry.operation_id,
                     now,
                     vfs,
                 )?
@@ -6776,6 +8129,18 @@ impl ExportSession {
         self.session
             .seal(wire::RERROR, tag, handle, &Exts::default(), &body, now)
             .map_err(|_| MntAuthError::Protocol)
+    }
+
+    fn seal_error_lane(
+        &mut self,
+        lane: MeshLane,
+        tag: u16,
+        handle: [u8; 8],
+        ename: &str,
+        now: u64,
+    ) -> core::result::Result<Vec<u8>, MntAuthError> {
+        let body = msg_body(&Msg::Rerror { ename: ename.as_bytes().to_vec() })?;
+        self.seal_lane_outbound(lane, wire::RERROR, tag, handle, &Exts::default(), &body, now)
     }
 
     fn handle_tsync(
@@ -7593,6 +8958,7 @@ mod tests {
             validated_perms: PermMask::EMPTY,
             validated_quota_id: Some(QuotaProfileId::UNLIMITED),
             opened: true,
+            open_mode: 0,
             principal_uid: None,
             verified_identity: None,
             anonymous_child: None,
@@ -7899,6 +9265,7 @@ mod successor_resume_tests {
             validated_perms: PermMask::ALL_V1,
             validated_quota_id: Some(QuotaProfileId::UNLIMITED),
             opened: true,
+            open_mode: 0,
             principal_uid: Some(uid(1001)),
             verified_identity: Some(VerifiedIdentity::domain_member(
                 0,

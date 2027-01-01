@@ -25,8 +25,9 @@ use port::devmnt::{
 };
 use port::exportfs::{DialectDecision, ExportSession, ServerBootstrapDriver, SimpleVfs};
 use port::features::{
-    FEAT_BURST_FENCED_WRITES, FEAT_DATAGRAM_WINDOW, FEAT_KNOWN, FEAT_MULTIPATH, FEAT_PAGE_MANIFEST,
-    FEAT_RAS_CALLBACKS, FEAT_SACK_NACK, FeaturePolicy, FeaturePolicyError, IMPLEMENTED_FEATURES,
+    FEAT_BURST_FENCED_WRITES, FEAT_DATAGRAM_WINDOW, FEAT_KNOWN, FEAT_MULTIPATH, FEAT_OPERATION_ID,
+    FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK, FeaturePolicy, FeaturePolicyError,
+    IMPLEMENTED_FEATURES,
     ServerFeaturePolicy, dependency_closure, negotiate, prerequisites_satisfied,
 };
 
@@ -969,6 +970,7 @@ fn feature_mask_closure_and_sentinels() {
     assert_eq!(FEAT_RAS_CALLBACKS, 1 << 3);
     assert_eq!(FEAT_PAGE_MANIFEST, 1 << 4);
     assert_eq!(FEAT_BURST_FENCED_WRITES, 1 << 5);
+    assert_eq!(FEAT_OPERATION_ID, 1 << 6);
     assert_eq!(
         FEAT_KNOWN,
         FEAT_DATAGRAM_WINDOW
@@ -977,6 +979,7 @@ fn feature_mask_closure_and_sentinels() {
             | FEAT_RAS_CALLBACKS
             | FEAT_PAGE_MANIFEST
             | FEAT_BURST_FENCED_WRITES
+            | FEAT_OPERATION_ID
     );
     assert_eq!(IMPLEMENTED_FEATURES, 0, "P0 advertises no feature");
 

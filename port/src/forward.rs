@@ -74,6 +74,8 @@ pub const ERR_RECONNECT_UNCERTAIN: &str = "forwarding: upstream reconnect before
 pub const ERR_DEADLINE_EXPIRED: &str = "forwarding: relay deadline expired";
 /// A forwarded `EXT_DEADLINE` TLV was malformed or unrepresentable.
 pub const ERR_DEADLINE_MALFORMED: &str = "forwarding: malformed relay deadline";
+/// Operation-tagged forwarding record paired without a fingerprint.
+pub const ERR_INVALID_OPERATION: &str = "forwarding: invalid operation identity";
 
 /// Deduct local residence milliseconds from a forwarded relative
 /// `EXT_DEADLINE` record using the shared TLV helper.
@@ -97,6 +99,9 @@ pub fn relay_deadline(
         }
     })
 }
+
+/// Versioned forwarding record/recovery state layout.
+pub const FORWARD_RECOVERY_VERSION: u32 = 2;
 
 /// The four distinct durability states of locked spec §7.1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -230,6 +235,10 @@ pub struct ForwardWrite {
     pub offset: u64,
     /// Payload bytes.
     pub data: Vec<u8>,
+    /// Stable operation key carried unchanged through recovery/retry.
+    pub operation_key: Option<crate::operation::OperationKey>,
+    /// Request fingerprint paired with `operation_key`.
+    pub operation_fingerprint: Option<[u8; 32]>,
 }
 
 /// One queued write with its forwarding state.
@@ -272,6 +281,10 @@ pub struct ForwardWriteOp {
     pub last_seq: u64,
     /// Number of queued records coalesced here.
     pub records: usize,
+    /// Operation key of the single record (operation-tagged writes never coalesce).
+    pub operation_key: Option<crate::operation::OperationKey>,
+    /// Request fingerprint of the single record.
+    pub operation_fingerprint: Option<[u8; 32]>,
 }
 
 /// A deterministic bounded batch of same-identity, same-qid writes in FIFO
@@ -347,6 +360,8 @@ pub struct ForwardQueueStats {
 /// Serializable proxy queue/identity state for restart/reconnect.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardRecoveryState {
+    /// Recovery record version (2 carries operation identity; version 1 is legacy).
+    pub version: u32,
     /// Authenticated identity that must match the recovered upstream adapter.
     pub identity: ForwardIdentity,
     /// Retained records in queue order.
@@ -451,7 +466,12 @@ impl ForwardQueue {
         qid_path: u64,
         offset: u64,
         data: &[u8],
+        operation_key: Option<crate::operation::OperationKey>,
+        operation_fingerprint: Option<[u8; 32]>,
     ) -> Result<u64, &'static str> {
+        if operation_key.is_some() != operation_fingerprint.is_some() {
+            return Err(ERR_INVALID_OPERATION);
+        }
         if self.entries.len() >= self.config.max_records
             || self.retained_bytes().saturating_add(data.len()) > self.config.max_bytes
         {
@@ -467,6 +487,8 @@ impl ForwardQueue {
                 qid_path,
                 offset,
                 data: data.to_vec(),
+                operation_key,
+                operation_fingerprint,
             },
             forwarded: false,
         });
@@ -580,10 +602,12 @@ impl ForwardQueue {
             records += 1;
             bytes = bytes.saturating_add(len);
             last_seq = entry.write.seq;
-            let coalesces = ops.last().is_some_and(|last| {
-                last.offset.checked_add(last.data.len() as u64) == Some(entry.write.offset)
-                    && last.data.len().saturating_add(len) <= coalesce_limit
-            });
+            let coalesces = entry.write.operation_key.is_none()
+                && ops.last().is_some_and(|last| {
+                    last.operation_key.is_none()
+                        && last.offset.checked_add(last.data.len() as u64) == Some(entry.write.offset)
+                        && last.data.len().saturating_add(len) <= coalesce_limit
+                });
             if coalesces {
                 let last = ops.last_mut().expect("checked above");
                 last.data.extend_from_slice(&entry.write.data);
@@ -596,6 +620,8 @@ impl ForwardQueue {
                     first_seq: entry.write.seq,
                     last_seq: entry.write.seq,
                     records: 1,
+                    operation_key: entry.write.operation_key,
+                    operation_fingerprint: entry.write.operation_fingerprint,
                 });
             }
         }
@@ -698,6 +724,21 @@ impl ForwardQueue {
         }
     }
 
+    fn quarantine_legacy_missing_operation(&mut self) {
+        let mut kept = VecDeque::new();
+        while let Some(entry) = self.entries.pop_front() {
+            if entry.write.operation_key.is_none() {
+                self.quarantined.push(ForwardQuarantine {
+                    write: entry.write,
+                    reason: "forwarding: legacy record missing operation identity",
+                });
+            } else {
+                kept.push_back(entry);
+            }
+        }
+        self.entries = kept;
+    }
+
     fn from_snapshot(
         config: ForwardConfig,
         entries: Vec<ForwardQueuedWrite>,
@@ -769,6 +810,7 @@ pub struct UpstreamExportClient {
     last_tier: Option<CompletionTier>,
     relay_deadline: Option<(u64, u64)>,
     relay_clock: fn() -> u64,
+    applied_operations: BTreeMap<crate::operation::OperationKey, Vec<u8>>,
 }
 
 impl UpstreamExportClient {
@@ -819,6 +861,7 @@ impl UpstreamExportClient {
             last_tier: None,
             relay_deadline: None,
             relay_clock: crate::clock::now_ms,
+            applied_operations: BTreeMap::new(),
         };
         client.attach_root()?;
         Ok(client)
@@ -1187,6 +1230,71 @@ impl UpstreamExportClient {
         }
     }
 
+    /// Write upstream carrying the stable operation ID when the upstream
+    /// negotiated `FEAT_OPERATION_ID`.  The same ID/reply is recorded for
+    /// authoritative reconciliation; a different fingerprint conflicts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_with_operation(
+        &mut self,
+        qid: &Qid,
+        offset: u64,
+        data: &[u8],
+        lease: LeaseIdentity,
+        key: crate::operation::OperationKey,
+        fingerprint: [u8; 32],
+    ) -> Result<u32, &'static str> {
+        if let Some(previous) = self.applied_operations.get(&key) {
+            return match msg::decode_body(wire::RWRITE, previous) {
+                Ok(Msg::Rwrite { count }) => Ok(count),
+                _ => Err("forwarding: corrupt operation reply"),
+            };
+        }
+        if lease.client_id != self.binding.client_id {
+            return Err("permission denied");
+        }
+        if lease.lease_generation == 0 {
+            return Err("stale generation");
+        }
+        if self.features & crate::features::FEAT_OPERATION_ID == 0 {
+            return Err(crate::operation::ERR_UNSUPPORTED);
+        }
+        let _ = fingerprint;
+        let info = self.fid_for_qid(qid)?;
+        let tag = self.alloc_tag();
+        let op_id = key.operation_id;
+        let exts = Exts {
+            lease_fence: Some(LeaseFence {
+                client_id: lease.client_id,
+                lease_generation: lease.lease_generation,
+            }),
+            operation_id: Some(&op_id),
+            ..Exts::default()
+        };
+        let message = Msg::Twrite { fid: info.fid, offset, data: data.to_vec() };
+        let reply = self.transact(
+            MeshLane::Control,
+            wire::TWRITE,
+            tag,
+            info.handle,
+            &exts,
+            &message,
+        )?;
+        match reply.msg {
+            Msg::Rwrite { count } => {
+                if count as usize > data.len() {
+                    return Err("forwarding: upstream write exceeds request");
+                }
+                let mut body = Vec::new();
+                if msg::encode_body(&Msg::Rwrite { count }, &mut body).is_ok() {
+                    self.applied_operations.insert(key, body);
+                }
+                self.last_tier = Some(CompletionTier::RemoteWriteCompletion);
+                Ok(count)
+            }
+            _ => Err("forwarding: expected Rwrite"),
+        }
+    }
+
     /// Whole-FID durable commit upstream.  Only `Rsync` means
     /// [`CompletionTier::DurableCommit`].
     pub fn sync(&mut self, qid: &Qid, lease: LeaseIdentity) -> Result<(), &'static str> {
@@ -1453,6 +1561,8 @@ pub struct ForwardVfs {
     syncs_durable: u64,
     qid_paths: BTreeMap<u64, Vec<Vec<u8>>>,
     open_modes: BTreeMap<u64, (u8, OpenFormat)>,
+    pending_operation: Option<(crate::operation::OperationKey, [u8; 32])>,
+    operation_results: BTreeMap<crate::operation::OperationKey, Vec<u8>>,
 }
 
 impl ForwardVfs {
@@ -1485,6 +1595,8 @@ impl ForwardVfs {
             syncs_durable: 0,
             qid_paths,
             open_modes: BTreeMap::new(),
+            pending_operation: None,
+            operation_results: BTreeMap::new(),
         })
     }
 
@@ -1633,7 +1745,50 @@ impl ForwardVfs {
         }
         let count = data.len() as u32;
         self.queue
-            .enqueue_write(self.identity, lease, qid_path, offset, data)?;
+            .enqueue_write(self.identity, lease, qid_path, offset, data, None, None)?;
+        Ok(count)
+    }
+
+    /// Queue an operation-tagged write; the same operation key/fingerprint is
+    /// preserved through forwarding, recovery, drain and retry.
+    pub fn write_with_lease_operation(
+        &mut self,
+        qid_path: u64,
+        offset: u64,
+        data: &[u8],
+        lease: LeaseIdentity,
+        operation_key: crate::operation::OperationKey,
+        operation_fingerprint: [u8; 32],
+    ) -> Result<u32, &'static str> {
+        if !operation_key.valid() {
+            return Err(ERR_INVALID_OPERATION);
+        }
+        if let Some(err) = self.sticky {
+            return Err(err);
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if lease.client_id != self.identity.client_id {
+            return Err("permission denied");
+        }
+        if self.queue.quiesced_for(qid_path, lease) {
+            return Err(ERR_QUIESCED);
+        }
+        self.validate_lease(qid_path, lease, true)?;
+        if !self.bound_lease.contains_key(&qid_path) {
+            self.bound_lease.insert(qid_path, lease);
+        }
+        let count = data.len() as u32;
+        self.queue.enqueue_write(
+            self.identity,
+            lease,
+            qid_path,
+            offset,
+            data,
+            Some(operation_key),
+            Some(operation_fingerprint),
+        )?;
         Ok(count)
     }
 
@@ -1727,7 +1882,13 @@ impl ForwardVfs {
         }
         let qid = Qid { path: batch.qid_path, vers: 0, typ: 0 };
         for op in &batch.ops {
-            match self.upstream.write(&qid, op.offset, &op.data, batch.lease) {
+            let upstream_result = match (op.operation_key, op.operation_fingerprint) {
+                (Some(key), Some(fp)) => {
+                    self.upstream.write_with_operation(&qid, op.offset, &op.data, batch.lease, key, fp)
+                }
+                _ => self.upstream.write(&qid, op.offset, &op.data, batch.lease),
+            };
+            match upstream_result {
                 Ok(count) if count as usize == op.data.len() => {}
                 Ok(_) => {
                     let error = "forwarding: short upstream write";
@@ -1894,9 +2055,15 @@ impl ForwardVfs {
         }
     }
 
+    /// Preview the next deterministic forwarding batch without applying it.
+    pub fn preview_batch(&self) -> Option<ForwardBatch> {
+        self.queue.next_batch(None, self.upstream.write_payload_limit())
+    }
+
     /// Export restart/reconnect state (retained records and identity).
     pub fn export_state(&self) -> ForwardRecoveryState {
         ForwardRecoveryState {
+            version: FORWARD_RECOVERY_VERSION,
             identity: self.identity,
             entries: self.queue.snapshot(),
             revokes: self.queue.revoke_snapshot(),
@@ -1941,6 +2108,9 @@ impl ForwardVfs {
             state.revokes,
             state.quarantined,
         );
+        if state.version < FORWARD_RECOVERY_VERSION {
+            queue.quarantine_legacy_missing_operation();
+        }
         queue.reset_forwarded();
         let (sticky, sticky_fatal) = match state.sticky {
             Some(error) => (Some(error), state.sticky_fatal),
@@ -1973,6 +2143,8 @@ impl ForwardVfs {
             syncs_durable: 0,
             qid_paths,
             open_modes,
+            pending_operation: None,
+            operation_results: BTreeMap::new(),
         };
         proxy.qid_paths.entry(root.path).or_default();
         Ok(proxy)
@@ -2093,6 +2265,16 @@ impl ExportVfs for ForwardVfs {
             .get(&qid.path)
             .copied()
             .ok_or("lease fence required")?;
+        if let Some((key, fingerprint)) = self.pending_operation.take() {
+            return self.write_with_lease_operation(
+                qid.path,
+                offset,
+                data,
+                lease,
+                key,
+                fingerprint,
+            );
+        }
         self.write_with_lease(qid.path, offset, data, lease)
     }
 
@@ -2160,6 +2342,89 @@ impl ExportVfs for ForwardVfs {
         }
         self.sync_lease(qid, lease)
     }
+
+    fn mutation_support(&self) -> crate::exportfs::MutationSupport {
+        if self.upstream.features() & crate::features::FEAT_OPERATION_ID != 0 {
+            crate::exportfs::MutationSupport::Idempotent
+        } else {
+            crate::exportfs::MutationSupport::Unsupported
+        }
+    }
+
+    fn begin_operation(
+        &mut self,
+        ctx: &crate::exportfs::BackendOperation<'_>,
+    ) -> core::result::Result<(), &'static str> {
+        if self.upstream.features() & crate::features::FEAT_OPERATION_ID == 0 {
+            return Err(crate::operation::ERR_UNSUPPORTED);
+        }
+        let fp = crate::operation::fingerprint(ctx.opcode as u8, ctx.canonical_operation);
+        self.pending_operation = Some((ctx.key, fp));
+        Ok(())
+    }
+
+    fn finish_operation(
+        &mut self,
+        ctx: &crate::exportfs::BackendOperation<'_>,
+        reply_type: u8,
+        semantic_reply: &[u8],
+    ) -> core::result::Result<(), &'static str> {
+        self.pending_operation = None;
+        let mut semantic = Vec::with_capacity(1 + semantic_reply.len());
+        semantic.push(reply_type);
+        semantic.extend_from_slice(semantic_reply);
+        self.operation_results.insert(ctx.key, semantic);
+        Ok(())
+    }
+
+    fn reconcile_operation(
+        &mut self,
+        key: &crate::operation::OperationKey,
+    ) -> crate::operation_journal::ReconcileOutcome {
+        if let Some(reply) = self.operation_results.get(key) {
+            return crate::operation_journal::ReconcileOutcome::Applied(reply.clone());
+        }
+        let Some(entry) = self.queue.entries.iter().find(|entry| {
+            entry.write.operation_key == Some(*key)
+        }) else {
+            return crate::operation_journal::ReconcileOutcome::NotApplied;
+        };
+        let write = entry.write.clone();
+        let Some(fp) = write.operation_fingerprint else {
+            return crate::operation_journal::ReconcileOutcome::RetryLater;
+        };
+        let qid = Qid { path: write.qid_path, vers: 0, typ: 0 };
+        match self.upstream.write_with_operation(
+            &qid,
+            write.offset,
+            &write.data,
+            write.lease,
+            *key,
+            fp,
+        ) {
+            Ok(count) => {
+                let mut body = Vec::new();
+                if msg::encode_body(&Msg::Rwrite { count }, &mut body).is_err() {
+                    return crate::operation_journal::ReconcileOutcome::RetryLater;
+                }
+                if self.upstream.sync(&qid, write.lease).is_err() {
+                    return crate::operation_journal::ReconcileOutcome::RetryLater;
+                }
+                let mut semantic = Vec::with_capacity(1 + body.len());
+                semantic.push(wire::RWRITE);
+                semantic.extend_from_slice(&body);
+                self.operation_results.insert(*key, semantic.clone());
+                crate::operation_journal::ReconcileOutcome::Applied(semantic)
+            }
+            Err(crate::operation::ERR_CONFLICT) => {
+                self.set_sticky(crate::operation::ERR_CONFLICT, true);
+                crate::operation_journal::ReconcileOutcome::RetryLater
+            }
+            Err(_) => crate::operation_journal::ReconcileOutcome::RetryLater,
+        }
+    }
+
+
 
     fn on_lease_fence(&mut self, qid: &Qid, fence: LeaseFence) {
         let lease = LeaseIdentity {

@@ -26,6 +26,8 @@ pub const EXT_LEASE_FENCE: u16 = 1 << 7;
 pub const EXT_SACK_NACK: u16 = 1 << 8;
 /// `EXT_PAGE_MANIFEST`: the advisory page-integrity manifest record.
 pub const EXT_PAGE_MANIFEST: u16 = 1 << 9;
+/// `EXT_OPERATION_ID`: the advisory 16-byte operation ID record.
+pub const EXT_OPERATION_ID: u16 = 1 << 11;
 /// Every mandatory bit this dialect knows.
 pub const EXT_KNOWN: u16 = 0x00FF;
 
@@ -41,6 +43,8 @@ pub const LEN_LEASE_FENCE: usize = 12;
 pub const RECORD_LEASE_FENCE: usize = record_len(LEN_LEASE_FENCE);
 pub const LEN_SACK_NACK: usize = 24;
 pub const RECORD_SACK_NACK: usize = record_len(LEN_SACK_NACK);
+pub const LEN_OPERATION_ID: usize = 16;
+pub const RECORD_OPERATION_ID: usize = record_len(LEN_OPERATION_ID);
 pub const PAGE_MANIFEST_VERSION: u8 = 1;
 pub const PAGE_MANIFEST_HEADER_LEN: usize = 32;
 pub const PAGE_MANIFEST_ENTRY_LEN: usize = 36;
@@ -353,6 +357,7 @@ pub struct Exts {
     pub lease_fence: Option<LeaseFence>,
     pub sack_nack: Option<SackNack>,
     pub page_manifest: Option<PageManifest>,
+    pub operation_id: Option<[u8; LEN_OPERATION_ID]>,
     pub skipped_advisory_mask: u16,
 }
 
@@ -388,6 +393,9 @@ impl Exts {
         }
         if self.page_manifest.is_some() {
             mask |= EXT_PAGE_MANIFEST;
+        }
+        if self.operation_id.is_some() {
+            mask |= EXT_OPERATION_ID;
         }
         mask
     }
@@ -426,6 +434,9 @@ impl Exts {
                 PAGE_MANIFEST_HEADER_LEN + PAGE_MANIFEST_ENTRY_LEN * manifest.page_count as usize;
             len += record_len(value_len);
         }
+        if self.operation_id.is_some() {
+            len += RECORD_OPERATION_ID;
+        }
         len
     }
 }
@@ -444,6 +455,7 @@ fn fixed_value_len(bit: u16) -> Option<usize> {
         EXT_STATELESS_CAP => Some(LEN_STATELESS_CAP),
         EXT_LEASE_FENCE => Some(LEN_LEASE_FENCE),
         EXT_SACK_NACK => Some(LEN_SACK_NACK),
+        EXT_OPERATION_ID => Some(LEN_OPERATION_ID),
         _ => None,
     }
 }
@@ -556,6 +568,14 @@ pub fn parse(mask: u16, area: &[u8]) -> Result<Exts, &'static str> {
             EXT_PAGE_MANIFEST => {
                 exts.page_manifest = Some(PageManifest::from_bytes(value)?);
             }
+            EXT_OPERATION_ID => {
+                let bytes: [u8; LEN_OPERATION_ID] =
+                    value.try_into().map_err(|_| "tlv: wrong value length")?;
+                if bytes.iter().all(|&b| b == 0) {
+                    return Err("operation id required");
+                }
+                exts.operation_id = Some(bytes);
+            }
             _ if rec_bit & EXT_ADVISORY_MASK != 0 => {
                 exts.skipped_advisory_mask |= rec_bit;
             }
@@ -642,6 +662,9 @@ pub fn encode(exts: &Exts, out: &mut Vec<u8>) {
         let bytes = value.to_bytes().expect("page manifest validates");
         push_record(out, EXT_PAGE_MANIFEST.trailing_zeros() as u8, &bytes);
     }
+    if let Some(value) = exts.operation_id {
+        push_record(out, EXT_OPERATION_ID.trailing_zeros() as u8, &value);
+    }
 }
 
 fn push_record(out: &mut Vec<u8>, type_index: u8, value: &[u8]) {
@@ -697,10 +720,10 @@ mod tests {
         assert_eq!(parse(EXT_DEADLINE | 0x0080, &[]), Err("tlv: set bit has no record"));
 
         let mut out_of_order = area[..16].to_vec();
-        out_of_order.extend_from_slice(&[11, 0, 0, 0, 0, 0, 0, 0]);
+        out_of_order.extend_from_slice(&[12, 0, 0, 0, 0, 0, 0, 0]);
         out_of_order.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
-            parse(EXT_DEADLINE | (1 << 10) | (1 << 11), &out_of_order),
+            parse(EXT_DEADLINE | (1 << 10) | (1 << 12), &out_of_order),
             Err("tlv: record type out of order")
         );
     }
@@ -800,11 +823,11 @@ mod tests {
         let mut area = Vec::new();
         encode(&Exts { sack_nack: Some(sack_nack()), ..Exts::default() }, &mut area);
         area.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0]);
-        area.extend_from_slice(&[11, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
-        let mask = EXT_SACK_NACK | (1 << 10) | (1 << 11);
+        area.extend_from_slice(&[12, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
+        let mask = EXT_SACK_NACK | (1 << 10) | (1 << 12);
         let exts = parse(mask, &area).unwrap();
         assert_eq!(exts.sack_nack, Some(sack_nack()));
-        assert_eq!(exts.skipped_advisory_mask, (1 << 10) | (1 << 11));
+        assert_eq!(exts.skipped_advisory_mask, (1 << 10) | (1 << 12));
         assert_eq!(exts.mask(), EXT_SACK_NACK);
         assert_eq!(exts.encoded_len(), RECORD_SACK_NACK);
     }
@@ -1042,11 +1065,11 @@ mod tests {
 
         let mut with_unknown = record.clone();
         with_unknown.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0]);
-        with_unknown.extend_from_slice(&[11, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
-        let mask = EXT_PAGE_MANIFEST | (1 << 10) | (1 << 11);
+        with_unknown.extend_from_slice(&[12, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
+        let mask = EXT_PAGE_MANIFEST | (1 << 10) | (1 << 12);
         let exts = parse(mask, &with_unknown).unwrap();
         assert_eq!(exts.page_manifest, Some(manifest));
-        assert_eq!(exts.skipped_advisory_mask, (1 << 10) | (1 << 11));
+        assert_eq!(exts.skipped_advisory_mask, (1 << 10) | (1 << 12));
         assert_eq!(exts.mask(), EXT_PAGE_MANIFEST);
         assert_eq!(exts.encoded_len(), 328);
     }
@@ -1153,11 +1176,11 @@ mod p5a_lease_fence_tests {
         assert_eq!(parse(exts.mask(), &area).unwrap(), exts);
 
         area.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0]);
-        area.extend_from_slice(&[11, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
-        let mask = exts.mask() | (1 << 10) | (1 << 11);
+        area.extend_from_slice(&[12, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
+        let mask = exts.mask() | (1 << 10) | (1 << 12);
         let parsed = parse(mask, &area).unwrap();
         assert_eq!(parsed.lease_fence, Some(fence()));
-        assert_eq!(parsed.skipped_advisory_mask, (1 << 10) | (1 << 11));
+        assert_eq!(parsed.skipped_advisory_mask, (1 << 10) | (1 << 12));
         assert_eq!(parsed.mask(), exts.mask());
         assert_eq!(parsed.encoded_len(), exts.encoded_len());
     }

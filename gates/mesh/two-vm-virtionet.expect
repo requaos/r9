@@ -53,6 +53,21 @@ proc stage {who name re} {
         timeout { puts stderr "$who: TIMEOUT $name"; cleanup; exit 1 } \
         eof { puts stderr "$who: EOF $name"; cleanup; exit 1 }
 }
+proc launch_ds {node} {
+    send "/arm64/bin/domstate serve --fixture /mesh/domstate --node $node --disk '#S/sdF$node/data' --incarnation 10$node --init &\r"
+    set saw_marker 0
+    set saw_prompt 0
+    while {!$saw_marker || !$saw_prompt} {
+        expect {
+            -re "domstate: serving node=$node pid=" { set saw_marker 1 }
+            -re {\n% } { set saw_prompt 1 }
+            timeout { puts stderr "A: TIMEOUT domstate$node"; cleanup; exit 1 }
+            eof { puts stderr "A: EOF domstate$node"; cleanup; exit 1 }
+        }
+    }
+    puts stderr "A: ok ds$node"
+}
+
 proc qemu_args {tag hostfwd} {
     global env port nic
     set a [list -M $env(R9_MACHINE) -cpu $env(R9_CPU) -smp 2 -m 1024M \
@@ -69,6 +84,14 @@ proc qemu_args {tag hostfwd} {
         lappend a -netdev user,id=mesh0
     }
     lappend a -device $nic,netdev=mesh0
+    if {[info exists env(R9_MESH_DOMSTATE_DISKS)] && $tag eq "mesh-a"} {
+        set di 0
+        foreach disk [split $env(R9_MESH_DOMSTATE_DISKS) ":"] {
+            lappend a -drive "if=none,file=$disk,format=raw,id=ds$di,cache=writeback" \
+                -device "virtio-blk-pci-non-transitional,drive=ds$di"
+            incr di
+        }
+    }
     return $a
 }
 
@@ -91,7 +114,12 @@ stage A factotum {\nF-OK\r}
 stage A rpc-prompt {\n% }
 send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add 10.0.2.15 255.255.255.0\r"
 stage A net-prompt {\n% }
-send "rc /mesh/export.rc 564 &\r"
+send "cat /net/ipifc/clone >/dev/null; echo 'bind loopback' >/net/ipifc/1/ctl; echo 'add 127.0.0.11 255.0.0.0' >/net/ipifc/1/ctl; echo 'add 127.0.0.12 255.0.0.0' >/net/ipifc/1/ctl; echo 'add 127.0.0.13 255.0.0.0' >/net/ipifc/1/ctl\r"
+stage A loop-prompt {\n% }
+launch_ds 0
+launch_ds 1
+launch_ds 2
+send "rc /mesh/export.rc 564 'quota=/mesh/quota-a.cfg' &\r"
 stage A announce {mesh: announce ok}
 after 1500
 
@@ -109,7 +137,21 @@ send "$env(R9_FACTOTUM) -P /mesh/profiles/b.conf -m /mnt < /mesh/keys/b.keyblob\
 stage B factotum-prompt {\n% }
 send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add 10.0.2.15 255.255.255.0\r"
 stage B net-prompt {\n% }
-send "echo mount $port mesh /mnt/factotum/rpc glenda 10.0.2.2 $target>'#m/ctl';$env(R9_BIN)\r"
+set mounted 0
+for {set attempt 0} {$attempt < 30} {incr attempt} {
+    send "echo mount $port mesh /mnt/factotum/rpc glenda 10.0.2.2 $target>'#m/ctl' && echo MOUNT-OK\r"
+    expect {
+        -re {\nMOUNT-OK\r} { set mounted 1 }
+        -re {\n% |mesh: mount did not complete} { }
+        timeout { puts stderr "B: TIMEOUT mount"; cleanup; exit 1 }
+        eof { puts stderr "B: EOF mount"; cleanup; exit 1 }
+    }
+    if {$mounted} { break }
+    after 400
+}
+if {!$mounted} { puts stderr "B: mount failed"; cleanup; exit 1 }
+stage B mount-prompt {\n% }
+send "$env(R9_BIN)\r"
 stage B hello {hello from std on r9: 1 argument\(s\), pid [0-9]+}
 
 cleanup

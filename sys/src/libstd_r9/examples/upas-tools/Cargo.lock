@@ -418,6 +418,9 @@ dependencies = [
 [[package]]
 name = "r9-9p"
 version = "0.1.0"
+dependencies = [
+ "crypto",
+]
 
 [[package]]
 name = "r9-cmdlib"
@@ -574,6 +577,8 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 name = "upas"
 version = "0.1.0"
 dependencies = [
+ "crypto",
+ "ds",
  "r9-9p",
  "r9-rbac",
 ]

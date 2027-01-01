@@ -53,8 +53,8 @@ use ds::bulk::{Layout, MAX_CHUNKS};
 
 use super::{
     EXT_ADVISORY_MASK, EXT_BULK_LAYOUT, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_LEASE_FENCE,
-    EXT_MANDATORY_MASK, EXT_OBINARY, EXT_PAGE_MANIFEST, EXT_QID_VOLATILITY, EXT_RESUME_SELECTOR,
-    EXT_SACK_NACK, EXT_STATELESS_CAP, EXT_STREAM_PRIO,
+    EXT_MANDATORY_MASK, EXT_OBINARY, EXT_OPERATION_ID, EXT_PAGE_MANIFEST, EXT_QID_VOLATILITY,
+    EXT_RESUME_SELECTOR, EXT_SACK_NACK, EXT_STATELESS_CAP, EXT_STREAM_PRIO,
 };
 
 /// The fixed record header length: `type[1] reserved[1] len[2]`.
@@ -76,6 +76,10 @@ pub const LEN_STATELESS_CAP: usize = 36;
 pub const LEN_RESUME_SELECTOR: usize = 32;
 /// Padded `EXT_RESUME_SELECTOR` TLV record length (40 bytes).
 pub const RECORD_RESUME_SELECTOR: usize = record_len(LEN_RESUME_SELECTOR);
+/// `EXT_OPERATION_ID`'s fixed 16-byte value length.
+pub const LEN_OPERATION_ID: usize = 16;
+/// Padded `EXT_OPERATION_ID` TLV record length (24 bytes).
+pub const RECORD_OPERATION_ID: usize = record_len(LEN_OPERATION_ID);
 
 /// The locked `EXT_SACK_NACK` (bit 8) 24-byte value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -374,6 +378,8 @@ pub struct Exts<'a> {
     pub page_manifest: Option<PageManifest>,
     /// `EXT_RESUME_SELECTOR`: the advisory 32-byte detached-session selector.
     pub resume_selector: Option<&'a [u8; LEN_RESUME_SELECTOR]>,
+    /// `EXT_OPERATION_ID`: the advisory nonzero 16-byte operation ID.
+    pub operation_id: Option<&'a [u8; LEN_OPERATION_ID]>,
     /// `EXT_LEASE_FENCE`: the typed P5A write-batch generation fence.
     pub lease_fence: Option<LeaseFence>,
     /// The unknown advisory-zone bits whose records were skipped (RFC §4.5).
@@ -417,6 +423,9 @@ impl Exts<'_> {
         if self.resume_selector.is_some() {
             mask |= EXT_RESUME_SELECTOR;
         }
+        if self.operation_id.is_some() {
+            mask |= EXT_OPERATION_ID;
+        }
         mask
     }
 
@@ -456,6 +465,9 @@ impl Exts<'_> {
         if self.resume_selector.is_some() {
             len += RECORD_RESUME_SELECTOR;
         }
+        if self.operation_id.is_some() {
+            len += RECORD_OPERATION_ID;
+        }
         len
     }
 }
@@ -477,6 +489,7 @@ const fn fixed_value_len(bit: u16) -> Option<usize> {
         EXT_LEASE_FENCE => Some(LEN_LEASE_FENCE),
         EXT_SACK_NACK => Some(LEN_SACK_NACK),
         EXT_RESUME_SELECTOR => Some(LEN_RESUME_SELECTOR),
+        EXT_OPERATION_ID => Some(LEN_OPERATION_ID),
         _ => None,
     }
 }
@@ -629,6 +642,17 @@ pub fn parse(mask: u16, area: &[u8]) -> crate::Result<Exts<'_>> {
                     value.try_into().map_err(|_| "chan: tlv wrong value length")?;
                 exts.resume_selector = Some(bytes);
             }
+            EXT_OPERATION_ID => {
+                if len != LEN_OPERATION_ID {
+                    return Err("chan: tlv wrong value length");
+                }
+                let bytes: &[u8; LEN_OPERATION_ID] =
+                    value.try_into().map_err(|_| "chan: tlv wrong value length")?;
+                if bytes.iter().all(|&b| b == 0) {
+                    return Err("operation id required");
+                }
+                exts.operation_id = Some(bytes);
+            }
             _ if rec_bit & EXT_ADVISORY_MASK != 0 => {
                 exts.skipped_advisory_mask |= rec_bit;
             }
@@ -733,6 +757,9 @@ pub fn encode(exts: &Exts<'_>, out: &mut Vec<u8>) {
     }
     if let Some(selector) = exts.resume_selector {
         push_record(out, EXT_RESUME_SELECTOR.trailing_zeros() as u8, selector);
+    }
+    if let Some(operation_id) = exts.operation_id {
+        push_record(out, EXT_OPERATION_ID.trailing_zeros() as u8, operation_id);
     }
 }
 

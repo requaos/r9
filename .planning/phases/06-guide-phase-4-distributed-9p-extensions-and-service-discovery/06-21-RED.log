@@ -1,0 +1,43 @@
+=== Plan 06-21 RED capture: 2027-01-01 ===
+Work tree: /Users/neilskinner/code/r9-06-21-operation-id (branch fix/06-21-operation-id from c0b59634)
+
+Captured real assertion failures while pinning the operation-ID/journal/compound/burst/forward/userland contracts before the GREEN implementation was finalized:
+
+1) port/tests/operation_journal.rs (golden/completion + barrier cuts)
+- Constructed CompletionRecord initially asserted byte-identical against the frozen golden record, which chunks the reply as two 8-byte chunks; the fresh constructor produced one 9-byte chunk. Assertion failure showed the exact divergent record bodies:
+  left  ...1100000001001100000073656d616e7469632d7265706c792d6f6b...
+  right ...1100000002000900000073656d616e7469632d080000007265706c792d6f6b...
+  The pin was tightened to decode/round-trip both valid chunkings and keep exact golden decode/encode pins for the fixture bytes.
+- Crash-cut test asserted two barriers after a simulated barrier failure:
+  assertion `left == right` failed: left: 1, right: 2
+  demonstrating that an unbarriered completion append must not count as a second durable barrier.
+
+2) userland r9-9p TLV tests after recognizing EXT_OPERATION_ID (bit 11)
+  cargo test --manifest-path sys/src/libstd_r9/examples/r9-9p/Cargo.toml
+  four existing unknown-advisory tests failed because they used type byte 11 as an unknown advisory record:
+  - tlv::tests::aead_userland_unknown_advisory_records_skip_cleanly
+      left: Err("tlv: record type not in mask")
+     right: Err("tlv: record type out of order")
+  - tlv::tests::sack_nack_is_typed_while_later_advisory_bits_still_skip
+      called Result::unwrap() on Err("tlv: record type not in mask")
+  - tlv::tests::page_manifest_rejects_truncation_padding_and_order
+      called Result::unwrap() on Err("tlv: record type not in mask")
+  - tlv::p5a_lease_fence_tests::...:
+      called Result::unwrap() on Err("tlv: record type not in mask")
+  The unknown-advisory pins were moved to type byte 12 (mask bit 12) so bit 11 is exercised only by the typed operation-ID contract.
+
+3) port/tests/compound_quota.rs (whole-compound quota preflight)
+- Initial RED run of compound_quota_refusal_is_status_122_zero_effect_then_retries_same_id failed on the quota refusal assertion:
+  assertion `left == right` failed: left: 3, right: 0
+  exposing that the per-op dispatcher admitted/executed the whole script (3 completed) because preflight stopped at the implicit FID_CURRENT clash and never reserved the suffix. GREEN moves implicit FID_CURRENT cleanup into the preflight simulation without touching the backend/hooks and restores the saved state on refusal.
+- Initial RED run of completion_barrier_failure_fences_then_reconciles_applied_backend_without_reapply failed during replay:
+  expected reconciled replay Rwrite, got Rerror { ename: "operation id conflict" }
+  because the recovered request fingerprint included stale open-mode provenance; GREEN re-establishes current open-format provenance and keeps the same-ID fingerprint stable.
+
+4) port/tests/aead_p5b_burst.rs (versioned burst bytes)
+- After introducing the v2 operation-identity header, crash recovery initially returned no records:
+  assertion `left == right` failed: left: 0, right: 3
+  and aead_burst_rwrite_waits_for_persistent_local_commit failed left: 0 right: 1; the v2 digest excluded/overlapped the new identity bytes. GREEN hashes the exact fixed header prefix (bytes 0..136) plus payload and keeps payload at the 192-byte v2 offset; both legacy-v1 quarantine and v2 operation-identity recovery pins then pass.
+
+5) Baseline userland session/operation enforcement
+- Missing operation ID on Topen was previously not classified; now RED/GREEN pins in serve.rs operation_id_tests cover required/unsupported/conflict/replay and single-handler-call proof (`open_calls == 1`, `write_calls == 1`).

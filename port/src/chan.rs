@@ -135,5 +135,7 @@ pub const EXT_SACK_NACK: u16 = 1 << 8;
 pub const EXT_PAGE_MANIFEST: u16 = 1 << 9;
 /// Locked advisory detached-session resume selector bit (OD-12); value 32 bytes.
 pub const EXT_RESUME_SELECTOR: u16 = 1 << 10;
+/// Advisory 16-byte operation ID for AEAD mutations (plan 06-21).
+pub const EXT_OPERATION_ID: u16 = 1 << 11;
 /// Every mandatory `ExtMask` bit this dialect knows.
 pub const EXT_KNOWN: u16 = 0x00FF;

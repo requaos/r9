@@ -10,3 +10,6 @@ publish = false
 # depend on it by path, and `cargo xtask test`'s test-user leg runs its host
 # unit tests (`cargo test --manifest-path` here).
 [workspace]
+
+[dependencies]
+crypto = { path = "../../../../../crypto" }
