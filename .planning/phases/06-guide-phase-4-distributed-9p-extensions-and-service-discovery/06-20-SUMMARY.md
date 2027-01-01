@@ -2,9 +2,9 @@
 
 **Status (2026-12-31): HOST STATE-MACHINE/EXPORTFS INTEGRATION IMPLEMENTED AND HOST/BUILD VERIFICATION GREEN TWICE CONSECUTIVELY; LIVE TWO-SERVING-NODE KERNEL QUOTA GATE IS A BLOCKED SCAFFOLD. x86_64 KVM AND aarch64 LIVE QUOTA VENUES ARE SKIPPED/DEFERRED; `06-21` NOT STARTED PENDING OWNER REVIEW. `DIST-17`/`DIST-19` remain unticked for `06-24` closure; no push; owner review required before dependent work.**
 
-- **Baseline:** `06-19` state machine/client seam and live aarch64 four-VM gate (`ccc73666`); branch `planning/phase-6-decisions-d17-d27` (local only, not pushed for Wave 9).
+- **Baseline:** `06-19` state machine/client seam and live aarch64 four-VM gate (`ccc73666`); rebased onto owner x86_64 KVM venue results `366d5f26` (`59a124fc` devmnt lease-revoke race fix, `e3810548` x64 gate fixes, then `366d5f26` records 06-17/06-19/06-23 x64 passes twice). Branch `planning/phase-6-decisions-d17-d27` (local only, not pushed for Wave 9).
 - **Plan/contract:** `06-20-PLAN.md`, `06-20-RED.log`.
-- **Verified code head:** `b8d6ab6a` (host allowance/FID/anonymous/congestion integration, tests, blocked live gate scaffold, docs).
+- **Verified code head:** pre-rebase `b8d6ab6a`; current rebased head `f8252cc0` (host allowance/FID/anonymous/congestion integration, tests, blocked live gate scaffold, docs) on `366d5f26`. Post-rebase `cargo test -p port --lib` is 773 passed / 2 ignored (including the new `59a124fc` raced-revoke test) and `cargo xtask check` exits 0.
 - **Evidence tier:** host deterministic two-serving-node fixtures and port/exportfs integration plus host builds; live kernel two-serving-node quota/congestion gate is not wired and is an explicit exit-2 scaffold (`gates/mesh/domstate-quota.expect`, `nix/gates/domstate-quota-{a64,x64}.sh`). No host fixture is called live multi-node evidence.
 
 ## Delivered artifacts
@@ -69,7 +69,7 @@ Raw logs: `/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/wav
 
 ## Deviations, limitations and remaining work
 
-- **Live two-serving-node kernel quota gate not wired:** `gates/mesh/domstate-quota.expect` and both `nix/gates/domstate-quota-{a64,x64}.sh` are explicit blocked exit-2 scaffolds. `flake.nix` exposes `boot-r9-domstate-quota-{a64,x64}` but `nix run` is intentionally not runnable until the live kernel quota transport and guest provisioning fixture land. This is a deviation from plan task 6; host fixtures are not live evidence. The x86_64 KVM and aarch64 quota venues are recorded as skipped/blocked, not simulated.
+- **Live two-serving-node kernel quota gate not wired:** `gates/mesh/domstate-quota.expect` and both `nix/gates/domstate-quota-{a64,x64}.sh` are explicit blocked exit-2 scaffolds. `flake.nix` exposes `boot-r9-domstate-quota-{a64,x64}` but `nix run` is intentionally not runnable until the live kernel quota transport and guest provisioning fixture land. This is a deviation from plan task 6; host fixtures are not live evidence. Owner x86_64 KVM results are now integrated (`366d5f26`) and prove the 06-17 durability, 06-19 four-VM domstate, 06-23 multipath, and optional two-VM gates twice; they do not cover this not-yet-wired 06-20 quota gate, so both quota venues remain blocked/skipped, not simulated.
 - **CI wiring:** `.github/workflows/gates.yml` was not given a failing job for the blocked scaffold; no CI live quota evidence is claimed.
 - **Service-backed acquire latency/retry in exportfs:** `DomainQuotaClient` exposes explicit acquire/renew/return over `ServiceTransport` and enforces already-installed shared leases in `ExportSession`; the kernel listener does not yet have a live `domstate` network transport or background renewal/return loop. Outage behavior is proven at the shared client/exportfs level with installed leases and host fixtures.
 - **Open-FID persistence across local restart:** used open-FID counts and FID tokens live in the shared client/session state; the fixed 192-byte local checkpoint carries byte/op liability only. Restart recovery of open-FID count through detached-session/service records is not live-gate proven here.
