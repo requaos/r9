@@ -406,6 +406,12 @@ path = "/amd64/bin/domstate"
 source = "rust"
 from = "target/std/x86_64/domstate.elf"
 
+# Plan 06-20 (DIST-17/DIST-19): serving-node quota agent and witness.
+[[file]]
+path = "/amd64/bin/quotanode"
+source = "rust"
+from = "target/std/x86_64/quotanode.elf"
+
 # M5.4/M6.1: native mesh telemetry visualizer and live probe client.
 [[file]]
 path = "/amd64/bin/meshviz"

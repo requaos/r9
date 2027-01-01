@@ -14,13 +14,15 @@ use r9_domstate::client::{
     CheckpointStore, LocalCheckpoint, LocalQuotaClient, ServiceTransport,
     DEFAULT_CHECKPOINT_BYTES, DEFAULT_CHECKPOINT_OPS,
 };
+pub use r9_domstate::record::Owner;
 use r9_domstate::record::{
-    Id, LeaseRecord, LeaseState, Owner, ReplyStatus, ServiceCommand, ServiceReply, ServiceRequest,
+    Id, LeaseRecord, LeaseState, ReplyStatus, ServiceCommand, ServiceReply, ServiceRequest,
     ZERO_ID,
 };
 use r9_domstate::{Error as DomError, Result as DomResult};
 
-use venti::blockdev::{DevError, DurableBlockDevice, require_durable};
+use venti::blockdev::{BlockDevice, DevError, DurabilityCapability, DurableBlockDevice, require_durable};
+use crate::swap_blk::{SwapBlkError, SwapBlockDev};
 use crate::mcslock::{Lock, LockNode};
 
 pub const CHECKPOINT_LEN: usize = 192;
@@ -71,6 +73,91 @@ impl<D: DurableBlockDevice> CheckpointStore for BlockCheckpointStore<D> {
 
     fn flush(&mut self) -> DomResult<()> {
         DurableBlockDevice::flush(&mut self.dev).map_err(map_dev)
+    }
+}
+
+/// `SwapBlockDev` (`#S` raw partition) adapter for the 192-byte checkpoint
+/// record.  The partition is accessed one 4 KiB block at a time; all
+/// durability barriers delegate to the device's explicit flush.
+pub struct SwapCheckpointDev {
+    dev: alloc::sync::Arc<dyn SwapBlockDev>,
+}
+
+impl SwapCheckpointDev {
+    pub fn new(dev: alloc::sync::Arc<dyn SwapBlockDev>) -> Self {
+        Self { dev }
+    }
+
+    fn block(&self, index: u64, buf: &mut [u8; 4096]) -> Result<(), DevError> {
+        self.dev.read_block(index, buf).map_err(|_| DevError::Io)
+    }
+}
+
+impl BlockDevice for SwapCheckpointDev {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), DevError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut block = [0u8; 4096];
+        let mut done = 0usize;
+        while done < buf.len() {
+            let abs = offset.saturating_add(done as u64);
+            let index = abs / 4096;
+            if index >= self.dev.total_blocks() {
+                return Err(DevError::OutOfRange);
+            }
+            self.block(index, &mut block)?;
+            let in_block = (abs % 4096) as usize;
+            let n = (4096 - in_block).min(buf.len() - done);
+            buf[done..done + n].copy_from_slice(&block[in_block..in_block + n]);
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), DevError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut block = [0u8; 4096];
+        let mut done = 0usize;
+        while done < buf.len() {
+            let abs = offset.saturating_add(done as u64);
+            let index = abs / 4096;
+            if index >= self.dev.total_blocks() {
+                return Err(DevError::OutOfRange);
+            }
+            let in_block = (abs % 4096) as usize;
+            let n = (4096 - in_block).min(buf.len() - done);
+            if in_block != 0 || n != 4096 {
+                self.block(index, &mut block)?;
+            }
+            block[in_block..in_block + n].copy_from_slice(&buf[done..done + n]);
+            self.dev.write_block(index, &block).map_err(|_| DevError::Io)?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), DevError> {
+        self.dev.flush().map_err(|_| DevError::Io)
+    }
+
+    fn size(&self) -> u64 {
+        self.dev.total_blocks().saturating_mul(4096)
+    }
+}
+
+impl DurableBlockDevice for SwapCheckpointDev {
+    fn capability(&self) -> DurabilityCapability {
+        DurabilityCapability::FlushFua
+    }
+
+    fn flush(&mut self) -> Result<(), DevError> {
+        self.dev.flush().map_err(|e| match e {
+            SwapBlkError::Unsupported => DevError::Unsupported,
+            _ => DevError::Io,
+        })
     }
 }
 
@@ -133,6 +220,20 @@ pub struct LeaseView {
     pub max_further_ops: u64,
     pub spent_bytes: u64,
     pub spent_ops: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseRuntimeView {
+    pub owner: Owner,
+    pub lease_id: Id,
+    pub issue_unix_ms: u64,
+    pub expiry_unix_ms: u64,
+    pub byte_remaining: u64,
+    pub op_remaining: u64,
+    pub fid_headroom: u64,
+    pub state: LeaseState,
+    pub policy_seq: u64,
+    pub meter_generation: u64,
 }
 
 struct LocalLease {
@@ -198,6 +299,9 @@ struct AllowanceState {
     meter_generation: u64,
     reservations: BTreeMap<u64, ReservationEntry>,
     next_reservation: u64,
+    demands: BTreeMap<Owner, u64>,
+    recovery_hold: BTreeMap<Owner, (u64, u64)>,
+    checkpoint_generation: u64,
 }
 
 impl AllowanceState {
@@ -218,6 +322,9 @@ impl AllowanceState {
             meter_generation: 0,
             reservations: BTreeMap::new(),
             next_reservation: 1,
+            demands: BTreeMap::new(),
+            recovery_hold: BTreeMap::new(),
+            checkpoint_generation: 0,
         }
     }
 
@@ -323,7 +430,11 @@ impl DomainQuotaClient {
             }
             return Err(DomError::new("domain quota: owner already has outstanding lease"));
         }
-        let lease = LocalLease::from_record(record);
+        let mut lease = LocalLease::from_record(record);
+        if let Some((hold_bytes, hold_ops)) = state.recovery_hold.remove(&lease.owner) {
+            lease.byte_remaining = lease.byte_remaining.saturating_sub(hold_bytes);
+            lease.op_remaining = lease.op_remaining.saturating_sub(hold_ops);
+        }
         state.policy_seq = state.policy_seq.max(lease.policy_seq);
         state.meter_generation = state.meter_generation.max(lease.meter_generation);
         state.leases_by_id.insert(lease.lease_id, (lease.owner, lease.serving_node_id));
@@ -340,6 +451,8 @@ impl DomainQuotaClient {
         let node = LockNode::new();
         let mut state = self.state.lock(&node);
         if let Some(existing) = state.leases_by_id.get(&record.lease_id).copied() {
+            let owner = record.owner;
+            let (hold_bytes, hold_ops) = state.recovery_hold.remove(&owner).unwrap_or((0, 0));
             let lease = state.leases.get_mut(&existing).ok_or(
                 DomError::new("domain quota: lease index corrupt"),
             )?;
@@ -354,8 +467,8 @@ impl DomainQuotaClient {
             lease.issue_unix_ms = record.issue_unix_ms;
             lease.expiry_unix_ms = record.expiry_unix_ms;
             lease.state = record.state;
-            lease.byte_remaining = record.byte_headroom_grant;
-            lease.op_remaining = record.op_headroom_grant;
+            lease.byte_remaining = record.byte_headroom_grant.saturating_sub(hold_bytes);
+            lease.op_remaining = record.op_headroom_grant.saturating_sub(hold_ops);
             lease.fid_headroom = record.fid_headroom_grant;
             let policy = lease.policy_seq;
             let meter = lease.meter_generation;
@@ -387,14 +500,20 @@ impl DomainQuotaClient {
             && (state.anon_parent_bytes.saturating_add(bytes) > state.anon_parent_limit_bytes
                 || state.anon_parent_ops.saturating_add(ops) > state.anon_parent_limit_ops)
         {
+            state.demands.insert(owner, now_ms);
             return Err(DomError::new("domain quota: anonymous parent allowance exhausted"));
         }
         let node_id = self.serving_node_id;
         let (lease_id, serving_node_id, node_incarnation, policy_seq, meter_generation) = {
-            let lease = state
-                .active_lease(owner, node_id, now_ms)
-                .ok_or(DomError::new("domain quota: allowance expired or absent"))?;
+            let lease = match state.active_lease(owner, node_id, now_ms) {
+                Some(lease) => lease,
+                None => {
+                    state.demands.insert(owner, now_ms);
+                    return Err(DomError::new("domain quota: allowance expired or absent"));
+                }
+            };
             if bytes > lease.byte_remaining || ops > lease.op_remaining {
+                state.demands.insert(owner, now_ms);
                 return Err(DomError::new("domain quota: allowance exhausted"));
             }
             lease.byte_remaining -= bytes;
@@ -552,6 +671,269 @@ impl DomainQuotaClient {
         self.admit_allowance(owner, AllowanceRequest::Data { bytes, ops }, now_ms)
     }
 
+    /// Record that a local admission needs a service-backed allowance.
+    pub fn note_demand(&self, owner: Owner, now_ms: u64) {
+        let node = LockNode::new();
+        let mut state = self.state.lock(&node);
+        state.demands.insert(owner, now_ms);
+    }
+
+    pub fn take_demands(&self) -> Vec<Owner> {
+        let node = LockNode::new();
+        let mut state = self.state.lock(&node);
+        let owners: Vec<Owner> = state.demands.keys().copied().collect();
+        state.demands.clear();
+        owners
+    }
+
+    pub fn lease_runtime(&self, owner: Owner, now_ms: u64) -> Option<LeaseRuntimeView> {
+        let node = LockNode::new();
+        let mut state = self.state.lock(&node);
+        let node_id = self.serving_node_id;
+        let lease = state.active_lease(owner, node_id, now_ms)?;
+        Some(LeaseRuntimeView {
+            owner,
+            lease_id: lease.lease_id,
+            issue_unix_ms: lease.issue_unix_ms,
+            expiry_unix_ms: lease.expiry_unix_ms,
+            byte_remaining: lease.byte_remaining,
+            op_remaining: lease.op_remaining,
+            fid_headroom: lease.fid_headroom,
+            state: lease.state,
+            policy_seq: lease.policy_seq,
+            meter_generation: lease.meter_generation,
+        })
+    }
+
+    pub fn known_lease_id(&self, owner: Owner) -> Option<Id> {
+        let node = LockNode::new();
+        let state = self.state.lock(&node);
+        state
+            .leases
+            .values()
+            .find(|lease| {
+                lease.owner == owner
+                    && lease.serving_node_id == self.serving_node_id
+                    && !matches!(lease.state, LeaseState::Revoked)
+            })
+            .map(|lease| lease.lease_id)
+    }
+
+    pub fn active_lease_views(&self, _now_ms: u64) -> Vec<LeaseRuntimeView> {
+        let node = LockNode::new();
+        let state = self.state.lock(&node);
+        let node_id = self.serving_node_id;
+        state
+            .leases
+            .values()
+            .filter(|lease| lease.serving_node_id == node_id)
+            .filter(|lease| !matches!(lease.state, LeaseState::Revoked))
+            .map(|lease| LeaseRuntimeView {
+                owner: lease.owner,
+                lease_id: lease.lease_id,
+                issue_unix_ms: lease.issue_unix_ms,
+                expiry_unix_ms: lease.expiry_unix_ms,
+                byte_remaining: lease.byte_remaining,
+                op_remaining: lease.op_remaining,
+                fid_headroom: lease.fid_headroom,
+                state: lease.state,
+                policy_seq: lease.policy_seq,
+                meter_generation: lease.meter_generation,
+            })
+            .collect()
+    }
+
+    /// Shared-client checkpoint path: durable I/O runs outside the lock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn checkpoint_lease_shared(
+        &self,
+        store: &mut dyn CheckpointStore,
+        owner: Owner,
+        detached_session_id: Id,
+        required_journal_hwm: u64,
+        backed_up_hwm: u64,
+        local_journal_present: bool,
+        now_ms: u64,
+    ) -> DomResult<Vec<u8>> {
+        let node = LockNode::new();
+        let mut state = self.state.lock(&node);
+        let generation = state.checkpoint_generation.saturating_add(1);
+        let lease = state
+            .active_lease(owner, self.serving_node_id, now_ms)
+            .ok_or(DomError::new("domain quota: no active lease to checkpoint"))?;
+        let max_further_bytes = lease.byte_remaining.min(DEFAULT_CHECKPOINT_BYTES);
+        let max_further_ops = lease.op_remaining.min(DEFAULT_CHECKPOINT_OPS);
+        let cp = LocalCheckpoint::new(
+            generation,
+            lease.lease_id,
+            lease.serving_node_id,
+            lease.node_incarnation,
+            lease.policy_seq,
+            lease.meter_generation,
+            lease.byte_remaining,
+            lease.op_remaining,
+            max_further_bytes,
+            max_further_ops,
+            lease.spent_bytes,
+            lease.spent_ops,
+            detached_session_id,
+            required_journal_hwm,
+            backed_up_hwm,
+            local_journal_present,
+        )?;
+        let raw = cp.encode();
+        drop(state);
+        store.store(&raw)?;
+        store.flush()?;
+        let node = LockNode::new();
+        let mut state = self.state.lock(&node);
+        state.checkpoint_generation = generation;
+        if let Some(lease) = state
+            .leases
+            .values_mut()
+            .find(|lease| lease.owner == owner && lease.serving_node_id == self.serving_node_id)
+        {
+            lease.max_further_bytes = max_further_bytes;
+            lease.max_further_ops = max_further_ops;
+        }
+        Ok(raw)
+    }
+
+    /// Shared-client checkpoint restore.  The durable generation is checked
+    /// before any credit is changed and the complete liability window is
+    /// charged to the active lease.
+    pub fn restore_checkpoint_shared(
+        &self,
+        store: &mut dyn CheckpointStore,
+        snapshot: &[u8],
+        now_ms: u64,
+    ) -> DomResult<()> {
+        let cp = LocalCheckpoint::decode(snapshot)?;
+        if let Some(current_raw) = store.load()? {
+            let current = LocalCheckpoint::decode(&current_raw)?;
+            if cp.generation < current.generation {
+                return Err(DomError::new("domain quota: stale checkpoint replay"));
+            }
+            if cp.lease_id != current.lease_id || cp.serving_node_id != current.serving_node_id {
+                return Err(DomError::new("domain quota: checkpoint identity mismatch"));
+            }
+        }
+        let node = LockNode::new();
+        let mut state = self.state.lock(&node);
+        let lease = state
+            .leases_by_id
+            .get(&cp.lease_id)
+            .copied()
+            .and_then(|key| state.leases.get_mut(&key))
+            .ok_or(DomError::new("domain quota: checkpoint lease unknown"))?;
+        if cp.serving_node_id != self.serving_node_id
+            || cp.node_incarnation != lease.node_incarnation
+            || cp.generation <= lease.restored_generation
+        {
+            return Err(DomError::new("domain quota: stale checkpoint replay"));
+        }
+        lease.restored_generation = cp.generation;
+        lease.byte_remaining = lease.byte_remaining.saturating_sub(cp.max_further_bytes);
+        lease.op_remaining = lease.op_remaining.saturating_sub(cp.max_further_ops);
+        lease.spent_bytes = lease.spent_bytes.saturating_add(cp.max_further_bytes);
+        lease.spent_ops = lease.spent_ops.saturating_add(cp.max_further_ops);
+        lease.max_further_bytes = 0;
+        lease.max_further_ops = 0;
+        lease.liability_charged = true;
+        if now_ms >= lease.expiry_unix_ms {
+            lease.state = LeaseState::Expired;
+            lease.byte_remaining = 0;
+            lease.op_remaining = 0;
+            lease.fid_headroom = 0;
+        }
+        drop(state);
+        let mut restored = cp;
+        restored.generation = restored.generation.saturating_add(1);
+        restored.spent_bytes = restored.spent_bytes.saturating_add(restored.max_further_bytes);
+        restored.spent_ops = restored.spent_ops.saturating_add(restored.max_further_ops);
+        restored.remaining_bytes =
+            restored.remaining_bytes.saturating_sub(restored.max_further_bytes);
+        restored.remaining_ops = restored.remaining_ops.saturating_sub(restored.max_further_ops);
+        let raw = restored.encode();
+        store.store(&raw)?;
+        store.flush()?;
+        Ok(())
+    }
+
+    /// Crash-restart recovery: install a synthetic expired lease from a durable
+    /// checkpoint under the configured owner, charge the full liability window
+    /// before any admission, and hold that liability against the next renewal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_checkpoint_recovery(
+        &self,
+        store: &mut dyn CheckpointStore,
+        owner: Owner,
+        snapshot: &[u8],
+    ) -> DomResult<()> {
+        let cp = LocalCheckpoint::decode(snapshot)?;
+        owner.validate()?;
+        if cp.lease_id == ZERO_ID
+            || cp.serving_node_id != self.serving_node_id
+            || cp.node_incarnation != self.node_incarnation
+        {
+            return Err(DomError::new("domain quota: checkpoint recovery identity mismatch"));
+        }
+        if let Some(current_raw) = store.load()? {
+            let current = LocalCheckpoint::decode(&current_raw)?;
+            if cp.generation < current.generation {
+                return Err(DomError::new("domain quota: stale checkpoint replay"));
+            }
+            if cp.lease_id != current.lease_id || cp.serving_node_id != current.serving_node_id {
+                return Err(DomError::new("domain quota: checkpoint identity mismatch"));
+            }
+        }
+        let node = LockNode::new();
+        let mut state = self.state.lock(&node);
+        if state.leases_by_id.contains_key(&cp.lease_id) {
+            return Err(DomError::new("domain quota: checkpoint lease already installed"));
+        }
+        let seed_bytes = cp.remaining_bytes.saturating_add(cp.spent_bytes);
+        let seed_ops = cp.remaining_ops.saturating_add(cp.spent_ops);
+        let lease = LocalLease {
+            lease_id: cp.lease_id,
+            owner,
+            serving_node_id: cp.serving_node_id,
+            node_incarnation: cp.node_incarnation,
+            policy_seq: cp.policy_seq.max(1),
+            meter_generation: cp.meter_generation.max(1),
+            issue_unix_ms: 1,
+            expiry_unix_ms: 1,
+            state: LeaseState::Expired,
+            byte_remaining: seed_bytes.saturating_sub(cp.max_further_bytes),
+            op_remaining: seed_ops.saturating_sub(cp.max_further_ops),
+            fid_headroom: 0,
+            max_further_bytes: 0,
+            max_further_ops: 0,
+            spent_bytes: cp.spent_bytes.saturating_add(cp.max_further_bytes),
+            spent_ops: cp.spent_ops.saturating_add(cp.max_further_ops),
+            liability_charged: true,
+            restored_generation: cp.generation,
+        };
+        state.recovery_hold.insert(owner, (cp.max_further_bytes, cp.max_further_ops));
+        state.policy_seq = state.policy_seq.max(lease.policy_seq);
+        state.meter_generation = state.meter_generation.max(lease.meter_generation);
+        state.leases_by_id.insert(lease.lease_id, (owner, lease.serving_node_id));
+        state.leases.insert((owner, lease.serving_node_id), lease);
+        drop(state);
+        let mut restored = cp;
+        restored.generation = restored.generation.saturating_add(1);
+        restored.remaining_bytes = restored.remaining_bytes.saturating_sub(restored.max_further_bytes);
+        restored.remaining_ops = restored.remaining_ops.saturating_sub(restored.max_further_ops);
+        restored.spent_bytes = restored.spent_bytes.saturating_add(restored.max_further_bytes);
+        restored.spent_ops = restored.spent_ops.saturating_add(restored.max_further_ops);
+        restored.max_further_bytes = 0;
+        restored.max_further_ops = 0;
+        let raw = restored.encode();
+        store.store(&raw)?;
+        store.flush()?;
+        Ok(())
+    }
+
     /// Compatibility local checkpoint admission (single lease).  Local
     /// allowance admission uses [`Self::admit_allowance`].
     pub fn admit(&mut self, bytes: u64, ops: u64) -> DomResult<()> {
@@ -620,6 +1002,27 @@ impl DomainQuotaClient {
             return Err(DomError::new("domain quota: return identity mismatch"));
         }
         lease.state = LeaseState::Expired;
+        lease.byte_remaining = 0;
+        lease.op_remaining = 0;
+        lease.fid_headroom = 0;
+        Ok(())
+    }
+
+    /// Locally retire a lease the service reported terminal so the next
+    /// demand acquires a fresh lease id; used open-FID slots are preserved.
+    pub fn retire_lease_local(&self, lease_id: Id) -> DomResult<()> {
+        let node = LockNode::new();
+        let mut state = self.state.lock(&node);
+        let key = state
+            .leases_by_id
+            .get(&lease_id)
+            .copied()
+            .ok_or(DomError::new("domain quota: lease not found"))?;
+        let lease = state
+            .leases
+            .get_mut(&key)
+            .ok_or(DomError::new("domain quota: lease index corrupt"))?;
+        lease.state = LeaseState::Revoked;
         lease.byte_remaining = 0;
         lease.op_remaining = 0;
         lease.fid_headroom = 0;
@@ -983,6 +1386,20 @@ impl DomainQuotaClient {
         Ok(())
     }
 
+    fn service_status_error(status: ReplyStatus) -> DomError {
+        let message = match status {
+            ReplyStatus::Ok => "",
+            ReplyStatus::NotLeader => "domain quota: not leader",
+            ReplyStatus::NoQuorum => "domain quota: no quorum",
+            ReplyStatus::Conflict => "domain quota: conflict",
+            ReplyStatus::Invalid => "domain quota: invalid",
+            ReplyStatus::Forbidden => "domain quota: forbidden",
+            ReplyStatus::JournalFull => "domain quota: journal full",
+            ReplyStatus::BoundExceeded => "domain quota: bound exceeded",
+        };
+        DomError::new(message)
+    }
+
     /// Explicit service acquire operation; transport I/O runs outside all locks.
     #[allow(clippy::too_many_arguments)]
     pub fn acquire_from_service(
@@ -1023,7 +1440,7 @@ impl DomainQuotaClient {
         let reply_raw = transport.call(None, &request.encode()).map_err(DomError::new)?;
         let reply = ServiceReply::decode(&reply_raw)?;
         if reply.status != ReplyStatus::Ok {
-            return Err(DomError::new("domain quota: acquire refused"));
+            return Err(Self::service_status_error(reply.status));
         }
         let record = LeaseRecord::decode(&reply.payload)?;
         self.apply_lease_reply(&reply)?;
@@ -1069,7 +1486,7 @@ impl DomainQuotaClient {
         let reply_raw = transport.call(None, &request.encode()).map_err(DomError::new)?;
         let reply = ServiceReply::decode(&reply_raw)?;
         if reply.status != ReplyStatus::Ok {
-            return Err(DomError::new("domain quota: renew refused"));
+            return Err(Self::service_status_error(reply.status));
         }
         let record = LeaseRecord::decode(&reply.payload)?;
         self.apply_lease_reply(&reply)?;
@@ -1096,7 +1513,7 @@ impl DomainQuotaClient {
         let reply_raw = transport.call(None, &request.encode()).map_err(DomError::new)?;
         let reply = ServiceReply::decode(&reply_raw)?;
         if reply.status != ReplyStatus::Ok {
-            return Err(DomError::new("domain quota: return refused"));
+            return Err(Self::service_status_error(reply.status));
         }
         let record = LeaseRecord::decode(&reply.payload)?;
         self.return_lease_local(lease_id, owner, now_unix_ms)?;

@@ -74,6 +74,7 @@ struct ServingAuthorityEntry {
     key: ServingAuthorityKey,
     table: Arc<PrincipalMeterTable>,
     domain: Arc<DomainQuotaClient>,
+    configured: bool,
 }
 
 struct ServingAuthorityRegistry {
@@ -100,8 +101,59 @@ fn registry_entry(key: ServingAuthorityKey) -> Option<(Arc<PrincipalMeterTable>,
         key,
         table: Arc::clone(&table),
         domain: Arc::clone(&domain),
+        configured: false,
     });
     Some((table, domain))
+}
+
+/// Configure the one shared local allowance client for a serving node's
+/// actual node id/incarnation.  A previously configured entry is immutable
+/// for a different identity; an unconfigured fixture entry may be replaced
+/// once before any production session uses it.
+pub fn try_registry_domain_for_node_key(
+    key: ServingAuthorityKey,
+    serving_node_id: [u8; 16],
+    node_incarnation: u64,
+) -> Option<Arc<DomainQuotaClient>> {
+    if serving_node_id == [0u8; 16] || node_incarnation == 0 {
+        return None;
+    }
+    let node = LockNode::new();
+    let mut registry = SERVING_AUTHORITY_REGISTRY.lock(&node);
+    if let Some(entry) = registry.entries.iter_mut().find(|entry| entry.key == key) {
+        if entry.domain.serving_node_id() == serving_node_id
+            && entry.domain.node_incarnation() == node_incarnation
+        {
+            return Some(Arc::clone(&entry.domain));
+        }
+        if entry.configured {
+            return None;
+        }
+        let domain = Arc::new(DomainQuotaClient::with_node(
+            key.domain,
+            serving_node_id,
+            node_incarnation,
+        ));
+        entry.domain = Arc::clone(&domain);
+        entry.configured = true;
+        return Some(domain);
+    }
+    if registry.entries.len() >= MAX_SERVING_AUTHORITIES {
+        return None;
+    }
+    let table = Arc::new(PrincipalMeterTable::new());
+    let domain = Arc::new(DomainQuotaClient::with_node(
+        key.domain,
+        serving_node_id,
+        node_incarnation,
+    ));
+    registry.entries.push(ServingAuthorityEntry {
+        key,
+        table,
+        domain: Arc::clone(&domain),
+        configured: true,
+    });
+    Some(domain)
 }
 
 pub fn try_registry_table_for_key(key: ServingAuthorityKey) -> Option<Arc<PrincipalMeterTable>> {

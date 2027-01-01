@@ -28,11 +28,19 @@
    nix run .#boot-r9-mesh-two-vm-x64
    ```
 
+5. **`06-20` six-guest two-serving-node quota gate** — implemented and green twice on aarch64 HVF on branch `fix/06-20-live-quota-gate` (not pushed); prepared for the owner's x86_64 KVM venue:
+   ```sh
+   R9_ACCEL=kvm R9_GATE_OUT=/tmp/q64r1 nix run .#boot-r9-domstate-quota-x64
+   R9_ACCEL=kvm R9_GATE_OUT=/tmp/q64r2 nix run .#boot-r9-domstate-quota-x64
+   ```
+   Use fresh short unique `R9_GATE_OUT` directories (the q35/vde socket path must stay short; the script rejects a path whose socket would exceed the venue bound). Expect `domstate-quota-x64 PASS (kvm)` with the six-guest witness markers: distinct serving node IDs/incarnations and `grants=12000/1200/12 limits=12000/1200/12`, `aggregate-ceiling ok`, `fid-headroom ok`, `outage-local-spend ok` (`spent-a=60 spent-b=60`), `outage-expiry-and-control ok`, `quorum-renewal-recovery ok`, `anon-children-rebind-exhaust ok`, `congestion-defer-refuse-control ok wait_ns=1000000000`, `stale-checkpoint-liability ok liability=4096/64 before=5999/600 after=1903/536`, `shutdown-requested ok`, `PASS`; serving logs must show acquire/renew/checkpoint/return `ok=true` and clean shutdown, with no panic/service-error markers. Captures under the chosen `R9_GATE_OUT`; record both runs' logs/hashes here. This gate was not run on the aarch64-darwin host that built it (no native KVM/Linux venue); a64 HVF results are `target/gates/q-a64-final{1,2}/`.
+
 ## Notes
 
 - `boot-r9-domstate-x64` uses the same `gates/mesh/four-vm-domstate.expect` driver as the a64 gate with `/amd64/bin/domstate`, q35 ISO boot, vde L2, and three per-replica raw virtio-blk disks.
 - The a64 gate (`boot-r9-domstate-a64`) was proven twice under HVF on the `aarch64-darwin` host; the x64 script has not been run on this host because the flake exposes `boot-r9-domstate-x64` only on `x86_64-linux`.
 - Report results/log paths; keep `DIST-17`/`DIST-20` unticked until `06-24` closure.
+- The 06-20 quota x64 gate uses the q35 chain image with staged `/amd64/bin/quotanode`; its `vde.ctl` work dir is short under `/tmp/r9-dsq.*`, but `R9_GATE_OUT` is still kept short and unique per run as above. One a64 invocation with too long an `R9_GATE_OUT` (socket path 93 bytes) failed QEMU boot before the script was hardened to use the short work dir; final a64 runs used the hardened script and passed at a long `R9_GATE_OUT`.
 
 ## Results (2026-12-31, native x86_64 Linux KVM venue)
 

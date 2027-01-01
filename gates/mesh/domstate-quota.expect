@@ -1,6 +1,414 @@
 #!/usr/bin/env expect -f
-# domstate-quota.expect — live two-serving-node quota/congestion gate scaffold (plan 06-20).
-# Host deterministic client/state-machine tests are implemented; the live kernel
-# quota transport and two-serving-node guest fixture are not wired in this stop.
-puts stderr "domstate-quota: live kernel quota transport/provisioning fixture not wired in plan 06-20 host stop"
+# domstate-quota.expect — live six-guest two-serving-node quota gate (plan 06-20).
+# Three replica guests with durable disks run the domstate service; two serving
+# guests run the quotanode agent (shared port transport/runtime); one witness
+# guest drives aggregate ceilings, FID headroom, outage/exhaustion/expiry,
+# quorum renewal, anonymous children, congestion and stale-checkpoint liability.
+
+set role $env(R9_QUOTA_ROLE)
+set timeout 300
+match_max 524288
+
+set qemu $env(R9_QEMU)
+set machine $env(R9_MACHINE)
+set cpu $env(R9_CPU)
+set accel $env(R9_ACCEL)
+set run_tag $env(R9_QUOTA_RUN_TAG)
+set arch [expr {[info exists env(R9_ARCH)] ? $env(R9_ARCH) : "a64"}]
+set bin_dir [expr {[info exists env(R9_BIN_DIR)] ? $env(R9_BIN_DIR) : "/arm64/bin"}]
+set ramfs [expr {[info exists env(R9_RAMFS)] ? $env(R9_RAMFS) : "$bin_dir/ramfs"}]
+set ipconfig [expr {[info exists env(R9_IPCONFIG)] ? $env(R9_IPCONFIG) : "$bin_dir/hipconfig"}]
+set domstate [expr {[info exists env(R9_DOMSTATE)] ? $env(R9_DOMSTATE) : "$bin_dir/domstate"}]
+set quotanode [expr {[info exists env(R9_QUOTANODE)] ? $env(R9_QUOTANODE) : "$bin_dir/quotanode"}]
+
+set bad {(?:KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception from EL1|Unhandled interrupt|unhandled IRQ|init: (?:exec error|sleeping because exec failed)|domstate-live: ERROR|domstate: .*error|quota-node: ERROR)}
+
+proc guest_args {name mac disk} {
+    global env qemu machine cpu accel
+    set args [list -M $machine -cpu $cpu -smp 2 -m 1024M -accel $accel]
+    if {[info exists env(R9_ISO)] && $env(R9_ISO) ne ""} {
+        lappend args -cdrom $env(R9_ISO)
+    } else {
+        lappend args -kernel $env(R9_KERNEL) -dtb $env(R9_DTB)
+        lappend args -device loader,file=$env(R9_INITRD),addr=0x48000000
+    }
+    lappend args -netdev vde,id=net0,sock=$env(R9_VDE_CTL) \
+        -device "virtio-net-pci-non-transitional,netdev=net0,mac=$mac"
+    if {$disk ne ""} {
+        lappend args -drive "if=none,file=$disk,format=raw,id=d0,cache=writeback" \
+            -device virtio-blk-pci-non-transitional,drive=d0
+    }
+    lappend args -nographic -name $name
+    return $args
+}
+
+proc fail {name why} {
+    global spawn_pid bad
+    puts stderr "domstate-quota: FAIL ($name): $why"
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+    exit 1
+}
+
+proc wait_host_file {path secs label} {
+    set waited 0
+    while {![file exists $path]} {
+        after 200
+        incr waited
+        if {$waited > $secs * 5} {
+            fail $label "host file $path was not created"
+        }
+    }
+}
+
+proc wait_boot {} {
+    global bad
+    expect {
+        -re {r9 from the Internet} { }
+        -re $bad { fail banner "panic during boot" }
+        eof { fail banner "qemu exited during boot" }
+        timeout { fail banner "boot banner timeout" }
+    }
+    expect {
+        -re {mesh: bulkpage pager selftest ok} { }
+        -re $bad { fail banner "panic before bulkpage selftest" }
+        eof { fail banner "qemu exited before bulkpage selftest" }
+        timeout { fail banner "bulkpage selftest timeout" }
+    }
+    expect {
+        -re {\n% } { }
+        -re $bad { fail prompt "panic before shell prompt" }
+        eof { fail prompt "qemu exited before shell prompt" }
+        timeout { fail prompt "shell prompt timeout" }
+    }
+}
+
+proc configure_guest {ip} {
+    global bad ramfs ipconfig
+    send "echo -n glenda > /dev/hostowner\r"
+    expect {
+        -re {\n% } { }
+        -re $bad { fail hostowner "panic setting hostowner" }
+        eof { fail hostowner "qemu exited setting hostowner" }
+        timeout { fail hostowner "hostowner timeout" }
+    }
+    send "$ramfs\r"
+    expect {
+        -re {\n% } { }
+        -re $bad { fail ramfs "panic starting ramfs" }
+        eof { fail ramfs "qemu exited starting ramfs" }
+        timeout { fail ramfs "ramfs timeout" }
+    }
+    send "bind -a '#l' /net;bind -a '#I' /net;$ipconfig ether /net/ether0 add $ip 255.255.0.0 && echo NET-OK\r"
+    expect {
+        -re {\nNET-OK\r} { }
+        -re $bad { fail net "panic configuring network" }
+        eof { fail net "qemu exited configuring network" }
+        timeout { fail net "network configuration timeout" }
+    }
+    expect {
+        -re {\n% } { }
+        -re $bad { fail net "panic after network configuration" }
+        eof { fail net "qemu exited after network prompt" }
+        timeout { fail net "network prompt timeout" }
+    }
+}
+
+proc sync_shell {tag} {
+    global bad
+    send "echo $tag\r"
+    expect {
+        -re "\n$tag\r" { }
+        -re $bad { fail sync "panic before shell sync" }
+        eof { fail sync "qemu exited before shell sync" }
+        timeout { fail sync "shell sync timeout" }
+    }
+    expect {
+        -re {\n% } { }
+        -re $bad { fail sync "panic after shell sync" }
+        eof { fail sync "qemu exited after shell sync" }
+        timeout { fail sync "shell sync prompt timeout" }
+    }
+}
+
+proc drain_replica {} {
+    global bad
+    expect {
+        -timeout 1
+        -re {domstate-live: ERROR ([^\r\n]+)\r?\n} { fail drain "service error: $expect_out(1,string)" }
+        -re $bad { fail drain "panic or service error while idle" }
+        -re {.+} { }
+        timeout { }
+        eof { exit 0 }
+    }
+}
+
+if {$role eq "replica"} {
+    set node $env(R9_NODE)
+    set ip $env(R9_IP)
+    set mac $env(R9_MAC)
+    set disk $env(R9_DISK)
+    set init [expr {$env(R9_INIT) eq "1"}]
+    set log $env(R9_REPLICA_LOG)
+    set net_file $env(R9_NET_FILE)
+    set launch_file $env(R9_LAUNCH_FILE)
+    set ready_file $env(R9_READY_FILE)
+    set kill_file $env(R9_KILL_FILE)
+    set start_file $env(R9_START_FILE)
+    set killed_file $env(R9_KILLED_FILE)
+
+    spawn $qemu {*}[guest_args "domstate-quota-$arch-r$node-$run_tag" $mac $disk]
+    set spawn_pid [exp_pid]
+    if {[info exists env(R9_QEMU_PID_FILE)]} {
+        set pf [open $env(R9_QEMU_PID_FILE) w]
+        puts $pf $spawn_pid
+        close $pf
+    }
+    log_file $log
+    wait_boot
+    configure_guest $ip
+    exec touch $net_file
+
+    proc launch_replica {node disk init} {
+        global bad domstate
+        set initarg [expr {$init ? " --init" : ""}]
+        if {!$init} {
+            send "rm /tmp/domstate-stop\r"
+            expect {
+                -re {\n% } { }
+                -re $bad { fail launch "panic clearing stop file" }
+                eof { fail launch "qemu exited clearing stop file" }
+                timeout { fail launch "stop file cleanup timeout" }
+            }
+        }
+        send "$domstate serve --fixture /mesh/domstate --node $node --disk '#S/sdF0/data' --incarnation 1$initarg &\r"
+        expect {
+            -re "domstate: serving node=$node pid=\[0-9\]+ endpoint=" { }
+            -re {domstate-live: ERROR ([^\r\n]+)\r?\n} {
+                fail launch "service error: $expect_out(1,string)"
+            }
+            -re $bad { fail launch "panic launching domstate" }
+            eof { fail launch "qemu exited launching domstate" }
+            timeout { fail launch "domstate launch timeout" }
+        }
+    }
+
+    wait_host_file $launch_file 300 launch
+    launch_replica $node $disk $init
+    sync_shell "RDY$node"
+    exec touch $ready_file
+    puts stderr "replica$node: ready ip=$ip"
+    while {1} {
+        if {[file exists $kill_file]} {
+            send "echo stop > /tmp/domstate-stop\r"
+            expect {
+                -re {\n% } { }
+                -re $bad { fail kill "panic stopping replica service" }
+                eof { fail kill "qemu exited stopping replica service" }
+                timeout { fail kill "stop signal timeout" }
+            }
+            after 500
+            exec touch $killed_file
+            file delete -force $kill_file
+        }
+        if {[file exists $start_file]} {
+            launch_replica $node $disk 0
+            sync_shell "RDY$node"
+            exec touch $ready_file
+            file delete -force $start_file
+            puts stderr "replica$node: restarted"
+        }
+        drain_replica
+    }
+}
+
+if {$role eq "serving"} {
+    set label $env(R9_SERVING_LABEL)
+    set ip $env(R9_IP)
+    set mac $env(R9_MAC)
+    set disk $env(R9_SERVING_DISK)
+    set cfg $env(R9_SERVING_CONFIG)
+    set log $env(R9_SERVING_LOG)
+    set net_file $env(R9_NET_FILE)
+    set ready_file $env(R9_READY_FILE)
+
+    spawn $qemu {*}[guest_args "domstate-quota-$arch-serve-$label-$run_tag" $mac $disk]
+    set spawn_pid [exp_pid]
+    if {[info exists env(R9_QEMU_PID_FILE)]} {
+        set pf [open $env(R9_QEMU_PID_FILE) w]
+        puts $pf $spawn_pid
+        close $pf
+    }
+    log_file $log
+    wait_boot
+    configure_guest $ip
+    exec touch $net_file
+    send "$quotanode serve --config $cfg --listen $ip:18020 &\r"
+    expect {
+        -re "quota-node: serving node=\[0-9a-f\]+ endpoint=" { }
+        -re {quotanode: ERROR ([^\r\n]+)} { fail serving "quotanode error: $expect_out(1,string)" }
+        -re $bad { fail serving "panic or error launching quotanode" }
+        eof { fail serving "qemu exited launching quotanode" }
+        timeout { fail serving "quotanode launch timeout" }
+    }
+    sync_shell "SRV$label"
+    exec touch $ready_file
+    puts stderr "serving$label: ready ip=$ip"
+    set timeout 180
+    expect {
+        -re {quota-node: shutdown complete node=([0-9a-f]+)} { }
+        -re {quotanode: ERROR ([^\r\n]+)} { fail serving "quotanode error: $expect_out(1,string)" }
+        -re $bad { fail serving "panic or error during serve" }
+        eof { fail serving "qemu exited before clean shutdown" }
+        timeout { fail serving "clean shutdown timeout" }
+    }
+    puts stderr "serving$label: clean shutdown"
+    after 300
+    catch { exec kill -KILL $spawn_pid }
+    exit 0
+}
+
+if {$role eq "witness"} {
+    set ip $env(R9_IP)
+    set mac $env(R9_MAC)
+    set log $env(R9_WITNESS_LOG)
+    set gate_out $env(R9_GATE_OUT)
+    set addr_a $env(R9_SERVE_A_ADDR)
+    set addr_b $env(R9_SERVE_B_ADDR)
+
+    wait_host_file "$gate_out/r0.ready" 300 replica0
+    wait_host_file "$gate_out/r1.ready" 300 replica1
+    wait_host_file "$gate_out/r2.ready" 300 replica2
+    wait_host_file "$gate_out/a.ready" 300 serving-a
+    wait_host_file "$gate_out/b.ready" 300 serving-b
+
+    spawn $qemu {*}[guest_args "domstate-quota-$arch-witness-$run_tag" $mac ""]
+    set spawn_pid [exp_pid]
+    if {[info exists env(R9_QEMU_PID_FILE)]} {
+        set pf [open $env(R9_QEMU_PID_FILE) w]
+        puts $pf $spawn_pid
+        close $pf
+    }
+    log_file $log
+    wait_boot
+    configure_guest $ip
+
+    proc witness_expect_marker {label re} {
+        global bad expect_out
+        expect {
+            -re $re { }
+            -re {quotanode: ERROR ([^\r\n]+)\r?\n} {
+                fail $label "witness error: $expect_out(1,string)"
+            }
+            -re $bad { fail $label "panic or service error" }
+            eof { fail $label "witness qemu exited" }
+            timeout { fail $label "witness marker timeout" }
+        }
+    }
+
+    proc witness_expect_done {label marker} {
+        global bad expect_out timeout
+        send "quotanode witness $label --a $::addr_a --b $::addr_b --fixture /mesh/domstate --state /tmp/qw.state\r"
+        expect {
+            -re $marker { }
+            -re {quotanode: ERROR ([^\r\n]+)\r?\n} {
+                fail $label "witness error: $expect_out(1,string)"
+            }
+            -re $bad { fail $label "panic or service error" }
+            eof { fail $label "witness qemu exited" }
+            timeout { fail $label "witness scenario timeout" }
+        }
+        expect {
+            -re {\n% } { }
+            -re {quotanode: ERROR ([^\r\n]+)\r?\n} {
+                fail $label "witness error: $expect_out(1,string)"
+            }
+            -re $bad { fail $label "panic or service error after marker" }
+            eof { fail $label "witness qemu exited after marker" }
+            timeout { fail $label "witness prompt timeout" }
+        }
+    }
+
+    set ::addr_a $addr_a
+    set ::addr_b $addr_b
+
+    send "quotanode witness preflight --a $addr_a --b $addr_b --fixture /mesh/domstate --state /tmp/qw.state\r"
+    expect {
+        -re {quota-witness: preflight-pass [^\r\n]+} { }
+        -re {quotanode: ERROR ([^\r\n]+)\r?\n} { fail preflight "witness error: $expect_out(1,string)" }
+        -re $bad { fail preflight "panic or service error" }
+        eof { fail preflight "witness qemu exited" }
+        timeout { fail preflight "preflight marker timeout" }
+    }
+    expect {
+        -re {quota-witness: aggregate-ceiling ok} { }
+        -re {quotanode: ERROR ([^\r\n]+)\r?\n} { fail preflight "witness error: $expect_out(1,string)" }
+        -re $bad { fail preflight "panic or service error" }
+        eof { fail preflight "witness qemu exited" }
+        timeout { fail preflight "aggregate marker timeout" }
+    }
+    expect {
+        -re {\n% } { }
+        -re $bad { fail preflight-prompt "panic after preflight" }
+        timeout { fail preflight-prompt "preflight prompt timeout" }
+    }
+
+    witness_expect_done fid {quota-witness: fid-headroom ok [^\r\n]+}
+
+    exec touch "$gate_out/r1.kill"
+    wait_host_file "$gate_out/r1.killed" 60 kill-replica1
+    file delete -force "$gate_out/r1.killed"
+    exec touch "$gate_out/r2.kill"
+    wait_host_file "$gate_out/r2.killed" 60 kill-replica2
+    file delete -force "$gate_out/r2.killed"
+    after 300
+    puts stderr "witness: killed replicas 1 and 2 (no quorum)"
+
+    witness_expect_done outage_spend {quota-witness: outage-local-spend ok [^\r\n]+}
+    set timeout 180
+    witness_expect_done outage_expire {quota-witness: outage-expiry-and-control ok}
+    set timeout 300
+
+    file delete -force "$gate_out/r1.ready"
+    exec touch "$gate_out/r1.start"
+    wait_host_file "$gate_out/r1.ready" 180 restart-replica1
+    file delete -force "$gate_out/r1.start"
+    file delete -force "$gate_out/r2.ready"
+    exec touch "$gate_out/r2.start"
+    wait_host_file "$gate_out/r2.ready" 180 restart-replica2
+    file delete -force "$gate_out/r2.start"
+    after 500
+    puts stderr "witness: restarted replicas 1 and 2"
+
+    set timeout 180
+    witness_expect_done recover {quota-witness: quorum-renewal-recovery ok}
+    set timeout 300
+    witness_expect_done anon {quota-witness: anon-children-rebind-exhaust ok}
+    witness_expect_done congestion {quota-witness: congestion-defer-refuse-control ok wait_ns=[0-9]+}
+    set timeout 180
+    witness_expect_done checkpoint {quota-witness: stale-checkpoint-liability ok [^\r\n]+}
+    set timeout 300
+
+    send "quotanode witness shutdown --a $addr_a --b $addr_b --fixture /mesh/domstate --state /tmp/qw.state\r"
+    expect {
+        -re {quota-witness: shutdown-requested ok} { }
+        -re {quotanode: ERROR ([^\r\n]+)\r?\n} { fail shutdown "witness error: $expect_out(1,string)" }
+        -re $bad { fail shutdown "panic or service error" }
+        eof { fail shutdown "witness qemu exited" }
+        timeout { fail shutdown "shutdown marker timeout" }
+    }
+    expect {
+        -re {quota-witness: PASS} { }
+        -re {quotanode: ERROR ([^\r\n]+)\r?\n} { fail shutdown "witness error: $expect_out(1,string)" }
+        -re $bad { fail shutdown "panic or service error before PASS" }
+        eof { fail shutdown "witness qemu exited before PASS" }
+        timeout { fail shutdown "PASS marker timeout" }
+    }
+    puts stderr "witness: live six-guest quota PASS"
+    after 800
+    catch { exec kill -KILL $spawn_pid }
+    exit 0
+}
+
+puts stderr "domstate-quota: unknown R9_QUOTA_ROLE=$role"
 exit 2

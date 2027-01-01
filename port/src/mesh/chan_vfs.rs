@@ -4055,6 +4055,7 @@ mod tests {
             root: alloc::string::String::from(root),
             mode,
             telemetry,
+            quota: None,
         }
     }
 

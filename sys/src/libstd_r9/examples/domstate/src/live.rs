@@ -34,6 +34,7 @@ use crate::membership::{
     Endpoint, Membership, SignedBootstrapPermit, StaticConfig, VOTERS,
 };
 use crate::service::{expected_scope, ApiResult, AuthenticatedCaller, DomstateService, ServiceAction};
+use crate::state::QuotaLimits;
 use crate::storage::{BlockDevice, ConsensusStore, DevError, DurableBlockDevice, DurabilityCapability};
 use crate::transport::{AuthenticatedMessage, RaftMessage, Transport};
 use crate::wire::{
@@ -319,6 +320,24 @@ pub fn generate_fixture(out: &Path) -> Result<(), String> {
     write("client.key", format!("{}\n", hex_encode(&client_secret)).as_bytes())?;
     write("client.pub", format!("{}\n", hex_encode(&client_public)).as_bytes())?;
     write("client.cred", &client_cred)?;
+    for slot in 0..2u64 {
+        let serving_secret: [u8; 32] = random_array()?;
+        let serving_public = X25519.pubkey_from_secret(&serving_secret);
+        let serving_beacon = DalekEd25519.pubkey_from_seed(&random_array::<32>()?);
+        let mut serving_groups = IdSet64::new();
+        let _ = serving_groups.insert(WRITE_GID);
+        let credential = signed_credential(
+            &pin,
+            &root_seed,
+            101 + slot,
+            serving_public,
+            serving_beacon,
+            Subject::User(Uid::new(1001 + slot).map_err(|e| format!("uid: {e:?}"))?),
+            &serving_groups,
+        )?;
+        write(&format!("serving{slot}.key"), format!("{}\n", hex_encode(&serving_secret)).as_bytes())?;
+        write(&format!("serving{slot}.cred"), &credential)?;
+    }
     println!(
         "domstate-fixture: wrote 3 replicas + client to {} voters={} cluster={}",
         out.display(),
@@ -796,9 +815,24 @@ pub fn run_serve(args: &[String]) -> Result<(), String> {
         return Err("serve: disk belongs to another node".to_string());
     }
     let seed = 0x51u64 + node_idx as u64 * 17 + incarnation;
-    let service = Arc::new(Mutex::new(
-        DomstateService::open(store, seed, 0).map_err(|e| format!("service open: {e:?}"))?,
-    ));
+    let mut opened = DomstateService::open(store, seed, 0).map_err(|e| format!("service open: {e:?}"))?;
+    if let Ok(text) = fs::read_to_string(Path::new(&fixture_dir).join("limits.txt")) {
+        let mut limits = QuotaLimits::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some((key, value)) = line.split_once('=') {
+                let value = value.trim().parse::<u64>().map_err(|_| format!("limits: {key}"))?;
+                match key.trim() {
+                    "bytes" => limits.bytes = value,
+                    "ops" => limits.ops = value,
+                    "fids" => limits.fids = value,
+                    other => return Err(format!("limits: unknown key {other}")),
+                }
+            }
+        }
+        opened.node.machine_mut().limits = limits;
+    }
+    let service = Arc::new(Mutex::new(opened));
     let transport = NetTransport::new(Arc::clone(&fixture), node_idx);
     transport.start_senders();
     let addr = endpoint_socket_string(&config.endpoints[node_idx])?;

@@ -496,6 +496,7 @@ fn export_config(_authority: &TestAuthority, mode: ExportMode, telemetry: Teleme
         root: "/".to_string(),
         mode,
         telemetry,
+        quota: None,
     }
 }
 

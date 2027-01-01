@@ -2393,7 +2393,7 @@ fn write_frame(io: &mut dyn MntIo, frame: &[u8]) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// Dial `ip!port` and return the two data halves of the conversation.
-fn dial(ip: &str, port: u16) -> Result<(Box<dyn MntIo>, Box<dyn MntIo>)> {
+pub(crate) fn dial(ip: &str, port: u16) -> Result<(Box<dyn MntIo>, Box<dyn MntIo>)> {
     let mut clone = ChanGuard::new(net_open(b"#I/tcp/clone", ORDWR)?);
     let mut nb = [0u8; 16];
     let n = crate::namec::pread(clone.get_mut(), &mut nb, u64::MAX)? as usize;

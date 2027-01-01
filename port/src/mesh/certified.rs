@@ -196,6 +196,7 @@ pub struct ExportConfig {
     pub root: String,
     pub mode: ExportMode,
     pub telemetry: TelemetryMode,
+    pub quota: Option<String>,
 }
 
 impl ExportConfig {
@@ -280,9 +281,19 @@ pub fn parse_export_fields<'a>(
     validate_export_root(root)?;
     let mut mode = ExportMode::ReadOnly;
     let mut telemetry = TelemetryMode::None;
-    // 0: mode or telemetry or end; 1: telemetry or end; 2: end only.
+    let mut quota: Option<String> = None;
+    // 0: mode or telemetry or quota or end; 1: telemetry or quota or end;
+    // 2: quota or end; 3: end only.
     let mut stage = 0u8;
     while let Some(token) = words.next() {
+        if let Some(value) = token.strip_prefix("quota=") {
+            if stage > 2 || !value.starts_with('/') || value.as_bytes().contains(&0) {
+                return Err(DENIED);
+            }
+            quota = Some(String::from(value));
+            stage = 3;
+            continue;
+        }
         match stage {
             0 => {
                 if let Some(value) = token.strip_prefix("mode=") {
@@ -330,6 +341,7 @@ pub fn parse_export_fields<'a>(
         root: String::from(root),
         mode,
         telemetry,
+        quota,
     })
 }
 
@@ -1690,6 +1702,25 @@ impl PublicationState {
         }
     }
 
+    fn open_rw(&self, path: &str) -> Result<Chan> {
+        match &self.namespace {
+            Some(namespace) => {
+                let resolved = crate::namec::namec(
+                    path.as_bytes(),
+                    namespace.slash(),
+                    namespace.dot(),
+                    namespace.pgrp(),
+                    NamecMode::Open,
+                )
+                .map_err(|_| DENIED)?;
+                let opened = crate::namec::open_chan_mount_aware(&resolved, ORDWR, namespace.pgrp());
+                crate::namec::close_chan(&resolved);
+                opened.map_err(|_| DENIED)
+            }
+            None => open_ns(path.as_bytes(), ORDWR),
+        }
+    }
+
     pub fn current_snapshot(&self) -> Option<Arc<PublicationSnapshot>> {
         let node = LockNode::new();
         self.inner.lock(&node).current.clone()
@@ -2878,6 +2909,10 @@ pub struct ExportInstance {
     publication: Arc<PublicationState>,
     quota_table: Arc<PrincipalMeterTable>,
     quota_domain: Option<Arc<crate::domain_quota::DomainQuotaClient>>,
+    quota_runtime: Lock<Option<alloc::boxed::Box<dyn crate::quota_runtime::QuotaLifecycle>>>,
+    quota_stop: AtomicBool,
+    quota_done: AtomicBool,
+    quota_started: AtomicBool,
     feedback_publisher: Arc<ServingFeedbackPublisher>,
     lease: Option<Arc<dyn LeaseBroker>>,
     index: Lock<NamespaceIndex>,
@@ -2927,6 +2962,10 @@ impl ExportInstance {
             publication,
             quota_table,
             quota_domain,
+            quota_runtime: Lock::new("mesh-cert-quota-runtime", None),
+            quota_stop: AtomicBool::new(false),
+            quota_done: AtomicBool::new(false),
+            quota_started: AtomicBool::new(false),
             feedback_publisher: Arc::new(ServingFeedbackPublisher::new(Arc::new(
                 ds::rate_ring::RateAccumulatorRing::new(),
             ))),
@@ -2961,18 +3000,63 @@ impl ExportInstance {
         drop(probe);
         let publication = PublicationState::load(&config, &blueprint)?;
         let key = publication.serving_authority_key()?;
-        let quota_table = crate::quota_enforcer::try_registry_table_for_key(key)
-            .ok_or(DENIED)?;
-        let quota_domain = crate::quota_enforcer::try_registry_domain_for_key(key);
+        let config_path = config.quota.as_deref().ok_or(DENIED)?;
+        let mut read_file = |path: &str, limit: usize| publication.read_file(path, limit);
+        let node_cfg = crate::quota_runtime::load_quota_config(config_path, &mut read_file)?;
+        let node_domain = crate::quota_enforcer::try_registry_domain_for_node_key(
+            key,
+            node_cfg.fixture.serving_node_id,
+            node_cfg.incarnation,
+        )
+        .ok_or(DENIED)?;
+        let quota_table = crate::quota_enforcer::try_registry_table_for_key(key).ok_or(DENIED)?;
+        let transport = crate::quota_transport::DomstateTransport::new(
+            node_cfg.fixture,
+            crate::quota_transport::KernelQuotaLinkFactory,
+        );
+        let mut checkpoint = match node_cfg.checkpoint_path.as_deref() {
+            Some(path) => {
+                let chan = publication.open_rw(path)?;
+                let swap = crate::devsd::open_swap_device(&chan)
+                    .map_err(|_| DENIED)?;
+                let dev = crate::domain_quota::SwapCheckpointDev::new(swap);
+                Some(crate::domain_quota::BlockCheckpointStore::new(dev).map_err(|_| DENIED)?)
+            }
+            None => None,
+        };
+        if let Some(store) = checkpoint.as_mut() {
+            let snapshot = <crate::domain_quota::BlockCheckpointStore<
+                crate::domain_quota::SwapCheckpointDev,
+            > as r9_domstate::client::CheckpointStore>::load(store)
+                .map_err(|_| DENIED)?;
+            if let Some(snapshot) = snapshot {
+                let owner = node_cfg.restore_owner.ok_or(DENIED)?;
+                node_domain
+                    .restore_checkpoint_recovery(store, owner, &snapshot)
+                    .map_err(|_| DENIED)?;
+            }
+        }
+        let runtime = crate::quota_runtime::QuotaRuntime::new(
+            Arc::clone(&node_domain),
+            transport,
+            node_cfg.grant,
+            checkpoint,
+        );
+        let quota_domain = Some(node_domain);
+        let quota_runtime = Some(
+            alloc::boxed::Box::new(runtime) as alloc::boxed::Box<dyn crate::quota_runtime::QuotaLifecycle>,
+        );
         let lease = crate::lease::retain_domain_hub(key, || super::lease_hub())?;
-        ExportInstance::from_components_with_domain(
+        let instance = ExportInstance::from_components_with_domain(
             config,
             blueprint,
             publication,
             quota_table,
             quota_domain,
             Some(lease),
-        )
+        )?;
+        *instance.quota_runtime.lock(&LockNode::new()) = quota_runtime;
+        Ok(instance)
     }
 
     pub fn set_vfs_builder(&self, builder: VfsBuilder) {
@@ -2981,7 +3065,7 @@ impl ExportInstance {
     }
 
     pub fn config(&self) -> &ExportConfig {
-        &self.config
+                &self.config
     }
 
     pub fn blueprint(&self) -> &NamespaceBlueprint {
@@ -3013,6 +3097,13 @@ impl ExportInstance {
 
     pub fn quota_domain(&self) -> Option<Arc<crate::domain_quota::DomainQuotaClient>> {
         self.quota_domain.clone()
+    }
+
+    fn take_quota_runtime(
+        &self,
+    ) -> Option<alloc::boxed::Box<dyn crate::quota_runtime::QuotaLifecycle>> {
+        let node = LockNode::new();
+        self.quota_runtime.lock(&node).take()
     }
 
     pub fn feedback_publisher(&self) -> Arc<ServingFeedbackPublisher> {
@@ -4463,6 +4554,15 @@ impl ExportInstance {
     /// Fatal listener shutdown: bump the shutdown generation, mark failed, and
     /// close every active and detached session.
     pub fn shutdown(&self, reason: &'static str, now_ms: u64) {
+        self.quota_stop.store(true, AtomicOrdering::Release);
+        if self.quota_started.load(AtomicOrdering::Acquire) {
+            for _ in 0..50 {
+                if self.quota_done.load(AtomicOrdering::Acquire) {
+                    break;
+                }
+                let _ = crate::kproc::sleep_ms(10);
+            }
+        }
         self.wake_listener();
         self.shutdown_generation.fetch_add(1, AtomicOrdering::AcqRel);
         {
@@ -5702,7 +5802,7 @@ fn dispatch_mapped_user_worker(
     wait_export_job(token)
 }
 
-const MAX_EXPORT_WORKERS: u32 = (MAX_ACTIVE_CONNECTIONS as u32) + 2;
+const MAX_EXPORT_WORKERS: u32 = (MAX_ACTIVE_CONNECTIONS as u32) + 4;
 static EXPORT_WORKERS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
@@ -5749,6 +5849,10 @@ enum ExportJob {
     UdpListener {
         instance: Arc<ExportInstance>,
         listener: super::udp::UdpListener,
+    },
+    QuotaWorker {
+        instance: Arc<ExportInstance>,
+        runtime: alloc::boxed::Box<dyn crate::quota_runtime::QuotaLifecycle>,
     },
 }
 
@@ -5821,6 +5925,9 @@ pub(crate) fn export_job_entry() -> ! {
             Some(ExportJob::UdpListener { instance, listener }) => {
                 run_udp_listener_job(instance, listener);
             }
+            Some(ExportJob::QuotaWorker { instance, runtime }) => {
+                run_quota_worker_job(instance, runtime);
+            }
             None => {
                 let _ = crate::kproc::sleep_ms(5);
             }
@@ -5846,6 +5953,30 @@ fn run_listener_worker(
         }
     };
     instance.attach_listener_stop(listener._announcer.get().dup());
+    if let Some(runtime) = instance.take_quota_runtime() {
+        if ensure_export_worker().is_err() {
+            instance.wake_listener();
+            return Err(DENIED);
+        }
+        let queued = {
+            let node = LockNode::new();
+            let mut queue = EXPORT_JOBS.lock(&node);
+            if queue.jobs.len() >= MAX_PENDING_EXPORT_JOBS {
+                false
+            } else {
+                queue.jobs.push_back(ExportJob::QuotaWorker {
+                    instance: Arc::clone(&instance),
+                    runtime,
+                });
+                true
+            }
+        };
+        if !queued {
+            instance.wake_listener();
+            return Err(DENIED);
+        }
+        instance.quota_started.store(true, AtomicOrdering::Release);
+    }
     let udp_listener = match super::udp::UdpListener::announce(config.port) {
         Ok(listener) => listener,
         Err(e) => {
@@ -6161,6 +6292,32 @@ fn run_datagram_connection_loop(
     }
 }
 
+fn run_quota_worker_job(
+    instance: Arc<ExportInstance>,
+    mut runtime: alloc::boxed::Box<dyn crate::quota_runtime::QuotaLifecycle>,
+) {
+    loop {
+        if instance.quota_stop.load(AtomicOrdering::Acquire) || instance.fatal_reason().is_some() {
+            break;
+        }
+        let now_unix_ms = unix_seconds().unwrap_or(0).saturating_mul(1000);
+        runtime.step(now_unix_ms);
+        for event in runtime.drain_events() {
+            crate::println!("{}", event);
+        }
+        if instance.quota_stop.load(AtomicOrdering::Acquire) {
+            break;
+        }
+        let _ = crate::kproc::sleep_ms(100);
+    }
+    let now_unix_ms = unix_seconds().unwrap_or(0).saturating_mul(1000);
+    runtime.shutdown(now_unix_ms);
+    for event in runtime.drain_events() {
+        crate::println!("{}", event);
+    }
+    instance.quota_done.store(true, AtomicOrdering::Release);
+}
+
 fn run_watchdog_job(instance: Arc<ExportInstance>) {
     loop {
         let now_ms = clock::now_ms();
@@ -6441,6 +6598,24 @@ mod tests {
             );
         }
         assert!(parse_extra("root=").is_err());
+    }
+
+    #[test]
+    fn export_control_parses_quota_config_last_and_rejects_malformed_quota() {
+        let config = parse_extra("root=/srv/export mode=rw telemetry=mesh quota=/mesh/quota.cfg")
+            .expect("quota config");
+        assert_eq!(config.quota.as_deref(), Some("/mesh/quota.cfg"));
+        let quota_only = parse_extra("root=/srv/export quota=/mesh/quota.cfg").expect("quota only");
+        assert_eq!(quota_only.quota.as_deref(), Some("/mesh/quota.cfg"));
+        for bad in [
+            "root=/a quota=",
+            "root=/a quota=relative",
+            "root=/a quota=/a quota=/b",
+            "root=/a quota=/a mode=ro",
+            "root=/a quota=/a telemetry=mesh",
+        ] {
+            assert!(parse_extra(bad).is_err(), "accepted quota {bad:?}");
+        }
     }
 
     #[test]

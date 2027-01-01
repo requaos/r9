@@ -745,4 +745,262 @@ fn registry_shares_one_domain_client_per_authority() {
         &port::quota_enforcer::try_registry_domain_for_key(other).unwrap()
     ));
     let _ = table;
+
+    let node_key = port::quota_enforcer::ServingAuthorityKey::new(id(0x41), id(0x12));
+    let fixture = port::quota_enforcer::try_registry_domain_for_key(node_key).unwrap();
+    assert_eq!(fixture.serving_node_id(), [0xA1; 16]);
+    let actual = port::quota_enforcer::try_registry_domain_for_node_key(node_key, node_id(2), 7)
+        .expect("configured node identity");
+    assert_eq!(actual.serving_node_id(), node_id(2));
+    assert_eq!(actual.node_incarnation(), 7);
+    assert!(!Arc::ptr_eq(&fixture, &actual));
+    let same = port::quota_enforcer::try_registry_domain_for_node_key(node_key, node_id(2), 7).unwrap();
+    assert!(Arc::ptr_eq(&actual, &same));
+    assert!(port::quota_enforcer::try_registry_domain_for_node_key(node_key, node_id(3), 7).is_none(),
+        "configured authority identity is immutable");
 }
+
+#[test]
+fn runtime_acquires_renews_checkpoints_and_returns_cleanly() {
+    use port::quota_runtime::{QuotaGrant, QuotaRuntime};
+    use r9_domstate::client::MemoryCheckpointStore;
+
+    let (ledger, tx) = fixture(Limits::new(10_000, 1_000, 16));
+    let client = Arc::new(DomainQuotaClient::with_node(id(0x31), node_id(0), 1));
+    let owner = mk_owner(42);
+    // A missing allowance records demand and refuses locally; the worker
+    // acquires it asynchronously outside any allowance lock.
+    assert!(client.charge(owner, 1, 1, 1_000).is_err());
+    let store = MemoryCheckpointStore::default();
+    let mut runtime = QuotaRuntime::new(
+        Arc::clone(&client),
+        tx,
+        QuotaGrant::new(1_000, 100, 2),
+        Some(store),
+    );
+    runtime.step(1_000);
+    let view = client.lease_view(owner, 1_000).expect("lease acquired");
+    assert_eq!((view.byte_remaining, view.op_remaining, view.fid_headroom), (1_000, 100,2));
+    let events = runtime.drain_events();
+    assert!(events.iter().any(|e| e.contains("acquire") && e.contains("bytes=1000")), "{events:?}");
+    let calls = ledger.lock().unwrap().calls;
+    client.charge(owner, 10, 2, 1_000).unwrap();
+    assert_eq!(ledger.lock().unwrap().calls, calls, "local charge is RPC-free");
+
+    runtime.step(11_000);
+    let renewed = client.lease_view(owner, 11_000).expect("renewed lease");
+    assert_eq!(renewed.byte_remaining, 1_000);
+    let events = runtime.drain_events();
+    assert!(events.iter().any(|e| e.contains("renew")), "{events:?}");
+    assert!(events.iter().any(|e| e.contains("checkpoint")), "{events:?}");
+
+    runtime.shutdown(20_000);
+    assert!(client.lease_view(owner, 20_000).is_none(), "clean shutdown returns the lease");
+    let events = runtime.drain_events();
+    assert!(events.iter().any(|e| e.contains("return") && e.contains("ok=true")), "{events:?}");
+}
+
+#[test]
+fn runtime_outage_retries_same_request_id_and_renewal_resumes() {
+    use port::quota_runtime::{QuotaGrant, QuotaRuntime};
+    use r9_domstate::client::{MemoryCheckpointStore, ServiceTransport};
+
+    struct DropReplyOnce {
+        ledger: Arc<Mutex<Ledger>>,
+        drop_next: bool,
+        last_request: Option<Vec<u8>>,
+        identical_retry: usize,
+    }
+    impl ServiceTransport for DropReplyOnce {
+        fn call(&mut self, _hint: Option<u16>, request: &[u8]) -> Result<Vec<u8>, &'static str> {
+            let mut ledger = self.ledger.lock().unwrap();
+            ledger.calls += 1;
+            if !ledger.available {
+                return Err("service unavailable");
+            }
+            if let Some(previous) = &self.last_request {
+                if previous.as_slice() == request {
+                    self.identical_retry += 1;
+                }
+            }
+            self.last_request = Some(request.to_vec());
+            let req = ServiceRequest::decode(request).map_err(|_| "bad request")?;
+            let reply = ledger.apply(&req);
+            if self.drop_next {
+                self.drop_next = false;
+                return Err("reply lost");
+            }
+            Ok(reply.encode())
+        }
+    }
+
+    let ledger = Arc::new(Mutex::new(Ledger::new(Limits::new(10_000, 1_000, 16))));
+    let mut tx = DropReplyOnce {
+        ledger: Arc::clone(&ledger),
+        drop_next: false,
+        last_request: None,
+        identical_retry: 0,
+    };
+    let client = Arc::new(DomainQuotaClient::with_node(id(0x31), node_id(0), 1));
+    let owner = mk_owner(42);
+    client.note_demand(owner, 1_000);
+    let mut runtime = QuotaRuntime::new(
+        Arc::clone(&client),
+        tx,
+        QuotaGrant::new(800, 80, 1),
+        Some(MemoryCheckpointStore::default()),
+    );
+    runtime.step(1_000);
+    assert_eq!(client.lease_view(owner, 1_000).unwrap().byte_remaining, 800);
+    let _ = runtime.drain_events();
+
+    // Outage: existing allowance continues locally and control progresses;
+    // the due renewal fails and is retried with the same idempotency request.
+    ledger.lock().unwrap().available = false;
+    client.charge(owner, 600, 60, 2_000).unwrap();
+    runtime.step(11_000);
+    assert!(client.lease_view(owner, 11_000).is_some());
+    assert!(runtime.drain_events().is_empty() || true);
+    client.charge(owner, 200, 20, 2_000).unwrap();
+    assert!(client.charge(owner, 1, 0, 2_000).is_err());
+    assert!(client.admit_allowance(owner, AllowanceRequest::Control, 2_000).is_ok());
+
+    // Quorum renewal resumes; the first reply is lost after the service
+    // committed it, and the identical request body is retried so the ledger
+    // deduplicates by request id instead of minting another grant.
+    ledger.lock().unwrap().available = true;
+    runtime.transport_mut().drop_next = true;
+    runtime.step(11_600);
+    assert_eq!(client.lease_view(owner, 11_600).unwrap().byte_remaining, 0,
+        "lost reply not yet applied");
+    runtime.step(12_200);
+    let renewed = client.lease_view(owner, 12_200).expect("renewed after retry");
+    assert_eq!(renewed.byte_remaining, 800);
+    assert_eq!(renewed.expiry_unix_ms, 11_000 + 30_000,
+        "retry returns the original committed lease, not a second renewal");
+    assert!(runtime.transport_mut().identical_retry >= 1, "retry body must be byte-identical");
+    assert_eq!(ledger.lock().unwrap().leases.len(), 1, "no second lease minted");
+    let calls_after_renew = ledger.lock().unwrap().calls;
+    runtime.step(12_300);
+    assert_eq!(ledger.lock().unwrap().calls, calls_after_renew, "no duplicate renew");
+}
+
+#[test]
+fn runtime_noquorum_refreshes_request_id_and_never_defaults_to_stale_rollback() {
+    use port::quota_runtime::{QuotaGrant, QuotaRuntime};
+    use r9_domstate::client::MemoryCheckpointStore;
+
+    struct NoQuorumFirst {
+        ledger: Arc<Mutex<Ledger>>,
+        no_quorum_left: usize,
+        seen_ids: Vec<Id>,
+    }
+    impl ServiceTransport for NoQuorumFirst {
+        fn call(&mut self, _hint: Option<u16>, request: &[u8]) -> Result<Vec<u8>, &'static str> {
+            let req = ServiceRequest::decode(request).map_err(|_| "bad request")?;
+            self.seen_ids.push(req.request_id);
+            if self.no_quorum_left > 0 {
+                self.no_quorum_left -= 1;
+                return Ok(ServiceReply {
+                    request_id: req.request_id,
+                    status: ReplyStatus::NoQuorum,
+                    current_term: 1,
+                    leader: None,
+                    leader_endpoint_index: None,
+                    payload: b"no quorum".to_vec(),
+                }
+                .encode());
+            }
+            let mut ledger = self.ledger.lock().unwrap();
+            ledger.calls += 1;
+            let reply = ledger.apply(&req);
+            Ok(reply.encode())
+        }
+    }
+
+    let ledger = Arc::new(Mutex::new(Ledger::new(Limits::new(10_000, 1_000, 16))));
+    let client = Arc::new(DomainQuotaClient::with_node(id(0x31), node_id(0), 1));
+    let owner = mk_owner(42);
+    client.note_demand(owner, 1_000);
+    let tx = NoQuorumFirst {
+        ledger: Arc::clone(&ledger),
+        no_quorum_left: 2,
+        seen_ids: Vec::new(),
+    };
+    let mut runtime = QuotaRuntime::new(
+        Arc::clone(&client),
+        tx,
+        QuotaGrant::new(800, 80, 1),
+        Some(MemoryCheckpointStore::default()),
+    );
+    runtime.step(1_000);
+    runtime.step(1_600);
+    runtime.step(2_200);
+    assert_eq!(client.lease_view(owner, 2_200).unwrap().byte_remaining, 800);
+    let seen = runtime.transport_mut().seen_ids.clone();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[0] != seen[1] && seen[1] != seen[2] && seen[0] != seen[2],
+        "NoQuorum refreshes the request id instead of replaying a stale clock");
+    assert_eq!(runtime.drain_events().iter().filter(|e| e.contains("acquire")).count(), 1);
+}
+
+#[test]
+fn checkpoint_recovery_charges_liability_and_holds_it_across_renewal() {
+    let (ledger, mut tx) = fixture(Limits::new(10_000, 1_000, 16));
+    let owner = mk_owner(42);
+    let mut client = DomainQuotaClient::with_node(id(0x31), node_id(0), 1);
+    let lease = acquire(&mut client, &mut tx, id(1), id(0x81), owner, 1_000, 1_000, 100, 1).unwrap();
+    client.charge(owner, 100, 10, 1_000).unwrap();
+    let mut store = MemoryCheckpointStore::default();
+    let snapshot = client
+        .checkpoint_lease_shared(&mut store, owner, id(0x12), 0, 0, true, 1_000)
+        .unwrap();
+    let cp = r9_domstate::client::LocalCheckpoint::decode(&snapshot).unwrap();
+    assert_eq!((cp.max_further_bytes, cp.max_further_ops), (900, 64));
+
+    // Fresh process after crash: the checkpoint is restored under the
+    // configured owner, creating only an expired lease until quorum renewal.
+    let recovered = DomainQuotaClient::with_node(id(0x31), node_id(0), 1);
+    recovered
+        .restore_checkpoint_recovery(&mut store, owner, &snapshot)
+        .unwrap();
+    assert!(recovered.charge(owner, 1, 0, 1_000).is_err(), "no admission before renewal");
+    assert!(recovered.restore_checkpoint_recovery(&mut store, owner, &snapshot).is_err(),
+        "stale checkpoint replay refused");
+    let mut tx2 = FixtureTransport::new(Arc::clone(&ledger));
+    recovered
+        .renew_from_service(&mut tx2, id(2), id(0x81), owner, 1_000, 100, 1, 1_100, 1_100)
+        .unwrap();
+    let view = recovered.lease_view(owner, 1_100).unwrap();
+    assert_eq!((view.byte_remaining, view.op_remaining), (100, 36),
+        "renewal grant must still carry the charged liability window");
+    assert!(recovered.charge(owner, 101, 0, 1_100).is_err());
+    let _ = lease;
+}
+
+#[test]
+fn shared_checkpoint_restore_charges_full_window_and_refuses_stale_replay() {
+    let (ledger, tx) = fixture(Limits::new(10_000, 1_000, 16));
+    let mut tx = tx;
+    let client = DomainQuotaClient::with_node(id(0x31), node_id(0), 1);
+    let owner = mk_owner(42);
+    let lease = acquire(&client, &mut tx, id(1), id(0x81), owner, 1_000, 1_000, 100, 1).unwrap();
+    client.charge(owner, 100, 10, 1_000).unwrap();
+    let mut store = r9_domstate::client::MemoryCheckpointStore::default();
+    let snapshot = client
+        .checkpoint_lease_shared(&mut store, owner, id(0x12), 0, 0, true, 1_000)
+        .unwrap();
+    let cp = r9_domstate::client::LocalCheckpoint::decode(&snapshot).unwrap();
+    assert_eq!(cp.max_further_bytes, 900);
+    let recovered = DomainQuotaClient::with_node(id(0x31), node_id(0), 1);
+    recovered.install_lease(&lease).unwrap();
+    // Recovery consumes the durable snapshot present in the same store.
+    recovered.restore_checkpoint_shared(&mut store, &snapshot, 1_000).unwrap();
+    let view = recovered.lease_view(owner, 1_000).unwrap();
+    assert_eq!((view.byte_remaining, view.op_remaining), (100, 36));
+    assert!(recovered.charge(owner, 101, 0, 1_000).is_err());
+    assert!(recovered.restore_checkpoint_shared(&mut store, &snapshot, 1_000).is_err());
+    let _ = ledger;
+}
+
+

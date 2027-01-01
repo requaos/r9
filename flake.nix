@@ -1741,12 +1741,13 @@ EARLY
               export R9_VDE_SWITCH="${pkgs.vde2}/bin/vde_switch"
             '' (bootR9RuntimeInputs ++ [ pkgs.vde2 ])}/bin/boot-r9-domstate-a64";
           };
-          # Plan 06-20 (DIST-17/DIST-19): two-serving-node kernel quota gate.
+          # Plan 06-20 (DIST-17/DIST-19): six-guest two-serving-node quota gate.
           boot-r9-domstate-quota-a64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-domstate-quota-a64" ./nix/gates/domstate-quota-a64.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
-            '' bootR9RuntimeInputs}/bin/boot-r9-domstate-quota-a64";
+              export R9_VDE_SWITCH="${pkgs.vde2}/bin/vde_switch"
+            '' (bootR9RuntimeInputs ++ [ pkgs.vde2 ])}/bin/boot-r9-domstate-quota-a64";
           };
           # Plan 06-17 (DIST-17/DIST-18): forced QEMU power-cut durability gate.
           boot-r9-durability-powerfail-a64 = {
@@ -1903,13 +1904,14 @@ EARLY
               export R9_VDE_SWITCH="${pkgs.vde2}/bin/vde_switch"
             '' (bootR9X64RuntimeInputs ++ [ pkgs.vde2 ])}/bin/boot-r9-domstate-x64";
           };
-          # Plan 06-20 (DIST-17/DIST-19): two-serving-node kernel quota gate.
+          # Plan 06-20 (DIST-17/DIST-19): six-guest two-serving-node quota gate.
           boot-r9-domstate-quota-x64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-domstate-quota-x64" ./nix/gates/domstate-quota-x64.sh ''
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-domstate-quota-x64";
+              export R9_VDE_SWITCH="${pkgs.vde2}/bin/vde_switch"
+            '' (bootR9X64RuntimeInputs ++ [ pkgs.vde2 ])}/bin/boot-r9-domstate-quota-x64";
           };
           # Plan 06-17 (DIST-17/DIST-18): forced QEMU power-cut durability gate.
           boot-r9-durability-powerfail-x64 = {

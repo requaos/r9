@@ -141,6 +141,7 @@ fn export_config(
         root: root.to_string(),
         mode,
         telemetry,
+        quota: None,
     }
 }
 

@@ -1,0 +1,20 @@
+[package]
+name = "quotanode"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+crypto = { path = "../../../../../crypto" }
+ds = { path = "../../../../../ds" }
+port = { path = "../../../../../port" }
+r9-domstate = { path = "../../../lib/r9-domstate" }
+r9-rbac = { path = "../../../lib/r9-rbac" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
