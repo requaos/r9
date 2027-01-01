@@ -1,8 +1,8 @@
 # Plan 06-21 — Operation-ID Wire, Durable Intent/Reply Journal, Backend Reconciliation, Replay & Whole-Compound Admission (`DIST-18`)
 
-**Status (2027-01-01): IMPLEMENTED ON ISOLATED BRANCH; HOST/USERLAND/BUILD MATRIX GREEN TWICE CONSECUTIVELY AND LIVE TWO-VM aarch64 STREAM GATE GREEN TWICE CONSECUTIVELY. `06-22`/`06-24` NOT STARTED; `DIST-17`/`DIST-19` REMAIN FOR `06-24`; OWNER REVIEW REQUIRED; NO PUSH.**
+**Status (2027-01-01): OWNER APPROVED; LANDED ON `main` AND PUSHED TO `origin/main` AT `a00506ab` (FAST-FORWARD FROM `4213f043`). HOST/USERLAND/BUILD MATRIX GREEN TWICE CONSECUTIVELY AND LIVE TWO-VM aarch64 STREAM GATE GREEN TWICE CONSECUTIVELY. `06-22`/`06-24` NOT STARTED; `DIST-17`/`DIST-19` REMAIN FOR `06-24`.**
 
-- **Work tree:** `/Users/neilskinner/code/r9-06-21-operation-id`, branch `fix/06-21-operation-id` rebased onto `origin/main` `4213f043` (includes 06-20 x86_64 KVM quota gate results and `4adb09b1` shutdown-return clock-rollback fix); local commit only, never pushed.
+- **Work tree:** `/Users/neilskinner/code/r9-06-21-operation-id`, branch `fix/06-21-operation-id` at `a00506ab`, rebased onto `origin/main` `4213f043` (includes 06-20 x86_64 KVM quota gate results and `4adb09b1` shutdown-return clock-rollback fix); merged to `main` and pushed 2027-01-01.
 - **Plan/contract:** `06-21-PLAN.md`, `06-21-RED.log`, `docs/protocols/9p2000-aead.md` §4.8/§8/§10.1/§11.3, `docs/mesh/domstate.md` §7, `docs/protocols/fixtures/d17-d31-contract-v1.json`.
 - **Evidence boundary:** host/userland implementation and fault-injection evidence is distinct from live venue evidence. Existing certified `CERTIFIED_SERVER_FEATURES` remains `0x27` for pinned certified behavior; `CERTIFIED_SERVER_FEATURES_OPERATION_ID = 0x67` is opt-in when the journal-backed policy is selected.
 
