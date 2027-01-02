@@ -1,8 +1,8 @@
 # Plan 06-22 — Certified LIVE_SWAP Through `domstate` and Live `migd` (`DIST-20`)
 
-**Status (2027-01-01): HOST/USERLAND/BUILD IMPLEMENTATION GREEN TWICE CONSECUTIVELY ON ISOLATED BRANCH; LIVE CERTIFIED MIGRATION VENUE SKIPPED / NOT CLAIMED; OWNER REVIEW REQUIRED; NO PUSH.**
+**Status (2027-01-01): OWNER APPROVED; LANDED ON `main` AND PUSHED TO `origin/main` AT `44e18b93` (FAST-FORWARD FROM `6ab04bf0`). HOST/USERLAND/BUILD IMPLEMENTATION GREEN TWICE CONSECUTIVELY; LIVE CERTIFIED MIGRATION VENUE SKIPPED / NOT CLAIMED (RECORDED BELOW).**
 
-- **Work tree:** `/Users/neilskinner/code/r9-06-22-live-swap`, branch `fix/06-22-live-swap` based on `main` `6ab04bf0` (includes landed 06-21 operation-ID journal).
+- **Work tree:** `/Users/neilskinner/code/r9-06-22-live-swap`, branch `fix/06-22-live-swap` at `44e18b93`, based on `6ab04bf0` (includes landed 06-21 operation-ID journal); merged to `main` and pushed 2027-01-01.
 - **Plan/contract:** `06-22-PLAN.md`, `06-16`/`06-19`/`06-21` contracts, `docs/mesh/domstate.md` §8, `docs/protocols/9p2000-aead.md` §13.2, `docs/architecture/live-process-migration.md`.
 - **RED evidence:** `06-22-RED.log` (new/updated tests copied onto baseline `6ab04bf0` before production edits; missing APIs fail closed on baseline).
 - **Evidence boundary:** host/model evidence below is not live migration evidence. The live certified migd/domstate three-replica venue was not extended or run in this pass; it is recorded skipped, and no live certified `LIVE_SWAP` claim is made.
