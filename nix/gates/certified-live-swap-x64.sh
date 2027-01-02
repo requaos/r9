@@ -48,6 +48,7 @@ R9_RUN_TAG="certified-live-swap-x64-$$-$(date +%s)"
 R9_VDE_CTL="$WORK/vde.ctl"
 R9_VDE_PID="$WORK/vde.pid"
 EXPECT_PIDS=()
+# shellcheck disable=SC2329
 cleanup() {
     status=$?
     for pid in "${EXPECT_PIDS[@]:-}"; do [ -n "$pid" ] && kill "$pid" 2>/dev/null || true; done

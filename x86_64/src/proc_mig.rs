@@ -1303,14 +1303,11 @@ fn restore_local_chan(
                 c.mark_open();
                 return Ok(c);
             }
-            let full = if path.starts_with(b"#") {
-                path.to_vec()
-            } else {
-                let mut full = b"#c".to_vec();
-                full.extend_from_slice(path);
-                full
-            };
-            open_resolved_chan(&full, slash, dot, pgrp, mode)
+            // The snapshot records the channel's namespace path (for example
+            // `/dev/null` or `/dev/cons`); resolve it in the target namespace
+            // like the aarch64 restore does.  Prefixing `#c` turned
+            // `/dev/null` into `#c/dev/null`, which has no device entry.
+            open_resolved_chan(path, slash, dot, pgrp, mode)
         }
         DEV_ROOT => {
             if path.is_empty() {

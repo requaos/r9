@@ -49,9 +49,18 @@ proc fail {name why} {
 }
 
 proc wait_host_file {path secs label} {
+    global bad
     set waited 0
     while {![file exists $path]} {
-        after 200
+        # Drain guest output while waiting so the console log keeps what the
+        # guest printed (the destination waits here during the migration).
+        expect {
+            -timeout 0
+            -re $bad { fail $label "panic or service error while waiting" }
+            -re {.+} { }
+            timeout { after 200 }
+            eof { fail $label "qemu exited while waiting" }
+        }
         incr waited
         if {$waited > $secs * 5} {
             fail $label "host file $path was not created"
@@ -258,7 +267,7 @@ if {$role eq "source"} {
     sync_shell "DOMSTATERETRYOK"
     send "$bin_dir/factotum login /mesh/profiles/ada.conf $bin_dir/rc /mesh/run-workload.rc < /mesh/keys/ada.keyblob &\r"
     expect {
-        -re {MIGPID ([0-9]+)} { set roll_pid $expect_out(1,string) }
+        -re {MIGPID ([0-9]+)[\r\n]} { set roll_pid $expect_out(1,string) }
         -re {login: [^\r\n]+} { fail rollback-pid "certified login refused: $expect_out(0,string)" }
         -re $bad { fail rollback-pid "panic starting rollback process" }
         eof { fail rollback-pid "qemu exited starting rollback process" }
@@ -292,7 +301,7 @@ if {$role eq "source"} {
     puts stderr "source: rollback leg thawed pid=$roll_pid"
     send "$bin_dir/factotum login /mesh/profiles/ada.conf $bin_dir/rc /mesh/run-workload.rc < /mesh/keys/ada.keyblob &\r"
     expect {
-        -re {MIGPID ([0-9]+)} { set mpid $expect_out(1,string) }
+        -re {MIGPID ([0-9]+)[\r\n]} { set mpid $expect_out(1,string) }
         -re {login: [^\r\n]+} { fail source-pid "certified login refused: $expect_out(0,string)" }
         -re $bad { fail source-pid "panic starting migratable process" }
         eof { fail source-pid "qemu exited starting process" }
