@@ -213,7 +213,9 @@ if {$role eq "source"} {
     exec touch "$gate_out/source.workload"
     wait_host_file "$gate_out/replicas.ready" 360 replicas
     wait_host_file "$gate_out/dest.ready" 360 dest-ready
-    send "$bin_dir/hsleep 2\r"
+    # Host-side settle for replica election; do not depend on an image-specific
+    # sleep helper (the aarch64 bootfs has hsleep, the x86_64 chain image does not).
+    after 2500
     sync_shell "LEADERWAIT"
     send "$bin_dir/domstate client-step probe --fixture /mesh/domstate\r"
     expect {

@@ -133,3 +133,49 @@ old-source refusal), and requires a native x86_64 Linux `/dev/kvm` venue.
 Because the required x86_64 KVM runs could not execute on the current host,
 `DIST-20` remains open; records are in `06-25-SUMMARY.md` and
 `06-OWNER-STOP-6.md`.
+
+
+## x86_64 KVM host-prep branch (`fix/06-25-x64-kvm`, 2027-01-02)
+
+The x86_64 KVM follow-up is on branch `fix/06-25-x64-kvm` (based on `main`
+after plan 06-25 landed at `92d8b693`/`e691a055`, rebased onto the owner
+correction `f5d2a578` that removed `--legacy`). This branch prepares the
+venue for a native x86_64 Linux host with `/dev/kvm`:
+
+- Host-side election settle in `gates/mig/certified-live-swap.expect` replaces
+  the aarch64-only `hsleep` guest command (`after 2500` + shell sync); the
+  x86_64 chain image has no `hsleep`.
+- `nix/gates/certified-live-swap-x64.sh` stages `hsleep` from the coreutils
+  multicall and performs an explicit preflight for `/amd64/bin/{rc,test,cat,
+  ramfs,hipconfig,domstate,migd,migwork,factotum}` and `/lib/namespace` in the
+  staged chain image before booting guests.
+- `gates/mig/certified-live-swap-x64-run.sh` is a turnkey runner: it refuses
+  non-Linux/non-x86_64/absent-`/dev/kvm` hosts, runs the two required fresh
+  KVM captures with `R9_ACCEL=kvm` at `/tmp/r9-cls-x1` and `/tmp/r9-cls-x2`,
+  fails without PASS markers, and writes per-capture `SHA256SUMS`.
+
+On the native x86_64 Linux `/dev/kvm` host (from the branch checkout):
+
+    git fetch origin
+    git worktree add /path/to/r9-x64 origin/fix/06-25-x64-kvm
+    cd /path/to/r9-x64
+    bash gates/mig/certified-live-swap-x64-run.sh
+
+Or run the two exact plan commands directly:
+
+    R9_ACCEL=kvm R9_GATE_OUT=/tmp/r9-cls-x1 nix run .#boot-r9-certified-live-swap-x64
+    R9_ACCEL=kvm R9_GATE_OUT=/tmp/r9-cls-x2 nix run .#boot-r9-certified-live-swap-x64
+
+Both must exit 0 with `certified-live-swap-x64 PASS (kvm)` and retain every
+guest log/transcript under `/tmp/r9-cls-x1` and `/tmp/r9-cls-x2` (including
+`source.log`, `dest.log`, `r{0,1,2}.log`, `source.expect.out`,
+`dest.expect.out`, and `SHA256SUMS`). Expected markers match the aarch64
+venue: `MIGRATED-CERTIFIED ... source_reaped=true`, exact continuity/state
+markers (`content_ok=true ro_ok=true write_ok=true stream_ok=true`,
+`leases=2 lease_gens=2:11,3:11 used_fids=3`, migrated quota/ops/replay
+`4160/11/6`, `session_version=2`, `unrelated_revokes=0`), 13 named refusal
+markers plus `zero-effects`, rollback-injected + `THAWED-OK`, domstate retry,
+retry/conflict/no-version/abort-after-commit markers, and old-source refusal.
+Report the two logs/hashes back; after both fresh x64 runs pass, update the
+06-25 evidence records and only then tick `DIST-20`. No TCG, host/model, or
+historical run should be substituted.

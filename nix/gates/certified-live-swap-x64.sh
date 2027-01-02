@@ -84,6 +84,12 @@ for program in domstate migd migwork factotum; do
 done
 [ -f "$R9_ROOT/target/std/x86_64/coreutils.elf" ] || err "target/std/x86_64/coreutils.elf missing"
 install -m 0755 "$R9_ROOT/target/std/x86_64/coreutils.elf" "$STAGE/amd64/bin/rm"
+install -m 0755 "$R9_ROOT/target/std/x86_64/coreutils.elf" "$STAGE/amd64/bin/hsleep"
+for required in /amd64/bin/rc /amd64/bin/test /amd64/bin/cat /amd64/bin/ramfs \
+                /amd64/bin/hipconfig /amd64/bin/domstate /amd64/bin/migd \
+                /amd64/bin/migwork /amd64/bin/factotum /lib/namespace; do
+    [ -e "$STAGE$required" ] || err "chain stage missing $required"
+done
 
 echo "== step 2/6: generating fresh signed domstate fixture and serving-node configs"
 FIXTURE="$WORK/domstate-fixture"
