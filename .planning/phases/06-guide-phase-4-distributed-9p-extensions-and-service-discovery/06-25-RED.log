@@ -1,0 +1,69 @@
+# Plan 06-25 RED evidence (captured before production edits)
+
+Base: `040302ca` (`fix/06-25-certified-live-swap` worktree; plan 06-25 over `84a1d154`).
+
+## 1. Production behavioral pins (compile and fail at runtime on the inherited tree)
+
+Command:
+
+    nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/migd/Cargo.toml --test production_certified -- --nocapture
+
+Actual failures (the test target compiled cleanly; no missing-type compile failure):
+
+    thread 'lost_commit_keeps_source_fenced_and_does_not_abort_committed_target' panicked:
+      lost Commit thawed the source
+    thread 'lost_prepare_keeps_source_fenced' panicked:
+      lost Prepare thawed a possibly fenced source
+    thread 'post_commit_failure_never_rolls_back_or_thaws' panicked:
+      post-Commit failure thawed the source
+    thread 'production_os_source_exposes_required_certified_state' panicked:
+      production certified source lacks stream state
+    thread 'remote_target_validation_and_activation_are_observable' panicked:
+      assertion `left == right` failed: remote validation was a no-op
+        left: 0
+       right: 1
+
+    test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 0 filtered out
+
+These pin the inherited gaps:
+
+- `OsSource` exposes default-empty stream/lease/quota/replay production state.
+- `RemoteTarget::validate_migration_state`/`activate_migration_state` are the
+  trait's no-op defaults rather than an authoritative destination operation.
+- A lost Prepare or lost Commit reply reaches the top-level rollback and thaws
+  the source (and aborts the target).
+- A post-Commit target failure also reaches the rollback path and thaws.
+- The production `migd --migrate` command still calls legacy `migrate`
+  (`migd/src/main.rs::run_migrate`) and has no real `MigrationAuthority`;
+  `migd/src/certified.rs` does not exist yet.
+- `MigrationTransaction::new` hardcodes `policy_seq=1` and
+  `meter_generation=1`; the certified path has no authenticated identity
+  derivation yet.
+
+## 2. Named gate-mutation selftest command
+
+Command:
+
+    python3 gates/mig/mig_orchestrator.py --selftest-certified
+
+Actual output on the inherited tree:
+
+    mig_orchestrator.py: error: unrecognized arguments: --selftest-certified
+
+The certified selftest and its ten named deliberate-mutation failures
+(unticketed commit, destination effect before source fence, missing required
+production state accepted, used-FID count drops/doubles, unrelated lease
+revoke, duplicate Commit advances version twice, abort after Commit thaws, and
+classic transport reported as certified) are added with the gate implementation;
+the RED run proves the inherited gate had no such certified self-check.
+
+## 3. Existing pins retained
+
+The inherited certified and reclaim negative pins remain in place and are not
+weakened:
+
+- `port/tests/exportfs_multi_client.rs::live_swap_reclaim_remains_rejected`
+- `port/tests/certified_live_swap.rs::{CERTIFIED_LIVE_SWAP_VALID,
+  CERTIFIED_LIVE_SWAP_NEGATIVE_CRL_TICKET, CERTIFIED_LIVE_SWAP_RETRY_ABORT}`
+- `sys/src/libstd_r9/examples/migd/tests/migration.rs` ticketed ordering,
+  transaction retry, and rollback pins.

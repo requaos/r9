@@ -202,6 +202,13 @@ pub enum MigError {
     Source(String),
     Target(String),
     Unsupported(String),
+    /// The authority positively proved no effect (for example a definite
+    /// NoQuorum refusal before quorum acceptance).  Local rollback/thaw is
+    /// allowed only after this class.
+    DefiniteRefusal(String),
+    /// Commit or a post-Commit step has an indeterminate or committed outcome.
+    /// The source must stay fenced and the destination must not be rolled back.
+    RecoveryRequired(String),
 }
 
 impl fmt::Display for MigError {
@@ -235,6 +242,8 @@ impl fmt::Display for MigError {
             MigError::Source(e) => write!(f, "source: {e}"),
             MigError::Target(e) => write!(f, "target: {e}"),
             MigError::Unsupported(e) => write!(f, "unsupported: {e}"),
+            MigError::DefiniteRefusal(e) => write!(f, "definite refusal: {e}"),
+            MigError::RecoveryRequired(e) => write!(f, "recovery required: {e}"),
         }
     }
 }
@@ -312,6 +321,31 @@ pub trait MigSource {
     fn migration_replay(&self) -> MigratedReplayState {
         MigratedReplayState::default()
     }
+    /// Production certified sources must carry real collected export/session
+    /// state; empty/default sections are refused by `migrate_ticketed`.
+    fn certified_state_required(&self) -> bool {
+        false
+    }
+    /// A production source reports a missing/invalid authenticated state
+    /// snapshot here.  `None` means the collected state may be used.
+    fn certified_state_issue(&self) -> Option<String> {
+        None
+    }
+    /// Production certified sources supply their authoritative export/session
+    /// digest, resource vector, adoption blob and collected state here.  The
+    /// default preserves legacy test sources.
+    fn apply_migration_state(
+        &self,
+        _manifest: &mut MigratedSessionState,
+    ) -> Result<(), MigError> {
+        Ok(())
+    }
+    /// Reclaim entries for the ticketed LIVE_SWAP batch.  The default keeps
+    /// the classic snapshot-derived entries; certified production sources
+    /// derive them from the authenticated export snapshot.
+    fn migration_entries(&self, snapshot: &ProcSnapshot) -> Result<Vec<ReclaimSwapEntry>, MigError> {
+        Ok(reclaim_entries(snapshot))
+    }
 }
 
 /// The target side: a frozen container session on `NodeId_B`.
@@ -367,6 +401,23 @@ pub trait MigTarget {
     fn fault_decrypt(&mut self, sid: u32, vpage: u64) -> Result<Option<[u8; PAGE_SIZE]>, MigError>;
 }
 
+/// Observable Abort outcome.  Thaw/rollback is permitted only for
+/// `RolledBack` (Prepare never quorum-committed or a quorum-stored Abort for
+/// this migration/request ID); every other outcome keeps the source fenced.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbortOutcome {
+    RolledBack,
+    Fenced,
+    Indeterminate,
+    Committed,
+}
+
+impl AbortOutcome {
+    pub fn allows_rollback(self) -> bool {
+        matches!(self, AbortOutcome::RolledBack)
+    }
+}
+
 /// Certification boundary for a ticketed migration: quorum Prepare before
 /// proof minting, authoritative ticketed LIVE_SWAP batches, quorum Commit
 /// after all fallible validation, and quorum Abort on any pre-commit failure.
@@ -391,7 +442,17 @@ pub trait MigrationAuthority {
         proof: &[u8; 32],
     ) -> Result<(RreclaimBatchHdr, Vec<ReclaimSwapResult>), MigError>;
     fn commit(&mut self, ticket: &MigrationRecord) -> Result<(), MigError>;
-    fn abort(&mut self, ticket: &MigrationRecord);
+    /// Reconcile/abort the transaction.  `ticket` is `None` when Prepare did
+    /// not return a ticket; the authority still reconciles its fixed request
+    /// IDs.  Only `AbortOutcome::RolledBack` permits target rollback and
+    /// source thaw.
+    fn abort(&mut self, ticket: Option<&MigrationRecord>, cfg: &MigrationConfig) -> AbortOutcome;
+    /// Called after quorum Commit and before destination activation, to fetch
+    /// the post-Commit authoritative adoption state (active handles, rotated
+    /// ownership, version).  Default preserves local test authorities.
+    fn finalize_state(&mut self, _manifest: &mut MigratedSessionState) -> Result<(), MigError> {
+        Ok(())
+    }
 }
 
 /// Run the five phases against a source and target (legacy uncertified path).
@@ -685,14 +746,24 @@ pub fn migrate_ticketed<S: MigSource, T: MigTarget, A: MigrationAuthority>(
             Ok(outcome)
         }
         Err(e) => {
-            if let Some(ticket) = prepared_ticket {
-                authority.abort(&ticket);
+            if matches!(e, MigError::RecoveryRequired(_)) {
+                // A lost Commit reply or any post-Commit failure leaves
+                // ownership with the quorum/destination; never enter rollback.
+                return Err(e);
             }
-            let _ = target.abort(sid, &e.to_string());
-            if source.frozen() {
-                let _ = source.thaw();
+            match authority.abort(prepared_ticket.as_ref(), cfg) {
+                AbortOutcome::RolledBack => {
+                    let _ = target.abort(sid, &e.to_string());
+                    if source.frozen() {
+                        let _ = source.thaw();
+                    }
+                    Err(e)
+                }
+                AbortOutcome::Committed => Err(MigError::RecoveryRequired(format!(
+                    "migration quorum-committed despite local error: {e}"
+                ))),
+                AbortOutcome::Fenced | AbortOutcome::Indeterminate => Err(e),
             }
-            Err(e)
         }
     }
 }
@@ -809,7 +880,7 @@ fn run_body_ticketed<S: MigSource, T: MigTarget, A: MigrationAuthority>(
 
     // Quiesce complete: build the complete manifest and quorum-commit
     // Prepare before minting any source proof or touching the certified export.
-    let manifest = MigratedSessionState::from_snapshot(
+    let mut manifest = MigratedSessionState::from_snapshot(
         cfg.export_id,
         cfg.logical_session_id,
         cfg.session_version,
@@ -819,6 +890,23 @@ fn run_body_ticketed<S: MigSource, T: MigTarget, A: MigrationAuthority>(
         source.migration_quota(),
         source.migration_replay(),
     );
+    source.apply_migration_state(&mut manifest)?;
+    if source.certified_state_required() {
+        if let Some(issue) = source.certified_state_issue() {
+            return Err(MigError::Source(format!("certified production state: {issue}")));
+        }
+        if manifest.streams.is_empty()
+            || manifest.leases.is_empty()
+            || (manifest.quota.byte_debt == 0
+                && manifest.quota.op_debt == 0
+                && manifest.quota.reservation_id == [0u8; 16])
+            || (manifest.replay.records.is_empty() && manifest.replay.high_water_mark == 0)
+        {
+            return Err(MigError::Source(
+                "certified production state lacks required stream/lease/quota/replay state".into(),
+            ));
+        }
+    }
     let state_digest = manifest.fid_stream_state_digest();
     let ticket = authority.prepare(&manifest, cfg)?;
     if ticket.state != MigrationState::Prepared
@@ -832,7 +920,7 @@ fn run_body_ticketed<S: MigSource, T: MigTarget, A: MigrationAuthority>(
     }
     *prepared_ticket = Some(ticket.clone());
 
-    let entries = reclaim_entries(&snapshot);
+    let entries = source.migration_entries(&snapshot)?;
     let mut offset = 0usize;
     let mut validated_results = Vec::new();
     while offset < entries.len() {
@@ -896,13 +984,30 @@ fn run_body_ticketed<S: MigSource, T: MigTarget, A: MigrationAuthority>(
         return Err(MigError::Target("ROLLBACK-INJECTED".into()));
     }
     authority.commit(&ticket)?;
-    // After Commit: only prepared target activation and source reap.
-    target.activate_migration_state(sid, &manifest)?;
-    body.target_pid = target.commit(sid)?;
-    body.source_reaped = source.commit_and_reap().is_ok();
+    // After Commit: only prepared target activation and source reap.  Every
+    // error here is recovery-required: never roll back a committed migration.
+    let post_commit = |e: MigError| {
+        MigError::RecoveryRequired(format!(
+            "domstate Commit succeeded; destination/source ownership preserved: {e}"
+        ))
+    };
+    authority
+        .finalize_state(&mut manifest)
+        .map_err(&post_commit)?;
+    target
+        .activate_migration_state(sid, &manifest)
+        .map_err(&post_commit)?;
+    body.target_pid = target.commit(sid).map_err(&post_commit)?;
+    source.commit_and_reap().map_err(|e| {
+        post_commit(MigError::Source(format!(
+            "source reap failed (source_reaped=false): {e}"
+        )))
+    })?;
+    body.source_reaped = true;
     let status = target
         .session_status(sid)
-        .ok_or_else(|| MigError::Target("committed session vanished".into()))?;
+        .ok_or_else(|| MigError::Target("committed session vanished".into()))
+        .map_err(&post_commit)?;
     let stats = source.source_stats();
     Ok(MigrationOutcome {
         sid,
@@ -1143,7 +1248,7 @@ pub fn encode_snapshot_raw(snapshot: &ProcSnapshot) -> Result<Vec<u8>, String> {
     encode_proc_snap(&data, &snapshot.identity).map_err(|e| e.to_string())
 }
 
-fn reclaim_entries(snapshot: &ProcSnapshot) -> Vec<ReclaimSwapEntry> {
+pub(crate) fn reclaim_entries(snapshot: &ProcSnapshot) -> Vec<ReclaimSwapEntry> {
     let mut entries = Vec::new();
     for record in &snapshot.fds {
         if let SnapFdPayload::Stateful { handle, lease_generation, volatility, .. } = record.payload

@@ -15,8 +15,7 @@ ds = { path = "../../../../../ds" }
 port = { path = "../../../../../port" }
 r9-9p = { path = "../r9-9p" }
 r9-domstate = { path = "../../../lib/r9-domstate" }
-
-[target.'cfg(target_os = "r9")'.dependencies]
+r9-rbac = { path = "../../../lib/r9-rbac" }
 factotum = { path = "../factotum" }
 meshsession = { path = "../meshsession" }
 

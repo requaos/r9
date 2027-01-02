@@ -1,0 +1,390 @@
+#!/usr/bin/env expect -f
+# certified-live-swap.expect — live five-guest certified LIVE_SWAP venue
+# (plan 06-25): three durable-disks domstate replicas, one source serving node
+# running production `migd --migrate` against a certified export, and one
+# destination serving node running production `migd --serve` plus its certified
+# export.  Secrets stay in the per-run staged fixture; no key is printed.
+
+set role $env(R9_CLS_ROLE)
+set timeout 300
+match_max 1048576
+
+set qemu $env(R9_QEMU)
+set machine $env(R9_MACHINE)
+set cpu $env(R9_CPU)
+set accel $env(R9_ACCEL)
+set run_tag $env(R9_CLS_RUN_TAG)
+set arch [expr {[info exists env(R9_ARCH)] ? $env(R9_ARCH) : "a64"}]
+set bin_dir [expr {[info exists env(R9_BIN_DIR)] ? $env(R9_BIN_DIR) : "/arm64/bin"}]
+set ramfs [expr {[info exists env(R9_RAMFS)] ? $env(R9_RAMFS) : "$bin_dir/ramfs"}]
+set ipconfig [expr {[info exists env(R9_IPCONFIG)] ? $env(R9_IPCONFIG) : "$bin_dir/hipconfig"}]
+
+set bad {(?:KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception from EL1|Unhandled interrupt|unhandled IRQ|init: (?:exec error|sleeping because exec failed)|domstate-live: ERROR|domstate: .*error|migd: certified export: .*error|migd: .*panic)}
+
+proc guest_args {name mac disk} {
+    global env qemu machine cpu accel
+    set args [list -M $machine -cpu $cpu -smp 2 -m 1024M -accel $accel]
+    if {[info exists env(R9_ISO)] && $env(R9_ISO) ne ""} {
+        lappend args -cdrom $env(R9_ISO)
+    } else {
+        lappend args -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
+            -device loader,file=$env(R9_INITRD),addr=0x48000000
+    }
+    lappend args -netdev vde,id=net0,sock=$env(R9_VDE_CTL) \
+        -device "virtio-net-pci-non-transitional,netdev=net0,mac=$mac"
+    if {$disk ne ""} {
+        lappend args -drive "if=none,file=$disk,format=raw,id=d0,cache=writeback" \
+            -device virtio-blk-pci-non-transitional,drive=d0
+    }
+    lappend args -nographic -name $name
+    return $args
+}
+
+proc fail {name why} {
+    global spawn_pid
+    puts stderr "certified-live-swap: FAIL ($name): $why"
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+    exit 1
+}
+
+proc wait_host_file {path secs label} {
+    set waited 0
+    while {![file exists $path]} {
+        after 200
+        incr waited
+        if {$waited > $secs * 5} {
+            fail $label "host file $path was not created"
+        }
+    }
+}
+
+proc wait_boot {} {
+    global bad
+    expect {
+        -re {r9 from the Internet} { }
+        -re $bad { fail banner "panic during boot" }
+        eof { fail banner "qemu exited during boot" }
+        timeout { fail banner "boot banner timeout" }
+    }
+    expect {
+        -re {mesh: bulkpage pager selftest ok} { }
+        -re $bad { fail banner "panic before bulkpage selftest" }
+        eof { fail banner "qemu exited before bulkpage selftest" }
+        timeout { fail banner "bulkpage selftest timeout" }
+    }
+    expect {
+        -re {\n% } { }
+        -re $bad { fail prompt "panic before shell prompt" }
+        eof { fail prompt "qemu exited before shell prompt" }
+        timeout { fail prompt "shell prompt timeout" }
+    }
+}
+
+proc configure_guest {ip} {
+    global bad ramfs ipconfig
+    send "echo -n glenda > /dev/hostowner\r"
+    expect {
+        -re {\n% } { }
+        -re $bad { fail hostowner "panic setting hostowner" }
+        eof { fail hostowner "qemu exited setting hostowner" }
+        timeout { fail hostowner "hostowner timeout" }
+    }
+    send "$ramfs\r"
+    expect {
+        -re {\n% } { }
+        -re $bad { fail ramfs "panic starting ramfs" }
+        eof { fail ramfs "qemu exited starting ramfs" }
+        timeout { fail ramfs "ramfs timeout" }
+    }
+    send "bind -a '#l' /net;bind -a '#I' /net;$ipconfig ether /net/ether0 add $ip 255.255.0.0 && echo NET-OK\r"
+    expect {
+        -re {\nNET-OK\r} { }
+        -re $bad { fail net "panic configuring network" }
+        eof { fail net "qemu exited configuring network" }
+        timeout { fail net "network configuration timeout" }
+    }
+    expect {
+        -re {\n% } { }
+        -re $bad { fail net "panic after network configuration" }
+        eof { fail net "qemu exited after network prompt" }
+        timeout { fail net "network prompt timeout" }
+    }
+    send "cat /net/ipifc/clone >/dev/null; echo 'bind loopback' > /net/ipifc/1/ctl; echo 'add 127.0.0.1 255.0.0.0' > /net/ipifc/1/ctl; echo LOOP-OK\r"
+    expect {
+        -re {\nLOOP-OK\r} { }
+        -re $bad { fail loop "panic configuring loopback" }
+        eof { fail loop "qemu exited configuring loopback" }
+        timeout { fail loop "loopback configuration timeout" }
+    }
+    expect {
+        -re {\n% } { }
+        -re $bad { fail loop "panic after loopback configuration" }
+        eof { fail loop "qemu exited after loopback prompt" }
+        timeout { fail loop "loopback prompt timeout" }
+    }
+}
+
+proc sync_shell {tag} {
+    global bad
+    send "echo $tag\r"
+    expect {
+        -re "\n$tag\r" { }
+        -re $bad { fail sync "panic before shell sync" }
+        eof { fail sync "qemu exited before shell sync" }
+        timeout { fail sync "shell sync timeout" }
+    }
+    expect {
+        -re {\n% } { }
+        -re $bad { fail sync "panic after shell sync" }
+        eof { fail sync "qemu exited after shell sync" }
+        timeout { fail sync "shell sync prompt timeout" }
+    }
+}
+
+proc drain_idle {} {
+    global bad
+    expect {
+        -timeout 1
+        -re $bad { fail drain "panic or service error while idle" }
+        -re {.+} { }
+        timeout { }
+        eof { exit 0 }
+    }
+}
+
+if {$role eq "replica"} {
+    set node $env(R9_NODE)
+    set ip $env(R9_IP)
+    set mac $env(R9_MAC)
+    set disk $env(R9_DISK)
+    set log $env(R9_CLS_LOG)
+    set ready_file $env(R9_READY_FILE)
+    spawn $qemu {*}[guest_args "certified-live-$arch-r$node-$run_tag" $mac $disk]
+    set spawn_pid [exp_pid]
+    if {[info exists env(R9_QEMU_PID_FILE)]} {
+        set pf [open $env(R9_QEMU_PID_FILE) w]; puts $pf $spawn_pid; close $pf
+    }
+    log_file $log
+    wait_boot
+    configure_guest $ip
+    send "$bin_dir/domstate serve --fixture /mesh/domstate --node $node --disk '#S/sdF0/data' --incarnation 1$node --init &\r"
+    expect {
+        -re "domstate: serving node=$node pid=" { }
+        -re $bad { fail launch "panic launching domstate" }
+        eof { fail launch "qemu exited launching domstate" }
+        timeout { fail launch "domstate launch timeout" }
+    }
+    sync_shell "RDY$node"
+    exec touch $ready_file
+    puts stderr "replica$node: ready ip=$ip"
+    while {1} { drain_idle }
+}
+
+if {$role eq "source"} {
+    set ip $env(R9_IP)
+    set mac $env(R9_MAC)
+    set log $env(R9_CLS_LOG)
+    set gate_out $env(R9_GATE_OUT)
+    spawn $qemu {*}[guest_args "certified-live-$arch-source-$run_tag" $mac ""]
+    set spawn_pid [exp_pid]
+    if {[info exists env(R9_QEMU_PID_FILE)]} {
+        set pf [open $env(R9_QEMU_PID_FILE) w]; puts $pf $spawn_pid; close $pf
+    }
+    log_file $log
+    wait_boot
+    configure_guest $ip
+    send "$bin_dir/migd --certified-export --config /mesh/migd-src.cfg --listen 127.0.0.1:18041 --role source &\r"
+    expect {
+        -re {migd: certified export node role=source listening=127\.0\.0\.1:18041} { }
+        -re $bad { fail source-export "panic launching source export" }
+        eof { fail source-export "qemu exited launching source export" }
+        timeout { fail source-export "source export launch timeout" }
+    }
+    sync_shell "SRCEXP"
+    send "$bin_dir/migwork certified --control 127.0.0.1:18041 --mode source\r"
+    expect {
+        -re {certified-workload: pre rw_fid=[0-9]+ ro_fid=[0-9]+ rw_mode=[0-9]+ rw_binary=[0-9]+ rw_offset=[1-9][0-9]* stream=[0-9]+ stream_committed=[1-9][0-9]* leases=} { }
+        -re $bad { fail source-workload "panic in source workload" }
+        eof { fail source-workload "qemu exited in source workload" }
+        timeout { fail source-workload "source workload timeout" }
+    }
+    sync_shell "SRCWL"
+    exec touch "$gate_out/source.workload"
+    wait_host_file "$gate_out/replicas.ready" 360 replicas
+    wait_host_file "$gate_out/dest.ready" 360 dest-ready
+    send "$bin_dir/hsleep 2\r"
+    sync_shell "LEADERWAIT"
+    send "$bin_dir/domstate client-step probe --fixture /mesh/domstate\r"
+    expect {
+        -re {domstate-live: leader ([0-9])} { }
+        -re {domstate-live: ERROR ([^\r\n]+)} { fail probe "domstate probe error: $expect_out(1,string)" }
+        -re $bad { fail probe "panic during domstate probe" }
+        eof { fail probe "qemu exited during domstate probe" }
+        timeout { fail probe "domstate probe timeout" }
+    }
+    expect {
+        -re {domstate-live: probe ok} { }
+        -re {domstate-live: ERROR ([^\r\n]+)} { fail probe "domstate probe error: $expect_out(1,string)" }
+        -re $bad { fail probe "panic after domstate probe" }
+        eof { fail probe "qemu exited after domstate probe" }
+        timeout { fail probe "domstate probe completion timeout" }
+    }
+    sync_shell "PROBEOK"
+    send "$bin_dir/domstate client-step session-migration --fixture /mesh/domstate\r"
+    expect {
+        -re {domstate-live: detached-adoption ok} { }
+        -re {domstate-live: ERROR ([^\r\n]+)} { fail domstate-retry "domstate session-migration error: $expect_out(1,string)" }
+        -re $bad { fail domstate-retry "panic during domstate session-migration" }
+        eof { fail domstate-retry "qemu exited during domstate session-migration" }
+        timeout { fail domstate-retry "domstate session-migration timeout" }
+    }
+    expect {
+        -re {domstate-live: migration-retry ok} { }
+        -re {domstate-live: ERROR ([^\r\n]+)} { fail domstate-retry "domstate session-migration error: $expect_out(1,string)" }
+        -re $bad { fail domstate-retry "panic during domstate session-migration" }
+        eof { fail domstate-retry "qemu exited during domstate session-migration" }
+        timeout { fail domstate-retry "domstate session-migration retry timeout" }
+    }
+    expect {
+        -re {domstate-live: PASS} { }
+        -re {domstate-live: ERROR ([^\r\n]+)} { fail domstate-retry "domstate session-migration error: $expect_out(1,string)" }
+        -re $bad { fail domstate-retry "panic during domstate session-migration" }
+        eof { fail domstate-retry "qemu exited during domstate session-migration" }
+        timeout { fail domstate-retry "domstate session-migration pass timeout" }
+    }
+    sync_shell "DOMSTATERETRYOK"
+    send "$bin_dir/factotum login /mesh/profiles/ada.conf $bin_dir/rc /mesh/run-workload.rc < /mesh/keys/ada.keyblob &\r"
+    expect {
+        -re {MIGPID ([0-9]+)} { set roll_pid $expect_out(1,string) }
+        -re {login: [^\r\n]+} { fail rollback-pid "certified login refused: $expect_out(0,string)" }
+        -re $bad { fail rollback-pid "panic starting rollback process" }
+        eof { fail rollback-pid "qemu exited starting rollback process" }
+        timeout { fail rollback-pid "rollback process pid timeout" }
+    }
+    sync_shell "ROLLBGSTART"
+    puts stderr "source: rollback pid=$roll_pid"
+    send "$bin_dir/migd --migrate $roll_pid --to 169.254.9.22:564 --config /mesh/migd-rollback.cfg --fail-before-commit\r"
+    expect {
+        -re {MIGD-BACKEND=certified} { }
+        -re $bad { fail rollback "panic during rollback migration" }
+        eof { fail rollback "qemu exited during rollback migration" }
+        timeout { fail rollback "rollback migration header timeout" }
+    }
+    expect {
+        -re {migd: target: ROLLBACK-INJECTED} { }
+        -re {migd: [^\r\n]+\r?\n} { fail rollback "rollback migration refused unexpectedly: $expect_out(0,string)" }
+        -re $bad { fail rollback "panic during rollback migration" }
+        eof { fail rollback "qemu exited during rollback migration" }
+        timeout { fail rollback "rollback injection timeout" }
+    }
+    sync_shell "ROLLBACKOK"
+    send "$bin_dir/test -e /proc/$roll_pid/status && echo THAWED-OK\r"
+    expect {
+        -re {THAWED-OK} { }
+        -re $bad { fail rollback "panic checking thawed source" }
+        eof { fail rollback "qemu exited checking thawed source" }
+        timeout { fail rollback "thawed source proof timeout" }
+    }
+    sync_shell "THAWOK"
+    puts stderr "source: rollback leg thawed pid=$roll_pid"
+    send "$bin_dir/factotum login /mesh/profiles/ada.conf $bin_dir/rc /mesh/run-workload.rc < /mesh/keys/ada.keyblob &\r"
+    expect {
+        -re {MIGPID ([0-9]+)} { set mpid $expect_out(1,string) }
+        -re {login: [^\r\n]+} { fail source-pid "certified login refused: $expect_out(0,string)" }
+        -re $bad { fail source-pid "panic starting migratable process" }
+        eof { fail source-pid "qemu exited starting process" }
+        timeout { fail source-pid "source process pid timeout" }
+    }
+    sync_shell "BGSTART"
+    puts stderr "source: migratable pid=$mpid"
+    send "$bin_dir/migd --migrate $mpid --to 169.254.9.22:564 --config /mesh/migd-src.cfg\r"
+    expect {
+        -re "MIGRATED-CERTIFIED src_pid=$mpid dst_pid=\[0-9\]+ rounds=\[0-9\]+ source_reaped=true" { }
+        -re {migd: [^\r\n]+\r?\n} {
+            fail migrate "migd refused: $expect_out(0,string)"
+        }
+        -re $bad { fail migrate "panic during migration" }
+        eof { fail migrate "qemu exited during migration" }
+        timeout { fail migrate "migration timeout" }
+    }
+    expect {
+        -re {\nMIGRATED src_pid=[0-9]+ dst_pid=[0-9]+ rounds=[0-9]+\r} { }
+        -re $bad { fail migrate-tail "panic after migration" }
+        eof { fail migrate-tail "qemu exited after migration" }
+        timeout { fail migrate-tail "migration tail timeout" }
+    }
+    sync_shell "MIGRATEDOK"
+    exec touch "$gate_out/source.migrated"
+    send "$bin_dir/migwork certified --control 127.0.0.1:18041 --mode old-write\r"
+    expect {
+        -re {certified-workload: old-source-refused ok} { }
+        -re $bad { fail old-write "panic during old-source refusal" }
+        eof { fail old-write "qemu exited during old-source refusal" }
+        timeout { fail old-write "old-source refusal timeout" }
+    }
+    sync_shell "OLDWRITEREFUSED"
+    send "$bin_dir/migwork certified --control 127.0.0.1:18041 --mode retry\r"
+    expect {
+        -re {retry-check ok} { }
+        -re {ERR [^\r\n]+} { fail retry-check "retry check refused: $expect_out(0,string)" }
+        -re $bad { fail retry-check "panic during retry check" }
+        eof { fail retry-check "qemu exited during retry check" }
+        timeout { fail retry-check "retry check timeout" }
+    }
+    sync_shell "RETRYCHECKOK"
+    exec touch "$gate_out/source.done"
+    wait_host_file "$gate_out/dest.done" 300 dest-done
+    puts stderr "source: certified live migration PASS"
+    catch { exec kill -KILL $spawn_pid }
+    exit 0
+}
+
+if {$role eq "dest"} {
+    set ip $env(R9_IP)
+    set mac $env(R9_MAC)
+    set log $env(R9_CLS_LOG)
+    set gate_out $env(R9_GATE_OUT)
+    spawn $qemu {*}[guest_args "certified-live-$arch-dest-$run_tag" $mac ""]
+    set spawn_pid [exp_pid]
+    if {[info exists env(R9_QEMU_PID_FILE)]} {
+        set pf [open $env(R9_QEMU_PID_FILE) w]; puts $pf $spawn_pid; close $pf
+    }
+    log_file $log
+    wait_boot
+    configure_guest $ip
+    send "$bin_dir/migd --certified-export --config /mesh/migd-dst.cfg --listen 127.0.0.1:18042 --role destination &\r"
+    expect {
+        -re {migd: certified export node role=destination listening=127\.0\.0\.1:18042} { }
+        -re $bad { fail dest-export "panic launching destination export" }
+        eof { fail dest-export "qemu exited launching destination export" }
+        timeout { fail dest-export "destination export launch timeout" }
+    }
+    sync_shell "DSTEXP"
+    send "$bin_dir/migd --serve --live --listen 0.0.0.0:564 --certified-config /mesh/migd-dst.cfg &\r"
+    expect {
+        -re {migd: serving /mnt/mig over 9P2000 on 0\.0\.0\.0:564} { }
+        -re $bad { fail dest-serve "panic launching destination migd" }
+        eof { fail dest-serve "qemu exited launching destination migd" }
+        timeout { fail dest-serve "destination migd launch timeout" }
+    }
+    sync_shell "DSTSERVE"
+    exec touch "$gate_out/dest.ready"
+    wait_host_file "$gate_out/source.migrated" 360 source-migrated
+    send "$bin_dir/migwork certified --control 127.0.0.1:18042 --mode dest\r"
+    expect {
+        -re {certified-workload: post rw_fid=[0-9]+ ro_fid=[0-9]+ content_ok=true ro_ok=true write_ok=true stream_ok=true leases=[0-9]+ lease_gens=[0-9:,]+ used_fids=[0-9]+ quota_bytes=[0-9]+ quota_ops=[0-9]+ replay_hwm=[0-9]+ migrated_quota_bytes=[0-9]+ migrated_quota_ops=[0-9]+ migrated_replay_hwm=[0-9]+ session_version=[0-9]+ unrelated_revokes=0} { }
+        -re {certified-workload: post [^\r\n]+[\r\n]} { fail dest-workload "destination continuity failed: $expect_out(0,string)" }
+        -re $bad { fail dest-workload "panic in destination workload" }
+        eof { fail dest-workload "qemu exited in destination workload" }
+        timeout { fail dest-workload "destination workload timeout" }
+    }
+    sync_shell "DSTWL"
+    exec touch "$gate_out/dest.done"
+    puts stderr "destination: certified live migration PASS"
+    catch { exec kill -KILL $spawn_pid }
+    exit 0
+}
+
+puts stderr "certified-live-swap: unknown R9_CLS_ROLE=$role"
+exit 2

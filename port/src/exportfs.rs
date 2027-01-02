@@ -1497,6 +1497,14 @@ pub trait ExportVfs {
     fn volatility(&self, _qid: &Qid) -> VolatilityClass {
         VolatilityClass::Immutable
     }
+    /// Opaque backend state snapshot for certified migration adoption.
+    fn migration_snapshot(&self) -> Option<Vec<u8>> {
+        None
+    }
+    /// Restore an opaque backend state snapshot on a fresh destination.
+    fn migration_restore(&mut self, _blob: &[u8]) -> core::result::Result<(), &'static str> {
+        Err("exportfs: migration restore unsupported")
+    }
     /// Optional explicit page-manifest capability.  `None` is the default so
     /// mutable/legacy exports never become content-addressed by volatility.
     fn page_manifest_capability(&self) -> Option<&dyn PageManifestCapability> {
@@ -1982,6 +1990,89 @@ impl ExportVfs for SimpleVfs {
         }
         Ok(())
     }
+    fn migration_snapshot(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"R9SVFS1\0");
+        out.extend_from_slice(&self.next_path.to_le_bytes());
+        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for (name, (qid, bytes)) in &self.entries {
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(&qid.path.to_le_bytes());
+            out.extend_from_slice(&qid.vers.to_le_bytes());
+            out.push(qid.typ);
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        out.extend_from_slice(&(self.formats.len() as u32).to_le_bytes());
+        for (path, format) in &self.formats {
+            out.extend_from_slice(&path.to_le_bytes());
+            let (binary, version) = match format {
+                OpenFormat::Ascii => (0u8, 0u16),
+                OpenFormat::Binary { version } => (1u8, *version),
+            };
+            out.push(binary);
+            out.extend_from_slice(&version.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.volatility.len() as u32).to_le_bytes());
+        for (path, class) in &self.volatility {
+            out.extend_from_slice(&path.to_le_bytes());
+            out.push(class.as_byte());
+        }
+        Some(out)
+    }
+
+    fn migration_restore(&mut self, blob: &[u8]) -> core::result::Result<(), &'static str> {
+        fn take<'a>(raw: &'a [u8], at: &mut usize, n: usize) -> core::result::Result<&'a [u8], &'static str> {
+            if at.checked_add(n).is_none_or(|end| end > raw.len()) {
+                return Err("simple vfs snapshot truncated");
+            }
+            let out = &raw[*at..*at + n];
+            *at += n;
+            Ok(out)
+        }
+        let mut at = 0usize;
+        if take(blob, &mut at, 8)? != b"R9SVFS1\0" {
+            return Err("simple vfs snapshot magic");
+        }
+        let next_path = u64::from_le_bytes(take(blob, &mut at, 8)?.try_into().unwrap());
+        let n = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap()) as usize;
+        let mut entries = BTreeMap::new();
+        for _ in 0..n {
+            let name_len = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap()) as usize;
+            let name = take(blob, &mut at, name_len)?.to_vec();
+            let path = u64::from_le_bytes(take(blob, &mut at, 8)?.try_into().unwrap());
+            let vers = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+            let typ = take(blob, &mut at, 1)?[0];
+            let len = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap()) as usize;
+            let bytes = take(blob, &mut at, len)?.to_vec();
+            entries.insert(name, (Qid { path, vers, typ }, bytes));
+        }
+        let fn_ = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap()) as usize;
+        let mut formats = BTreeMap::new();
+        for _ in 0..fn_ {
+            let path = u64::from_le_bytes(take(blob, &mut at, 8)?.try_into().unwrap());
+            let binary = take(blob, &mut at, 1)?[0] != 0;
+            let version = u16::from_le_bytes(take(blob, &mut at, 2)?.try_into().unwrap());
+            formats.insert(path, if binary { OpenFormat::Binary { version } } else { OpenFormat::Ascii });
+        }
+        let vn = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap()) as usize;
+        let mut volatility = BTreeMap::new();
+        for _ in 0..vn {
+            let path = u64::from_le_bytes(take(blob, &mut at, 8)?.try_into().unwrap());
+            let class = VolatilityClass::from_byte(take(blob, &mut at, 1)?[0])?;
+            volatility.insert(path, class);
+        }
+        if at != blob.len() {
+            return Err("simple vfs snapshot trailing bytes");
+        }
+        self.entries = entries;
+        self.next_path = next_path;
+        self.formats = formats;
+        self.volatility = volatility;
+        Ok(())
+    }
+
 }
 
 mod segments;
@@ -2225,6 +2316,8 @@ impl ServerBootstrapDriver {
                         reclaim_certificates: None,
                         reclaim_epoch: self.epoch,
                         reclaim_handoff_key: [0u8; 32],
+                        migration_expected_src: None,
+                        migration_expected_dst: None,
                         negotiated_features: self.negotiated_features,
                         datagram_mesh: self.datagram_mesh,
                         open_formats: BTreeMap::new(),
@@ -2394,6 +2487,8 @@ pub struct ExportSession {
     reclaim_certificates: Option<ReclaimCertificates>,
     reclaim_epoch: u16,
     reclaim_handoff_key: [u8; 32],
+    migration_expected_src: Option<([u8; 16], u64)>,
+    migration_expected_dst: Option<([u8; 16], u64)>,
     negotiated_features: FeatureMask,
     /// Whether the session transport explicitly selected datagram semantics.
     datagram_mesh: bool,
@@ -2672,6 +2767,16 @@ impl ExportSession {
         if installed.encode() != ticket.encode() {
             return Err("migration ticket mismatch");
         }
+        if let Some((node, incarnation)) = self.migration_expected_src
+            && (ticket.src_node_id != node || ticket.src_node_incarnation != incarnation)
+        {
+            return Err("migration ticket source node/incarnation mismatch");
+        }
+        if let Some((node, incarnation)) = self.migration_expected_dst
+            && (ticket.dst_node_id != node || ticket.dst_node_incarnation != incarnation)
+        {
+            return Err("migration ticket destination node/incarnation mismatch");
+        }
         let manifest = self.migration_manifest();
         let caller = self.reclaim_caller_ctx();
         let inputs = MigrationTicketInputs {
@@ -2828,6 +2933,307 @@ impl ExportSession {
         self.note_state_change();
         let restored: Vec<u32> = self.fid_meta.keys().copied().collect();
         for fid in restored {
+            self.notify_fid_metadata(fid);
+        }
+        Ok(())
+    }
+
+    /// Serialize this committed source session plus its VFS snapshot for a
+    /// fresh destination session.  Used by the production certified
+    /// migration authority after quorum Commit; never carries raw capability
+    /// or Noise key material.
+    pub fn export_adoption_blob(&mut self, vfs: &dyn ExportVfs) -> core::result::Result<Vec<u8>, &'static str> {
+        if self.migration_lifecycle != MigrationLifecycle::Committed {
+            return Err("migration source is not committed");
+        }
+        let vfs_blob = vfs.migration_snapshot().ok_or("migration VFS snapshot unsupported")?;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"R9MADOPT1\0");
+        out.extend_from_slice(&self.export_id);
+        out.extend_from_slice(&self.logical_session_id);
+        out.extend_from_slice(&self.session_version.to_le_bytes());
+        out.extend_from_slice(&(self.fid_meta.len() as u32).to_le_bytes());
+        for (fid, meta) in &self.fid_meta {
+            out.extend_from_slice(&fid.to_le_bytes());
+            out.extend_from_slice(&(meta.path.len() as u32).to_le_bytes());
+            out.extend_from_slice(&meta.path);
+            out.push(u8::from(meta.opened));
+            out.push(meta.open_mode);
+            out.push(meta.lease_mode);
+            out.extend_from_slice(&meta.lease_generation.to_le_bytes());
+            out.extend_from_slice(&meta.handle.to_wire());
+            out.push(meta.volatility.as_byte());
+            out.extend_from_slice(&meta.qid.path.to_le_bytes());
+            out.extend_from_slice(&meta.qid.vers.to_le_bytes());
+            out.push(meta.qid.typ);
+            out.extend_from_slice(&meta.object_id.dev.to_le_bytes());
+            out.extend_from_slice(&meta.object_id.devno.to_le_bytes());
+            out.extend_from_slice(&meta.object_id.qid_path.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.streams.streams.len() as u32).to_le_bytes());
+        for (stream_id, stream) in &self.streams.streams {
+            out.extend_from_slice(&stream_id.to_le_bytes());
+            out.extend_from_slice(&stream.qid.path.to_le_bytes());
+            out.extend_from_slice(&stream.qid.vers.to_le_bytes());
+            out.push(stream.qid.typ);
+            match stream.fid {
+                Some(fid) => { out.push(1); out.extend_from_slice(&fid.to_le_bytes()); }
+                None => { out.push(0); out.extend_from_slice(&0u32.to_le_bytes()); }
+            }
+            match stream.object {
+                Some(object) => {
+                    out.push(1);
+                    out.extend_from_slice(&object.dev.to_le_bytes());
+                    out.extend_from_slice(&object.devno.to_le_bytes());
+                    out.extend_from_slice(&object.qid_path.to_le_bytes());
+                }
+                None => {
+                    out.push(0);
+                    out.extend_from_slice(&[0u8; 16]);
+                }
+            }
+            out.push(u8::from(stream.readable));
+            out.push(u8::from(stream.writable));
+            out.extend_from_slice(&stream.credit.to_le_bytes());
+            out.extend_from_slice(&stream.committed.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.leases.len() as u32).to_le_bytes());
+        for (object, lease) in &self.leases {
+            out.extend_from_slice(&object.dev.to_le_bytes());
+            out.extend_from_slice(&object.devno.to_le_bytes());
+            out.extend_from_slice(&object.qid_path.to_le_bytes());
+            out.extend_from_slice(&lease.generation.to_le_bytes());
+            match lease.exclusive {
+                Some(id) => { out.push(1); out.extend_from_slice(&id.to_le_bytes()); }
+                None => { out.push(0); out.extend_from_slice(&0u32.to_le_bytes()); }
+            }
+            let sharers: Vec<u32> = lease.sharers.iter().collect();
+            out.extend_from_slice(&(sharers.len() as u32).to_le_bytes());
+            for id in sharers { out.extend_from_slice(&id.to_le_bytes()); }
+            out.extend_from_slice(&(lease.pins.len() as u32).to_le_bytes());
+            for (id, pins) in &lease.pins {
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&pins.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&(self.open_formats.len() as u32).to_le_bytes());
+        for (fid, format) in &self.open_formats {
+            out.extend_from_slice(&fid.to_le_bytes());
+            match format {
+                OpenFormat::Ascii => { out.push(0); out.extend_from_slice(&0u16.to_le_bytes()); }
+                OpenFormat::Binary { version } => { out.push(1); out.extend_from_slice(&version.to_le_bytes()); }
+            }
+        }
+        let records = self.operation_io.records().unwrap_or_default();
+        out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        for record in &records {
+            out.extend_from_slice(&(record.len() as u32).to_le_bytes());
+            out.extend_from_slice(record);
+        }
+        out.extend_from_slice(&(vfs_blob.len() as u32).to_le_bytes());
+        out.extend_from_slice(&vfs_blob);
+        Ok(out)
+    }
+
+    /// Adopt a committed source adoption blob into this fresh destination
+    /// session.  The destination keeps its own authenticated binding and VFS
+    /// handle, and receives the exact FID/stream/lease/journal state without
+    /// another session-version bump.
+    pub fn adopt_adoption_blob(
+        &mut self,
+        blob: &[u8],
+        vfs: &mut dyn ExportVfs,
+    ) -> core::result::Result<(), &'static str> {
+        if self.certified.is_none() {
+            return Err("destination session is not certified");
+        }
+        if !self.fids.is_empty()
+            || !self.fid_meta.is_empty()
+            || !self.fid_generations.is_empty()
+            || !self.leases.is_empty()
+            || !self.open_formats.is_empty()
+            || !self.streams.streams.is_empty()
+        {
+            return Err("exportfs: destination session state already populated");
+        }
+        fn take<'a>(raw: &'a [u8], at: &mut usize, n: usize) -> core::result::Result<&'a [u8], &'static str> {
+            if at.checked_add(n).is_none_or(|end| end > raw.len()) {
+                return Err("migration adoption blob truncated");
+            }
+            let out = &raw[*at..*at + n];
+            *at += n;
+            Ok(out)
+        }
+        let mut at = 0usize;
+        let magic: &[u8] = b"R9MADOPT1\0";
+        if take(blob, &mut at, magic.len())? != magic {
+            return Err("migration adoption blob magic");
+        }
+        let mut export_id = [0u8; 16];
+        export_id.copy_from_slice(take(blob, &mut at, 16)?);
+        let mut logical_session_id = [0u8; 16];
+        logical_session_id.copy_from_slice(take(blob, &mut at, 16)?);
+        let session_version = u64::from_le_bytes(take(blob, &mut at, 8)?.try_into().unwrap());
+        let fid_count = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap()) as usize;
+        if fid_count > 1_000_000 { return Err("migration adoption fids"); }
+        let verified_policy_seq = self.verified_identity.as_ref().map(|v| v.policy_seq).unwrap_or(0);
+        let principal_uid = self.principal_uid;
+        let client_id = self.client_id;
+        let mut fids = BTreeMap::new();
+        let mut fid_meta = BTreeMap::new();
+        for _ in 0..fid_count {
+            let fid = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+            let path_len = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap()) as usize;
+            let path = take(blob, &mut at, path_len)?.to_vec();
+            let opened = take(blob, &mut at, 1)?[0] != 0;
+            let open_mode = take(blob, &mut at, 1)?[0];
+            let lease_mode = take(blob, &mut at, 1)?[0];
+            let lease_generation = u64::from_le_bytes(take(blob, &mut at, 8)?.try_into().unwrap());
+            let handle_bytes: [u8; 8] = take(blob, &mut at, 8)?.try_into().unwrap();
+            let handle = StatefulHandle::from_wire(&handle_bytes).map_err(|_| "migration adoption handle")?;
+            let volatility = VolatilityClass::from_byte(take(blob, &mut at, 1)?[0])?;
+            let qid_path = u64::from_le_bytes(take(blob, &mut at, 8)?.try_into().unwrap());
+            let qid_vers = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+            let qid_typ = take(blob, &mut at, 1)?[0];
+            let dev = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+            let devno = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+            let object_qid = u64::from_le_bytes(take(blob, &mut at, 8)?.try_into().unwrap());
+            let qid = Qid { path: qid_path, vers: qid_vers, typ: qid_typ };
+            let object_id = ExportObjectId { dev, devno, qid_path: object_qid };
+            fids.insert(fid, qid);
+            fid_meta.insert(fid, FidMeta {
+                path,
+                scope_id: 0,
+                open_req_perms: PermMask::ALL_V1,
+                validated_policy_seq: verified_policy_seq,
+                validated_perms: PermMask::ALL_V1,
+                validated_quota_id: None,
+                opened,
+                open_mode,
+                principal_uid,
+                verified_identity: self.verified_identity.clone(),
+                anonymous_child: None,
+                owner_client_id: client_id,
+                qid,
+                object_id,
+                volatility,
+                lease_mode,
+                lease_generation,
+                handle,
+                quota_fid_token: None,
+                quota_domain_fid: None,
+            });
+        }
+        let stream_count = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap()) as usize;
+        if stream_count > 1_000_000 { return Err("migration adoption streams"); }
+        let mut streams = BTreeMap::new();
+        for _ in 0..stream_count {
+            let stream_id = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+            let qid_path = u64::from_le_bytes(take(blob, &mut at, 8)?.try_into().unwrap());
+            let qid_vers = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+            let qid_typ = take(blob, &mut at, 1)?[0];
+            let has_fid = take(blob, &mut at, 1)?[0] != 0;
+            let fid = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+            let has_object = take(blob, &mut at, 1)?[0] != 0;
+            let dev = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+            let devno = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+            let object_qid = u64::from_le_bytes(take(blob, &mut at, 8)?.try_into().unwrap());
+            let readable = take(blob, &mut at, 1)?[0] != 0;
+            let writable = take(blob, &mut at, 1)?[0] != 0;
+            let credit = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+            let committed = u64::from_le_bytes(take(blob, &mut at, 8)?.try_into().unwrap());
+            streams.insert(stream_id, StreamState {
+                qid: Qid { path: qid_path, vers: qid_vers, typ: qid_typ },
+                fid: has_fid.then_some(fid),
+                object: has_object.then_some(ExportObjectId { dev, devno, qid_path: object_qid }),
+                readable,
+                writable,
+                credit,
+                committed,
+            });
+        }
+        let lease_count = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap()) as usize;
+        if lease_count > 1_000_000 { return Err("migration adoption leases"); }
+        let mut leases = BTreeMap::new();
+        for _ in 0..lease_count {
+            let dev = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+            let devno = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+            let qid_path = u64::from_le_bytes(take(blob, &mut at, 8)?.try_into().unwrap());
+            let generation = u64::from_le_bytes(take(blob, &mut at, 8)?.try_into().unwrap());
+            let has_exclusive = take(blob, &mut at, 1)?[0] != 0;
+            let _exclusive = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+            let n_sharers = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap()) as usize;
+            let mut sharers = ClientSet::new();
+            for _ in 0..n_sharers {
+                let id = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+                if id == client_id || n_sharers > 0 {
+                    sharers.insert(client_id);
+                }
+            }
+            let n_pins = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap()) as usize;
+            let mut pins = BTreeMap::new();
+            for _ in 0..n_pins {
+                let id = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+                let count = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+                let _ = id;
+                pins.insert(client_id, count);
+            }
+            leases.insert(
+                ExportObjectId { dev, devno, qid_path },
+                SessionLease {
+                    generation,
+                    exclusive: has_exclusive.then_some(client_id),
+                    sharers,
+                    pins,
+                },
+            );
+        }
+        let format_count = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap()) as usize;
+        if format_count > 1_000_000 { return Err("migration adoption formats"); }
+        let mut open_formats = BTreeMap::new();
+        for _ in 0..format_count {
+            let fid = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap());
+            let binary = take(blob, &mut at, 1)?[0] != 0;
+            let version = u16::from_le_bytes(take(blob, &mut at, 2)?.try_into().unwrap());
+            open_formats.insert(fid, if binary { OpenFormat::Binary { version } } else { OpenFormat::Ascii });
+        }
+        let record_count = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap()) as usize;
+        if record_count > 1_000_000 { return Err("migration adoption journal"); }
+        let mut records = Vec::with_capacity(record_count);
+        for _ in 0..record_count {
+            let len = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap()) as usize;
+            records.push(take(blob, &mut at, len)?.to_vec());
+        }
+        let vfs_len = u32::from_le_bytes(take(blob, &mut at, 4)?.try_into().unwrap()) as usize;
+        let vfs_blob = take(blob, &mut at, vfs_len)?;
+        if at != blob.len() { return Err("migration adoption trailing bytes"); }
+        let journal = if records.is_empty() {
+            OperationJournal::new()
+        } else {
+            OperationJournal::replay(&records)?
+        };
+        vfs.migration_restore(vfs_blob)?;
+        self.export_id = export_id;
+        self.logical_session_id = logical_session_id;
+        self.session_version = session_version;
+        self.fids = fids;
+        self.fid_meta = fid_meta;
+        self.fid_generations = BTreeMap::new();
+        self.streams.streams = streams;
+        self.streams.ceiling = self.msize.min(self.streams.base_ceiling);
+        self.leases = leases;
+        self.open_formats = open_formats;
+        self.operation_journal = journal;
+        self.operation_io = alloc::boxed::Box::new(MemoryJournalIo { records, ..Default::default() });
+        self.deferred.clear();
+        self.migration_lifecycle = MigrationLifecycle::Active;
+        self.migration_ticket = None;
+        self.migration_committed_live_swap = None;
+        self.migration_rollback = None;
+        self.migration_dst_client_id = None;
+        self.resume_selector = None;
+        self.note_state_change();
+        for fid in self.fid_meta.keys().copied().collect::<Vec<_>>() {
             self.notify_fid_metadata(fid);
         }
         Ok(())
@@ -4710,6 +5116,21 @@ impl ExportSession {
         self.reclaim_handoff_key = key;
     }
 
+    /// Bind the authenticated serving-node incarnations expected by a
+    /// migration ticket.  Production certified exports set both endpoints so
+    /// a wrong-node or wrong-incarnation ticket is refused before effects.
+    #[doc(hidden)]
+    pub fn set_expected_migration_nodes(
+        &mut self,
+        src_node: [u8; 16],
+        src_incarnation: u64,
+        dst_node: [u8; 16],
+        dst_incarnation: u64,
+    ) {
+        self.migration_expected_src = Some((src_node, src_incarnation));
+        self.migration_expected_dst = Some((dst_node, dst_incarnation));
+    }
+
     /// The server-assigned handle a client fid resolves to.
     #[doc(hidden)]
     pub fn fid_handle(&self, fid: u32) -> Option<StatefulHandle> {
@@ -5852,44 +6273,34 @@ impl ExportSession {
         Ok(alloc::vec![frame])
     }
 
-    fn handle_certified_live_swap(
+    /// Authoritative certified LIVE_SWAP batch application without the sealed
+    /// wire wrapper.  The caller must present the exact canonical ticket and
+    /// request body; every validation/duplicate/rollback rule is identical to
+    /// the sealed path.  Used by the local production migration authority and
+    /// by `handle_certified_live_swap`.
+    pub fn apply_certified_migration_batch(
         &mut self,
+        ticket: &r9_domstate::record::MigrationRecord,
         body: &[u8],
-        ticket_bytes: Option<&[u8; tlv::LEN_MIGRATION_TICKET]>,
-        tag: u16,
-        handle: [u8; 8],
         now: u64,
-        handoff_key: &[u8; 32],
-    ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
-        use r9_domstate::record::{MigrationRecord, live_swap_request_fingerprint};
+    ) -> core::result::Result<Vec<u8>, &'static str> {
+        use r9_domstate::record::live_swap_request_fingerprint;
         if self.certified.is_none() {
-            return Err(MntAuthError::Protocol);
+            return Err("certified migration requires a certified export session");
         }
-        let Some(ticket_raw) = ticket_bytes else {
-            return Err(MntAuthError::Protocol);
-        };
-        let ticket = MigrationRecord::decode(ticket_raw).map_err(|_| MntAuthError::Protocol)?;
+        ticket.validate_canonical().map_err(|_| "migration ticket malformed")?;
         let fingerprint = live_swap_request_fingerprint(body);
-        // Duplicate LIVE_SWAP delivery returns the stored semantic reply and
-        // never applies the transfer twice; same ticket with different bytes
-        // is a conflict with zero effect.
         if let Some((migration_id, stored_fingerprint, stored_reply)) =
             &self.migration_committed_live_swap
         {
             if *migration_id == ticket.migration_id {
                 if *stored_fingerprint != fingerprint {
-                    return Err(MntAuthError::Protocol);
+                    return Err("migration ticket request fingerprint mismatch");
                 }
-                let frame = self
-                    .session
-                    .seal(wire::RRECLAIM, tag, handle, &Exts::default(), stored_reply, now)
-                    .map_err(|_| MntAuthError::Protocol)?;
-                return Ok(alloc::vec![frame]);
+                return Ok(stored_reply.clone());
             }
         }
-        let validated = self
-            .validate_migration_ticket(&ticket, body, now)
-            .map_err(|_| MntAuthError::Protocol)?;
+        let validated = self.validate_migration_ticket(ticket, body, now)?;
         let caller = self.reclaim_caller_ctx();
         let rollback = MigrationLocalRollback {
             fid_meta: self.fid_meta.clone(),
@@ -5897,13 +6308,13 @@ impl ExportSession {
             leases: self.leases.clone(),
             open_formats: self.open_formats.clone(),
         };
+        let handoff_key = self.reclaim_handoff_key;
         let reply_body = {
             let mut store = SessionReclaimStore { session: self, caller };
-            process_certified_live_swap_batch(body, handoff_key, &validated, &mut store)
-                .map_err(|_| MntAuthError::Protocol)?
+            process_certified_live_swap_batch(body, &handoff_key, &validated, &mut store)?
         };
         let reply_hdr = crate::migration_wire::RreclaimBatchHdr::decode(&reply_body)
-            .map_err(|_| MntAuthError::Protocol)?;
+            .map_err(|_| "malformed Rreclaim reply")?;
         if reply_hdr.status == crate::migration_wire::RECLAIM_STATUS_COMMITTED {
             self.migration_dst_client_id = Some(caller.dst_client_id);
             self.migration_rollback = Some(rollback);
@@ -5911,6 +6322,26 @@ impl ExportSession {
                 Some((ticket.migration_id, fingerprint, reply_body.clone()));
             self.migration_lifecycle = MigrationLifecycle::Fenced;
         }
+        Ok(reply_body)
+    }
+
+    fn handle_certified_live_swap(
+        &mut self,
+        body: &[u8],
+        ticket_bytes: Option<&[u8; tlv::LEN_MIGRATION_TICKET]>,
+        tag: u16,
+        handle: [u8; 8],
+        now: u64,
+        _handoff_key: &[u8; 32],
+    ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        use r9_domstate::record::MigrationRecord;
+        let Some(ticket_raw) = ticket_bytes else {
+            return Err(MntAuthError::Protocol);
+        };
+        let ticket = MigrationRecord::decode(ticket_raw).map_err(|_| MntAuthError::Protocol)?;
+        let reply_body = self
+            .apply_certified_migration_batch(&ticket, body, now)
+            .map_err(|_| MntAuthError::Protocol)?;
         let frame = self
             .session
             .seal(wire::RRECLAIM, tag, handle, &Exts::default(), &reply_body, now)

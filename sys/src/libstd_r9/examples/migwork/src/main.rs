@@ -3,7 +3,8 @@
 
 use std::cell::Cell;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -311,8 +312,41 @@ fn parse_u64(value: &str, flag: &str) -> Result<u64, String> {
     value.parse::<u64>().map_err(|_| format!("invalid value for {flag}: {value}"))
 }
 
+fn run_certified(control: &str, mode: &str, sink: &mut impl Write) -> Result<(), String> {
+    let mut stream = TcpStream::connect(control).map_err(|e| format!("connect {control}: {e}"))?;
+    let timeout = Some(Duration::from_secs(60));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let command = match mode {
+        "source" => "WORKLOAD-SOURCE",
+        "dest" => "WORKLOAD-DEST",
+        "old-write" => "OLD-WRITE-REFUSED",
+        "retry" => "RETRY-CHECK",
+        other => return Err(format!("certified mode: unknown {other}")),
+    };
+    stream
+        .write_all(command.as_bytes())
+        .and_then(|()| stream.write_all(b"\n"))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("control write: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    reader.read_line(&mut reply).map_err(|e| format!("control read: {e}"))?;
+    let reply = reply.trim();
+    if let Some(body) = reply.strip_prefix("OK") {
+        let line = format!("{}
+", body.trim());
+        write_flush(sink, line.as_bytes(), "stdout")?;
+        Ok(())
+    } else if let Some(err) = reply.strip_prefix("ERR") {
+        Err(err.trim().to_string())
+    } else {
+        Err(format!("malformed certified control reply: {reply:?}"))
+    }
+}
+
 fn usage() -> String {
-    "usage: migwork <compute|threads|nsfd> [--ticks N] [--delay-ms MS] [--out PATH] [--work-dir DIR]"
+    "usage: migwork <compute|threads|nsfd|certified> [--ticks N] [--delay-ms MS] [--out PATH] [--work-dir DIR] [--control HOST:PORT] [--mode source|dest|old-write|retry]"
         .to_string()
 }
 
@@ -323,11 +357,14 @@ fn real_main(args: &[String]) -> Result<(), String> {
     let mut ticks = match mode.as_str() {
         "compute" => 40,
         "threads" | "nsfd" => 30,
+        "certified" => 0,
         other => return Err(format!("unknown mode: {other}\n{}", usage())),
     };
     let mut delay_ms = 150u64;
     let mut out: Option<PathBuf> = None;
     let mut work_dir = PathBuf::from("/tmp/migwork-ns");
+    let mut control: Option<String> = None;
+    let mut cert_mode = "source".to_string();
     let mut index = 0usize;
     while index < rest.len() {
         let flag = rest[index].as_str();
@@ -339,6 +376,8 @@ fn real_main(args: &[String]) -> Result<(), String> {
             "--delay-ms" => delay_ms = parse_u64(value, flag)?,
             "--out" if mode == "compute" => out = Some(PathBuf::from(value)),
             "--work-dir" if mode == "nsfd" => work_dir = PathBuf::from(value),
+            "--control" if mode == "certified" => control = Some(value.to_string()),
+            "--mode" if mode == "certified" => cert_mode = value.to_string(),
             _ => return Err(format!("unknown argument for {mode}: {flag}")),
         }
     }
@@ -348,6 +387,10 @@ fn real_main(args: &[String]) -> Result<(), String> {
         "compute" => run_compute(ticks, delay_ms, out.as_deref(), &mut sink),
         "threads" => run_threads(ticks, delay_ms, &mut sink),
         "nsfd" => run_nsfd(ticks, delay_ms, &work_dir, &mut sink),
+        "certified" => {
+            let control = control.ok_or("certified mode needs --control HOST:PORT")?;
+            run_certified(&control, &cert_mode, &mut sink)
+        }
         _ => unreachable!(),
     }
 }

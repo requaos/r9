@@ -106,3 +106,30 @@ gate) passed twice consecutively from the clean checkout at `4adb09b1`
   `return ... ok=true err=domain quota: invalid`.
 
 `DIST-17`/`DIST-19` remain unticked until `06-24` closure.
+
+
+## Plan 06-25 certified LIVE_SWAP closure x86_64 KVM handoff (2027-01-02)
+
+The plan 06-25 live venue commands are:
+
+    R9_ACCEL=kvm R9_GATE_OUT=/tmp/r9-cls-x1 nix run .#boot-r9-certified-live-swap-x64
+    R9_ACCEL=kvm R9_GATE_OUT=/tmp/r9-cls-x2 nix run .#boot-r9-certified-live-swap-x64
+
+Current host: `aarch64-darwin` (Apple M5 Max, `Darwin ... arm64`), with no
+`/dev/kvm` device. The fresh attempts `R9_ACCEL=kvm R9_GATE_OUT=/tmp/r9-cls-x1 nix run
+.#boot-r9-certified-live-swap-x64` (and `x2`) both exited 1 before the script
+because the flake exposes the x64 app only for `x86_64-linux`:
+`error: flake 'git+file:///Users/neilskinner/code/r9-06-25-closure' does not
+provide attribute 'apps.aarch64-darwin.boot-r9-certified-live-swap-x64' ...`
+(and `ls: cannot access '/dev/kvm': No such file or directory`). Full output
+is retained in
+`/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/v25-x64.txt`.
+The script itself also refuses `R9_ACCEL=kvm` when `/dev/kvm` is absent; no TCG
+or historical run is substituted. The script mirrors the aarch64 five-guest
+fixture (three durable-disk domstate replicas, source/destination userland
+`migd --certified-export` serving nodes, fresh domstate + mesh fixture stage,
+`--config` production certified migration, refusal/rollback/retry markers and
+old-source refusal), and requires a native x86_64 Linux `/dev/kvm` venue.
+Because the required x86_64 KVM runs could not execute on the current host,
+`DIST-20` remains open; records are in `06-25-SUMMARY.md` and
+`06-OWNER-STOP-6.md`.

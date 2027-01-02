@@ -6,7 +6,15 @@
 use std::net::TcpListener;
 use std::process::ExitCode;
 
-use migd::engine::{MigTarget, MigrationConfig, migrate};
+use migd::certified::{
+    CertifiedAuthority, CertifiedConfig, RemoteAuthoritativeExport, RemoteDestination,
+    StdQuotaLinkFactory,
+};
+use r9_domstate::client::ServiceTransport;
+use r9_domstate::record::{
+    Id, Owner, ReplyStatus, ServiceCommand, ServiceReply, ServiceRequest,
+};
+use migd::engine::{MigTarget, MigrationConfig, migrate, migrate_ticketed};
 use migd::os_backend::{OsSource, OsTarget, RemoteTarget, local_arch};
 use migd::sim::SimTarget;
 use migd::vfs::MigFs;
@@ -19,8 +27,10 @@ mod live;
 fn usage() {
     eprintln!(
         "usage:
-  migd --serve [--live | --sim] [--listen <addr:port>]
-  migd --migrate <pid> --to <ip:port> [--fail-before-commit]
+  migd --serve [--live | --sim] [--listen <addr:port>] [--certified-config <path>]
+  migd --certified-export --config <path> --listen <addr:port>
+  migd --migrate <pid> --to <ip:port> --config <path> [--fail-before-commit]
+  migd --migrate <pid> --to <ip:port> --legacy [--fail-before-commit]
   migd --send IP:PORT /client-profile          (r9 ARM64 migsum)
   migd --receive IP:PORT /server-profile       (r9 ARM64 migsum)
   migd --version
@@ -76,17 +86,95 @@ fn run_migrate(args: &[String]) -> ExitCode {
         }
     };
     let fail_before_commit = args.iter().any(|a| a == "--fail-before-commit");
+    let legacy = args.iter().any(|a| a == "--legacy");
+    if legacy {
+        println!("MIGD-BACKEND=classic (explicit uncertified compatibility path)");
+        let result = (|| -> Result<migd::MigrationOutcome, String> {
+            let mut source = OsSource::open(pid).map_err(|e| e.to_string())?;
+            let mut target = RemoteTarget::connect(&to).map_err(|e| e.to_string())?;
+            let cfg = MigrationConfig {
+                fail_before_commit,
+                ..MigrationConfig::default()
+            };
+            migrate(&mut source, &mut target, &cfg).map_err(|e| e.to_string())
+        })();
+        return match result {
+            Ok(outcome) => {
+                println!(
+                    "MIGRATED src_pid={pid} dst_pid={} rounds={}",
+                    outcome.target_pid, outcome.rounds
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("migd: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let config_path = match arg_value(args, "--config") {
+        Ok(Some(path)) => Some(path),
+        _ => match arg_value(args, "--certified-config") {
+            Ok(Some(path)) => Some(path),
+            _ => None,
+        },
+    };
+    let Some(config_path) = config_path else {
+        eprintln!(
+            "migd: production --migrate requires --config <certified-serving-config>; use --legacy only for the explicit classic compatibility path"
+        );
+        return ExitCode::FAILURE;
+    };
+    println!("MIGD-BACKEND=certified");
     let result = (|| -> Result<migd::MigrationOutcome, String> {
+        let config = CertifiedConfig::load(&config_path)?;
+        let control = config
+            .source_control
+            .clone()
+            .ok_or("certified config lacks source_control")?;
+        let fixture = config.source_fixture()?;
+        let mut transport = port::quota_transport::DomstateTransport::new(
+            fixture,
+            StdQuotaLinkFactory,
+        );
+        let mut export = RemoteAuthoritativeExport::new(control);
+        let snapshot = migd::certified::AuthoritativeExport::snapshot(&mut export)
+            .map_err(|e| e.to_string())?;
+        snapshot.validate().map_err(|e| e.to_string())?;
+        let scope = config.scope(&snapshot)?;
+        seed_domstate_source(&mut transport, &config, &snapshot)?;
         let mut source = OsSource::open(pid).map_err(|e| e.to_string())?;
-        let mut target = RemoteTarget::connect(&to).map_err(|e| e.to_string())?;
+        source
+            .set_certified_node_id(config.src_node_id)
+            .map_err(|e| e.to_string())?;
+        source.attach_certified_state(snapshot.clone()).map_err(|e| e.to_string())?;
+        let mut target = RemoteTarget::connect(&to)
+            .map_err(|e| e.to_string())?
+            .with_node_id(config.dst_node_id);
         let cfg = MigrationConfig {
             fail_before_commit,
+            export_id: snapshot.export_id,
+            logical_session_id: snapshot.logical_session_id,
+            session_version: snapshot.session_version,
+            handoff_nonce: config.handoff_nonce,
             ..MigrationConfig::default()
         };
-        migrate(&mut source, &mut target, &cfg).map_err(|e| e.to_string())
+        let mut authority = CertifiedAuthority::new(
+            scope,
+            snapshot,
+            Box::new(export),
+            transport,
+            now_unix_ms,
+        )
+        .map_err(|e| e.to_string())?;
+        migrate_ticketed(&mut source, &mut target, &cfg, &mut authority).map_err(|e| e.to_string())
     })();
     match result {
         Ok(outcome) => {
+            println!(
+                "MIGRATED-CERTIFIED src_pid={pid} dst_pid={} rounds={} source_reaped={}",
+                outcome.target_pid, outcome.rounds, outcome.source_reaped
+            );
             println!(
                 "MIGRATED src_pid={pid} dst_pid={} rounds={}",
                 outcome.target_pid, outcome.rounds
@@ -98,6 +186,90 @@ fn run_migrate(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+        .max(1)
+}
+
+fn fixed_id(label: &[u8], seq: u64) -> Id {
+    let mut h = crypto::mac::Blake3::new();
+    h.update(b"r9 migd certified setup\0");
+    h.update(label);
+    h.update(&seq.to_le_bytes());
+    let d = h.finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&d[..16]);
+    if id == [0u8; 16] { id[0] = 1; }
+    id
+}
+
+fn seed_domstate_source(
+    transport: &mut port::quota_transport::DomstateTransport<StdQuotaLinkFactory>,
+    config: &CertifiedConfig,
+    snapshot: &migd::domstate::CertifiedExportSnapshot,
+) -> Result<(), String> {
+    let fixture = config.source_fixture()?;
+    let now = now_unix_ms();
+    let detached = now.saturating_sub(5_000).max(1);
+    let owner = Owner { kind: 1, provider_slot: 0, uid: 1001 };
+    let session = r9_domstate::record::SessionRecord::new_parts(
+        snapshot.export_id,
+        snapshot.logical_session_id,
+        snapshot.session_version,
+        config.domain,
+        *fixture.pin.key.issuer_id.as_bytes(),
+        owner,
+        [0x41; 32],
+        [0x42; 32],
+        config.src_node_id,
+        config.source_incarnation,
+        [0x43; 32],
+        1,
+        detached,
+        1,
+        0,
+        1,
+        b"fid".to_vec(),
+        b"stream".to_vec(),
+        vec![fixed_id(b"reply", 1)],
+        16,
+    )
+    .map_err(|e| format!("detached session: {e:?}"))?;
+    let mutating = [
+        ServiceCommand::DetachedPut { session },
+        ServiceCommand::MeterSnapshot {
+            serving_node_id: config.src_node_id,
+            node_incarnation: config.source_incarnation,
+            policy_seq: snapshot.policy_seq,
+            meter_generation: snapshot.meter_generation,
+            gcra_cursor_rel_ns: 0,
+            gcra_debt_rel_ns: 0,
+            spent_bytes: snapshot.required_bytes,
+            spent_ops: snapshot.required_ops,
+            spent_fids: snapshot.required_fids,
+        },
+    ];
+    let setup_tag = format!("setup:{}:{}", now, snapshot.session_version);
+    for (i, command) in mutating.into_iter().enumerate() {
+        let request = ServiceRequest {
+            request_id: fixed_id(setup_tag.as_bytes(), i as u64 + 1),
+            now_unix_ms: now,
+            command,
+        };
+        let raw = transport
+            .call(None, &request.encode())
+            .map_err(|e| format!("domstate setup transport: {e}"))?;
+        let reply = ServiceReply::decode(&raw).map_err(|e| format!("domstate setup reply: {e:?}"))?;
+        if reply.status != ReplyStatus::Ok {
+            return Err(format!("domstate setup refused: {:?} {:?}", reply.status, String::from_utf8_lossy(&reply.payload)));
+        }
+    }
+    Ok(())
 }
 
 fn serve_loop<T: MigTarget>(listener: TcpListener, mut fs: MigFs<T>) {
@@ -133,6 +305,40 @@ fn main() -> ExitCode {
         println!("migd 0.1.0");
         return ExitCode::SUCCESS;
     }
+    if args.iter().any(|a| a == "--certified-export") {
+        let config_path = match arg_value(&args, "--config") {
+            Ok(Some(path)) => path,
+            _ => {
+                eprintln!("migd: --certified-export needs --config <path>");
+                return ExitCode::FAILURE;
+            }
+        };
+        let listen = match arg_value(&args, "--listen") {
+            Ok(Some(value)) => value,
+            _ => {
+                eprintln!("migd: --certified-export needs --listen <addr:port>");
+                return ExitCode::FAILURE;
+            }
+        };
+        let role = match arg_value(&args, "--role") {
+            Ok(Some(value)) => value,
+            _ => "source".to_string(),
+        };
+        let config = match CertifiedConfig::load(&config_path) {
+            Ok(config) => config,
+            Err(e) => {
+                eprintln!("migd: certified export config: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match migd::export_node::run_export_node(config, &listen, &role) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("migd: certified export: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.iter().any(|a| a == "--migrate" || a.starts_with("--migrate=")) {
         return run_migrate(&args);
     }
@@ -142,6 +348,7 @@ fn main() -> ExitCode {
     }
     let mut listen = DEFAULT_LISTEN.to_string();
     let mut live = cfg!(target_os = "r9");
+    let mut certified_serve_config = None;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--listen" {
@@ -158,6 +365,16 @@ fn main() -> ExitCode {
             live = true;
         } else if args[i] == "--sim" {
             live = false;
+        } else if args[i] == "--certified-config" || args[i] == "--config" {
+            if let Some(value) = args.get(i + 1) {
+                certified_serve_config = Some(value.clone());
+                i += 1;
+            } else {
+                eprintln!("migd: {0} needs a path", args[i]);
+                return ExitCode::FAILURE;
+            }
+        } else if let Some(value) = args[i].strip_prefix("--certified-config=") {
+            certified_serve_config = Some(value.to_string());
         }
         i += 1;
     }
@@ -171,7 +388,22 @@ fn main() -> ExitCode {
     };
     println!("migd: serving /mnt/mig over 9P2000 on {listen}");
     if live {
-        serve_loop(listener, MigFs::new(OsTarget::new(local_arch(), 1_048_576)));
+        let mut target = OsTarget::new(local_arch(), 1_048_576);
+        if let Some(path) = certified_serve_config {
+            let config = match CertifiedConfig::load(&path) {
+                Ok(config) => config,
+                Err(e) => {
+                    eprintln!("migd: certified serve config: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let Some(control) = config.destination_control.clone() else {
+                eprintln!("migd: certified serve config lacks destination_control");
+                return ExitCode::FAILURE;
+            };
+            target.set_certified_destination(Box::new(RemoteDestination::new(control)));
+        }
+        serve_loop(listener, MigFs::new(target));
     } else {
         serve_loop(listener, MigFs::new(SimTarget::new(local_arch(), 1_048_576)));
     }

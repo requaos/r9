@@ -1033,7 +1033,7 @@ mod domstate_migration_tests {
         build_ticket, MigrationTicketInputs, MigrationTransaction, MigratedLeaseState,
         MigratedQuotaState, MigratedReplayState, MigratedSessionState, MigratedStreamState,
     };
-    use migd::engine::{MigrationAuthority, MigrationConfig, migrate_ticketed};
+    use migd::engine::{AbortOutcome, MigrationAuthority, MigrationConfig, migrate_ticketed};
     use r9_domstate::client::ServiceTransport;
     use r9_domstate::record::{
         Id, MigrationRecord, MigrationState, ReplyStatus, ServiceCommand, ServiceReply,
@@ -1262,7 +1262,7 @@ mod domstate_migration_tests {
     #[test]
     fn migration_transaction_retries_return_stored_results_and_reconcile_lost_replies() {
         let record = fixture_record();
-        let mut tx = MigrationTransaction::new([0x31; 16], [0x20; 16], 2, record);
+        let mut tx = MigrationTransaction::new([0x31; 16], [0x20; 16], 2, 1, 1, record);
         let mut service = DedupService::new();
         service.drop_next_reply = true;
         assert!(tx.prepare(&mut service, 1000).is_err(), "lost prepare reply fails retryably");
@@ -1285,7 +1285,7 @@ mod domstate_migration_tests {
         assert!(tx.abort(&mut service, 1000).is_err(), "abort after commit is forbidden");
         assert_eq!(service.effects_abort, 0);
 
-        let mut tx2 = MigrationTransaction::new([0x31; 16], [0x20; 16], 2, fixture_record());
+        let mut tx2 = MigrationTransaction::new([0x31; 16], [0x20; 16], 2, 1, 1, fixture_record());
         let mut service2 = DedupService::new();
         assert_eq!(tx2.prepare(&mut service2, 1000).unwrap().state, MigrationState::Prepared);
         service2.drop_next_reply = true;
@@ -1348,7 +1348,7 @@ mod domstate_migration_tests {
                 issued_unix_ms: 1000,
             })
             .map_err(|e| MigError::Target(e.into()))?;
-            let mut tx = MigrationTransaction::new([0x31; 16], [2; 16], 2, record);
+            let mut tx = MigrationTransaction::new([0x31; 16], [2; 16], 2, 1, 1, record);
             let ticket = tx
                 .prepare(&mut self.service, 1000)
                 .map_err(|e| MigError::Target(e.into()))?;
@@ -1429,11 +1429,14 @@ mod domstate_migration_tests {
             Ok(())
         }
 
-        fn abort(&mut self, _ticket: &MigrationRecord) {
+        fn abort(&mut self, _ticket: Option<&MigrationRecord>, _cfg: &MigrationConfig) -> AbortOutcome {
             self.events.push("abort");
             if let Some(tx) = self.tx.as_mut() {
-                let _ = tx.abort(&mut self.service, 1000);
+                if tx.abort(&mut self.service, 1000).is_ok() {
+                    return AbortOutcome::RolledBack;
+                }
             }
+            AbortOutcome::Indeterminate
         }
     }
 

@@ -22,6 +22,10 @@ use port::proc_mig::MigSegmentsLayout;
 use r9_9p::client::Client;
 use r9_9p::{ORDWR, OREAD, OWRITE};
 
+use crate::domstate::{
+    CertifiedExportSnapshot, MigratedLeaseState, MigratedQuotaState, MigratedReplayState,
+    MigratedStreamState,
+};
 use crate::engine::{
     BeginRequest, DirtyHarvest, MigError, MigSource, MigTarget, ProcSnapshot, SessionState,
     SessionStatus, SourceStats, decode_snapshot_raw, encode_snapshot_raw,
@@ -255,6 +259,9 @@ pub struct OsSource {
     freezes: u64,
     thaws: u64,
     raw_snapshot: Option<Vec<u8>>,
+    certified: Option<CertifiedExportSnapshot>,
+    certified_required: bool,
+    certified_issue: Option<String>,
 }
 
 impl OsSource {
@@ -302,7 +309,41 @@ impl OsSource {
             freezes: 0,
             thaws: 0,
             raw_snapshot: None,
+            certified: None,
+            certified_required: false,
+            certified_issue: None,
         })
+    }
+
+    /// Bind the authenticated source node identity from the serving-node
+    /// credential/config before any certified operation.  No environment or
+    /// host-fact fallback is accepted on this path.
+    pub fn set_certified_node_id(&mut self, node_id: [u8; 16]) -> Result<(), MigError> {
+        if node_id == [0u8; 16] {
+            return Err(MigError::Source("certified source node identity is zero".into()));
+        }
+        self.node_id = node_id;
+        Ok(())
+    }
+
+    /// Attach the authenticated export/session snapshot collected for this
+    /// certified migration.  A production certified source must call this (or
+    /// `open_certified`) so empty/default state can never certify a manifest.
+    pub fn attach_certified_state(&mut self, snapshot: CertifiedExportSnapshot) -> Result<(), MigError> {
+        snapshot.validate().map_err(|e| MigError::Source(e.into()))?;
+        self.certified = Some(snapshot);
+        self.certified_required = true;
+        self.certified_issue = None;
+        Ok(())
+    }
+
+    /// Require an authenticated production snapshot; without one the certified
+    /// migration is refused rather than silently using trait defaults.
+    pub fn require_certified_state(&mut self) {
+        self.certified_required = true;
+        if self.certified.is_none() {
+            self.certified_issue = Some("missing authenticated export snapshot".into());
+        }
     }
 
     fn dir(&self) -> PathBuf {
@@ -466,6 +507,87 @@ impl MigSource for OsSource {
     fn source_stats(&self) -> SourceStats {
         SourceStats { revokes: 0, freezes: self.freezes, thaws: self.thaws, lane_generation: self.generation }
     }
+
+    fn migration_streams(&self) -> Vec<MigratedStreamState> {
+        self.certified.as_ref().map(|s| s.streams.clone()).unwrap_or_default()
+    }
+
+    fn migration_leases(&self, _snapshot: &ProcSnapshot) -> Vec<MigratedLeaseState> {
+        self.certified.as_ref().map(|s| s.leases.clone()).unwrap_or_default()
+    }
+
+    fn migration_quota(&self) -> MigratedQuotaState {
+        self.certified.as_ref().map(|s| s.quota.clone()).unwrap_or_default()
+    }
+
+    fn migration_replay(&self) -> MigratedReplayState {
+        self.certified.as_ref().map(|s| s.replay.clone()).unwrap_or_default()
+    }
+
+    fn certified_state_required(&self) -> bool {
+        self.certified_required
+    }
+
+    fn certified_state_issue(&self) -> Option<String> {
+        self.certified_issue.clone().or_else(|| {
+            if self.certified_required && self.certified.is_none() {
+                Some("missing authenticated export snapshot".into())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn apply_migration_state(
+        &self,
+        manifest: &mut crate::domstate::MigratedSessionState,
+    ) -> Result<(), MigError> {
+        if let Some(snapshot) = &self.certified {
+            manifest.bind_authoritative_export(
+                snapshot.export_manifest_digest,
+                snapshot.required_bytes,
+                snapshot.required_ops,
+                snapshot.required_fids,
+                snapshot.required_streams,
+                snapshot.deferred_tags.clone(),
+            );
+            manifest.adoption_blob = snapshot.adoption_blob.clone();
+        }
+        Ok(())
+    }
+
+    fn migration_entries(&self, snapshot: &ProcSnapshot) -> Result<Vec<ReclaimSwapEntry>, MigError> {
+        if let Some(certified) = &self.certified {
+            let mut fids: Vec<&crate::domstate::MigratedFidState> =
+                certified.fids.iter().filter(|fid| fid.stateful).collect();
+            fids.sort_by_key(|fid| fid.fd);
+            let mut entries = Vec::with_capacity(fids.len());
+            for fid in fids {
+                let handle = port::fid::StatefulHandle::from_wire(&fid.handle)
+                    .map_err(|e| MigError::Source(format!("export fid handle: {e}")))?;
+                let volatility = port::fid::VolatilityClass::from_byte(fid.volatility)
+                    .map_err(|e| MigError::Source(format!("export fid volatility: {e}")))?;
+                let requested_lease_mode = match volatility {
+                    port::fid::VolatilityClass::Leased => {
+                        if matches!(fid.open_mode & 0x03, 1 | 2) { 2 } else { 1 }
+                    }
+                    port::fid::VolatilityClass::Volatile => 0,
+                    port::fid::VolatilityClass::Immutable => {
+                        return Err(MigError::Source("immutable fid cannot migrate".into()));
+                    }
+                };
+                entries.push(ReclaimSwapEntry {
+                    fgrp_fd: fid.fd,
+                    volatility,
+                    requested_lease_mode,
+                    handle,
+                    expected_lease_gen: fid.lease_generation,
+                });
+            }
+            return Ok(entries);
+        }
+        Ok(crate::engine::reclaim_entries(snapshot))
+    }
 }
 
 struct OsSession {
@@ -515,6 +637,7 @@ pub struct OsTarget {
     node_id: [u8; 16],
     next_sid: u32,
     sessions: BTreeMap<u32, OsSession>,
+    certified_destination: Option<Box<dyn crate::certified::CertifiedDestination>>,
 }
 
 impl OsTarget {
@@ -530,7 +653,15 @@ impl OsTarget {
             node_id: runtime_node_id(),
             next_sid: 1,
             sessions: BTreeMap::new(),
+            certified_destination: None,
         }
+    }
+
+    pub fn set_certified_destination(
+        &mut self,
+        destination: Box<dyn crate::certified::CertifiedDestination>,
+    ) {
+        self.certified_destination = Some(destination);
     }
 
     fn session(&self, sid: u32) -> Result<&OsSession, MigError> {
@@ -756,6 +887,33 @@ impl MigTarget for OsTarget {
         })
     }
 
+    fn validate_migration_state(
+        &mut self,
+        sid: u32,
+        state: &crate::domstate::MigratedSessionState,
+        results: &[port::migration_wire::ReclaimSwapResult],
+    ) -> Result<(), MigError> {
+        let Some(destination) = self.certified_destination.as_mut() else {
+            return Err(MigError::Target(
+                "certified destination export is not configured on this target".into(),
+            ));
+        };
+        destination.validate(sid, state, results)
+    }
+
+    fn activate_migration_state(
+        &mut self,
+        sid: u32,
+        state: &crate::domstate::MigratedSessionState,
+    ) -> Result<(), MigError> {
+        let Some(destination) = self.certified_destination.as_mut() else {
+            return Err(MigError::Target(
+                "certified destination export is not configured on this target".into(),
+            ));
+        };
+        destination.activate(sid, state)
+    }
+
     fn commit(&mut self, sid: u32) -> Result<u32, MigError> {
         let (pid, state, snapshot_installed) = {
             let session = self.session(sid)?;
@@ -892,6 +1050,7 @@ pub struct RemoteTarget {
     arch: MigArch,
     free_ram_mb: u64,
     node_id: [u8; 16],
+    node_id_authenticated: bool,
     sessions: BTreeMap<u32, RemoteSession>,
     alloc_error: Option<MigError>,
 }
@@ -919,9 +1078,12 @@ impl RemoteTarget {
         Self::from_stream(stream, arch, free_ram_mb)
     }
 
-    /// Test/session seam to bind the exact authenticated destination NodeId.
+    /// Bind the exact authenticated destination NodeId.  A production
+    /// certified target must use this seam instead of the plain-9P identity
+    /// reply.
     pub fn with_node_id(mut self, node_id: [u8; 16]) -> Self {
         self.node_id = node_id;
+        self.node_id_authenticated = true;
         self
     }
 
@@ -950,6 +1112,7 @@ impl RemoteTarget {
             arch,
             free_ram_mb,
             node_id: runtime_node_id(),
+            node_id_authenticated: false,
             sessions: BTreeMap::new(),
             alloc_error: None,
         })
@@ -1079,9 +1242,10 @@ impl MigTarget for RemoteTarget {
         self.ctl_write(ctl, line.as_bytes())?;
         // Learn the authenticated destination node's identity from the
         // destination daemon rather than assuming a shared hardcoded constant.
-        self.ctl_write(ctl, b"node-id\n")?;
-        let reply = self.read_ctl_reply(ctl)?;
-        if let Some(hex) = reply.trim().strip_prefix("node-id ") {
+        if !self.node_id_authenticated {
+            self.ctl_write(ctl, b"node-id\n")?;
+            let reply = self.read_ctl_reply(ctl)?;
+            if let Some(hex) = reply.trim().strip_prefix("node-id ") {
             let bytes = hex.as_bytes();
             if bytes.len() == 32 {
                 let mut node_id = [0u8; 16];
@@ -1100,6 +1264,7 @@ impl MigTarget for RemoteTarget {
                 if ok && node_id != [0u8; 16] {
                     self.node_id = node_id;
                 }
+            }
             }
         }
         let _ = status;
@@ -1237,6 +1402,41 @@ impl MigTarget for RemoteTarget {
             server_epoch: 1,
             batch_nonce: batch.batch_nonce,
         })
+    }
+
+    fn validate_migration_state(
+        &mut self,
+        sid: u32,
+        state: &crate::domstate::MigratedSessionState,
+        _results: &[port::migration_wire::ReclaimSwapResult],
+    ) -> Result<(), MigError> {
+        let ctl = self.session(sid)?.fids.as_ref().ok_or_else(|| MigError::Target("session not begun".into()))?.ctl;
+        let mut line = b"migrate-validate ".to_vec();
+        push_hex(&mut line, &state.encode());
+        line.push(b'\n');
+        self.ctl_write(ctl, &line)?;
+        let reply = self.read_ctl_reply(ctl)?;
+        if reply.trim() != "validated" {
+            return Err(MigError::Target(format!("destination validation refused: {}", reply.trim())));
+        }
+        Ok(())
+    }
+
+    fn activate_migration_state(
+        &mut self,
+        sid: u32,
+        state: &crate::domstate::MigratedSessionState,
+    ) -> Result<(), MigError> {
+        let ctl = self.session(sid)?.fids.as_ref().ok_or_else(|| MigError::Target("session not begun".into()))?.ctl;
+        let mut line = b"migrate-activate ".to_vec();
+        push_hex(&mut line, &state.encode());
+        line.push(b'\n');
+        self.ctl_write(ctl, &line)?;
+        let reply = self.read_ctl_reply(ctl)?;
+        if reply.trim() != "activated" {
+            return Err(MigError::Target(format!("destination activation refused: {}", reply.trim())));
+        }
+        Ok(())
     }
 
     fn commit(&mut self, sid: u32) -> Result<u32, MigError> {

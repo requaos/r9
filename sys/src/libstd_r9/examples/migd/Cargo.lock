@@ -439,6 +439,7 @@ dependencies = [
  "port",
  "r9-9p",
  "r9-domstate",
+ "r9-rbac",
 ]
 
 [[package]]

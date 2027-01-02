@@ -363,6 +363,20 @@ impl<T: MigTarget> MigFs<T> {
             "status" => {
                 self.session_status_text(sid).unwrap_or_else(|| "state=unknown\n".to_string())
             }
+            "migrate-validate" => {
+                let bytes = parse_hex(attrs.get("state").copied().unwrap_or_else(|| rest.split_whitespace().next().unwrap_or("")))?;
+                let state = crate::domstate::MigratedSessionState::decode(&bytes)
+                    .map_err(|e| format!("migrate-validate: {e}"))?;
+                self.target.validate_migration_state(sid, &state, &[])?;
+                "validated\n".to_string()
+            }
+            "migrate-activate" => {
+                let bytes = parse_hex(attrs.get("state").copied().unwrap_or_else(|| rest.split_whitespace().next().unwrap_or("")))?;
+                let state = crate::domstate::MigratedSessionState::decode(&bytes)
+                    .map_err(|e| format!("migrate-activate: {e}"))?;
+                self.target.activate_migration_state(sid, &state)?;
+                "activated\n".to_string()
+            }
             "node-id" => {
                 let mut hex = String::with_capacity(32);
                 for byte in self.target.node_id() {

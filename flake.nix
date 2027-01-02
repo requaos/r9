@@ -1741,6 +1741,14 @@ EARLY
               export R9_VDE_SWITCH="${pkgs.vde2}/bin/vde_switch"
             '' (bootR9RuntimeInputs ++ [ pkgs.vde2 ])}/bin/boot-r9-domstate-a64";
           };
+          # Plan 06-25 (DIST-20): three-replica certified LIVE_SWAP venue.
+          boot-r9-certified-live-swap-a64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-certified-live-swap-a64" ./nix/gates/certified-live-swap-a64.sh ''
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+              export R9_VDE_SWITCH="${pkgs.vde2}/bin/vde_switch"
+            '' (bootR9RuntimeInputs ++ [ pkgs.vde2 ])}/bin/boot-r9-certified-live-swap-a64";
+          };
           # Plan 06-20 (DIST-17/DIST-19): six-guest two-serving-node quota gate.
           boot-r9-domstate-quota-a64 = {
             type = "app";
@@ -1910,6 +1918,15 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_VDE_SWITCH="${pkgs.vde2}/bin/vde_switch"
             '' (bootR9X64RuntimeInputs ++ [ pkgs.vde2 ])}/bin/boot-r9-domstate-x64";
+          };
+          # Plan 06-25 (DIST-20): three-replica certified LIVE_SWAP venue.
+          boot-r9-certified-live-swap-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-certified-live-swap-x64" ./nix/gates/certified-live-swap-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_VDE_SWITCH="${pkgs.vde2}/bin/vde_switch"
+            '' (bootR9X64RuntimeInputs ++ [ pkgs.vde2 ])}/bin/boot-r9-certified-live-swap-x64";
           };
           # Plan 06-20 (DIST-17/DIST-19): six-guest two-serving-node quota gate.
           boot-r9-domstate-quota-x64 = {

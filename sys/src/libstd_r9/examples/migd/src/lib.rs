@@ -12,7 +12,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod certified;
 pub mod domstate;
+pub mod export_node;
 pub mod engine;
 pub mod os_backend;
 pub mod pager_stage;
@@ -21,9 +23,9 @@ pub mod sim;
 pub mod vfs;
 
 pub use engine::{
-    BeginRequest, DirtyHarvest, GpuPayload, MigError, MigSource, MigTarget, MigrationConfig,
-    MigrationOutcome, ProcSnapshot, SessionState, SessionStatus, SourceStats, ThreadUreg,
-    VmPayload, decode_snapshot_raw, encode_snapshot_raw, migrate,
+    AbortOutcome, BeginRequest, DirtyHarvest, GpuPayload, MigError, MigSource, MigTarget,
+    MigrationConfig, MigrationOutcome, ProcSnapshot, SessionState, SessionStatus, SourceStats,
+    ThreadUreg, VmPayload, decode_snapshot_raw, encode_snapshot_raw, migrate, migrate_ticketed,
 };
 pub use pager_stage::{
     DS_PAGER_SLOTS, DsAeadPager, MAX_PAGES_PER_PACKET, MockAeadPager, PAGE_SIZE, PageSeal,

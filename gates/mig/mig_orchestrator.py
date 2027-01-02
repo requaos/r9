@@ -919,6 +919,158 @@ class Orchestrator:
             self.stop()
 
 
+
+
+CERTIFIED_REQUIRED_STATE = ("streams", "leases", "quota_bytes", "replay_hwm")
+CERTIFIED_REQUIRED_REFUSALS = (
+    "unticketed",
+    "stale",
+    "wrong-node",
+    "wrong-incarnation",
+    "wrong-principal",
+    "wrong-export",
+    "wrong-session",
+    "wrong-version",
+    "wrong-fingerprint",
+    "wrong-high-water",
+    "revoked",
+    "active",
+    "ambiguous",
+    "already-terminal",
+)
+
+
+def certified_gate_assert(evidence):
+    """Return the named failure for one live-certified evidence mutation."""
+    if not evidence.get("ticketed"):
+        raise MigError("certified gate: unticketed_commit")
+    if evidence.get("fence_order") != "before_destination_effect":
+        raise MigError("certified gate: destination_effect_before_source_fence")
+    state = evidence.get("production_state", {})
+    for field in CERTIFIED_REQUIRED_STATE:
+        if not state.get(field):
+            raise MigError(f"certified gate: missing_required_production_state ({field})")
+    refusals = set(evidence.get("refusals", ()))
+    for refusal in CERTIFIED_REQUIRED_REFUSALS:
+        if refusal not in refusals:
+            raise MigError(f"certified gate: missing_authorization_refusal ({refusal})")
+    if evidence.get("used_fids_before") != evidence.get("used_fids_after"):
+        delta = int(evidence.get("used_fids_after", 0)) - int(evidence.get("used_fids_before", 0))
+        name = "used_fid_count_drops" if delta < 0 else "used_fid_count_doubles"
+        raise MigError(f"certified gate: {name}")
+    if evidence.get("unrelated_revokes", 0) != 0:
+        raise MigError("certified gate: unrelated_lease_revoke")
+    if evidence.get("lease_generation_before") != evidence.get("lease_generation_after"):
+        raise MigError("certified gate: lease_generation_changed")
+    if evidence.get("session_version_advances") != 1:
+        raise MigError("certified gate: duplicate_commit_advances_version_twice")
+    if evidence.get("abort_after_commit_thawed"):
+        raise MigError("certified gate: abort_after_commit_thaws")
+    if evidence.get("transport_label") != "certified":
+        raise MigError("certified gate: classic_transport_reported_as_certified")
+    if evidence.get("source_reaped") is not True:
+        raise MigError("certified gate: source_reaped_false_reported_success")
+    if evidence.get("post_commit_rollback"):
+        raise MigError("certified gate: post_commit_failure_rolls_back")
+    return "certified gate: ok"
+
+
+def certified_baseline():
+    return {
+        "ticketed": True,
+        "fence_order": "before_destination_effect",
+        "production_state": {
+            "streams": 1,
+            "leases": 2,
+            "quota_bytes": 4160,
+            "quota_ops": 11,
+            "replay_hwm": 6,
+        },
+        "refusals": list(CERTIFIED_REQUIRED_REFUSALS),
+        "used_fids_before": 3,
+        "used_fids_after": 3,
+        "unrelated_revokes": 0,
+        "lease_generation_before": [11, 11],
+        "lease_generation_after": [11, 11],
+        "session_version_advances": 1,
+        "abort_after_commit_thawed": False,
+        "transport_label": "certified",
+        "source_reaped": True,
+        "post_commit_rollback": False,
+    }
+
+
+def selftest_certified():
+    baseline = certified_baseline()
+    outcome = certified_gate_assert(baseline)
+    if outcome != "certified gate: ok":
+        print(f"mig-orchestrator: FAIL: certified baseline: {outcome}", file=sys.stderr)
+        return 1
+
+    def mutate_unticketed(e):
+        e["ticketed"] = False
+
+    def mutate_fence(e):
+        e["fence_order"] = "destination_before_source_fence"
+
+    def mutate_state(e):
+        e["production_state"]["streams"] = 0
+
+    def mutate_drop(e):
+        e["used_fids_after"] = 2
+
+    def mutate_double(e):
+        e["used_fids_after"] = 6
+
+    def mutate_revoke(e):
+        e["unrelated_revokes"] = 1
+
+    def mutate_version(e):
+        e["session_version_advances"] = 2
+
+    def mutate_abort(e):
+        e["abort_after_commit_thawed"] = True
+
+    def mutate_classic(e):
+        e["transport_label"] = "classic"
+
+    def mutate_reaped(e):
+        e["source_reaped"] = False
+
+    mutations = [
+        ("unticketed_commit", mutate_unticketed),
+        ("destination_effect_before_source_fence", mutate_fence),
+        ("missing_required_production_state", mutate_state),
+        ("used_fid_count_drops", mutate_drop),
+        ("used_fid_count_doubles", mutate_double),
+        ("unrelated_lease_revoke", mutate_revoke),
+        ("duplicate_commit_advances_version_twice", mutate_version),
+        ("abort_after_commit_thaws", mutate_abort),
+        ("classic_transport_reported_as_certified", mutate_classic),
+        ("source_reaped_false_reported_success", mutate_reaped),
+    ]
+    failures = []
+    for name, mutate in mutations:
+        case = json.loads(json.dumps(baseline))
+        mutate(case)
+        try:
+            outcome = certified_gate_assert(case)
+        except MigError as exc:
+            message = str(exc)
+            if name not in message:
+                failures.append(f"{name}: wrong named failure {message!r}")
+            else:
+                print(f"certified-selftest: {name} -> {message}")
+            continue
+        failures.append(f"{name}: mutation was accepted ({outcome})")
+    if failures:
+        for failure in failures:
+            print(f"mig-orchestrator: FAIL: certified selftest: {failure}", file=sys.stderr)
+        return 1
+    print(f"MIG-SELFTEST-CERTIFIED PASS mutations={len(mutations)}")
+    return 0
+
+
 def default_mac(index):
     return "52:54:00:09:01:0" + str(index + 1)
 
@@ -950,7 +1102,10 @@ def main():
     parser.add_argument("--mac", nargs=2, default=[default_mac(0), default_mac(1)])
     parser.add_argument("--timeout", type=float, default=600.0)
     parser.add_argument("--boot-timeout", type=float, default=300.0)
+    parser.add_argument("--selftest-certified", action="store_true")
     args = parser.parse_args()
+    if args.selftest_certified:
+        sys.exit(selftest_certified())
 
     if args.arch == "aarch64":
         defaults = {
