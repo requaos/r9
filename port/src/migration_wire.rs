@@ -17,6 +17,9 @@
 use crypto::mac::{BLAKE3_KEY_LEN, BLAKE3_OUT_LEN, Blake3};
 
 pub use crate::chan::wire::{RRECLAIM, TRECLAIM};
+pub use crate::chan::EXT_MIGRATION_TICKET;
+/// Canonical `R9DSMIG\0` ticket length carried in `EXT_MIGRATION_TICKET`.
+pub const MIGRATION_TICKET_LEN: usize = r9_domstate::record::MIGRATION_LEN;
 pub use crate::chan::{EXT_OBINARY, EXT_QID_VOLATILITY};
 pub use crate::devgpu::VIRTIO_GPU_CAPSET_VENUS;
 pub use crate::fid::{STATELESS_CAP_LEN, StatefulHandle, StatelessCap, VolatilityClass};

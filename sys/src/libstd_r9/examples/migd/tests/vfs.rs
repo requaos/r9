@@ -251,6 +251,7 @@ fn reclaim_then_commit_with_a_stateful_handle() {
     let target = SimTarget::new(MigArch::X86_64, 4096);
     let node_id = target.node_id;
     let mut fs = MigFs::new(target);
+    fs.set_handoff_key([0x5a; 32]);
     let mut new = open(&mut fs, &[b"sessions", b"new"], OWRITE);
     let _ = read_all(&mut fs, &mut new);
     write_all(

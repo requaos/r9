@@ -267,11 +267,19 @@ struct RecordingTarget {
     inner: SimTarget,
     segments: Vec<(u32, Vec<u8>)>,
     raw_snapshots: Vec<(u32, Vec<u8>)>,
+    validated_state: Option<migd::domstate::MigratedSessionState>,
+    activated_state: Option<migd::domstate::MigratedSessionState>,
 }
 
 impl RecordingTarget {
     fn new(arch: MigArch, free_ram_mb: u64) -> Self {
-        Self { inner: SimTarget::new(arch, free_ram_mb), segments: Vec::new(), raw_snapshots: Vec::new() }
+        Self {
+            inner: SimTarget::new(arch, free_ram_mb),
+            segments: Vec::new(),
+            raw_snapshots: Vec::new(),
+            validated_state: None,
+            activated_state: None,
+        }
     }
 }
 
@@ -328,6 +336,28 @@ impl MigTarget for RecordingTarget {
     ) -> Result<RreclaimBatchHdr, MigError> {
         self.inner.reclaim(sid, batch, entries, key)
     }
+    fn validate_migration_state(
+        &mut self,
+        sid: u32,
+        state: &migd::domstate::MigratedSessionState,
+        _results: &[migd::migration_wire::ReclaimSwapResult],
+    ) -> Result<(), MigError> {
+        if let Some(session) = self.inner.sessions.get_mut(&sid) {
+            session.reclaim_status = RECLAIM_STATUS_COMMITTED;
+            session.committed_entries = state.required_fids() as u16;
+            session.last_proof = Some([0x5a; 32]);
+        }
+        self.validated_state = Some(state.clone());
+        Ok(())
+    }
+    fn activate_migration_state(
+        &mut self,
+        _sid: u32,
+        state: &migd::domstate::MigratedSessionState,
+    ) -> Result<(), MigError> {
+        self.activated_state = Some(state.clone());
+        Ok(())
+    }
     fn commit(&mut self, sid: u32) -> Result<u32, MigError> {
         self.inner.commit(sid)
     }
@@ -353,9 +383,9 @@ fn test_page(vpage: u64) -> [u8; 4096] {
 fn stateful_fd() -> SnapFdRecord {
     SnapFdRecord {
         fd: 3,
-        open_mode: 2,
+        open_mode: 0x82,
         mount_slot: 0,
-        offset: 0,
+        offset: 4096,
         payload: SnapFdPayload::Stateful {
             handle: StatefulHandle { slot_idx: 9, r#gen: 3, shard_id: 1, flags: 0, epoch: 7 },
             lease_generation: 11,
@@ -594,6 +624,45 @@ impl MigSource for TestSource {
             lane_generation: self.generation,
         }
     }
+    fn migration_streams(&self) -> Vec<migd::domstate::MigratedStreamState> {
+        vec![migd::domstate::MigratedStreamState {
+            stream_id: 7,
+            fid: 3,
+            readable: true,
+            writable: true,
+            credit: 4096,
+            committed: 8192,
+        }]
+    }
+    fn migration_leases(&self, snapshot: &ProcSnapshot) -> Vec<migd::domstate::MigratedLeaseState> {
+        snapshot
+            .fds
+            .iter()
+            .filter_map(|record| match &record.payload {
+                SnapFdPayload::Stateful { lease_generation, .. } => Some(
+                    migd::domstate::MigratedLeaseState {
+                        resource: record.fd,
+                        generation: *lease_generation,
+                        mode: 2,
+                    },
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+    fn migration_quota(&self) -> migd::domstate::MigratedQuotaState {
+        migd::domstate::MigratedQuotaState {
+            byte_debt: 4096,
+            op_debt: 8,
+            reservation_id: [0x55; 16],
+        }
+    }
+    fn migration_replay(&self) -> migd::domstate::MigratedReplayState {
+        migd::domstate::MigratedReplayState {
+            records: vec![b"replay-record".to_vec()],
+            high_water_mark: 3,
+        }
+    }
 }
 
 fn spawn_migfs(arch: MigArch, handoff_key: [u8; 32]) -> (String, thread::JoinHandle<MigFs<RecordingTarget>>) {
@@ -657,7 +726,7 @@ fn remote_target_loopback_migrates_segments_identity_snapshot_text_pages_and_rec
     let mut source = TestSource::new();
     let cfg = MigrationConfig { handoff_key: [0x5a; 32], ..MigrationConfig::default() };
     let (addr, handle) = spawn_migfs(MigArch::X86_64, cfg.handoff_key);
-    let mut remote = RemoteTarget::connect_with(&addr, MigArch::X86_64, 4096).expect("connect");
+    let mut remote = RemoteTarget::connect_with(&addr, MigArch::X86_64, 4096).expect("connect").with_node_id([2; 16]);
     let outcome = migrate(&mut source, &mut remote, &cfg).expect("remote migration");
     assert_eq!(outcome.target_pid, 1000);
     assert_eq!(outcome.reclaim_status, RECLAIM_STATUS_COMMITTED);
@@ -688,7 +757,7 @@ fn remote_target_loopback_fail_before_commit_rolls_back_and_reaps() {
     let cfg =
         MigrationConfig { fail_before_commit: true, handoff_key: [0x5a; 32], ..MigrationConfig::default() };
     let (addr, handle) = spawn_migfs(MigArch::X86_64, cfg.handoff_key);
-    let mut remote = RemoteTarget::connect_with(&addr, MigArch::X86_64, 4096).expect("connect");
+    let mut remote = RemoteTarget::connect_with(&addr, MigArch::X86_64, 4096).expect("connect").with_node_id([2; 16]);
     let err = migrate(&mut source, &mut remote, &cfg).expect_err("injected rollback");
     assert!(matches!(err, MigError::Target(ref m) if m == "ROLLBACK-INJECTED"));
     assert!(!source.frozen);
@@ -709,7 +778,7 @@ fn remote_target_loopback_encodes_sim_process_identity_snapshot() {
     let mut source = SimProcess::new(0x1234, MigArch::X86_64, 8);
     let cfg = MigrationConfig::default();
     let (addr, handle) = spawn_migfs(MigArch::X86_64, cfg.handoff_key);
-    let mut remote = RemoteTarget::connect_with(&addr, MigArch::X86_64, 4096).expect("connect");
+    let mut remote = RemoteTarget::connect_with(&addr, MigArch::X86_64, 4096).expect("connect").with_node_id([2; 16]);
     let outcome = migrate(&mut source, &mut remote, &cfg).expect("remote migration");
     assert_eq!(outcome.target_pid, 1000);
     assert_eq!(outcome.reclaim_status, RECLAIM_STATUS_COMMITTED);
@@ -954,4 +1023,502 @@ fn anonymous_sim_source_is_rejected() {
     assert!(matches!(err, MigError::Source(_)), "unexpected error: {err}");
     assert!(!source.reaped);
     assert!(!source.frozen);
+}
+
+mod domstate_migration_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use crypto::mac::Blake3;
+    use migd::domstate::{
+        build_ticket, MigrationTicketInputs, MigrationTransaction, MigratedLeaseState,
+        MigratedQuotaState, MigratedReplayState, MigratedSessionState, MigratedStreamState,
+    };
+    use migd::engine::{MigrationAuthority, MigrationConfig, migrate_ticketed};
+    use r9_domstate::client::ServiceTransport;
+    use r9_domstate::record::{
+        Id, MigrationRecord, MigrationState, ReplyStatus, ServiceCommand, ServiceReply,
+        ServiceRequest,
+    };
+    use migd::migration_wire::ReclaimSwapResult;
+
+    fn test_proof(key: &[u8; 32], src: [u8; 16], dst: [u8; 16], nonce: u64) -> [u8; 32] {
+        let mut hasher = Blake3::new_keyed(key);
+        hasher.update(b"r9 live fid swap");
+        hasher.update(&src);
+        hasher.update(&dst);
+        hasher.update(&nonce.to_le_bytes());
+        hasher.finalize()
+    }
+
+    /// In-memory quorum service double with exact request-ID dedup, conflict
+    /// detection, and an injected lost reply after effect.
+    struct DedupService {
+        replies: BTreeMap<Id, (Vec<u8>, ServiceReply)>,
+        current: Option<MigrationRecord>,
+        effects_prepare: usize,
+        effects_commit: usize,
+        effects_abort: usize,
+        drop_next_reply: bool,
+    }
+
+    impl DedupService {
+        fn new() -> Self {
+            Self {
+                replies: BTreeMap::new(),
+                current: None,
+                effects_prepare: 0,
+                effects_commit: 0,
+                effects_abort: 0,
+                drop_next_reply: false,
+            }
+        }
+    }
+
+    impl ServiceTransport for DedupService {
+        fn call(
+            &mut self,
+            _endpoint_hint: Option<u16>,
+            request_raw: &[u8],
+        ) -> core::result::Result<Vec<u8>, &'static str> {
+            let request = ServiceRequest::decode(request_raw).map_err(|_| "bad request")?;
+            if let Some((stored_raw, reply)) = self.replies.get(&request.request_id).cloned() {
+                if stored_raw != request_raw {
+                    let conflict = ServiceReply {
+                        request_id: request.request_id,
+                        status: ReplyStatus::Conflict,
+                        current_term: 1,
+                        leader: None,
+                        leader_endpoint_index: None,
+                        payload: b"conflict".to_vec(),
+                    };
+                    return Ok(conflict.encode());
+                }
+                return Ok(reply.encode());
+            }
+            let mut record = match &request.command {
+                ServiceCommand::MigrationPrepare { record } => {
+                    self.effects_prepare += 1;
+                    record.clone()
+                }
+                ServiceCommand::MigrationCommit {
+                    migration_id,
+                    expected_session_version,
+                    operation_journal_high_water_mark,
+                } => {
+                    let Some(mut current) = self.current.clone() else {
+                        return Ok(ServiceReply {
+                            request_id: request.request_id,
+                            status: ReplyStatus::Conflict,
+                            current_term: 1,
+                            leader: None,
+                            leader_endpoint_index: None,
+                            payload: b"not found".to_vec(),
+                        }
+                        .encode());
+                    };
+                    if current.migration_id != *migration_id
+                        || current.expected_session_version != *expected_session_version
+                        || current.operation_journal_high_water_mark > *operation_journal_high_water_mark
+                    {
+                        return Ok(ServiceReply {
+                            request_id: request.request_id,
+                            status: ReplyStatus::Conflict,
+                            current_term: 1,
+                            leader: None,
+                            leader_endpoint_index: None,
+                            payload: b"precondition".to_vec(),
+                        }
+                        .encode());
+                    }
+                    if current.state == MigrationState::Committed {
+                        current
+                    } else if current.state != MigrationState::Prepared {
+                        return Ok(ServiceReply {
+                            request_id: request.request_id,
+                            status: ReplyStatus::Conflict,
+                            current_term: 1,
+                            leader: None,
+                            leader_endpoint_index: None,
+                            payload: b"aborted".to_vec(),
+                        }
+                        .encode());
+                    } else {
+                        self.effects_commit += 1;
+                        current.state = MigrationState::Committed;
+                        current.commit_request_id = request.request_id;
+                        MigrationRecord::decode(&current.encode()).unwrap()
+                    }
+                }
+                ServiceCommand::MigrationAbort { migration_id } => {
+                    let Some(mut current) = self.current.clone() else {
+                        return Ok(ServiceReply {
+                            request_id: request.request_id,
+                            status: ReplyStatus::Conflict,
+                            current_term: 1,
+                            leader: None,
+                            leader_endpoint_index: None,
+                            payload: b"not found".to_vec(),
+                        }
+                        .encode());
+                    };
+                    if current.migration_id != *migration_id {
+                        return Ok(ServiceReply {
+                            request_id: request.request_id,
+                            status: ReplyStatus::Conflict,
+                            current_term: 1,
+                            leader: None,
+                            leader_endpoint_index: None,
+                            payload: b"wrong migration".to_vec(),
+                        }
+                        .encode());
+                    }
+                    if current.state == MigrationState::Aborted {
+                        current
+                    } else if current.state != MigrationState::Prepared {
+                        return Ok(ServiceReply {
+                            request_id: request.request_id,
+                            status: ReplyStatus::Conflict,
+                            current_term: 1,
+                            leader: None,
+                            leader_endpoint_index: None,
+                            payload: b"already committed".to_vec(),
+                        }
+                        .encode());
+                    } else {
+                        self.effects_abort += 1;
+                        current.state = MigrationState::Aborted;
+                        current.abort_request_id = request.request_id;
+                        MigrationRecord::decode(&current.encode()).unwrap()
+                    }
+                }
+                _ => return Err("unsupported test command"),
+            };
+            if matches!(request.command, ServiceCommand::MigrationPrepare { .. }) {
+                if record.state != MigrationState::Prepared
+                    || record.prepare_request_id != request.request_id
+                {
+                    return Ok(ServiceReply {
+                        request_id: request.request_id,
+                        status: ReplyStatus::Conflict,
+                        current_term: 1,
+                        leader: None,
+                        leader_endpoint_index: None,
+                        payload: b"prepare invalid".to_vec(),
+                    }
+                    .encode());
+                }
+                self.current = Some(record.clone());
+            } else if matches!(
+                request.command,
+                ServiceCommand::MigrationCommit { .. } | ServiceCommand::MigrationAbort { .. }
+            ) {
+                self.current = Some(record.clone());
+            }
+            let reply = ServiceReply {
+                request_id: request.request_id,
+                status: ReplyStatus::Ok,
+                current_term: 1,
+                leader: None,
+                leader_endpoint_index: None,
+                payload: record.encode(),
+            };
+            self.replies
+                .insert(request.request_id, (request_raw.to_vec(), reply.clone()));
+            if self.drop_next_reply {
+                self.drop_next_reply = false;
+                return Err("lost reply");
+            }
+            let _ = &mut record;
+            Ok(reply.encode())
+        }
+    }
+
+    fn fixture_record() -> MigrationRecord {
+        build_ticket(MigrationTicketInputs {
+            migration_id: [0x61; 16],
+            domain: [0x31; 16],
+            cluster_id: [0x33; 16],
+            src_node_id: [0x10; 16],
+            src_node_incarnation: 1,
+            dst_node_id: [0x20; 16],
+            dst_node_incarnation: 2,
+            export_id: [0x11; 16],
+            logical_session_id: [0x12; 16],
+            expected_session_version: 1,
+            batch_nonce: 99,
+            caller_context_digest: [0x71; 32],
+            live_swap_request_fingerprint: [0x72; 32],
+            fid_stream_state_digest: [0x73; 32],
+            required_bytes: 4096,
+            required_ops: 8,
+            required_fids: 1,
+            required_streams: 1,
+            operation_journal_high_water_mark: 1,
+            issued_unix_ms: 1000,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn migration_transaction_retries_return_stored_results_and_reconcile_lost_replies() {
+        let record = fixture_record();
+        let mut tx = MigrationTransaction::new([0x31; 16], [0x20; 16], 2, record);
+        let mut service = DedupService::new();
+        service.drop_next_reply = true;
+        assert!(tx.prepare(&mut service, 1000).is_err(), "lost prepare reply fails retryably");
+        assert_eq!(service.effects_prepare, 1);
+        let prepared = tx.reconcile_prepare(&mut service, 1000).expect("stored prepare reply");
+        assert_eq!(prepared.state, MigrationState::Prepared);
+        assert_eq!(service.effects_prepare, 1, "reconciliation did not repeat Prepare");
+        let again = tx.prepare(&mut service, 1000).unwrap();
+        assert_eq!(again, prepared);
+        assert_eq!(service.effects_prepare, 1);
+
+        service.drop_next_reply = true;
+        assert!(tx.commit(&mut service, 1000).is_err(), "lost commit reply fails retryably");
+        assert_eq!(service.effects_commit, 1);
+        let committed = tx.reconcile_commit(&mut service, 1000).expect("stored commit reply");
+        assert_eq!(committed.state, MigrationState::Committed);
+        assert_eq!(service.effects_commit, 1, "reconciliation did not repeat Commit");
+        assert_eq!(tx.commit(&mut service, 1000).unwrap(), committed);
+        assert_eq!(service.effects_commit, 1);
+        assert!(tx.abort(&mut service, 1000).is_err(), "abort after commit is forbidden");
+        assert_eq!(service.effects_abort, 0);
+
+        let mut tx2 = MigrationTransaction::new([0x31; 16], [0x20; 16], 2, fixture_record());
+        let mut service2 = DedupService::new();
+        assert_eq!(tx2.prepare(&mut service2, 1000).unwrap().state, MigrationState::Prepared);
+        service2.drop_next_reply = true;
+        assert!(tx2.abort(&mut service2, 1000).is_err());
+        assert_eq!(service2.effects_abort, 1);
+        let aborted = tx2.abort(&mut service2, 1000).expect("stored abort reply");
+        assert_eq!(aborted.state, MigrationState::Aborted);
+        assert_eq!(service2.effects_abort, 1);
+        assert!(tx2.commit(&mut service2, 1000).is_err(), "commit after abort is forbidden");
+        assert_eq!(service2.effects_commit, 0);
+    }
+
+    struct TestAuthority {
+        service: DedupService,
+        tx: Option<MigrationTransaction>,
+        ticket: Option<MigrationRecord>,
+        events: Vec<&'static str>,
+        key: [u8; 32],
+    }
+
+    impl TestAuthority {
+        fn new() -> Self {
+            Self {
+                service: DedupService::new(),
+                tx: None,
+                ticket: None,
+                events: Vec::new(),
+                key: [0x77; 32],
+            }
+        }
+    }
+
+    impl MigrationAuthority for TestAuthority {
+        fn prepare(
+            &mut self,
+            manifest: &MigratedSessionState,
+            cfg: &MigrationConfig,
+        ) -> Result<MigrationRecord, MigError> {
+            self.events.push("prepare");
+            let record = build_ticket(MigrationTicketInputs {
+                migration_id: [0xB6; 16],
+                domain: [0x31; 16],
+                cluster_id: [0x33; 16],
+                src_node_id: [1; 16],
+                src_node_incarnation: 1,
+                dst_node_id: [2; 16],
+                dst_node_incarnation: 2,
+                export_id: cfg.export_id,
+                logical_session_id: cfg.logical_session_id,
+                expected_session_version: cfg.session_version,
+                batch_nonce: cfg.handoff_nonce,
+                caller_context_digest: [0x71; 32],
+                live_swap_request_fingerprint: manifest.fid_stream_state_digest(),
+                fid_stream_state_digest: manifest.fid_stream_state_digest(),
+                required_bytes: manifest.required_bytes(),
+                required_ops: manifest.required_ops(),
+                required_fids: manifest.required_fids(),
+                required_streams: manifest.required_streams(),
+                operation_journal_high_water_mark: manifest.replay.high_water_mark,
+                issued_unix_ms: 1000,
+            })
+            .map_err(|e| MigError::Target(e.into()))?;
+            let mut tx = MigrationTransaction::new([0x31; 16], [2; 16], 2, record);
+            let ticket = tx
+                .prepare(&mut self.service, 1000)
+                .map_err(|e| MigError::Target(e.into()))?;
+            self.tx = Some(tx);
+            self.ticket = Some(ticket.clone());
+            Ok(ticket)
+        }
+
+        fn mint_source_proof(
+            &mut self,
+            _ticket: &MigrationRecord,
+            src_node_id: [u8; 16],
+            dst_node_id: [u8; 16],
+            batch_nonce: u64,
+        ) -> Result<[u8; 32], MigError> {
+            if self.ticket.is_none() {
+                return Err(MigError::Target("proof minted before Prepare".into()));
+            }
+            self.events.push("proof");
+            Ok(test_proof(&self.key, src_node_id, dst_node_id, batch_nonce))
+        }
+
+        fn reclaim(
+            &mut self,
+            ticket: &MigrationRecord,
+            batch: &TreclaimBatchHdr,
+            entries: &[ReclaimSwapEntry],
+            proof: &[u8; 32],
+        ) -> Result<(RreclaimBatchHdr, Vec<ReclaimSwapResult>), MigError> {
+            if self.ticket.is_none() || ticket.state != MigrationState::Prepared {
+                return Err(MigError::Target("reclaim without prepared ticket".into()));
+            }
+            let expected = test_proof(
+                &self.key,
+                batch.src_node_id,
+                batch.dst_node_id,
+                batch.batch_nonce,
+            );
+            if *proof != expected {
+                return Err(MigError::HandoffProofMismatch);
+            }
+            self.events.push("reclaim");
+            let results = entries
+                .iter()
+                .map(|entry| ReclaimSwapResult {
+                    fgrp_fd: entry.fgrp_fd,
+                    granted_lease_mode: entry.requested_lease_mode,
+                    active_handle: StatefulHandle {
+                        r#gen: entry.handle.r#gen.wrapping_add(1).max(1),
+                        ..entry.handle
+                    },
+                    inherited_lease_gen: entry.expected_lease_gen,
+                })
+                .collect();
+            Ok((
+                RreclaimBatchHdr {
+                    status: RECLAIM_STATUS_COMMITTED,
+                    committed_count: entries.len() as u16,
+                    first_failed_idx: 0,
+                    server_epoch: 1,
+                    batch_nonce: batch.batch_nonce,
+                },
+                results,
+            ))
+        }
+
+        fn commit(&mut self, ticket: &MigrationRecord) -> Result<(), MigError> {
+            self.events.push("commit");
+            let tx = self.tx.as_mut().ok_or_else(|| MigError::Target("no transaction".into()))?;
+            let committed = tx
+                .commit(&mut self.service, 1000)
+                .map_err(|e| MigError::Target(e.into()))?;
+            if committed.migration_id != ticket.migration_id
+                || committed.state != MigrationState::Committed
+            {
+                return Err(MigError::Target("commit result mismatch".into()));
+            }
+            Ok(())
+        }
+
+        fn abort(&mut self, _ticket: &MigrationRecord) {
+            self.events.push("abort");
+            if let Some(tx) = self.tx.as_mut() {
+                let _ = tx.abort(&mut self.service, 1000);
+            }
+        }
+    }
+
+    #[test]
+    fn ticketed_migration_orders_prepare_proof_commit_and_preserves_session_state_continuity() {
+        let mut source = TestSource::new();
+        let mut target = RecordingTarget::new(MigArch::X86_64, 4096);
+        let cfg = MigrationConfig {
+            export_id: [0xE1; 16],
+            logical_session_id: [0x51; 16],
+            session_version: 1,
+            handoff_nonce: 99,
+            ..MigrationConfig::default()
+        };
+        let mut authority = TestAuthority::new();
+        let outcome = migrate_ticketed(&mut source, &mut target, &cfg, &mut authority)
+            .expect("ticketed migration");
+        assert_eq!(outcome.ticket_id, Some([0xB6; 16]));
+        assert!(outcome.ticket_fingerprint.is_some());
+        let state = target.activated_state.as_ref().expect("target activated state");
+        assert_eq!(Some(state), target.validated_state.as_ref());
+        assert_eq!(state.export_id, cfg.export_id);
+        assert_eq!(state.logical_session_id, cfg.logical_session_id);
+        assert_eq!(state.session_version, 1);
+        assert_eq!(state.fids.len(), 1);
+        let fid = &state.fids[0];
+        assert_eq!(fid.fd, 3);
+        assert_eq!(fid.open_mode, 0x82);
+        assert_eq!(fid.open_format, 1);
+        assert_eq!(fid.offset, 4096);
+        assert_eq!(fid.lease_generation, 11);
+        assert_eq!(fid.volatility, VolatilityClass::Leased.as_byte());
+        assert_eq!(
+            state.streams,
+            vec![MigratedStreamState {
+                stream_id: 7,
+                fid: 3,
+                readable: true,
+                writable: true,
+                credit: 4096,
+                committed: 8192,
+            }]
+        );
+        assert_eq!(
+            state.leases,
+            vec![MigratedLeaseState { resource: 3, generation: 11, mode: 2 }]
+        );
+        assert_eq!(
+            state.quota,
+            MigratedQuotaState { byte_debt: 4096, op_debt: 8, reservation_id: [0x55; 16] }
+        );
+        assert_eq!(
+            state.replay,
+            MigratedReplayState { records: vec![b"replay-record".to_vec()], high_water_mark: 3 }
+        );
+        assert_eq!(outcome.migrated_state_digest, Some(state.fid_stream_state_digest()));
+        // Prepare strictly precedes proof minting and committed handover.
+        let prepare_at = authority.events.iter().position(|e| *e == "prepare").unwrap();
+        let proof_at = authority.events.iter().position(|e| *e == "proof").unwrap();
+        let reclaim_at = authority.events.iter().position(|e| *e == "reclaim").unwrap();
+        let commit_at = authority.events.iter().position(|e| *e == "commit").unwrap();
+        assert!(prepare_at < proof_at && proof_at < reclaim_at && reclaim_at < commit_at);
+        assert_eq!(authority.service.effects_prepare, 1);
+        assert_eq!(authority.service.effects_commit, 1);
+        assert_eq!(outcome.status.state, SessionState::Committed);
+        assert!(outcome.source_reaped);
+
+        // Pre-commit failure aborts the transaction, rolls back the target and
+        // thaws only the source.
+        let mut source2 = TestSource::new();
+        let mut target2 = RecordingTarget::new(MigArch::X86_64, 4096);
+        let mut authority2 = TestAuthority::new();
+        let fail_cfg = MigrationConfig { fail_before_commit: true, ..cfg };
+        let err = migrate_ticketed(&mut source2, &mut target2, &fail_cfg, &mut authority2)
+            .expect_err("injected rollback");
+        assert!(matches!(err, MigError::Target(_)));
+        assert_eq!(authority2.service.effects_commit, 0);
+        assert_eq_events_contain(&authority2.events, "abort");
+        assert_eq!(target2.session_status(1).unwrap().state, SessionState::Aborted);
+        assert!(!source2.frozen);
+        assert_eq!(source2.thaw_count, 1);
+        assert!(!source2.reaped);
+    }
+
+    fn assert_eq_events_contain(events: &[&str], expected: &str) {
+        assert!(events.contains(&expected), "events {events:?} lack {expected}");
+    }
 }

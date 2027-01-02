@@ -93,20 +93,30 @@ fn completion(session_id: u8, export_id: u8, op: u8, version: u64) -> OperationR
     };
     OperationRecord::decode(&OperationRecord::Completion(rec).encode()).unwrap()
 }
-fn migration(version: u64, hwm: u64, issued: u64) -> MigrationRecord {
+#[allow(clippy::too_many_arguments)]
+fn migration_with(
+    migration_id: u8,
+    prepare_request_id: u8,
+    session_id: u8,
+    version: u64,
+    hwm: u64,
+    issued: u64,
+    src_node_id: u8,
+    dst_node_id: u8,
+) -> MigrationRecord {
     let rec = MigrationRecord {
-        migration_id: id(0x61),
-        prepare_request_id: id(0x62),
+        migration_id: id(migration_id),
+        prepare_request_id: id(prepare_request_id),
         commit_request_id: ZERO_ID,
         abort_request_id: ZERO_ID,
         domain: id(0x31),
         cluster_id: id(0x33),
-        src_node_id: id(0x10),
+        src_node_id: id(src_node_id),
         src_node_incarnation: 1,
-        dst_node_id: id(0x20),
+        dst_node_id: id(dst_node_id),
         dst_node_incarnation: 2,
         export_id: id(0x11),
-        logical_session_id: id(0x12),
+        logical_session_id: id(session_id),
         expected_session_version: version,
         batch_nonce: 9,
         caller_context_digest: [0x71; 32],
@@ -124,6 +134,7 @@ fn migration(version: u64, hwm: u64, issued: u64) -> MigrationRecord {
     };
     MigrationRecord::decode(&rec.encode()).unwrap()
 }
+
 
 fn fresh() -> DomstateState {
     DomstateState::with_limits(id(0x31), id(0x33), [0x99; 32], QuotaLimits { bytes: 1_000, ops: 10, fids: 4 })
@@ -321,17 +332,22 @@ fn operation_backup_snapshot_restore_and_reply_retention() {
 #[test]
 fn migration_prepare_commit_abort_retries_and_fencing() {
     let mut st = fresh();
+    st.set_used_fids(id(0x10), 3);
     assert_eq!(call(&mut st, id(0xc0), 1000, ServiceCommand::DetachedPut { session: session(0x12, 0x11, 2, 1000) }).status, ReplyStatus::Ok);
     assert_eq!(call(&mut st, id(0xc1), 1000, ServiceCommand::OperationBackup {
         export_id: id(0x11), logical_session_id: id(0x12), session_version: 2, start_high_water_mark: 0,
         records: vec![completion(0x12, 0x11, 0x01, 2)],
     }).status, ReplyStatus::Ok);
-    let mig = migration(2, 1, 1000);
+    let mig = migration_with(0x61, 0xc2, 0x12, 2, 1, 1000, 0x10, 0x20);
     let prep_req = ServiceRequest { request_id: id(0xc2), now_unix_ms: 1000, command: ServiceCommand::MigrationPrepare { record: mig.clone() } };
     let prep1 = st.execute_request(&prep_req);
     assert_eq!(prep1.status, ReplyStatus::Ok);
     let prep2 = st.execute_request(&prep_req);
     assert_eq!(prep2, prep1);
+    // Prepare quorum-commits the source fencing generation and reservation.
+    assert_eq!(st.sessions.get(&id(0x12)).unwrap().fencing_generation, 2);
+    assert_eq!(st.used_fids(id(0x10)), 3);
+    assert_eq!(st.used_fids(id(0x20)), 0);
     // Wrong session version/high-water refuses commit.
     assert_eq!(call(&mut st, id(0xc3), 1000, ServiceCommand::MigrationCommit {
         migration_id: id(0x61), expected_session_version: 3, operation_journal_high_water_mark: 1,
@@ -347,19 +363,70 @@ fn migration_prepare_commit_abort_retries_and_fencing() {
     assert_eq!(record.state, MigrationState::Committed);
     let sess = st.sessions.get(&id(0x12)).unwrap();
     assert_eq!(sess.serving_node_id, id(0x20));
+    assert_eq!(sess.serving_node_incarnation, 2);
     assert_eq!(sess.session_version, 3);
     assert_eq!(sess.fencing_generation, 2);
+    // Atomic owner transfer moved used FIDs with no total-count window.
+    assert_eq!(st.used_fids(id(0x10)), 2);
+    assert_eq!(st.used_fids(id(0x20)), 1);
     assert_eq!(call(&mut st, id(0xc6), 1000, ServiceCommand::MigrationAbort { migration_id: id(0x61) }).status, ReplyStatus::Conflict);
-    // Abort is allowed only while prepared.
-    let mut mig2 = migration(3, 1, 1000);
-    mig2.migration_id = id(0x62);
+    // Retrying commit with a different request ID returns the stored record
+    // without advancing the session version or moving FIDs again.
+    let retry = call(&mut st, id(0xca), 1000, ServiceCommand::MigrationCommit {
+        migration_id: id(0x61), expected_session_version: 2, operation_journal_high_water_mark: 1,
+    });
+    assert_eq!(retry.status, ReplyStatus::Ok);
+    assert_eq!(MigrationRecord::decode(&retry.payload).unwrap().state, MigrationState::Committed);
+    assert_eq!(st.sessions.get(&id(0x12)).unwrap().session_version, 3);
+    assert_eq!(st.used_fids(id(0x10)), 2);
+    assert_eq!(st.used_fids(id(0x20)), 1);
+    // Abort is allowed only while prepared; use a second detached session.
+    assert_eq!(call(&mut st, id(0xcb), 1000, ServiceCommand::DetachedPut { session: session(0x13, 0x11, 1, 1000) }).status, ReplyStatus::Ok);
+    assert_eq!(call(&mut st, id(0xcc), 1000, ServiceCommand::OperationBackup {
+        export_id: id(0x11), logical_session_id: id(0x13), session_version: 1, start_high_water_mark: 0,
+        records: vec![completion(0x13, 0x11, 0x02, 1)],
+    }).status, ReplyStatus::Ok);
+    let mig2 = migration_with(0x62, 0xc7, 0x13, 1, 1, 1000, 0x10, 0x20);
     assert_eq!(call(&mut st, id(0xc7), 1000, ServiceCommand::MigrationPrepare { record: mig2 }).status, ReplyStatus::Ok);
     let abort = call(&mut st, id(0xc8), 1000, ServiceCommand::MigrationAbort { migration_id: id(0x62) });
     assert_eq!(abort.status, ReplyStatus::Ok);
     assert_eq!(MigrationRecord::decode(&abort.payload).unwrap().state, MigrationState::Aborted);
     let abort_retry = call(&mut st, id(0xc8), 1000, ServiceCommand::MigrationAbort { migration_id: id(0x62) });
     assert_eq!(abort_retry, abort);
+    assert_eq!(st.used_fids(id(0x10)), 2, "abort leaves source accounting unchanged");
+    assert_eq!(st.used_fids(id(0x20)), 1, "abort leaves destination accounting unchanged");
     assert_eq!(call(&mut st, id(0xc9), 1000, ServiceCommand::MigrationCommit {
-        migration_id: id(0x62), expected_session_version: 2, operation_journal_high_water_mark: 1,
+        migration_id: id(0x62), expected_session_version: 1, operation_journal_high_water_mark: 1,
     }).status, ReplyStatus::Conflict);
+}
+
+#[test]
+fn migration_prepare_rejects_active_ambiguous_wrong_node_and_partitioned_accounting() {
+    let mut st = fresh();
+    // Active (non-detached) session cannot migrate.
+    let mut active = session(0x14, 0x11, 1, 1000);
+    active.logical_session_id = id(0x14);
+    active.detached_at_unix_ms = 0;
+    active.expires_at_unix_ms = 0;
+    active.detached_at_service_generation = 0;
+    // SessionRecord was built detached; mutate through public fields then
+    // re-encode/decode to preserve canonical validity.
+    let active = SessionRecord::decode(&active.encode()).unwrap();
+    st.sessions.insert(id(0x14), active);
+    let active_mig = migration_with(0x70, 0xd1, 0x14, 1, 0, 1000, 0x10, 0x20);
+    assert_eq!(call(&mut st, id(0xd1), 1000, ServiceCommand::MigrationPrepare { record: active_mig }).status, ReplyStatus::Conflict);
+    // Wrong source node/incarnation and insufficient source FID usage refuse.
+    assert_eq!(call(&mut st, id(0xd2), 1000, ServiceCommand::DetachedPut { session: session(0x12, 0x11, 2, 1000) }).status, ReplyStatus::Ok);
+    st.set_used_fids(id(0x10), 0);
+    let wrong_node = migration_with(0x71, 0xd3, 0x12, 2, 0, 1000, 0x30, 0x20);
+    assert_eq!(call(&mut st, id(0xd3), 1000, ServiceCommand::MigrationPrepare { record: wrong_node }).status, ReplyStatus::Conflict);
+    let underflow = migration_with(0x72, 0xd4, 0x12, 2, 0, 1000, 0x10, 0x20);
+    assert_eq!(call(&mut st, id(0xd4), 1000, ServiceCommand::MigrationPrepare { record: underflow }).status, ReplyStatus::Conflict);
+    st.set_used_fids(id(0x10), 2);
+    let prepared = migration_with(0x73, 0xd5, 0x12, 2, 0, 1000, 0x10, 0x20);
+    assert_eq!(call(&mut st, id(0xd5), 1000, ServiceCommand::MigrationPrepare { record: prepared }).status, ReplyStatus::Ok);
+    // A second prepared migration for the same session is ambiguous.
+    let ambiguous = migration_with(0x74, 0xd6, 0x12, 2, 0, 1000, 0x10, 0x20);
+    assert_eq!(call(&mut st, id(0xd6), 1000, ServiceCommand::MigrationPrepare { record: ambiguous }).status, ReplyStatus::Conflict);
+    assert_eq!(st.sessions.get(&id(0x12)).unwrap().fencing_generation, 2);
 }

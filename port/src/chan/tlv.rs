@@ -53,8 +53,8 @@ use ds::bulk::{Layout, MAX_CHUNKS};
 
 use super::{
     EXT_ADVISORY_MASK, EXT_BULK_LAYOUT, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_LEASE_FENCE,
-    EXT_MANDATORY_MASK, EXT_OBINARY, EXT_OPERATION_ID, EXT_PAGE_MANIFEST, EXT_QID_VOLATILITY,
-    EXT_RESUME_SELECTOR, EXT_SACK_NACK, EXT_STATELESS_CAP, EXT_STREAM_PRIO,
+    EXT_MANDATORY_MASK, EXT_MIGRATION_TICKET, EXT_OBINARY, EXT_OPERATION_ID, EXT_PAGE_MANIFEST,
+    EXT_QID_VOLATILITY, EXT_RESUME_SELECTOR, EXT_SACK_NACK, EXT_STATELESS_CAP, EXT_STREAM_PRIO,
 };
 
 /// The fixed record header length: `type[1] reserved[1] len[2]`.
@@ -80,6 +80,10 @@ pub const RECORD_RESUME_SELECTOR: usize = record_len(LEN_RESUME_SELECTOR);
 pub const LEN_OPERATION_ID: usize = 16;
 /// Padded `EXT_OPERATION_ID` TLV record length (24 bytes).
 pub const RECORD_OPERATION_ID: usize = record_len(LEN_OPERATION_ID);
+/// `EXT_MIGRATION_TICKET`'s fixed value length (`R9DSMIG\0`, 385 bytes).
+pub const LEN_MIGRATION_TICKET: usize = r9_domstate::record::MIGRATION_LEN;
+/// Padded `EXT_MIGRATION_TICKET` TLV record length.
+pub const RECORD_MIGRATION_TICKET: usize = record_len(LEN_MIGRATION_TICKET);
 
 /// The locked `EXT_SACK_NACK` (bit 8) 24-byte value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -380,6 +384,9 @@ pub struct Exts<'a> {
     pub resume_selector: Option<&'a [u8; LEN_RESUME_SELECTOR]>,
     /// `EXT_OPERATION_ID`: the advisory nonzero 16-byte operation ID.
     pub operation_id: Option<&'a [u8; LEN_OPERATION_ID]>,
+    /// `EXT_MIGRATION_TICKET`: the advisory canonical 385-byte migration
+    /// ticket carried with a certified `TRECLAIM(LIVE_SWAP)` batch.
+    pub migration_ticket: Option<&'a [u8; LEN_MIGRATION_TICKET]>,
     /// `EXT_LEASE_FENCE`: the typed P5A write-batch generation fence.
     pub lease_fence: Option<LeaseFence>,
     /// The unknown advisory-zone bits whose records were skipped (RFC §4.5).
@@ -426,6 +433,9 @@ impl Exts<'_> {
         if self.operation_id.is_some() {
             mask |= EXT_OPERATION_ID;
         }
+        if self.migration_ticket.is_some() {
+            mask |= EXT_MIGRATION_TICKET;
+        }
         mask
     }
 
@@ -468,6 +478,9 @@ impl Exts<'_> {
         if self.operation_id.is_some() {
             len += RECORD_OPERATION_ID;
         }
+        if self.migration_ticket.is_some() {
+            len += RECORD_MIGRATION_TICKET;
+        }
         len
     }
 }
@@ -490,6 +503,7 @@ const fn fixed_value_len(bit: u16) -> Option<usize> {
         EXT_SACK_NACK => Some(LEN_SACK_NACK),
         EXT_RESUME_SELECTOR => Some(LEN_RESUME_SELECTOR),
         EXT_OPERATION_ID => Some(LEN_OPERATION_ID),
+        EXT_MIGRATION_TICKET => Some(LEN_MIGRATION_TICKET),
         _ => None,
     }
 }
@@ -653,6 +667,14 @@ pub fn parse(mask: u16, area: &[u8]) -> crate::Result<Exts<'_>> {
                 }
                 exts.operation_id = Some(bytes);
             }
+            EXT_MIGRATION_TICKET => {
+                if len != LEN_MIGRATION_TICKET {
+                    return Err("chan: tlv wrong value length");
+                }
+                let bytes: &[u8; LEN_MIGRATION_TICKET] =
+                    value.try_into().map_err(|_| "chan: tlv wrong value length")?;
+                exts.migration_ticket = Some(bytes);
+            }
             _ if rec_bit & EXT_ADVISORY_MASK != 0 => {
                 exts.skipped_advisory_mask |= rec_bit;
             }
@@ -760,6 +782,9 @@ pub fn encode(exts: &Exts<'_>, out: &mut Vec<u8>) {
     }
     if let Some(operation_id) = exts.operation_id {
         push_record(out, EXT_OPERATION_ID.trailing_zeros() as u8, operation_id);
+    }
+    if let Some(ticket) = exts.migration_ticket {
+        push_record(out, EXT_MIGRATION_TICKET.trailing_zeros() as u8, ticket);
     }
 }
 

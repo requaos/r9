@@ -188,6 +188,81 @@ fn sample_migration(state: MigrationState) -> MigrationRecord {
 }
 
 #[test]
+fn migration_digest_goldens_and_client_request_ids() {
+    let caller_input = decode_hex("666978747572652d63616c6c65722d636f6e746578742d7631");
+    let fid_input = decode_hex("666978747572652d6669642d73747265616d2d73746174652d7631");
+    let swap_input = decode_hex("52395452434c4d310100010001000000070000000000000000000000000000001000000000000000000000000000000120000000000000000000000000000002404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f030000004001000008070605040302010100000000000000");
+    let caller_expect: [u8; 32] =
+        decode_hex("ad03a8ccebdfc1f961557b5a86a1b133261edb992d1899afd85b5d23247a1e5a")
+            .try_into()
+            .unwrap();
+    let fid_expect: [u8; 32] =
+        decode_hex("827fa55e96787b10727325b8eb1c09b103417aead21994b677313404dcf83735")
+            .try_into()
+            .unwrap();
+    let swap_expect: [u8; 32] =
+        decode_hex("52af8283c854d8f18f7562e8147a71d8f9c7b6b9dfa2750fe0012d2359323f2e")
+            .try_into()
+            .unwrap();
+    assert_eq!(r9_domstate::record::caller_context_digest(&caller_input), caller_expect);
+    assert_eq!(r9_domstate::record::fid_stream_state_digest(&fid_input), fid_expect);
+    assert_eq!(r9_domstate::record::live_swap_request_fingerprint(&swap_input), swap_expect);
+    let migration = sample_migration(MigrationState::Prepared);
+    for state in [MigrationState::Prepared, MigrationState::Committed, MigrationState::Aborted] {
+        let rec = sample_migration(state);
+        rec.validate_canonical().expect("canonical migration");
+        let mut bad = rec.clone();
+        bad.digest[0] ^= 1;
+        assert!(bad.validate_canonical().is_err());
+    }
+    let mut client = r9_domstate::client::Client {
+        authority: nz(0x31),
+        serving_node_id: nz(0x82),
+        node_incarnation: 3,
+        policy_seq: 1,
+        meter_generation: 1,
+        next_request_seq: 0,
+    };
+    let mut transport = CountingTransport {
+        calls: 0,
+        redirects: 0,
+        fail_next: false,
+        backup_hwm: 0,
+    };
+    let reply = client
+        .prepare_migration(1_800_000_000_000, migration.clone(), &mut transport)
+        .unwrap();
+    assert_eq!(reply.status, ReplyStatus::Ok);
+    let commit_id = nz(0x63);
+    let first = client
+        .commit_migration(
+            1_800_000_000_000,
+            commit_id,
+            migration.migration_id,
+            migration.expected_session_version,
+            migration.operation_journal_high_water_mark,
+            &mut transport,
+        )
+        .unwrap();
+    let retry = client
+        .commit_migration(
+            1_800_000_000_000,
+            commit_id,
+            migration.migration_id,
+            migration.expected_session_version,
+            migration.operation_journal_high_water_mark,
+            &mut transport,
+        )
+        .unwrap();
+    assert_eq!(first, retry);
+    let abort = client
+        .abort_migration(1_800_000_000_000, nz(0x64), migration.migration_id, &mut transport)
+        .unwrap();
+    assert_eq!(abort.status, ReplyStatus::Ok);
+    assert!(transport.calls >= 4);
+}
+
+#[test]
 fn persisted_records_match_frozen_fixture_and_reject_tamper() {
     let lease_raw = fixture_record("lease");
     let lease = LeaseRecord::decode(&lease_raw).expect("golden lease");

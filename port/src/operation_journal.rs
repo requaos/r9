@@ -908,6 +908,24 @@ impl OperationJournal {
         self.backup_pending.len()
     }
 
+    /// Whether this journal can hand off cleanly to a migration transaction
+    /// at `required_high_water_mark` (no fence, no unresolved intent, and the
+    /// required prefix replicated to the service backup).
+    pub fn migration_ready(&self, required_high_water_mark: u64) -> Result<(), &'static str> {
+        if self.fenced {
+            return Err("operation journal: session fenced");
+        }
+        if !self.unresolved_intents().is_empty() {
+            return Err("operation journal: unresolved intent blocks migration");
+        }
+        if self.hwm < required_high_water_mark
+            || self.backup_replicated_hwm < required_high_water_mark
+        {
+            return Err("operation journal: backup high-water below requirement");
+        }
+        Ok(())
+    }
+
     pub fn unresolved_intents(&self) -> Vec<(OperationKey, [u8; 32])> {
         self.entries
             .iter()

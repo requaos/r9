@@ -182,7 +182,7 @@ cat >> "$ROOTFS/rc/bin/cpurc" <<'RC'
 RC
 
 INITRD="$RUN_DIR/mig-bootfs.paq"
-"$R9_MKPAQFS" -o "$INITRD" "$ROOTFS"
+"$R9_MKPAQFS" -b 65535 -o "$INITRD" "$ROOTFS"
 [ -s "$INITRD" ] || err "mkpaqfs produced an empty image"
 rm -rf "$ROOTFS"
 

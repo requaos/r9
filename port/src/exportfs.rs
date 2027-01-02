@@ -75,8 +75,9 @@ use crate::quota_enforcer::{
     VerifiedIdentity,
 };
 use crate::reclaim_batch::{
-    FidSnapshot, LeaseMode as ReclaimLeaseMode, ReclaimCallerCtx, ReclaimStore,
-    process_live_swap_batch,
+    FidSnapshot, LeaseMode as ReclaimLeaseMode, MigrationTicketInputs, ReclaimCallerCtx,
+    ReclaimStore, ValidatedMigrationTicket, process_certified_live_swap_batch,
+    process_live_swap_batch, validate_migration_ticket,
 };
 
 mod certified;
@@ -292,11 +293,201 @@ struct FidMeta {
     quota_domain_fid: Option<crate::domain_quota::FidToken>,
 }
 
+#[derive(Clone)]
 struct SessionLease {
     generation: u64,
     exclusive: Option<u32>,
     sharers: ClientSet,
     pins: BTreeMap<u32, u32>,
+}
+
+/// Explicit migration lifecycle for a certified session.  Ordinary detached
+/// rebind never enters this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationLifecycle {
+    Active,
+    Quiescing,
+    Fenced,
+    Committed,
+    Aborted,
+}
+
+/// One open FID's stable migration state (manifest view).
+#[derive(Clone, Debug)]
+pub struct MigrationFidState {
+    pub fid: u32,
+    pub handle: StatefulHandle,
+    pub qid: Qid,
+    pub object_id: ExportObjectId,
+    pub opened: bool,
+    pub open_mode: u8,
+    pub open_format: OpenFormat,
+    pub lease_mode: u8,
+    pub lease_generation: u64,
+    pub owner_client_id: u32,
+    pub principal_uid: Option<u64>,
+    pub quota_fid_token: Option<u64>,
+    pub quota_domain_fid: Option<u64>,
+}
+
+/// One stream's committed migration state (manifest view).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationStreamState {
+    pub stream_id: u32,
+    pub qid_path: u64,
+    pub fid: Option<u32>,
+    pub object_path: Option<u64>,
+    pub readable: bool,
+    pub writable: bool,
+    pub credit: u32,
+    pub committed: u64,
+}
+
+/// One lease's generation and cohort state (manifest view).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationLeaseState {
+    pub object: ExportObjectId,
+    pub generation: u64,
+    pub exclusive: Option<u32>,
+    pub sharers: Vec<u32>,
+    pub pins: Vec<(u32, u32)>,
+}
+
+/// Complete canonical migration manifest and resource vector for a session.
+#[derive(Clone, Debug)]
+pub struct MigrationManifest {
+    pub export_id: [u8; 16],
+    pub logical_session_id: [u8; 16],
+    pub session_version: u64,
+    pub required_bytes: u64,
+    pub required_ops: u64,
+    pub required_fids: u64,
+    pub required_streams: u64,
+    pub journal_high_water_mark: u64,
+    pub journal_backed_up_high_water_mark: u64,
+    pub fid_stream_state_digest: [u8; 32],
+    pub open_fids: Vec<MigrationFidState>,
+    pub streams: Vec<MigrationStreamState>,
+    pub leases: Vec<MigrationLeaseState>,
+    pub journal_records: Vec<Vec<u8>>,
+    pub deferred_tags: Vec<u16>,
+}
+
+impl MigrationManifest {
+    /// Canonical bytes hashed into `fid_stream_state_digest`.
+    pub fn canonical_state_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"r9 migration manifest v1\0");
+        out.extend_from_slice(&self.export_id);
+        out.extend_from_slice(&self.logical_session_id);
+        out.extend_from_slice(&self.session_version.to_le_bytes());
+        out.extend_from_slice(&(self.open_fids.len() as u32).to_le_bytes());
+        for fid in &self.open_fids {
+            out.extend_from_slice(&fid.fid.to_le_bytes());
+            out.extend_from_slice(&fid.handle.to_wire());
+            out.extend_from_slice(&fid.qid.path.to_le_bytes());
+            out.extend_from_slice(&fid.qid.vers.to_le_bytes());
+            out.push(fid.qid.typ);
+            out.extend_from_slice(&fid.object_id.dev.to_le_bytes());
+            out.extend_from_slice(&fid.object_id.devno.to_le_bytes());
+            out.extend_from_slice(&fid.object_id.qid_path.to_le_bytes());
+            out.push(if fid.opened { 1 } else { 0 });
+            out.push(fid.open_mode);
+            let format = match fid.open_format {
+                OpenFormat::Ascii => 0u16,
+                OpenFormat::Binary { version } => version,
+            };
+            out.extend_from_slice(&format.to_le_bytes());
+            out.push(fid.lease_mode);
+            out.extend_from_slice(&fid.lease_generation.to_le_bytes());
+            out.extend_from_slice(&fid.owner_client_id.to_le_bytes());
+            match fid.principal_uid {
+                Some(uid) => {
+                    out.push(1);
+                    out.extend_from_slice(&uid.to_le_bytes());
+                }
+                None => {
+                    out.push(0);
+                    out.extend_from_slice(&0u64.to_le_bytes());
+                }
+            }
+            match fid.quota_fid_token {
+                Some(token) => {
+                    out.push(1);
+                    out.extend_from_slice(&token.to_le_bytes());
+                }
+                None => {
+                    out.push(0);
+                    out.extend_from_slice(&0u64.to_le_bytes());
+                }
+            }
+            match fid.quota_domain_fid {
+                Some(token) => {
+                    out.push(1);
+                    out.extend_from_slice(&token.to_le_bytes());
+                }
+                None => {
+                    out.push(0);
+                    out.extend_from_slice(&0u64.to_le_bytes());
+                }
+            }
+        }
+        out.extend_from_slice(&(self.streams.len() as u32).to_le_bytes());
+        for stream in &self.streams {
+            out.extend_from_slice(&stream.stream_id.to_le_bytes());
+            out.extend_from_slice(&stream.qid_path.to_le_bytes());
+            match stream.fid {
+                Some(fid) => {
+                    out.push(1);
+                    out.extend_from_slice(&fid.to_le_bytes());
+                }
+                None => {
+                    out.push(0);
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                }
+            }
+            out.extend_from_slice(&stream.object_path.unwrap_or(0).to_le_bytes());
+            out.push(if stream.readable { 1 } else { 0 });
+            out.push(if stream.writable { 1 } else { 0 });
+            out.extend_from_slice(&stream.credit.to_le_bytes());
+            out.extend_from_slice(&stream.committed.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.leases.len() as u32).to_le_bytes());
+        for lease in &self.leases {
+            out.extend_from_slice(&lease.object.dev.to_le_bytes());
+            out.extend_from_slice(&lease.object.devno.to_le_bytes());
+            out.extend_from_slice(&lease.object.qid_path.to_le_bytes());
+            out.extend_from_slice(&lease.generation.to_le_bytes());
+            out.push(lease.exclusive.is_some() as u8);
+            out.extend_from_slice(&lease.exclusive.unwrap_or(0).to_le_bytes());
+            out.extend_from_slice(&(lease.sharers.len() as u32).to_le_bytes());
+            for id in &lease.sharers {
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+            out.extend_from_slice(&(lease.pins.len() as u32).to_le_bytes());
+            for (client, pins) in &lease.pins {
+                out.extend_from_slice(&client.to_le_bytes());
+                out.extend_from_slice(&pins.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&(self.journal_records.len() as u32).to_le_bytes());
+        for record in &self.journal_records {
+            out.extend_from_slice(&(record.len() as u32).to_le_bytes());
+            out.extend_from_slice(record);
+        }
+        out.extend_from_slice(&(self.deferred_tags.len() as u32).to_le_bytes());
+        for tag in &self.deferred_tags {
+            out.extend_from_slice(&tag.to_le_bytes());
+        }
+        out
+    }
+}
+
+struct MigrationLocalRollback {
+    fid_meta: BTreeMap<u32, FidMeta>,
+    fid_generations: BTreeMap<(u8, u16), u16>,
+    leases: BTreeMap<ExportObjectId, SessionLease>,
+    open_formats: BTreeMap<u32, OpenFormat>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2060,6 +2251,11 @@ impl ServerBootstrapDriver {
                         operation_journal: OperationJournal::new(),
                         operation_io: alloc::boxed::Box::new(MemoryJournalIo::default()),
                         operation_require_id: false,
+                        migration_lifecycle: MigrationLifecycle::Active,
+                        migration_ticket: None,
+                        migration_committed_live_swap: None,
+                        migration_rollback: None,
+                        migration_dst_client_id: None,
                     })
                 });
                 if self.require_certified {
@@ -2226,6 +2422,11 @@ pub struct ExportSession {
     operation_journal: OperationJournal,
     operation_io: alloc::boxed::Box<dyn OperationJournalIo>,
     operation_require_id: bool,
+    migration_lifecycle: MigrationLifecycle,
+    migration_ticket: Option<r9_domstate::record::MigrationRecord>,
+    migration_committed_live_swap: Option<([u8; 16], [u8; 32], Vec<u8>)>,
+    migration_rollback: Option<MigrationLocalRollback>,
+    migration_dst_client_id: Option<u32>,
 }
 
 impl ExportSession {
@@ -2307,6 +2508,329 @@ impl ExportSession {
     /// Whether mutation IDs are currently enforced.
     pub fn operation_ids_active(&self) -> bool {
         self.negotiated_features & FEAT_OPERATION_ID != 0 || self.operation_require_id
+    }
+
+    /// Current migration lifecycle for this session.
+    pub fn migration_lifecycle(&self) -> MigrationLifecycle {
+        self.migration_lifecycle
+    }
+
+    /// The currently installed migration ticket, when any.
+    pub fn migration_ticket(&self) -> Option<&r9_domstate::record::MigrationRecord> {
+        self.migration_ticket.as_ref()
+    }
+
+    /// Quiesce the source after draining deferred work and flushing the
+    /// journal.  Unresolved intents, fenced journals, deferred requests or an
+    /// unreplicated required journal prefix block migration closed.
+    pub fn begin_migration_quiesce(
+        &mut self,
+        required_high_water_mark: u64,
+    ) -> core::result::Result<(), &'static str> {
+        if self.migration_lifecycle != MigrationLifecycle::Active {
+            return Err("migration lifecycle not active");
+        }
+        if !self.deferred.is_empty() {
+            return Err("exportfs: deferred requests block migration");
+        }
+        self.operation_journal.migration_ready(required_high_water_mark)?;
+        self.migration_lifecycle = MigrationLifecycle::Quiescing;
+        Ok(())
+    }
+
+    /// Install the explicit source fence before any destination effect.
+    pub fn fence_migration_source(&mut self) -> core::result::Result<(), &'static str> {
+        if self.migration_lifecycle != MigrationLifecycle::Quiescing {
+            return Err("migration source is not quiescing");
+        }
+        self.migration_lifecycle = MigrationLifecycle::Fenced;
+        Ok(())
+    }
+
+    /// Install a quorum-prepared ticket for the next certified LIVE_SWAP batch.
+    pub fn install_migration_ticket(
+        &mut self,
+        ticket: r9_domstate::record::MigrationRecord,
+    ) -> core::result::Result<(), &'static str> {
+        if self.migration_lifecycle != MigrationLifecycle::Quiescing
+            && self.migration_lifecycle != MigrationLifecycle::Fenced
+        {
+            return Err("migration session is not quiescing or fenced");
+        }
+        if ticket.validate_canonical().is_err() {
+            return Err("migration ticket malformed");
+        }
+        if ticket.state != r9_domstate::record::MigrationState::Prepared {
+            return Err("migration ticket not prepared");
+        }
+        if ticket.export_id != self.export_id
+            || ticket.logical_session_id != self.logical_session_id
+            || ticket.expected_session_version != self.session_version
+        {
+            return Err("migration ticket session mismatch");
+        }
+        self.migration_ticket = Some(ticket);
+        Ok(())
+    }
+
+    /// Canonical manifest of open FIDs, streams, leases, journal and resource
+    /// vector, plus its `fid_stream_state_digest`.
+    pub fn migration_manifest(&mut self) -> MigrationManifest {
+        let open_fids = self
+            .fid_meta
+            .iter()
+            .map(|(fid, meta)| MigrationFidState {
+                fid: *fid,
+                handle: meta.handle,
+                qid: meta.qid,
+                object_id: meta.object_id,
+                opened: meta.opened,
+                open_mode: meta.open_mode,
+                open_format: self
+                    .open_formats
+                    .get(fid)
+                    .copied()
+                    .unwrap_or(OpenFormat::Ascii),
+                lease_mode: meta.lease_mode,
+                lease_generation: meta.lease_generation,
+                owner_client_id: meta.owner_client_id,
+                principal_uid: meta.principal_uid.map(|uid| uid.get()),
+                quota_fid_token: meta.quota_fid_token.map(|token| token.owner_key().uid),
+                quota_domain_fid: meta.quota_domain_fid.map(|token| token.raw()),
+            })
+            .collect();
+        let streams = self
+            .streams
+            .streams
+            .iter()
+            .map(|(stream_id, state)| MigrationStreamState {
+                stream_id: *stream_id,
+                qid_path: state.qid.path,
+                fid: state.fid,
+                object_path: state.object.map(|object| object.qid_path),
+                readable: state.readable,
+                writable: state.writable,
+                credit: state.credit,
+                committed: state.committed,
+            })
+            .collect();
+        let leases = self
+            .leases
+            .iter()
+            .map(|(object, lease)| MigrationLeaseState {
+                object: *object,
+                generation: lease.generation,
+                exclusive: lease.exclusive,
+                sharers: lease.sharers.iter().collect(),
+                pins: lease.pins.iter().map(|(client, pins)| (*client, *pins)).collect(),
+            })
+            .collect();
+        let journal_records = self.operation_io.records().unwrap_or_default();
+        let deferred_tags: Vec<u16> = self.deferred.keys().copied().collect();
+        let required_fids = self.fid_meta.len() as u64;
+        let required_streams = self.streams.streams.len() as u64;
+        let required_ops = self.operation_journal.unresolved_intents().len() as u64;
+        let required_bytes = self.operation_journal.reply_bytes() as u64;
+        let mut manifest = MigrationManifest {
+            export_id: self.export_id,
+            logical_session_id: self.logical_session_id,
+            session_version: self.session_version,
+            required_bytes,
+            required_ops,
+            required_fids,
+            required_streams,
+            journal_high_water_mark: self.operation_journal.high_water_mark(),
+            journal_backed_up_high_water_mark: self
+                .operation_journal
+                .backup_replicated_high_water_mark(),
+            fid_stream_state_digest: [0u8; 32],
+            open_fids,
+            streams,
+            leases,
+            journal_records,
+            deferred_tags,
+        };
+        let bytes = manifest.canonical_state_bytes();
+        manifest.fid_stream_state_digest = r9_domstate::record::fid_stream_state_digest(&bytes);
+        manifest
+    }
+
+    /// Validate a ticket against the complete manifest, journal high-water
+    /// mark, caller context and canonical batch bytes.
+    pub fn validate_migration_ticket(
+        &mut self,
+        ticket: &r9_domstate::record::MigrationRecord,
+        batch_raw: &[u8],
+        now_unix_ms: u64,
+    ) -> core::result::Result<ValidatedMigrationTicket, &'static str> {
+        if self.migration_lifecycle != MigrationLifecycle::Fenced {
+            return Err("migration source is not fenced");
+        }
+        let Some(installed) = self.migration_ticket.as_ref() else {
+            return Err("migration ticket not installed");
+        };
+        if installed.encode() != ticket.encode() {
+            return Err("migration ticket mismatch");
+        }
+        let manifest = self.migration_manifest();
+        let caller = self.reclaim_caller_ctx();
+        let inputs = MigrationTicketInputs {
+            batch_raw,
+            caller,
+            export_id: manifest.export_id,
+            logical_session_id: manifest.logical_session_id,
+            session_version: manifest.session_version,
+            journal_high_water_mark: manifest.journal_high_water_mark,
+            journal_backed_up_high_water_mark: manifest.journal_backed_up_high_water_mark,
+            fid_stream_state_digest: manifest.fid_stream_state_digest,
+            required_bytes: manifest.required_bytes,
+            required_ops: manifest.required_ops,
+            required_fids: manifest.required_fids,
+            required_streams: manifest.required_streams,
+            now_unix_ms,
+        };
+        validate_migration_ticket(ticket, &inputs)
+    }
+
+    /// Observe the quorum Commit and advance the session version exactly once.
+    pub fn mark_migration_committed(&mut self) -> core::result::Result<(), &'static str> {
+        match self.migration_lifecycle {
+            MigrationLifecycle::Committed => return Ok(()),
+            MigrationLifecycle::Fenced => {}
+            _ => return Err("migration source is not fenced"),
+        }
+        let Some(ticket) = self.migration_ticket.as_ref() else {
+            return Err("migration ticket not installed");
+        };
+        let next = ticket.expected_session_version.saturating_add(1).max(1);
+        if self.session_version < next {
+            self.session_version = next;
+        }
+        self.migration_lifecycle = MigrationLifecycle::Committed;
+        self.migration_rollback = None;
+        self.note_state_change();
+        Ok(())
+    }
+
+    /// Abort an uncommitted migration: restore the exact source FID/lease
+    /// state from the persisted rollback descriptor and thaw only the source.
+    pub fn abort_migration(&mut self) -> core::result::Result<(), &'static str> {
+        if self.migration_lifecycle == MigrationLifecycle::Committed {
+            return Err("migration already committed");
+        }
+        if self.migration_lifecycle != MigrationLifecycle::Fenced {
+            return Err("migration source is not fenced");
+        }
+        let Some(rollback) = self.migration_rollback.take() else {
+            return Err("migration rollback descriptor missing");
+        };
+        self.fid_meta = rollback.fid_meta;
+        self.fid_generations = rollback.fid_generations;
+        self.leases = rollback.leases;
+        self.open_formats = rollback.open_formats;
+        self.migration_ticket = None;
+        self.migration_committed_live_swap = None;
+        self.migration_dst_client_id = None;
+        self.migration_lifecycle = MigrationLifecycle::Active;
+        self.note_state_change();
+        let restored: Vec<u32> = self.fid_meta.keys().copied().collect();
+        for fid in restored {
+            self.notify_fid_metadata(fid);
+        }
+        Ok(())
+    }
+
+    /// Adopt a committed migration's complete state into a fresh destination
+    /// session.  The source must already be quorum-committed and fenced;
+    /// deferred/reservation/journal/replay state moves without cancellation or
+    /// another mutation, and the session version is not bumped a second time.
+    pub fn adopt_migrated_export_state(
+        &mut self,
+        source: ExportSession,
+    ) -> core::result::Result<(), &'static str> {
+        if source.migration_lifecycle != MigrationLifecycle::Committed {
+            return Err("migration source is not committed");
+        }
+        if source.export_id == [0u8; 16] || source.logical_session_id == [0u8; 16] {
+            return Err("migration identity invalid");
+        }
+        if self.principal_uid.is_some()
+            && source.principal_uid.is_some()
+            && self.principal_uid != source.principal_uid
+        {
+            return Err("migration principal mismatch");
+        }
+        if !self.fids.is_empty()
+            || !self.fid_meta.is_empty()
+            || !self.fid_generations.is_empty()
+            || !self.leases.is_empty()
+            || !self.open_formats.is_empty()
+            || !self.streams.is_empty()
+            || !self.deferred.is_empty()
+            || !self.operation_journal.is_empty()
+        {
+            return Err("exportfs: session state already populated");
+        }
+        self.fids = source.fids;
+        self.fid_meta = source.fid_meta;
+        self.fid_generations = source.fid_generations;
+        self.streams = source.streams;
+        self.streams.ceiling = self.msize.min(self.streams.base_ceiling);
+        self.leases = source.leases;
+        self.open_formats = source.open_formats;
+        self.deferred = source.deferred;
+        self.pending_callbacks = source.pending_callbacks;
+        if self.principal_uid.is_none() {
+            self.principal_uid = source.principal_uid;
+        }
+        if self.verified_identity.is_none() {
+            self.verified_identity = source.verified_identity;
+        }
+        if source.rbac.is_some() {
+            self.rbac = source.rbac;
+        }
+        if source.quota_table.is_some() {
+            self.quota_table = source.quota_table;
+        }
+        if source.quota_domain.is_some() {
+            self.quota_domain = source.quota_domain;
+        }
+        self.quota_scales = source.quota_scales;
+        if source.quota_scales_cell.is_some() {
+            self.quota_scales_cell = source.quota_scales_cell;
+        }
+        if self.anonymous_child.is_none() {
+            self.anonymous_child = source.anonymous_child;
+        }
+        if source.lease.is_some() {
+            self.lease = source.lease;
+            self.lease_now = source.lease_now;
+        }
+        self.client_id = source.migration_dst_client_id.unwrap_or(source.client_id);
+        for meta in self.fid_meta.values_mut() {
+            meta.owner_client_id = self.client_id;
+        }
+        self.operation_journal = source.operation_journal;
+        self.operation_io = source.operation_io;
+        self.export_id = source.export_id;
+        self.logical_session_id = source.logical_session_id;
+        self.session_version = source.session_version;
+        if source.operation_require_id {
+            self.operation_require_id = true;
+        }
+        self.migration_lifecycle = MigrationLifecycle::Active;
+        self.migration_ticket = None;
+        self.migration_committed_live_swap = None;
+        self.migration_rollback = None;
+        self.migration_dst_client_id = None;
+        self.state_generation = self.state_generation.max(source.state_generation);
+        self.resume_selector = None;
+        self.note_state_change();
+        let restored: Vec<u32> = self.fid_meta.keys().copied().collect();
+        for fid in restored {
+            self.notify_fid_metadata(fid);
+        }
+        Ok(())
     }
 
     fn clunk_requires_operation(&self, fid: u32) -> bool {
@@ -5328,6 +5852,72 @@ impl ExportSession {
         Ok(alloc::vec![frame])
     }
 
+    fn handle_certified_live_swap(
+        &mut self,
+        body: &[u8],
+        ticket_bytes: Option<&[u8; tlv::LEN_MIGRATION_TICKET]>,
+        tag: u16,
+        handle: [u8; 8],
+        now: u64,
+        handoff_key: &[u8; 32],
+    ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        use r9_domstate::record::{MigrationRecord, live_swap_request_fingerprint};
+        if self.certified.is_none() {
+            return Err(MntAuthError::Protocol);
+        }
+        let Some(ticket_raw) = ticket_bytes else {
+            return Err(MntAuthError::Protocol);
+        };
+        let ticket = MigrationRecord::decode(ticket_raw).map_err(|_| MntAuthError::Protocol)?;
+        let fingerprint = live_swap_request_fingerprint(body);
+        // Duplicate LIVE_SWAP delivery returns the stored semantic reply and
+        // never applies the transfer twice; same ticket with different bytes
+        // is a conflict with zero effect.
+        if let Some((migration_id, stored_fingerprint, stored_reply)) =
+            &self.migration_committed_live_swap
+        {
+            if *migration_id == ticket.migration_id {
+                if *stored_fingerprint != fingerprint {
+                    return Err(MntAuthError::Protocol);
+                }
+                let frame = self
+                    .session
+                    .seal(wire::RRECLAIM, tag, handle, &Exts::default(), stored_reply, now)
+                    .map_err(|_| MntAuthError::Protocol)?;
+                return Ok(alloc::vec![frame]);
+            }
+        }
+        let validated = self
+            .validate_migration_ticket(&ticket, body, now)
+            .map_err(|_| MntAuthError::Protocol)?;
+        let caller = self.reclaim_caller_ctx();
+        let rollback = MigrationLocalRollback {
+            fid_meta: self.fid_meta.clone(),
+            fid_generations: self.fid_generations.clone(),
+            leases: self.leases.clone(),
+            open_formats: self.open_formats.clone(),
+        };
+        let reply_body = {
+            let mut store = SessionReclaimStore { session: self, caller };
+            process_certified_live_swap_batch(body, handoff_key, &validated, &mut store)
+                .map_err(|_| MntAuthError::Protocol)?
+        };
+        let reply_hdr = crate::migration_wire::RreclaimBatchHdr::decode(&reply_body)
+            .map_err(|_| MntAuthError::Protocol)?;
+        if reply_hdr.status == crate::migration_wire::RECLAIM_STATUS_COMMITTED {
+            self.migration_dst_client_id = Some(caller.dst_client_id);
+            self.migration_rollback = Some(rollback);
+            self.migration_committed_live_swap =
+                Some((ticket.migration_id, fingerprint, reply_body.clone()));
+            self.migration_lifecycle = MigrationLifecycle::Fenced;
+        }
+        let frame = self
+            .session
+            .seal(wire::RRECLAIM, tag, handle, &Exts::default(), &reply_body, now)
+            .map_err(|_| MntAuthError::Protocol)?;
+        Ok(alloc::vec![frame])
+    }
+
     /// Serve one `Tstream` request (RFC §6.3.2): open, data, credit, fin.
     #[allow(clippy::too_many_arguments)]
     fn handle_stream(
@@ -6936,10 +7526,16 @@ impl ExportSession {
         };
         let request_operation_id = parsed_exts.operation_id.copied();
         if let Some(scope) = &self.certified {
+            let magic_live_swap = typ == wire::TRECLAIM
+                && body.len() >= 12
+                && body[..8] == R9_TRECLAIM_MAGIC
+                && u16::from_le_bytes([body[10], body[11]]) & RECLAIM_FLAG_LIVE_SWAP != 0;
             let plain_reclaim = typ == wire::TRECLAIM
                 && body.len() == PLAIN_RECLAIM_LEN
                 && !(body.len() >= 12 && body[..8] == R9_TRECLAIM_MAGIC);
-            if (typ == wire::TRECLAIM && !plain_reclaim) || !scope.authority.current(&scope.binding) {
+            if (typ == wire::TRECLAIM && !plain_reclaim && !magic_live_swap)
+                || !scope.authority.current(&scope.binding)
+            {
                 return Err(MntAuthError::Protocol);
             }
             if (typ == wire::TATTACH && parsed_exts.cap_token.is_none())
@@ -6958,6 +7554,17 @@ impl ExportSession {
         if typ == wire::TRECLAIM && body.len() >= 12 && body[..8] == R9_TRECLAIM_MAGIC {
             let flags = u16::from_le_bytes([body[10], body[11]]);
             if flags & RECLAIM_FLAG_LIVE_SWAP != 0 {
+                if self.certified.is_some() {
+                    let handoff_key = self.reclaim_handoff_key;
+                    return self.handle_certified_live_swap(
+                        body,
+                        parsed_exts.migration_ticket,
+                        tag,
+                        handle,
+                        now,
+                        &handoff_key,
+                    );
+                }
                 let exts = tlv::parse(ext_mask, &tlvs).map_err(|_| MntAuthError::Protocol)?;
                 let handoff_key = exts.cap_token.copied().unwrap_or(self.reclaim_handoff_key);
                 return self.handle_live_swap(body, tag, handle, now, &handoff_key);
@@ -6965,6 +7572,9 @@ impl ExportSession {
         }
         if typ == wire::TRECLAIM && body.len() == PLAIN_RECLAIM_LEN {
             return Ok(alloc::vec![self.handle_plain_reclaim(body, tag, now)?]);
+        }
+        if self.migration_lifecycle != MigrationLifecycle::Active {
+            return Ok(alloc::vec![self.seal_error(tag, handle, "migration fenced", now)?]);
         }
         let message = match msg::decode_body(typ, body) {
             Ok(message) => message,
@@ -8644,8 +9254,27 @@ impl ReclaimStore for SessionReclaimStore<'_> {
         })
     }
 
-    fn is_write_fenced(&self, _handle: StatefulHandle) -> bool {
-        false
+    fn is_write_fenced(&self, handle: StatefulHandle) -> bool {
+        let Some((_, meta)) = self.fid_for_handle(handle) else {
+            return true;
+        };
+        let lease = self.session.leases.get(&meta.object_id).or_else(|| {
+            self.session
+                .leases
+                .iter()
+                .find(|(id, _)| id.qid_path == meta.qid.path)
+                .map(|(_, lease)| lease)
+        });
+        let Some(lease) = lease else {
+            return false;
+        };
+        let unrelated_writer = lease.exclusive.is_some_and(|writer| writer != meta.owner_client_id);
+        if self.session.migration_lifecycle == MigrationLifecycle::Active {
+            return unrelated_writer;
+        }
+        // The authorized migration quiesce/fence is expected; an unrelated
+        // active writer remains a conflict.
+        unrelated_writer
     }
 
     fn lease_generation(&self, qid_path: u64) -> Option<u64> {

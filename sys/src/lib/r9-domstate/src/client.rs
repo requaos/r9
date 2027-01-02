@@ -2,8 +2,8 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::record::{
-    Error, Id, OperationRecord, ReplyStatus, Result, ServiceCommand, ServiceReply, ServiceRequest,
-    MAX_JOURNAL_BATCH_RECORDS, ZERO_HASH,
+    Error, Id, MigrationRecord, OperationRecord, ReplyStatus, Result, ServiceCommand, ServiceReply,
+    ServiceRequest, MAX_JOURNAL_BATCH_RECORDS, ZERO_HASH,
 };
 
 pub const CHECKPOINT_MAGIC: &[u8; 8] = b"R9DSCHK1";
@@ -234,6 +234,61 @@ impl Client {
             }
         }
         Err(Error::new("client: leader redirect loop"))
+    }
+
+    /// Submit `MigrationPrepare` using the record's bound `prepare_request_id`.
+    pub fn prepare_migration(
+        &mut self,
+        now_unix_ms: u64,
+        record: MigrationRecord,
+        transport: &mut impl ServiceTransport,
+    ) -> Result<ServiceReply> {
+        let request_id = record.prepare_request_id;
+        self.call_with_id(
+            now_unix_ms,
+            request_id,
+            ServiceCommand::MigrationPrepare { record },
+            transport,
+        )
+    }
+
+    /// Submit an idempotent `MigrationCommit` with a caller-supplied request ID
+    /// so an exact retry returns the stored quorum result.
+    pub fn commit_migration(
+        &mut self,
+        now_unix_ms: u64,
+        request_id: Id,
+        migration_id: Id,
+        expected_session_version: u64,
+        operation_journal_high_water_mark: u64,
+        transport: &mut impl ServiceTransport,
+    ) -> Result<ServiceReply> {
+        self.call_with_id(
+            now_unix_ms,
+            request_id,
+            ServiceCommand::MigrationCommit {
+                migration_id,
+                expected_session_version,
+                operation_journal_high_water_mark,
+            },
+            transport,
+        )
+    }
+
+    /// Submit an idempotent `MigrationAbort` with a caller-supplied request ID.
+    pub fn abort_migration(
+        &mut self,
+        now_unix_ms: u64,
+        request_id: Id,
+        migration_id: Id,
+        transport: &mut impl ServiceTransport,
+    ) -> Result<ServiceReply> {
+        self.call_with_id(
+            now_unix_ms,
+            request_id,
+            ServiceCommand::MigrationAbort { migration_id },
+            transport,
+        )
     }
 }
 

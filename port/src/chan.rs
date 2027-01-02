@@ -137,5 +137,8 @@ pub const EXT_PAGE_MANIFEST: u16 = 1 << 9;
 pub const EXT_RESUME_SELECTOR: u16 = 1 << 10;
 /// Advisory 16-byte operation ID for AEAD mutations (plan 06-21).
 pub const EXT_OPERATION_ID: u16 = 1 << 11;
+/// Advisory canonical `R9DSMIG\0` ticket presented with a certified
+/// `TRECLAIM(LIVE_SWAP)` batch (plan 06-22, D-26).
+pub const EXT_MIGRATION_TICKET: u16 = 1 << 15;
 /// Every mandatory `ExtMask` bit this dialect knows.
 pub const EXT_KNOWN: u16 = 0x00FF;

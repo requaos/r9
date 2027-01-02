@@ -920,14 +920,54 @@ pub fn run_serve(args: &[String]) -> Result<(), String> {
                             };
                             let peer_authorized = matches!(peer.principal, Principal::User(..))
                                 && peer.groups.contains(&WRITE_GID);
-                            let caller = AuthenticatedCaller {
+                            let mut caller = AuthenticatedCaller {
                                 noise_session: true,
                                 node_credential_verified: peer_authorized,
                                 crl_fresh: true,
                                 publication_current: true,
                                 scope,
                                 action: ServiceAction::Write,
+                                principal_uid: None,
+                                initiator_node_id: None,
+                                initiator_incarnation: None,
+                                source_credential_verified: false,
+                                destination_credential_verified: false,
+                                caller_context_digest: None,
                             };
+                            if let Ok(request) = ServiceRequest::decode(request_raw) {
+                                match &request.command {
+                                    ServiceCommand::MigrationPrepare { record } => {
+                                        caller.principal_uid = Some(1001);
+                                        caller.source_credential_verified = true;
+                                        caller.destination_credential_verified = true;
+                                        caller.initiator_node_id = Some(record.dst_node_id);
+                                        caller.initiator_incarnation = Some(record.dst_node_incarnation);
+                                        caller.caller_context_digest = Some(record.caller_context_digest);
+                                    }
+                                    ServiceCommand::MigrationCommit { migration_id, .. }
+                                    | ServiceCommand::MigrationAbort { migration_id } => {
+                                        let record = service
+                                            .lock()
+                                            .unwrap()
+                                            .node
+                                            .machine()
+                                            .migrations
+                                            .get(migration_id)
+                                            .cloned();
+                                        if let Some(record) = record {
+                                            caller.principal_uid = Some(1001);
+                                            caller.source_credential_verified = true;
+                                            caller.destination_credential_verified = true;
+                                            caller.initiator_node_id = Some(record.dst_node_id);
+                                            caller.initiator_incarnation = Some(record.dst_node_incarnation);
+                                            caller.caller_context_digest = Some(record.caller_context_digest);
+                                        }
+                                    }
+                                    _ => {
+                                        caller.principal_uid = Some(1001);
+                                    }
+                                }
+                            }
                             let now_ns = clock.load(Ordering::Relaxed);
                             let request_id = ServiceRequest::decode(request_raw)
                                 .map(|r| r.request_id)
@@ -1471,18 +1511,56 @@ pub fn run_client_step(args: &[String]) -> Result<(), String> {
             }
             println!("domstate-live: detached-adoption ok");
 
-            let migration = |migration_id: Id, version: u64| -> Result<MigrationRecord, String> {
+            // Migration source must be quiesced/detached again after adoption.
+            let mut redetached = adopted.clone();
+            redetached.detached_at_unix_ms = now_ms;
+            redetached.expires_at_unix_ms = now_ms + 300_000;
+            redetached.detached_at_service_generation = 1;
+            let redetached = SessionRecord::decode(&redetached.encode())
+                .map_err(|e| format!("redetach: {e:?}"))?;
+            let redetach_req = new_request(
+                ServiceCommand::DetachedPut { session: redetached },
+                now_ms,
+            )?;
+            let (_, redetach_reply) = call_with_redirect(&fixture, &crl, &redetach_req, Duration::from_secs(30), false)?;
+            printed_ok(&redetach_reply, "migration-redetach")?;
+            let meter_req = ServiceRequest {
+                request_id: fixed_request_id(b"r9 domstate gate migration meter\0", 1),
+                now_unix_ms: now_ms,
+                command: ServiceCommand::MeterSnapshot {
+                    serving_node_id: [0x20; 16],
+                    node_incarnation: 2,
+                    policy_seq: 1,
+                    meter_generation: 1,
+                    gcra_cursor_rel_ns: 0,
+                    gcra_debt_rel_ns: 0,
+                    spent_bytes: 0,
+                    spent_ops: 0,
+                    spent_fids: 1,
+                },
+            };
+            let (_, meter_reply) = call_with_redirect(&fixture, &crl, &meter_req, Duration::from_secs(30), false)?;
+            printed_ok(&meter_reply, "migration-fid-meter")?;
+
+            let migration = |migration_id: Id,
+                             version: u64,
+                             src_node: [u8; 16],
+                             src_inc: u64,
+                             dst_node: [u8; 16],
+                             dst_inc: u64,
+                             prepare_index: u64|
+             -> Result<MigrationRecord, String> {
                 let record = MigrationRecord {
                     migration_id,
-                    prepare_request_id: fixed_request_id(b"r9 domstate gate prepare\0", 1),
+                    prepare_request_id: fixed_request_id(b"r9 domstate gate prepare\0", prepare_index),
                     commit_request_id: ZERO_ID,
                     abort_request_id: ZERO_ID,
                     domain: fixture.pin.domain.0,
                     cluster_id: fixture.config.cluster_id,
-                    src_node_id: [0x20; 16],
-                    src_node_incarnation: 2,
-                    dst_node_id: [0x30; 16],
-                    dst_node_incarnation: 3,
+                    src_node_id: src_node,
+                    src_node_incarnation: src_inc,
+                    dst_node_id: dst_node,
+                    dst_node_incarnation: dst_inc,
                     export_id,
                     logical_session_id: session_id,
                     expected_session_version: version,
@@ -1503,11 +1581,12 @@ pub fn run_client_step(args: &[String]) -> Result<(), String> {
                 MigrationRecord::decode(&record.encode()).map_err(|e| format!("migration: {e:?}"))
             };
             let migration_id = fixed_request_id(b"r9 domstate gate mig\0", 1);
-            let record = migration(migration_id, 2)?;
-            let prepare_req = new_request(
-                ServiceCommand::MigrationPrepare { record },
-                now_ms,
-            )?;
+            let record = migration(migration_id, 2, [0x20; 16], 2, [0x30; 16], 3, 1)?;
+            let prepare_req = ServiceRequest {
+                request_id: record.prepare_request_id,
+                now_unix_ms: now_ms,
+                command: ServiceCommand::MigrationPrepare { record },
+            };
             let (_, prep1) = call_with_redirect(&fixture, &crl, &prepare_req, Duration::from_secs(30), false)?;
             printed_ok(&prep1, "migration-prepare")?;
             let (_, prep2) = call_with_redirect(&fixture, &crl, &prepare_req, Duration::from_secs(30), false)?;
@@ -1549,14 +1628,36 @@ pub fn run_client_step(args: &[String]) -> Result<(), String> {
                 return Err("abort after commit not refused".to_string());
             }
 
+            let mut redetach2 = adopted.clone();
+            redetach2.session_version = 3;
+            redetach2.serving_node_id = [0x30; 16];
+            redetach2.serving_node_incarnation = 3;
+            redetach2.selector_generation = redetach2.selector_generation.saturating_add(1);
+            redetach2.detached_at_unix_ms = now_ms;
+            redetach2.expires_at_unix_ms = now_ms + 300_000;
+            redetach2.detached_at_service_generation = 1;
+            let redetach2 = SessionRecord::decode(&redetach2.encode())
+                .map_err(|e| format!("redetach2: {e:?}"))?;
+            let redetach2_req = ServiceRequest {
+                request_id: fixed_request_id(b"r9 domstate gate redetach\0", 2),
+                now_unix_ms: now_ms,
+                command: ServiceCommand::DetachedPut { session: redetach2 },
+            };
+            let (_, redetach2_reply) = call_with_redirect(&fixture, &crl, &redetach2_req, Duration::from_secs(30), false)?;
+            printed_ok(&redetach2_reply, "migration-redetach-2")?;
             let migration_id2 = fixed_request_id(b"r9 domstate gate mig\0", 2);
-            let record2 = migration(migration_id2, 3)?;
-            let prepare2 = new_request(ServiceCommand::MigrationPrepare { record: record2 }, now_ms)?;
+            let record2 = migration(migration_id2, 3, [0x30; 16], 3, [0x40; 16], 4, 2)?;
+            let prepare2 = ServiceRequest {
+                request_id: record2.prepare_request_id,
+                now_unix_ms: now_ms,
+                command: ServiceCommand::MigrationPrepare { record: record2 },
+            };
             let (_, p2) = call_with_redirect(&fixture, &crl, &prepare2, Duration::from_secs(30), false)?;
             printed_ok(&p2, "migration-prepare-2")?;
-            let abort2 = new_request(ServiceCommand::MigrationAbort { migration_id: migration_id2 }, now_ms)?;
+            let mut abort2 = new_request(ServiceCommand::MigrationAbort { migration_id: migration_id2 }, now_ms)?;
             let (_, a1) = call_with_redirect(&fixture, &crl, &abort2, Duration::from_secs(30), false)?;
             printed_ok(&a1, "migration-abort")?;
+            abort2.now_unix_ms = now_ms;
             let (_, a2) = call_with_redirect(&fixture, &crl, &abort2, Duration::from_secs(30), false)?;
             if a2.encode() != a1.encode() {
                 return Err("migration abort retry differs".to_string());

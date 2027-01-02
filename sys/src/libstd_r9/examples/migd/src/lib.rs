@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod domstate;
 pub mod engine;
 pub mod os_backend;
 pub mod pager_stage;

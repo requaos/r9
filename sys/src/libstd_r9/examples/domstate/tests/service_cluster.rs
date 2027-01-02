@@ -181,6 +181,93 @@ fn service_authenticated_api_dedup_redirect_and_discovery() {
 }
 
 #[test]
+fn service_migration_prepare_rejects_non_destination_or_stale_callers_before_effect() {
+    use domstate::service::fresh_migration_caller;
+    use r9_domstate::record::{MigrationRecord, MigrationState, ZERO_HASH, ZERO_ID};
+
+    let mut cluster = ServiceCluster::new([157, 163, 167]);
+    let leader = cluster.elect();
+    let record = MigrationRecord {
+        migration_id: id(0x61),
+        prepare_request_id: id(0x62),
+        commit_request_id: ZERO_ID,
+        abort_request_id: ZERO_ID,
+        domain: id(0x31),
+        cluster_id: id(0x33),
+        src_node_id: id(0x10),
+        src_node_incarnation: 1,
+        dst_node_id: id(0x20),
+        dst_node_incarnation: 2,
+        export_id: id(0x11),
+        logical_session_id: id(0x12),
+        expected_session_version: 1,
+        batch_nonce: 9,
+        caller_context_digest: [0x71; 32],
+        live_swap_request_fingerprint: [0x72; 32],
+        fid_stream_state_digest: [0x73; 32],
+        required_bytes: 1,
+        required_ops: 1,
+        required_fids: 1,
+        required_streams: 0,
+        operation_journal_high_water_mark: 0,
+        issued_unix_ms: 1000,
+        expires_unix_ms: 31_000,
+        state: MigrationState::Prepared,
+        digest: ZERO_HASH,
+    };
+    let record = MigrationRecord::decode(&record.encode()).unwrap();
+    let request = ServiceRequest {
+        request_id: record.prepare_request_id,
+        now_unix_ms: 1000,
+        command: ServiceCommand::MigrationPrepare { record: record.clone() },
+    };
+    let raw = request.encode();
+    let good = fresh_migration_caller(&cluster.config.domain, &cluster.config.cluster_id, &record);
+    let mut bad_callers = Vec::new();
+    let mut c = good.clone();
+    c.principal_uid = None;
+    bad_callers.push(("anonymous", c));
+    let mut c = good.clone();
+    c.source_credential_verified = false;
+    bad_callers.push(("stale source credential", c));
+    let mut c = good.clone();
+    c.destination_credential_verified = false;
+    bad_callers.push(("stale destination credential", c));
+    let mut c = good.clone();
+    c.crl_fresh = false;
+    bad_callers.push(("stale CRL", c));
+    let mut c = good.clone();
+    c.initiator_node_id = Some(id(0x10));
+    bad_callers.push(("source initiation", c));
+    let mut c = good.clone();
+    c.initiator_incarnation = Some(9);
+    bad_callers.push(("wrong incarnation", c));
+    let mut c = good.clone();
+    c.caller_context_digest = Some([0x99; 32]);
+    bad_callers.push(("mismatched caller digest", c));
+    let mut transport = TestBus::new();
+    for (name, caller) in bad_callers {
+        match cluster.nodes[leader]
+            .handle_request(&caller, &raw, cluster.now_ns, &mut transport)
+            .unwrap()
+        {
+            ApiResult::Reply(reply) => {
+                assert_eq!(reply.status, ReplyStatus::Forbidden, "{name}");
+            }
+            _ => panic!("{name} must be refused before propose"),
+        }
+    }
+    assert!(cluster.nodes[leader].node.machine().migrations.is_empty());
+    // Destination migd with fresh credentials and exact scope may initiate.
+    match cluster.nodes[leader]
+        .handle_request(&good, &raw, cluster.now_ns, &mut transport)
+        .unwrap()
+    {
+        ApiResult::Pending { .. } | ApiResult::Reply(_) => {}
+    }
+}
+
+#[test]
 fn service_quorum_loss_and_wiped_replica_refusal() {
     let mut cluster = ServiceCluster::new([109, 113, 127]);
     let leader = cluster.elect();

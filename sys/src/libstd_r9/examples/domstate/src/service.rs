@@ -9,7 +9,7 @@ use crate::transport::{Clock, Transport};
 use crate::{Id, Hash};
 
 use r9_domstate::record::{
-    ReplyStatus, ServiceReply, ServiceRequest, MAX_SERVICE_REPLY_BYTES,
+    ReplyStatus, ServiceCommand, ServiceReply, ServiceRequest, MAX_SERVICE_REPLY_BYTES,
 };
 use crate::state::DomstateState;
 
@@ -28,6 +28,15 @@ pub struct AuthenticatedCaller {
     pub publication_current: bool,
     pub scope: String,
     pub action: ServiceAction,
+    /// Full user principal uid authenticated by the caller's credential.
+    pub principal_uid: Option<u64>,
+    /// Node identity/incarnation presenting the migration request (must be the
+    /// destination `migd` bound by the ticket).
+    pub initiator_node_id: Option<Id>,
+    pub initiator_incarnation: Option<u64>,
+    pub source_credential_verified: bool,
+    pub destination_credential_verified: bool,
+    pub caller_context_digest: Option<Hash>,
 }
 
 impl AuthenticatedCaller {
@@ -172,6 +181,39 @@ impl<D: DurableBlockDevice> DomstateService<D> {
         expected_scope(&self.domain, &self.cluster_id)
     }
 
+    fn migration_authorized(&self, caller: &AuthenticatedCaller, command: &ServiceCommand) -> bool {
+        use r9_domstate::record::ServiceCommand as Command;
+        if !caller.valid_for(&self.domain, &self.cluster_id, ServiceAction::Write)
+            || caller.principal_uid.is_none_or(|uid| uid == 0)
+            || !caller.source_credential_verified
+            || !caller.destination_credential_verified
+        {
+            return false;
+        }
+        let loaded;
+        let record = match command {
+            Command::MigrationPrepare { record } => record,
+            Command::MigrationCommit { migration_id, .. } => {
+                let Some(record) = self.node.machine().migrations.get(migration_id) else {
+                    return false;
+                };
+                loaded = record.clone();
+                &loaded
+            }
+            Command::MigrationAbort { migration_id } => {
+                let Some(record) = self.node.machine().migrations.get(migration_id) else {
+                    return false;
+                };
+                loaded = record.clone();
+                &loaded
+            }
+            _ => return false,
+        };
+        caller.initiator_node_id == Some(record.dst_node_id)
+            && caller.initiator_incarnation == Some(record.dst_node_incarnation)
+            && caller.caller_context_digest == Some(record.caller_context_digest)
+    }
+
     pub fn handle_request(
         &mut self,
         caller: &AuthenticatedCaller,
@@ -196,6 +238,20 @@ impl<D: DurableBlockDevice> DomstateService<D> {
                 ReplyStatus::Forbidden,
                 self.node.current_term(),
                 b"forbidden".to_vec(),
+            )));
+        }
+        if matches!(
+            request.command.kind(),
+            r9_domstate::record::ServiceCommandKind::MigrationPrepare
+                | r9_domstate::record::ServiceCommandKind::MigrationCommit
+                | r9_domstate::record::ServiceCommandKind::MigrationAbort
+        ) && !self.migration_authorized(caller, &request.command)
+        {
+            return Ok(ApiResult::Reply(error_reply(
+                request.request_id,
+                ReplyStatus::Forbidden,
+                self.node.current_term(),
+                b"forbidden migration initiator".to_vec(),
             )));
         }
         let request_id = request.request_id;
@@ -297,5 +353,27 @@ pub fn fresh_caller(domain: &Id, cluster_id: &Id) -> AuthenticatedCaller {
         publication_current: true,
         scope: expected_scope(domain, cluster_id),
         action: ServiceAction::Write,
+        principal_uid: Some(42),
+        initiator_node_id: None,
+        initiator_incarnation: None,
+        source_credential_verified: false,
+        destination_credential_verified: false,
+        caller_context_digest: None,
     }
+}
+
+/// Fresh authenticated destination-`migd` caller for a prepared migration.
+pub fn fresh_migration_caller(
+    domain: &Id,
+    cluster_id: &Id,
+    record: &r9_domstate::record::MigrationRecord,
+) -> AuthenticatedCaller {
+    let mut caller = fresh_caller(domain, cluster_id);
+    caller.principal_uid = Some(42);
+    caller.source_credential_verified = true;
+    caller.destination_credential_verified = true;
+    caller.initiator_node_id = Some(record.dst_node_id);
+    caller.initiator_incarnation = Some(record.dst_node_incarnation);
+    caller.caller_context_digest = Some(record.caller_context_digest);
+    caller
 }

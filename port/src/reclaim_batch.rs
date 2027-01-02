@@ -171,6 +171,157 @@ pub trait ReclaimStore {
     fn commit_writer_swap(&mut self, qid_path: u64, src_client_id: u32, dst_client_id: u32);
 }
 
+/// Canonical byte sequence over the authenticated `ReclaimCallerCtx` that the
+/// `R9DSMIG\0` ticket's `caller_context_digest` binds.
+pub fn canonical_caller_context(ctx: &ReclaimCallerCtx) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 4 + 16 + 1 + 8 + 8 + 8);
+    out.extend_from_slice(b"r9 reclaim caller ctx v1\0");
+    out.extend_from_slice(&ctx.src_client_id.to_le_bytes());
+    out.extend_from_slice(&ctx.dst_client_id.to_le_bytes());
+    out.extend_from_slice(&ctx.dst_node_id);
+    match ctx.principal_uid {
+        Some(uid) => {
+            out.push(1);
+            out.extend_from_slice(&uid.get().to_le_bytes());
+        }
+        None => {
+            out.push(0);
+            out.extend_from_slice(&0u64.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&ctx.src_cert_serial.to_le_bytes());
+    out.extend_from_slice(&ctx.dst_cert_serial.to_le_bytes());
+    out
+}
+
+/// `BLAKE3("r9 domstate caller ctx\0" || canonical_caller_context(ctx))`.
+pub fn caller_context_digest(ctx: &ReclaimCallerCtx) -> [u8; 32] {
+    r9_domstate::record::caller_context_digest(&canonical_caller_context(ctx))
+}
+
+/// Inputs the certified export binds to a presented `R9DSMIG\0` ticket before
+/// letting a magic-tagged `TRECLAIM(LIVE_SWAP)` batch reach the local commit.
+#[derive(Clone, Debug)]
+pub struct MigrationTicketInputs<'a> {
+    pub batch_raw: &'a [u8],
+    pub caller: ReclaimCallerCtx,
+    pub export_id: [u8; 16],
+    pub logical_session_id: [u8; 16],
+    pub session_version: u64,
+    pub journal_high_water_mark: u64,
+    pub journal_backed_up_high_water_mark: u64,
+    pub fid_stream_state_digest: [u8; 32],
+    pub required_bytes: u64,
+    pub required_ops: u64,
+    pub required_fids: u64,
+    pub required_streams: u64,
+    pub now_unix_ms: u64,
+}
+
+/// A non-forgeable validated migration ticket bound to one canonical LIVE_SWAP
+/// request fingerprint.  Only [`validate_migration_ticket`] constructs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedMigrationTicket {
+    record: r9_domstate::record::MigrationRecord,
+    batch_fingerprint: [u8; 32],
+}
+
+impl ValidatedMigrationTicket {
+    pub fn record(&self) -> &r9_domstate::record::MigrationRecord {
+        &self.record
+    }
+
+    pub fn migration_id(&self) -> [u8; 16] {
+        self.record.migration_id
+    }
+
+    pub fn batch_fingerprint(&self) -> [u8; 32] {
+        self.batch_fingerprint
+    }
+
+    pub fn batch_nonce(&self) -> u64 {
+        self.record.batch_nonce
+    }
+
+    pub fn src_node_id(&self) -> [u8; 16] {
+        self.record.src_node_id
+    }
+
+    pub fn dst_node_id(&self) -> [u8; 16] {
+        self.record.dst_node_id
+    }
+
+    pub fn expected_session_version(&self) -> u64 {
+        self.record.expected_session_version
+    }
+
+    pub fn operation_journal_high_water_mark(&self) -> u64 {
+        self.record.operation_journal_high_water_mark
+    }
+}
+
+/// Validate a quorum-prepared ticket against the complete request, session,
+/// caller, journal high-water mark, FID/stream state digest and resource
+/// vector.  Every failure is a closed refusal before any store mutation.
+pub fn validate_migration_ticket(
+    ticket: &r9_domstate::record::MigrationRecord,
+    inputs: &MigrationTicketInputs<'_>,
+) -> Result<ValidatedMigrationTicket, &'static str> {
+    use r9_domstate::record::{MigrationState, live_swap_request_fingerprint};
+    ticket.validate_canonical().map_err(|_| "migration ticket malformed")?;
+    match ticket.state {
+        MigrationState::Prepared => {}
+        MigrationState::Committed => return Err("migration ticket already committed"),
+        MigrationState::Aborted => return Err("migration ticket aborted"),
+    }
+    if ticket.issued_unix_ms == 0
+        || inputs.now_unix_ms < ticket.issued_unix_ms
+        || inputs.now_unix_ms > ticket.expires_unix_ms
+    {
+        return Err("migration ticket expired or not yet valid");
+    }
+    if ticket.export_id != inputs.export_id
+        || ticket.logical_session_id != inputs.logical_session_id
+    {
+        return Err("migration ticket session mismatch");
+    }
+    if ticket.expected_session_version != inputs.session_version {
+        return Err("migration ticket session version mismatch");
+    }
+    if ticket.caller_context_digest != caller_context_digest(&inputs.caller) {
+        return Err("migration ticket caller mismatch");
+    }
+    let hdr = TreclaimBatchHdr::decode(inputs.batch_raw)
+        .map_err(|_| "migration ticket batch invalid")?;
+    let fingerprint = live_swap_request_fingerprint(inputs.batch_raw);
+    if ticket.live_swap_request_fingerprint != fingerprint {
+        return Err("migration ticket request fingerprint mismatch");
+    }
+    if hdr.batch_nonce != ticket.batch_nonce {
+        return Err("migration ticket batch nonce mismatch");
+    }
+    if hdr.src_node_id != ticket.src_node_id || hdr.dst_node_id != ticket.dst_node_id {
+        return Err("migration ticket node mismatch");
+    }
+    if inputs.journal_high_water_mark != ticket.operation_journal_high_water_mark {
+        return Err("migration ticket journal high-water mismatch");
+    }
+    if inputs.journal_backed_up_high_water_mark < ticket.operation_journal_high_water_mark {
+        return Err("migration journal prefix unreplicated");
+    }
+    if inputs.fid_stream_state_digest != ticket.fid_stream_state_digest {
+        return Err("migration ticket fid/stream state mismatch");
+    }
+    if inputs.required_bytes != ticket.required_bytes
+        || inputs.required_ops != ticket.required_ops
+        || inputs.required_fids != ticket.required_fids
+        || inputs.required_streams != ticket.required_streams
+    {
+        return Err("migration ticket resource vector mismatch");
+    }
+    Ok(ValidatedMigrationTicket { record: ticket.clone(), batch_fingerprint: fingerprint })
+}
+
 /// Executes one `Treclaim(LIVE_SWAP)` request body and returns the serialized
 /// `Rreclaim (137)` body.
 ///
@@ -182,6 +333,41 @@ pub trait ReclaimStore {
 /// [`RECLAIM_STATUS_COMMITTED`], echoing each `fgrp_fd`, the rotated active
 /// handle, the preserved `lease_generation` and the granted mode.
 pub fn process_live_swap_batch(
+    raw_req: &[u8],
+    handoff_key: &[u8; 32],
+    store: &mut dyn ReclaimStore,
+) -> Vec<u8> {
+    process_live_swap_batch_inner(raw_req, handoff_key, store)
+}
+
+/// Certified-export variant: requires a validated quorum-prepared ticket
+/// bound to these exact request bytes before entering Phase 1.
+pub fn process_certified_live_swap_batch(
+    raw_req: &[u8],
+    handoff_key: &[u8; 32],
+    ticket: &ValidatedMigrationTicket,
+    store: &mut dyn ReclaimStore,
+) -> Result<Vec<u8>, &'static str> {
+    use r9_domstate::record::{MigrationState, live_swap_request_fingerprint};
+    if ticket.record.state != MigrationState::Prepared {
+        return Err("migration ticket not prepared");
+    }
+    if live_swap_request_fingerprint(raw_req) != ticket.batch_fingerprint
+        || ticket.record.live_swap_request_fingerprint != ticket.batch_fingerprint
+    {
+        return Err("migration ticket request fingerprint mismatch");
+    }
+    let hdr = TreclaimBatchHdr::decode(raw_req).map_err(|_| "migration ticket batch invalid")?;
+    if hdr.batch_nonce != ticket.record.batch_nonce
+        || hdr.src_node_id != ticket.record.src_node_id
+        || hdr.dst_node_id != ticket.record.dst_node_id
+    {
+        return Err("migration ticket node/nonce mismatch");
+    }
+    Ok(process_live_swap_batch_inner(raw_req, handoff_key, store))
+}
+
+fn process_live_swap_batch_inner(
     raw_req: &[u8],
     handoff_key: &[u8; 32],
     store: &mut dyn ReclaimStore,

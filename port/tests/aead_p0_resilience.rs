@@ -1055,8 +1055,8 @@ fn monotonic_timer_and_deadlines_are_saturating() {
 
 #[test]
 fn aead_unknown_advisory_records_skip_cleanly_port_sanity() {
-    let advisory_bit = 1u16 << 15;
-    let advisory_record = [15u8, 0, 3, 0, 0xaa, 0xbb, 0xcc, 0];
+    let advisory_bit = 1u16 << 14;
+    let advisory_record = [14u8, 0, 3, 0, 0xaa, 0xbb, 0xcc, 0];
     let exts =
         tlv::parse(advisory_bit, &advisory_record).expect("an unknown advisory record is skipped");
     assert_eq!(exts.skipped_advisory_mask, advisory_bit);

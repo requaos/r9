@@ -1,6 +1,7 @@
 //! `factotum` authentication protocols and mesh RPCs.
 
 pub mod mesh_beacon;
+pub mod migration;
 pub mod noise_ik;
 pub mod p9any;
 pub mod p9sk1;

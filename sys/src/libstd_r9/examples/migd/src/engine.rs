@@ -20,8 +20,14 @@ use port::migration_wire::{
     DIRTY_FLAG_FROZEN_FINAL, DirtyMapHeader, DirtySegmentDesc, GpuResourceDesc, GpuStateHeader,
     MAX_RECLAIM_BATCH, MAX_SNAP_BYTES, MigArch, MigWireError, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE,
     ProcSnapHeader, RECLAIM_FLAG_LIVE_SWAP, RECLAIM_STATUS_COMMITTED, ReclaimSwapEntry,
-    RreclaimBatchHdr, SEG_FLAG_VENTI_BACKED, SEG_FLAG_WRITE, SnapFdPayload, SnapFdRecord,
-    TreclaimBatchHdr, VmStateHeader,
+    ReclaimSwapResult, RreclaimBatchHdr, SEG_FLAG_VENTI_BACKED, SEG_FLAG_WRITE, SnapFdPayload,
+    SnapFdRecord, TreclaimBatchHdr, VmStateHeader,
+};
+use r9_domstate::record::{MigrationRecord, MigrationState};
+
+use crate::domstate::{
+    MigratedLeaseState, MigratedQuotaState, MigratedReplayState, MigratedSessionState,
+    MigratedStreamState,
 };
 use port::proc_mig::{
     MigSegmentsLayout, NsMountEntry, ProcSnapData, ProcSnapThread, SnapProcExt, decode_proc_snap,
@@ -136,6 +142,10 @@ pub struct MigrationConfig {
     pub handoff_key: [u8; 32],
     pub handoff_nonce: u64,
     pub fail_before_commit: bool,
+    /// Stable export/session identity and version for ticketed migrations.
+    pub export_id: [u8; 16],
+    pub logical_session_id: [u8; 16],
+    pub session_version: u64,
 }
 
 impl Default for MigrationConfig {
@@ -146,9 +156,14 @@ impl Default for MigrationConfig {
             bulk_batch_max_pages: crate::policy::BULK_BATCH_MAX_PAGES,
             rekey_after_packets: u32::MAX,
             cutover_deadline_ms: 2_000,
-            handoff_key: [0x5a; 32],
+            // No hardcoded production handoff key: the caller supplies the
+            // authenticated session-derived key (or uses a ticketed proof).
+            handoff_key: [0u8; 32],
             handoff_nonce: 1,
             fail_before_commit: false,
+            export_id: [0u8; 16],
+            logical_session_id: [0u8; 16],
+            session_version: 0,
         }
     }
 }
@@ -167,6 +182,9 @@ pub struct MigrationOutcome {
     pub handoff_proof: Option<[u8; 32]>,
     pub revokes: u64,
     pub source_reaped: bool,
+    pub ticket_id: Option<[u8; 16]>,
+    pub ticket_fingerprint: Option<[u8; 32]>,
+    pub migrated_state_digest: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -279,6 +297,21 @@ pub trait MigSource {
     fn advance_lane_generation(&mut self) -> Result<u32, MigError>;
     fn commit_and_reap(&mut self) -> Result<(), MigError>;
     fn source_stats(&self) -> SourceStats;
+
+    /// Optional preserved stream state for ticketed migration manifests.
+    fn migration_streams(&self) -> Vec<MigratedStreamState> {
+        Vec::new()
+    }
+    /// Optional preserved lease generations for ticketed migration manifests.
+    fn migration_leases(&self, _snapshot: &ProcSnapshot) -> Vec<MigratedLeaseState> {
+        Vec::new()
+    }
+    fn migration_quota(&self) -> MigratedQuotaState {
+        MigratedQuotaState::default()
+    }
+    fn migration_replay(&self) -> MigratedReplayState {
+        MigratedReplayState::default()
+    }
 }
 
 /// The target side: a frozen container session on `NodeId_B`.
@@ -311,13 +344,57 @@ pub trait MigTarget {
         entries: &[ReclaimSwapEntry],
         key: &[u8; 32],
     ) -> Result<RreclaimBatchHdr, MigError>;
+    /// Complete fallible target validation before domstate Commit.
+    fn validate_migration_state(
+        &mut self,
+        _sid: u32,
+        _state: &MigratedSessionState,
+        _results: &[ReclaimSwapResult],
+    ) -> Result<(), MigError> {
+        Ok(())
+    }
+    /// Prepared infallible target activation after domstate Commit.
+    fn activate_migration_state(
+        &mut self,
+        _sid: u32,
+        _state: &MigratedSessionState,
+    ) -> Result<(), MigError> {
+        Ok(())
+    }
     fn commit(&mut self, sid: u32) -> Result<u32, MigError>;
     fn abort(&mut self, sid: u32, reason: &str) -> Result<(), MigError>;
     fn session_status(&self, sid: u32) -> Option<SessionStatus>;
     fn fault_decrypt(&mut self, sid: u32, vpage: u64) -> Result<Option<[u8; PAGE_SIZE]>, MigError>;
 }
 
-/// Run the five phases against a source and target.
+/// Certification boundary for a ticketed migration: quorum Prepare before
+/// proof minting, authoritative ticketed LIVE_SWAP batches, quorum Commit
+/// after all fallible validation, and quorum Abort on any pre-commit failure.
+pub trait MigrationAuthority {
+    fn prepare(
+        &mut self,
+        manifest: &MigratedSessionState,
+        cfg: &MigrationConfig,
+    ) -> Result<MigrationRecord, MigError>;
+    fn mint_source_proof(
+        &mut self,
+        ticket: &MigrationRecord,
+        src_node_id: [u8; 16],
+        dst_node_id: [u8; 16],
+        batch_nonce: u64,
+    ) -> Result<[u8; 32], MigError>;
+    fn reclaim(
+        &mut self,
+        ticket: &MigrationRecord,
+        batch: &TreclaimBatchHdr,
+        entries: &[ReclaimSwapEntry],
+        proof: &[u8; 32],
+    ) -> Result<(RreclaimBatchHdr, Vec<ReclaimSwapResult>), MigError>;
+    fn commit(&mut self, ticket: &MigrationRecord) -> Result<(), MigError>;
+    fn abort(&mut self, ticket: &MigrationRecord);
+}
+
+/// Run the five phases against a source and target (legacy uncertified path).
 pub fn migrate<S: MigSource, T: MigTarget>(
     source: &mut S,
     target: &mut T,
@@ -553,6 +630,296 @@ fn run_body<S: MigSource, T: MigTarget>(
         handoff_proof: body.handoff_proof,
         revokes: stats.revokes,
         source_reaped: body.source_reaped,
+        ticket_id: None,
+        ticket_fingerprint: None,
+        migrated_state_digest: None,
+    })
+}
+
+/// Run the five phases through the certified ticketed transaction: quiesce
+/// and snapshot, quorum Prepare, source-proof minting, authoritative ticketed
+/// LIVE_SWAP batches with full result validation, target validation, quorum
+/// Commit, then prepared target activation and source reap.
+pub fn migrate_ticketed<S: MigSource, T: MigTarget, A: MigrationAuthority>(
+    source: &mut S,
+    target: &mut T,
+    cfg: &MigrationConfig,
+    authority: &mut A,
+) -> Result<MigrationOutcome, MigError> {
+    if cfg.export_id == [0u8; 16]
+        || cfg.logical_session_id == [0u8; 16]
+        || cfg.session_version == 0
+    {
+        return Err(MigError::Unsupported(
+            "ticketed migration requires stable export/session identity/version".into(),
+        ));
+    }
+    let sec_flags = source.sec_flags();
+    if sec_flags & (PROC_SEC_PRIVATE | PROC_SEC_NOSWAP) != 0 {
+        return Err(MigError::NonMigratablePrivateProcess { proc_sec_flags: sec_flags });
+    }
+    if source.arch() != target.arch() {
+        return Err(MigError::ArchMismatch { source: source.arch(), target: target.arch() });
+    }
+    let need_bytes = source.ram_pages().saturating_mul(PAGE_SIZE as u64);
+    let need_mb = need_bytes.div_ceil(1024 * 1024);
+    if target.free_ram_mb() < need_mb {
+        return Err(MigError::InsufficientTargetRam { need_mb, have_mb: target.free_ram_mb() });
+    }
+    let sid = target.alloc_session();
+    let begin = BeginRequest {
+        arch: source.arch(),
+        pid: source.pid(),
+        sec_flags,
+        mm_epoch: source.mm_epoch(),
+        ram_pages: source.ram_pages(),
+    };
+    if let Err(e) = target.begin_session(sid, &begin) {
+        let _ = target.abort(sid, "begin rejected");
+        return Err(e);
+    }
+    let mut prepared_ticket: Option<MigrationRecord> = None;
+    match run_body_ticketed(source, target, sid, cfg, authority, &mut prepared_ticket) {
+        Ok(mut outcome) => {
+            outcome.sid = sid;
+            Ok(outcome)
+        }
+        Err(e) => {
+            if let Some(ticket) = prepared_ticket {
+                authority.abort(&ticket);
+            }
+            let _ = target.abort(sid, &e.to_string());
+            if source.frozen() {
+                let _ = source.thaw();
+            }
+            Err(e)
+        }
+    }
+}
+
+fn run_body_ticketed<S: MigSource, T: MigTarget, A: MigrationAuthority>(
+    source: &mut S,
+    target: &mut T,
+    sid: u32,
+    cfg: &MigrationConfig,
+    authority: &mut A,
+    prepared_ticket: &mut Option<MigrationRecord>,
+) -> Result<MigrationOutcome, MigError> {
+    // Phases 2-3: pre-copy and stop-and-copy snapshot.
+    source.enable_dirty_log()?;
+    let mut key0 = source.lane_key(0)?;
+    let res = target.install_key(sid, 0, key0);
+    key0.fill(0);
+    core::hint::black_box(&key0);
+    res?;
+    let mut generation = 0u32;
+    let mut packet_seq = 0u64;
+    let mut packets_since_rekey = 0u32;
+    let mut tracker = ConvergenceTracker::new(cfg.max_rounds, cfg.page_threshold);
+    let mut body = Body {
+        rounds: 0,
+        rekeys: 0,
+        rekey_drained_pages: 0,
+        venti_skipped_pages: 0,
+        reclaim_status: RECLAIM_STATUS_COMMITTED,
+        handoff_entries: 0,
+        handoff_proof: None,
+        target_pid: 0,
+        source_reaped: false,
+    };
+    target.install_segments(sid, &source.segments_wire()?)?;
+    let mut round0_pages = Vec::new();
+    for segment in source.segments() {
+        if segment.seg_flags & (SEG_FLAG_VENTI_BACKED | SEG_FLAG_WRITE) != 0 {
+            continue;
+        }
+        let end = segment
+            .base_page
+            .checked_add(segment.page_count)
+            .ok_or_else(|| MigError::Source("segment range overflow".into()))?;
+        round0_pages.extend(segment.base_page..end);
+    }
+    if !round0_pages.is_empty() {
+        stage_round(
+            source,
+            target,
+            sid,
+            &round0_pages,
+            0,
+            cfg,
+            &mut generation,
+            &mut packet_seq,
+            &mut packets_since_rekey,
+            &mut body,
+        )?;
+    }
+    let mut round = 0u16;
+    loop {
+        round = round.saturating_add(1);
+        let harvest = source.harvest_dirty(round, false)?;
+        let pages = filter_dirty(source, &harvest, &mut body.venti_skipped_pages)?;
+        stage_round(
+            source,
+            target,
+            sid,
+            &pages,
+            round,
+            cfg,
+            &mut generation,
+            &mut packet_seq,
+            &mut packets_since_rekey,
+            &mut body,
+        )?;
+        body.rounds = round as u32;
+        match tracker.evaluate_round(pages.len() as u64) {
+            PreCopyDecision::ContinuePreCopy => continue,
+            PreCopyDecision::EnterStopAndCopyConverged
+            | PreCopyDecision::EnterStopAndCopyBounded => break,
+        }
+    }
+    source.freeze()?;
+    let final_round = round.saturating_add(1);
+    let final_harvest = source.harvest_dirty(final_round, true)?;
+    if final_harvest.header.flags & DIRTY_FLAG_FROZEN_FINAL == 0 {
+        return Err(MigError::MissingFrozenFinal);
+    }
+    let final_pages = filter_dirty(source, &final_harvest, &mut body.venti_skipped_pages)?;
+    stage_round(
+        source,
+        target,
+        sid,
+        &final_pages,
+        final_round,
+        cfg,
+        &mut generation,
+        &mut packet_seq,
+        &mut packets_since_rekey,
+        &mut body,
+    )?;
+    let snapshot = source.snapshot()?;
+    match source.snapshot_raw()? {
+        Some(raw) => target.install_snapshot_raw(sid, &raw)?,
+        None => {
+            if snapshot.identity.is_empty() {
+                return Err(MigError::Source("proc_mig: snapshot requires a login identity".into()));
+            }
+            target.install_snapshot(sid, &snapshot)?
+        }
+    }
+
+    // Quiesce complete: build the complete manifest and quorum-commit
+    // Prepare before minting any source proof or touching the certified export.
+    let manifest = MigratedSessionState::from_snapshot(
+        cfg.export_id,
+        cfg.logical_session_id,
+        cfg.session_version,
+        &snapshot.fds,
+        source.migration_streams(),
+        source.migration_leases(&snapshot),
+        source.migration_quota(),
+        source.migration_replay(),
+    );
+    let state_digest = manifest.fid_stream_state_digest();
+    let ticket = authority.prepare(&manifest, cfg)?;
+    if ticket.state != MigrationState::Prepared
+        || ticket.export_id != cfg.export_id
+        || ticket.logical_session_id != cfg.logical_session_id
+        || ticket.expected_session_version != cfg.session_version
+        || ticket.fid_stream_state_digest != state_digest
+        || ticket.batch_nonce != cfg.handoff_nonce
+    {
+        return Err(MigError::Target("migration ticket does not bind the manifest".into()));
+    }
+    *prepared_ticket = Some(ticket.clone());
+
+    let entries = reclaim_entries(&snapshot);
+    let mut offset = 0usize;
+    let mut validated_results = Vec::new();
+    while offset < entries.len() {
+        let end = (offset + MAX_RECLAIM_BATCH as usize).min(entries.len());
+        let chunk = &entries[offset..end];
+        let mut batch = TreclaimBatchHdr {
+            flags: RECLAIM_FLAG_LIVE_SWAP,
+            entry_count: chunk.len() as u16,
+            batch_nonce: cfg
+                .handoff_nonce
+                .wrapping_add((offset / MAX_RECLAIM_BATCH as usize) as u64),
+            src_node_id: source.node_id(),
+            dst_node_id: target.node_id(),
+            handoff_proof: [0u8; 32],
+        };
+        batch.handoff_proof = authority.mint_source_proof(
+            &ticket,
+            source.node_id(),
+            target.node_id(),
+            batch.batch_nonce,
+        )?;
+        batch.validate()?;
+        let (reply, results) = authority.reclaim(&ticket, &batch, chunk, &batch.handoff_proof)?;
+        if reply.batch_nonce != batch.batch_nonce {
+            return Err(MigError::Target("Rreclaim batch nonce mismatch".into()));
+        }
+        if reply.status != RECLAIM_STATUS_COMMITTED {
+            return Err(MigError::ReclaimAborted {
+                status: reply.status,
+                first_failed_idx: reply.first_failed_idx,
+            });
+        }
+        if reply.committed_count != chunk.len() as u16 || results.len() != chunk.len() {
+            return Err(MigError::ReclaimMismatch {
+                expected: chunk.len() as u16,
+                got: reply.committed_count,
+            });
+        }
+        for (entry, result) in chunk.iter().zip(results.iter()) {
+            if result.fgrp_fd != entry.fgrp_fd
+                || result.granted_lease_mode != entry.requested_lease_mode
+                || result.active_handle.r#gen == 0
+                || result.active_handle == entry.handle
+                || result.inherited_lease_gen != entry.expected_lease_gen
+            {
+                return Err(MigError::Target(
+                    "Rreclaim result failed active handle/lease validation".into(),
+                ));
+            }
+        }
+        validated_results.extend(results);
+        body.reclaim_status = reply.status;
+        body.handoff_entries = body.handoff_entries.saturating_add(chunk.len() as u16);
+        body.handoff_proof = Some(batch.handoff_proof);
+        offset = end;
+    }
+
+    // Complete every fallible local validation before quorum Commit.
+    target.validate_migration_state(sid, &manifest, &validated_results)?;
+    if cfg.fail_before_commit {
+        return Err(MigError::Target("ROLLBACK-INJECTED".into()));
+    }
+    authority.commit(&ticket)?;
+    // After Commit: only prepared target activation and source reap.
+    target.activate_migration_state(sid, &manifest)?;
+    body.target_pid = target.commit(sid)?;
+    body.source_reaped = source.commit_and_reap().is_ok();
+    let status = target
+        .session_status(sid)
+        .ok_or_else(|| MigError::Target("committed session vanished".into()))?;
+    let stats = source.source_stats();
+    Ok(MigrationOutcome {
+        sid,
+        target_pid: body.target_pid,
+        rounds: body.rounds,
+        status,
+        rekeys: body.rekeys,
+        rekey_drained_pages: body.rekey_drained_pages,
+        venti_skipped_pages: body.venti_skipped_pages,
+        reclaim_status: body.reclaim_status,
+        handoff_entries: body.handoff_entries,
+        handoff_proof: body.handoff_proof,
+        revokes: stats.revokes,
+        source_reaped: body.source_reaped,
+        ticket_id: Some(ticket.migration_id),
+        ticket_fingerprint: Some(ticket.live_swap_request_fingerprint),
+        migrated_state_digest: Some(state_digest),
     })
 }
 

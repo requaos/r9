@@ -30,8 +30,61 @@ use crate::pager_stage::{PAGE_SIZE, PageSeal};
 
 /// A `Twrite` carrying `MAX_SNAP_BYTES` plus the 9P header, one 1 MiB message.
 pub const MSIZE: u32 = MAX_SNAP_BYTES + 24;
-const NODE_ID: [u8; 16] = [2u8; 16];
-const SOURCE_NODE_ID: [u8; 16] = [1u8; 16];
+
+/// Authenticated-session node identity seam for production backends.  The
+/// live daemon supplies `R9_NODE_ID` from the authenticated node credential;
+/// the host fallback derives a nonconstant identity from local host facts.
+pub fn runtime_node_id() -> [u8; 16] {
+    if let Ok(text) = std::env::var("R9_NODE_ID") {
+        let bytes = text.trim().as_bytes();
+        if bytes.len() == 32 {
+            let mut out = [0u8; 16];
+            let mut ok = true;
+            for i in 0..16 {
+                let hi = (bytes[2 * i] as char).to_digit(16);
+                let lo = (bytes[2 * i + 1] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(hi), Some(lo)) => out[i] = ((hi << 4) | lo) as u8,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && out != [0u8; 16] {
+                return out;
+            }
+        }
+    }
+    let mut h = crypto::mac::Blake3::new();
+    h.update(b"r9 migd node identity\0");
+    for path in [
+        "/etc/hostname",
+        "#c/hostname",
+        "#c/sysname",
+        "#c/principal",
+        "#c/user",
+        "#l/ether0/addr",
+        "/net/ether0/addr",
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            h.update(&bytes);
+        }
+    }
+    if let Ok(user) = std::env::var("USER") {
+        h.update(user.as_bytes());
+    }
+    if let Ok(host) = std::env::var("HOSTNAME") {
+        h.update(host.as_bytes());
+    }
+    let digest = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    if out == [0u8; 16] {
+        out[0] = 1;
+    }
+    out
+}
 const MAX_DIRTY_STREAM: usize =
     DirtyMapHeader::LEN + MAX_DIRTY_SEGMENTS as usize * DirtySegmentDesc::LEN
         + MAX_ROARING_STREAM_BYTES as usize;
@@ -238,7 +291,7 @@ impl OsSource {
             arch: harvest.header.arch,
             sec_flags: harvest.header.proc_sec_flags,
             mm_epoch: harvest.header.mm_epoch,
-            node_id: SOURCE_NODE_ID,
+            node_id: runtime_node_id(),
             ram_pages,
             segments: layout.segments,
             segments_wire: segments_bytes,
@@ -474,7 +527,7 @@ impl OsTarget {
             proc_root: proc_root.as_ref().to_path_buf(),
             arch,
             free_ram_mb,
-            node_id: NODE_ID,
+            node_id: runtime_node_id(),
             next_sid: 1,
             sessions: BTreeMap::new(),
         }
@@ -866,6 +919,17 @@ impl RemoteTarget {
         Self::from_stream(stream, arch, free_ram_mb)
     }
 
+    /// Test/session seam to bind the exact authenticated destination NodeId.
+    pub fn with_node_id(mut self, node_id: [u8; 16]) -> Self {
+        self.node_id = node_id;
+        self
+    }
+
+    /// Test wrapper hook for the certified ticketed migration authority.
+    pub fn client_mut(&mut self) -> &mut Client<TcpStream> {
+        &mut self.client
+    }
+
     pub fn from_stream(
         stream: TcpStream,
         arch: MigArch,
@@ -885,7 +949,7 @@ impl RemoteTarget {
             next_fid: 1,
             arch,
             free_ram_mb,
-            node_id: NODE_ID,
+            node_id: runtime_node_id(),
             sessions: BTreeMap::new(),
             alloc_error: None,
         })
@@ -1013,6 +1077,31 @@ impl MigTarget for RemoteTarget {
             req.pid, req.sec_flags, req.mm_epoch, req.ram_pages
         );
         self.ctl_write(ctl, line.as_bytes())?;
+        // Learn the authenticated destination node's identity from the
+        // destination daemon rather than assuming a shared hardcoded constant.
+        self.ctl_write(ctl, b"node-id\n")?;
+        let reply = self.read_ctl_reply(ctl)?;
+        if let Some(hex) = reply.trim().strip_prefix("node-id ") {
+            let bytes = hex.as_bytes();
+            if bytes.len() == 32 {
+                let mut node_id = [0u8; 16];
+                let mut ok = true;
+                for i in 0..16 {
+                    let hi = (bytes[2 * i] as char).to_digit(16);
+                    let lo = (bytes[2 * i + 1] as char).to_digit(16);
+                    match (hi, lo) {
+                        (Some(hi), Some(lo)) => node_id[i] = ((hi << 4) | lo) as u8,
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && node_id != [0u8; 16] {
+                    self.node_id = node_id;
+                }
+            }
+        }
         let _ = status;
         Ok(())
     }

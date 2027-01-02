@@ -1,0 +1,319 @@
+# Plan 06-22 RED evidence — ticketed certified LIVE_SWAP / domstate / migd
+
+Captured against baseline commit `6ab04bf0` in a detached temporary worktree
+with only the new/updated test files copied in, before the production edits
+(no pre-existing pin weakened). Commands, expected failure classes and actual
+baseline output follow.
+
+Expected failures: missing `R9DSMIG` digest/validation helpers, missing
+`Client::{prepare,commit,abort}_migration`, missing domstate FID accounting and
+migration-initiator authorization, missing certified `ExportSession` migration
+lifecycle/manifest/ticket APIs, and missing `migd::domstate` transaction /
+manifest / ticketed migration engine APIs. Every failure below is a closed
+compile failure of the new assertions on the untouched baseline, not a
+weakened or removed existing check.
+
+$ cargo test -p port --test certified_live_swap
+    |
+678 -     dst.adopt_migrated_export_state(server).expect("destination adopts state");
+678 +     dst.adopt_export_state(server).expect("destination adopts state");
+    |
+
+error[E0599]: no method named `migration_lifecycle` found for struct `ExportSession` in the current scope
+   --> port/tests/certified_live_swap.rs:680:20
+    |
+680 |     assert_eq!(dst.migration_lifecycle(), MigrationLifecycle::Active);
+    |                    ^^^^^^^^^^^^^^^^^^^ method not found in `ExportSession`
+
+error[E0599]: no method named `migration_manifest` found for struct `ExportSession` in the current scope
+   --> port/tests/certified_live_swap.rs:681:30
+    |
+681 |     let manifest_after = dst.migration_manifest();
+    |                              ^^^^^^^^^^^^^^^^^^ method not found in `ExportSession`
+
+error[E0599]: no method named `install_migration_ticket` found for struct `ExportSession` in the current scope
+   --> port/tests/certified_live_swap.rs:724:12
+    |
+724 |     server.install_migration_ticket(good.clone()).unwrap();
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^ method not found in `ExportSession`
+
+error[E0599]: no method named `migration_manifest` found for struct `ExportSession` in the current scope
+   --> port/tests/certified_live_swap.rs:725:34
+    |
+725 |     let manifest_before = server.migration_manifest();
+    |                                  ^^^^^^^^^^^^^^^^^^ method not found in `ExportSession`
+
+error[E0599]: no method named `migration_manifest` found for mutable reference `&mut ExportSession` in the current scope
+   --> port/tests/certified_live_swap.rs:732:28
+    |
+732 |         let after = server.migration_manifest();
+    |                            ^^^^^^^^^^^^^^^^^^ method not found in `&mut ExportSession`
+
+error[E0599]: no method named `migration_manifest` found for struct `ExportSession` in the current scope
+   --> port/tests/certified_live_swap.rs:774:27
+    |
+774 |     let manifest = server.migration_manifest();
+    |                           ^^^^^^^^^^^^^^^^^^ method not found in `ExportSession`
+
+error[E0599]: no method named `migration_lifecycle` found for struct `ExportSession` in the current scope
+   --> port/tests/certified_live_swap.rs:883:23
+    |
+883 |     assert_eq!(server.migration_lifecycle(), MigrationLifecycle::Fenced);
+    |                       ^^^^^^^^^^^^^^^^^^^ method not found in `ExportSession`
+
+error[E0599]: no method named `install_migration_ticket` found for struct `ExportSession` in the current scope
+   --> port/tests/certified_live_swap.rs:916:12
+    |
+916 |     server.install_migration_ticket(ticket2.clone()).unwrap();
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^ method not found in `ExportSession`
+
+error[E0599]: no method named `migration_manifest` found for struct `ExportSession` in the current scope
+   --> port/tests/certified_live_swap.rs:917:34
+    |
+917 |     let before_manifest = server.migration_manifest();
+    |                                  ^^^^^^^^^^^^^^^^^^ method not found in `ExportSession`
+
+error[E0599]: no method named `abort_migration` found for struct `ExportSession` in the current scope
+   --> port/tests/certified_live_swap.rs:929:12
+    |
+929 |     server.abort_migration().expect("pre-commit abort rolls back");
+    |            ^^^^^^^^^^^^^^^ method not found in `ExportSession`
+
+error[E0599]: no method named `migration_lifecycle` found for struct `ExportSession` in the current scope
+   --> port/tests/certified_live_swap.rs:930:23
+    |
+930 |     assert_eq!(server.migration_lifecycle(), MigrationLifecycle::Active);
+    |                       ^^^^^^^^^^^^^^^^^^^ method not found in `ExportSession`
+
+error[E0599]: no method named `migration_manifest` found for struct `ExportSession` in the current scope
+   --> port/tests/certified_live_swap.rs:935:33
+    |
+935 |     let after_manifest = server.migration_manifest();
+    |                                 ^^^^^^^^^^^^^^^^^^ method not found in `ExportSession`
+
+Some errors have detailed explanations: E0425, E0432, E0560, E0599.
+For more information about an error, try `rustc --explain E0425`.
+error: could not compile `port` (test "certified_live_swap") due to 27 previous errors
+$ cargo test --manifest-path sys/src/lib/r9-domstate/Cargo.toml
+    |
+209 |     assert_eq!(r9_domstate::record::live_swap_request_fingerprint(&swap_input), swap_expect);
+    |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in `r9_domstate::record`
+
+error[E0599]: no method named `validate_canonical` found for struct `MigrationRecord` in the current scope
+   --> tests/records.rs:213:13
+    |
+213 |         rec.validate_canonical().expect("canonical migration");
+    |             ^^^^^^^^^^^^^^^^^^ method not found in `MigrationRecord`
+
+error[E0599]: no method named `validate_canonical` found for struct `MigrationRecord` in the current scope
+   --> tests/records.rs:216:21
+    |
+216 |         assert!(bad.validate_canonical().is_err());
+    |                     ^^^^^^^^^^^^^^^^^^ method not found in `MigrationRecord`
+
+error[E0599]: no method named `prepare_migration` found for struct `Client` in the current scope
+   --> tests/records.rs:233:10
+    |
+232 |       let reply = client
+    |  _________________-
+233 | |         .prepare_migration(1_800_000_000_000, migration.clone(), &mut transport)
+    | |         -^^^^^^^^^^^^^^^^^ method not found in `Client`
+    | |_________|
+    |
+
+error[E0599]: no method named `commit_migration` found for struct `Client` in the current scope
+   --> tests/records.rs:238:10
+    |
+237 |       let first = client
+    |  _________________-
+238 | |         .commit_migration(
+    | |         -^^^^^^^^^^^^^^^^ method not found in `Client`
+    | |_________|
+    |
+
+error[E0599]: no method named `commit_migration` found for struct `Client` in the current scope
+   --> tests/records.rs:248:10
+    |
+247 |       let retry = client
+    |  _________________-
+248 | |         .commit_migration(
+    | |         -^^^^^^^^^^^^^^^^ method not found in `Client`
+    | |_________|
+    |
+
+error[E0599]: no method named `abort_migration` found for struct `Client` in the current scope
+   --> tests/records.rs:259:10
+    |
+258 |       let abort = client
+    |  _________________-
+259 | |         .abort_migration(1_800_000_000_000, nz(0x64), migration.migration_id, &mut transport)
+    | |         -^^^^^^^^^^^^^^^ method not found in `Client`
+    | |_________|
+    |
+
+Some errors have detailed explanations: E0425, E0599.
+For more information about an error, try `rustc --explain E0425`.
+error: could not compile `r9-domstate` (test "records") due to 9 previous errors
+warning: build failed, waiting for other jobs to finish...
+$ cargo test --manifest-path sys/src/libstd_r9/examples/domstate/Cargo.toml
+   Compiling r9-domstate v0.1.0 (/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-22-red/sys/src/lib/r9-domstate)
+   Compiling venti v0.1.0 (/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-22-red/venti)
+   Compiling domstate v0.1.0 (/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/r9-wt-06-22-red/sys/src/libstd_r9/examples/domstate)
+error[E0432]: unresolved import `domstate::service::fresh_migration_caller`
+   --> tests/service_cluster.rs:185:9
+    |
+185 |     use domstate::service::fresh_migration_caller;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `fresh_migration_caller` in `service`
+
+error[E0599]: no method named `set_used_fids` found for struct `DomstateState` in the current scope
+   --> tests/state_machine.rs:334:8
+    |
+334 |     st.set_used_fids(id(0x10), 3);
+    |        ^^^^^^^^^^^^^ method not found in `DomstateState`
+
+error[E0599]: no method named `used_fids` found for struct `DomstateState` in the current scope
+   --> tests/state_machine.rs:348:19
+    |
+348 |     assert_eq!(st.used_fids(id(0x10)), 3);
+    |                   ^^^^^^^^^ method not found in `DomstateState`
+
+error[E0599]: no method named `used_fids` found for struct `DomstateState` in the current scope
+   --> tests/state_machine.rs:349:19
+    |
+349 |     assert_eq!(st.used_fids(id(0x20)), 0);
+    |                   ^^^^^^^^^ method not found in `DomstateState`
+
+error[E0599]: no method named `used_fids` found for struct `DomstateState` in the current scope
+   --> tests/state_machine.rs:369:19
+    |
+369 |     assert_eq!(st.used_fids(id(0x10)), 2);
+    |                   ^^^^^^^^^ method not found in `DomstateState`
+
+error[E0599]: no method named `used_fids` found for struct `DomstateState` in the current scope
+   --> tests/state_machine.rs:370:19
+    |
+370 |     assert_eq!(st.used_fids(id(0x20)), 1);
+    |                   ^^^^^^^^^ method not found in `DomstateState`
+
+error[E0599]: no method named `used_fids` found for struct `DomstateState` in the current scope
+   --> tests/state_machine.rs:380:19
+    |
+380 |     assert_eq!(st.used_fids(id(0x10)), 2);
+    |                   ^^^^^^^^^ method not found in `DomstateState`
+
+error[E0599]: no method named `used_fids` found for struct `DomstateState` in the current scope
+   --> tests/state_machine.rs:381:19
+    |
+381 |     assert_eq!(st.used_fids(id(0x20)), 1);
+    |                   ^^^^^^^^^ method not found in `DomstateState`
+
+error[E0599]: no method named `used_fids` found for struct `DomstateState` in the current scope
+   --> tests/state_machine.rs:395:19
+    |
+395 |     assert_eq!(st.used_fids(id(0x10)), 2, "abort leaves source accounting unchanged");
+    |                   ^^^^^^^^^ method not found in `DomstateState`
+
+error[E0599]: no method named `used_fids` found for struct `DomstateState` in the current scope
+   --> tests/state_machine.rs:396:19
+    |
+396 |     assert_eq!(st.used_fids(id(0x20)), 1, "abort leaves destination accounting unchanged");
+    |                   ^^^^^^^^^ method not found in `DomstateState`
+
+error[E0599]: no method named `set_used_fids` found for struct `DomstateState` in the current scope
+   --> tests/state_machine.rs:419:8
+    |
+419 |     st.set_used_fids(id(0x10), 0);
+    |        ^^^^^^^^^^^^^ method not found in `DomstateState`
+
+error[E0599]: no method named `set_used_fids` found for struct `DomstateState` in the current scope
+   --> tests/state_machine.rs:424:8
+    |
+424 |     st.set_used_fids(id(0x10), 2);
+    |        ^^^^^^^^^^^^^ method not found in `DomstateState`
+
+For more information about this error, try `rustc --explain E0432`.
+For more information about this error, try `rustc --explain E0599`.
+error: could not compile `domstate` (test "service_cluster") due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `domstate` (test "state_machine") due to 11 previous errors
+$ cargo test --manifest-path sys/src/libstd_r9/examples/migd/Cargo.toml
+628 |         vec![migd::domstate::MigratedStreamState {
+    |                    ^^^^^^^^ could not find `domstate` in `migd`
+
+error[E0407]: method `migration_leases` is not a member of trait `MigSource`
+   --> tests/migration.rs:637:5
+    |
+637 | /     fn migration_leases(&self, snapshot: &ProcSnapshot) -> Vec<migd::domstate::MigratedLeaseState> {
+638 | |         snapshot
+639 | |             .fds
+640 | |             .iter()
+...   |
+652 | |             .collect()
+653 | |     }
+    | |_____^ not a member of trait `MigSource`
+
+error[E0433]: failed to resolve: could not find `domstate` in `migd`
+   --> tests/migration.rs:637:70
+    |
+637 |     fn migration_leases(&self, snapshot: &ProcSnapshot) -> Vec<migd::domstate::MigratedLeaseState> {
+    |                                                                      ^^^^^^^^ could not find `domstate` in `migd`
+
+error[E0433]: failed to resolve: could not find `domstate` in `migd`
+   --> tests/migration.rs:644:27
+    |
+644 |                     migd::domstate::MigratedLeaseState {
+    |                           ^^^^^^^^ could not find `domstate` in `migd`
+
+error[E0407]: method `migration_quota` is not a member of trait `MigSource`
+   --> tests/migration.rs:654:5
+    |
+654 | /     fn migration_quota(&self) -> migd::domstate::MigratedQuotaState {
+655 | |         migd::domstate::MigratedQuotaState {
+656 | |             byte_debt: 4096,
+657 | |             op_debt: 8,
+...   |
+660 | |     }
+    | |_____^ not a member of trait `MigSource`
+
+error[E0433]: failed to resolve: could not find `domstate` in `migd`
+   --> tests/migration.rs:654:40
+    |
+654 |     fn migration_quota(&self) -> migd::domstate::MigratedQuotaState {
+    |                                        ^^^^^^^^ could not find `domstate` in `migd`
+
+error[E0433]: failed to resolve: could not find `domstate` in `migd`
+   --> tests/migration.rs:655:15
+    |
+655 |         migd::domstate::MigratedQuotaState {
+    |               ^^^^^^^^ could not find `domstate` in `migd`
+
+error[E0407]: method `migration_replay` is not a member of trait `MigSource`
+   --> tests/migration.rs:661:5
+    |
+661 | /     fn migration_replay(&self) -> migd::domstate::MigratedReplayState {
+662 | |         migd::domstate::MigratedReplayState {
+663 | |             records: vec![b"replay-record".to_vec()],
+664 | |             high_water_mark: 3,
+665 | |         }
+666 | |     }
+    | |_____^ not a member of trait `MigSource`
+
+error[E0433]: failed to resolve: could not find `domstate` in `migd`
+   --> tests/migration.rs:661:41
+    |
+661 |     fn migration_replay(&self) -> migd::domstate::MigratedReplayState {
+    |                                         ^^^^^^^^ could not find `domstate` in `migd`
+
+error[E0433]: failed to resolve: could not find `domstate` in `migd`
+   --> tests/migration.rs:662:15
+    |
+662 |         migd::domstate::MigratedReplayState {
+    |               ^^^^^^^^ could not find `domstate` in `migd`
+
+Some errors have detailed explanations: E0407, E0432, E0433.
+For more information about an error, try `rustc --explain E0407`.
+error: could not compile `migd` (test "migration") due to 22 previous errors
+warning: build failed, waiting for other jobs to finish...
+warning: `migd` (bin "migd" test) generated 3 warnings (3 duplicates)
+warning: `migd` (bin "migd") generated 3 warnings
+warning: `migd` (lib test) generated 1 warning (1 duplicate)

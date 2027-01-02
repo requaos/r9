@@ -438,6 +438,7 @@ dependencies = [
  "meshsession",
  "port",
  "r9-9p",
+ "r9-domstate",
 ]
 
 [[package]]

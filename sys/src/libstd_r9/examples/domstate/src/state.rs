@@ -42,6 +42,9 @@ pub struct DomstateState {
     pub leases: BTreeMap<(Owner, Id), LeaseRecord>,
     pub leases_by_id: BTreeMap<Id, (Owner, Id)>,
     pub open_fids: BTreeMap<Owner, u64>,
+    /// Used stateful-FID accounting per serving node; migration Commit moves
+    /// these counts atomically without a release/reacquire window.
+    pub node_used_fids: BTreeMap<Id, u64>,
     pub anonymous_children: [bool; 32],
     pub anonymous_by_lease: BTreeMap<Id, u8>,
     pub sessions: BTreeMap<Id, SessionRecord>,
@@ -74,6 +77,7 @@ impl DomstateState {
             leases: BTreeMap::new(),
             leases_by_id: BTreeMap::new(),
             open_fids: BTreeMap::new(),
+            node_used_fids: BTreeMap::new(),
             anonymous_children: [false; 32],
             anonymous_by_lease: BTreeMap::new(),
             sessions: BTreeMap::new(),
@@ -450,7 +454,7 @@ impl DomstateState {
         debt_rel_ns: u64,
         spent_bytes: u64,
         spent_ops: u64,
-        _spent_fids: u64,
+        spent_fids: u64,
         now_unix_ms: u64,
     ) -> Result<Vec<u8>, &'static str> {
         if policy_seq < self.policy_seq || meter_generation < self.meter_generation {
@@ -458,6 +462,7 @@ impl DomstateState {
         }
         self.policy_seq = self.policy_seq.max(policy_seq);
         self.meter_generation = self.meter_generation.max(meter_generation);
+        self.node_used_fids.insert(serving_node_id, spent_fids);
         for lease in self.leases.values_mut() {
             if lease.serving_node_id == serving_node_id
                 && lease.node_incarnation == node_incarnation
@@ -632,23 +637,83 @@ impl DomstateState {
         Ok(out)
     }
 
+    /// Used stateful-FID accounting currently recorded for one serving node.
+    pub fn used_fids(&self, node: Id) -> u64 {
+        self.node_used_fids.get(&node).copied().unwrap_or(0)
+    }
+
+    /// Test/operator seam to record a serving node's used stateful-FID count.
+    pub fn set_used_fids(&mut self, node: Id, count: u64) {
+        self.node_used_fids.insert(node, count);
+    }
+
+    fn migration_reserved(&self, skip: Option<Id>) -> (u64, u64, u64, u64) {
+        let mut bytes = 0u64;
+        let mut ops = 0u64;
+        let mut fids = 0u64;
+        let mut streams = 0u64;
+        for (id, migration) in &self.migrations {
+            if migration.state != MigrationState::Prepared
+                || skip.is_some_and(|skipped| skipped == *id)
+            {
+                continue;
+            }
+            bytes = bytes.saturating_add(migration.required_bytes);
+            ops = ops.saturating_add(migration.required_ops);
+            fids = fids.saturating_add(migration.required_fids);
+            streams = streams.saturating_add(migration.required_streams);
+        }
+        (bytes, ops, fids, streams)
+    }
+
     fn migration_prepare_inner(&mut self, mut record: MigrationRecord, now_unix_ms: u64) -> Result<Vec<u8>, &'static str> {
+        record.validate_canonical().map_err(|_| "migration record digest")?;
         if record.state != MigrationState::Prepared {
             return Err("prepare record state");
         }
-        if record.issued_unix_ms > now_unix_ms || now_unix_ms > record.expires_unix_ms {
+        if record.prepare_request_id != self.current_request_id {
+            return Err("migration prepare request id mismatch");
+        }
+        if record.issued_unix_ms == 0
+            || record.issued_unix_ms > now_unix_ms
+            || now_unix_ms > record.expires_unix_ms
+        {
             return Err("migration ticket expired or not yet valid");
         }
         if record.domain != self.domain || record.cluster_id != self.cluster_id {
             return Err("migration wrong domain or cluster");
         }
-        let Some(session) = self.sessions.get(&record.logical_session_id) else {
+        if let Some(existing) = self.migrations.get(&record.migration_id) {
+            if existing.encode() == record.encode() {
+                return Ok(existing.encode());
+            }
+            return Err("migration id conflict");
+        }
+        let Some(session) = self.sessions.get(&record.logical_session_id).cloned() else {
             return Err("migration session not found");
         };
         if session.session_version != record.expected_session_version
             || session.export_id != record.export_id
         {
             return Err("migration session version/export mismatch");
+        }
+        if session.detached_at_unix_ms == 0 {
+            return Err("migration active session");
+        }
+        if now_unix_ms > session.expires_at_unix_ms {
+            return Err("migration detached session expired");
+        }
+        if session.serving_node_id != record.src_node_id
+            || session.serving_node_incarnation != record.src_node_incarnation
+        {
+            return Err("migration wrong source node/incarnation");
+        }
+        if self.migrations.values().any(|existing| {
+            existing.state == MigrationState::Prepared
+                && existing.logical_session_id == record.logical_session_id
+                && existing.migration_id != record.migration_id
+        }) {
+            return Err("migration session ambiguous");
         }
         let hwm = self.journal_hwm.get(&record.logical_session_id).copied().unwrap_or(0);
         if hwm < record.operation_journal_high_water_mark {
@@ -657,12 +722,24 @@ impl DomstateState {
         if self.unresolved.get(&record.logical_session_id).is_some_and(|set| !set.is_empty()) {
             return Err("migration unresolved operation intent");
         }
-        if let Some(existing) = self.migrations.get(&record.migration_id) {
-            if existing.encode() == record.encode() {
-                return Ok(existing.encode());
-            }
-            return Err("migration id conflict");
+        if record.required_fids > self.used_fids(record.src_node_id) {
+            return Err("migration fid accounting underflow");
         }
+        let (reserved_bytes, reserved_ops, reserved_fids, _reserved_streams) =
+            self.migration_reserved(None);
+        if reserved_bytes.saturating_add(record.required_bytes) > self.limits.bytes
+            || reserved_ops.saturating_add(record.required_ops) > self.limits.ops
+            || reserved_fids.saturating_add(record.required_fids) > self.limits.fids
+        {
+            return Err("migration resource reservation oversubscribed");
+        }
+        // Prepare quorum-commits the source fencing generation and destination
+        // reservation before a ticket is returned.
+        let mut fenced = session;
+        fenced.fencing_generation = fenced.fencing_generation.saturating_add(1);
+        let raw = fenced.encode();
+        let fenced = SessionRecord::decode(&raw).map_err(|_| "session encode failed")?;
+        self.sessions.insert(record.logical_session_id, fenced);
         let mut raw = record.encode();
         record = MigrationRecord::decode(&raw).map_err(|_| "migration encode failed")?;
         raw = record.encode();
@@ -704,17 +781,35 @@ impl DomstateState {
         if session.session_version != expected_session_version {
             return Err("migration session version changed");
         }
+        if session.serving_node_id != record.src_node_id
+            || session.serving_node_incarnation != record.src_node_incarnation
+        {
+            return Err("migration source ownership changed");
+        }
+        let source_fids = self.used_fids(record.src_node_id);
+        if source_fids < record.required_fids {
+            return Err("migration fid accounting underflow");
+        }
         session.serving_node_id = record.dst_node_id;
         session.serving_node_incarnation = record.dst_node_incarnation;
         session.session_version = session.session_version.saturating_add(1);
-        session.fencing_generation = session.fencing_generation.saturating_add(1);
         session.selector_generation = session.selector_generation.saturating_add(1);
+        session.operation_journal_high_water_mark = session
+            .operation_journal_high_water_mark
+            .max(record.operation_journal_high_water_mark);
         session.detached_at_unix_ms = 0;
         session.expires_at_unix_ms = 0;
         session.detached_at_service_generation = 0;
         let raw = session.encode();
         let session = SessionRecord::decode(&raw).map_err(|_| "session encode failed")?;
         self.sessions.insert(record.logical_session_id, session);
+        // Atomic owner transfer: the domain total is unchanged and there is no
+        // release/reacquire or zero-count window between the two nodes.
+        self.node_used_fids
+            .insert(record.src_node_id, source_fids - record.required_fids);
+        let dst_fids = self.used_fids(record.dst_node_id);
+        self.node_used_fids
+            .insert(record.dst_node_id, dst_fids.saturating_add(record.required_fids));
         record.state = MigrationState::Committed;
         record.commit_request_id = self.current_request_id;
         let raw = record.encode();
@@ -798,6 +893,11 @@ impl DomstateState {
             put_owner(&mut out, *owner);
             put_u64(&mut out, *count);
         }
+        put_u32(&mut out, self.node_used_fids.len() as u32);
+        for (node, count) in &self.node_used_fids {
+            put_id(&mut out, *node);
+            put_u64(&mut out, *count);
+        }
         put_u32(&mut out, self.anonymous_by_lease.len() as u32);
         for (id, child) in &self.anonymous_by_lease {
             put_id(&mut out, *id);
@@ -876,6 +976,13 @@ impl DomstateState {
             let owner = take_owner(raw, &mut at)?;
             let count = take_u64(raw, &mut at)?;
             open_fids.insert(owner, count);
+        }
+        let node_fid_count = take_u32(raw, &mut at)? as usize;
+        let mut node_used_fids = BTreeMap::new();
+        for _ in 0..node_fid_count {
+            let node = take_id(raw, &mut at)?;
+            let count = take_u64(raw, &mut at)?;
+            node_used_fids.insert(node, count);
         }
         let anon_count = take_u32(raw, &mut at)? as usize;
         let mut anonymous_by_lease = BTreeMap::new();
@@ -959,6 +1066,7 @@ impl DomstateState {
             leases,
             leases_by_id,
             open_fids,
+            node_used_fids,
             anonymous_children,
             anonymous_by_lease,
             sessions,

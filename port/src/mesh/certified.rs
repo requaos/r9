@@ -4294,6 +4294,73 @@ impl ExportInstance {
         Ok(frames)
     }
 
+    fn with_active_session<T>(
+        &self,
+        connection_id: u32,
+        f: impl FnOnce(&mut ExportSession) -> core::result::Result<T, &'static str>,
+    ) -> core::result::Result<T, &'static str> {
+        let session_slot = {
+            let node = LockNode::new();
+            let active = self.active.lock(&node);
+            let slot = active.map.get(&connection_id).cloned().ok_or(DENIED)?;
+            let guard = slot.lock(&node);
+            let record = guard.as_ref().ok_or(DENIED)?;
+            if record.closed || record.fenced {
+                return Err(DENIED);
+            }
+            Arc::clone(&record.session)
+        };
+        let node = LockNode::new();
+        let mut session = session_slot.lock(&node);
+        let session = session.as_mut().ok_or(DENIED)?;
+        f(session)
+    }
+
+    /// Quiesce a certified connection for an authorized migration transaction.
+    /// Service I/O happens outside this call and outside every session lock.
+    pub fn step_migration_quiesce(
+        &self,
+        connection_id: u32,
+        required_high_water_mark: u64,
+    ) -> core::result::Result<crate::exportfs::MigrationManifest, &'static str> {
+        self.with_active_session(connection_id, |session| {
+            session.begin_migration_quiesce(required_high_water_mark)?;
+            Ok(session.migration_manifest())
+        })
+    }
+
+    /// Install the explicit source fence before any destination effect.
+    pub fn step_migration_fence(&self, connection_id: u32) -> core::result::Result<(), &'static str> {
+        self.with_active_session(connection_id, |session| session.fence_migration_source())
+    }
+
+    /// Install a quorum-prepared ticket for the next certified LIVE_SWAP batch.
+    pub fn step_migration_install_ticket(
+        &self,
+        connection_id: u32,
+        ticket: r9_domstate::record::MigrationRecord,
+    ) -> core::result::Result<(), &'static str> {
+        self.with_active_session(connection_id, |session| session.install_migration_ticket(ticket))
+    }
+
+    /// Observe quorum Commit and advance the logical session version once.
+    pub fn step_migration_commit(&self, connection_id: u32) -> core::result::Result<(), &'static str> {
+        self.with_active_session(connection_id, |session| session.mark_migration_committed())
+    }
+
+    /// Abort an uncommitted migration and restore the source rollback state.
+    pub fn step_migration_abort(&self, connection_id: u32) -> core::result::Result<(), &'static str> {
+        self.with_active_session(connection_id, |session| session.abort_migration())
+    }
+
+    /// Canonical manifest of an active certified connection for Prepare.
+    pub fn step_migration_manifest(
+        &self,
+        connection_id: u32,
+    ) -> core::result::Result<crate::exportfs::MigrationManifest, &'static str> {
+        self.with_active_session(connection_id, |session| Ok(session.migration_manifest()))
+    }
+
     /// Detach an active connection into the bounded resume registry, keeping
     /// its ExportSession/VFS state alive for rebind.
     pub fn step_detach(

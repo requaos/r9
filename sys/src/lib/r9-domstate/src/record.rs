@@ -902,6 +902,21 @@ impl OperationRecord {
 
 pub const MIGRATION_LEN: usize = 385;
 pub const MIGRATION_DIGEST_LABEL: &[u8] = b"r9 domstate migration\0";
+pub const CALLER_CONTEXT_LABEL: &[u8] = b"r9 domstate caller ctx\0";
+pub const FID_STREAM_LABEL: &[u8] = b"r9 domstate fid stream\0";
+pub const LIVE_SWAP_LABEL: &[u8] = b"r9 domstate live swap\0";
+
+pub fn caller_context_digest(canonical_context: &[u8]) -> Hash {
+    blake3_label(CALLER_CONTEXT_LABEL, canonical_context)
+}
+
+pub fn fid_stream_state_digest(canonical_state: &[u8]) -> Hash {
+    blake3_label(FID_STREAM_LABEL, canonical_state)
+}
+
+pub fn live_swap_request_fingerprint(request_bytes: &[u8]) -> Hash {
+    blake3_label(LIVE_SWAP_LABEL, request_bytes)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -953,6 +968,30 @@ pub struct MigrationRecord {
 }
 
 impl MigrationRecord {
+    /// Validate that a parsed ticket binds the exact LIVE_SWAP request bytes.
+    pub fn validate_request(&self, request_bytes: &[u8]) -> Result<()> {
+        if self.state != MigrationState::Prepared {
+            return Err(Error::new("R9DSMIG: ticket not prepared"));
+        }
+        if live_swap_request_fingerprint(request_bytes) != self.live_swap_request_fingerprint {
+            return Err(Error::new("R9DSMIG: request fingerprint mismatch"));
+        }
+        Ok(())
+    }
+
+    /// Validate the stored trailing digest and field invariants against a
+    /// freshly encoded canonical record.
+    pub fn validate_canonical(&self) -> Result<()> {
+        let raw = self.encode();
+        if raw.len() != MIGRATION_LEN {
+            return Err(Error::new("R9DSMIG: expected 385 bytes"));
+        }
+        if hash_at(&raw, MIGRATION_LEN - 32) != self.digest {
+            return Err(Error::new("R9DSMIG: trailing digest mismatch"));
+        }
+        Ok(())
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(MIGRATION_LEN);
         out.extend_from_slice(MIGRATION_MAGIC);

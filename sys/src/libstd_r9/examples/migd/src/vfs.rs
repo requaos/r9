@@ -117,7 +117,7 @@ impl<T: MigTarget> MigFs<T> {
             snapshots: BTreeMap::new(),
             root_reply: "migd 1\n".to_string(),
             draining: false,
-            handoff_key: [0x5a; 32],
+            handoff_key: [0u8; 32],
             queued: Vec::new(),
         }
     }
@@ -362,6 +362,13 @@ impl<T: MigTarget> MigFs<T> {
             }
             "status" => {
                 self.session_status_text(sid).unwrap_or_else(|| "state=unknown\n".to_string())
+            }
+            "node-id" => {
+                let mut hex = String::with_capacity(32);
+                for byte in self.target.node_id() {
+                    hex.push_str(&format!("{byte:02x}"));
+                }
+                format!("node-id {hex}\n")
             }
             other => return Err(format!("ctl: unknown command {other:?}")),
         };
