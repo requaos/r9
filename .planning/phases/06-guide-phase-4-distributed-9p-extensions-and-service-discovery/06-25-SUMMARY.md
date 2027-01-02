@@ -1,6 +1,6 @@
 # Plan 06-25 — Production Certified LIVE_SWAP Venue and DIST-20 Closure
 
-**Status (2027-01-02): AWAITING OWNER REVIEW — not self-approved; no push. `DIST-20` remains OPEN (aarch64 HVF live venue passed twice; native x86_64 Linux KVM venue unavailable on this host).**
+**Status (2027-01-02): OWNER APPROVED; merged to `main` and pushed to `origin/main` at code/evidence head `92d8b693` (landing record follows); `DIST-20` remains OPEN (aarch64 HVF live venue passed twice; native x86_64 Linux KVM venue unavailable on this host).**
 **Branch/worktree:** `fix/06-25-certified-live-swap` in `/Users/neilskinner/code/r9-06-25-closure`.
 **Base:** plan commit `040302ca5094d9b86b6b7f2fd9449dad2dbc7c1d` over `origin/main` `84a1d154`.
 **Verified code head:** `33a116326e19d9ca42eb32e7c0a91024ead256d3` (implementation/docs commit; this records commit follows on the branch; no push).

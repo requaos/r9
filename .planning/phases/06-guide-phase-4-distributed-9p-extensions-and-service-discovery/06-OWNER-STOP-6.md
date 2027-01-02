@@ -1,6 +1,6 @@
 # Phase 6 — Owner Stop 6 (Plan 06-25 certified LIVE_SWAP review)
 
-**Date:** 2027-01-02. **Status: AWAITING OWNER REVIEW — not self-approved; no push. `DIST-20` remains OPEN pending the native x86_64 Linux KVM venue.**
+**Date:** 2027-01-02. **Status: OWNER APPROVED 2027-01-02 — merged to `main` and pushed to `origin/main` at code/evidence head `92d8b693`; `DIST-20` remains OPEN pending the native x86_64 Linux KVM venue.**
 **Scope:** Plan `06-25` — production authenticated `migd` authority, production state/outcome hardening, five-guest certified-export live venue, and `DIST-20` disposition.
 **Branch:** `fix/06-25-certified-live-swap` in `/Users/neilskinner/code/r9-06-25-closure` (base plan commit `040302ca5094d9b86b6b7f2fd9449dad2dbc7c1d` over `origin/main` `84a1d154`).
 **Verified code head:** `33a116326e19d9ca42eb32e7c0a91024ead256d3` (implementation/docs commit; records commit follows on the branch; no push).
@@ -34,4 +34,5 @@
 1. Review and approve (or reject) the production certified `migd` authority/state/outcome implementation and the fresh aarch64 HVF live evidence; `DIST-20` stays open pending x64 KVM.
 2. Schedule the required native x86_64 Linux `/dev/kvm` venue and run `boot-r9-certified-live-swap-x64` twice fresh (`/tmp/r9-cls-x1`, `/tmp/r9-cls-x2`) before ticking `DIST-20`.
 3. Decide whether the named live-matrix limits above need extra live fixture controls before final closure.
-4. No push has been performed; no AI/Claude attribution trailer was added.
+4. **No AI/Claude attribution trailer was added.**
+5. **Owner approval (2027-01-02):** owner approved Plan 06-25 and directed merging it to `main`; branch merged fast-forward and pushed to `origin/main` at code/evidence head `92d8b693`. A separate x86_64 KVM host-prep branch (`fix/06-25-x64-kvm`) carries the venue-run prep for the remaining open `DIST-20` x86_64 passes twice; `DIST-20` remains open.
