@@ -35,7 +35,7 @@ proc qemu_args {tag mac server append} {
         lappend args -netdev "socket,id=mesh0,fd=3"
     }
     lappend args -device "$nic,netdev=mesh0,mac=$mac"
-    if {[info exists env(R9_MESH_DOMSTATE_DISKS)] && [string match "*mesh-l2-a*" $tag]} {
+    if {[info exists env(R9_MESH_DOMSTATE_DISKS)] && ([string match "*mesh-l2-a*" $tag] || [string match "*mesh-mp-a*" $tag])} {
         set di 0
         foreach disk [split $env(R9_MESH_DOMSTATE_DISKS) ":"] {
             lappend args -drive "if=none,file=$disk,format=raw,id=ds$di,cache=writeback" \

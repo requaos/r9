@@ -92,7 +92,29 @@ r9_driver_client b glenda glenda 1001 cpu_access,compute,import \
 "$R9_DRIVER_FIXTURES" stage "$MESH_STATE" - "$KEYS/driver" \
     || err "protected-profile/publication fixture packaging failed"
 TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
-"$R9_DRIVER_FIXTURES" image "$R9_ROOT/target/images/aarch64/bootfs.stage" \
+DOMSTATE_FIXTURE="$TMPD/domstate-fixture"
+( cd "$R9_ROOT" && cargo run --quiet --manifest-path sys/src/libstd_r9/examples/domstate/Cargo.toml -- \
+    fixture --out "$DOMSTATE_FIXTURE" --loopback ) || err "domstate fixture generate failed"
+[ -s "$DOMSTATE_FIXTURE/membership.bin" ] || err "domstate fixture membership missing"
+STAGE_SEED="$TMPD/stage-seed"
+cp -a "$R9_ROOT/target/images/aarch64/bootfs.stage" "$STAGE_SEED"
+chmod -R u+w "$STAGE_SEED"
+mkdir -p "$STAGE_SEED/mesh/domstate"
+cp -R "$DOMSTATE_FIXTURE/." "$STAGE_SEED/mesh/domstate/"
+cat > "$STAGE_SEED/mesh/quota-a.cfg" <<'CFG'
+slot=0
+incarnation=101
+bytes=10000000
+ops=1000000
+fids=1000
+fixture=/mesh/domstate
+CFG
+for i in 0 1 2; do
+    truncate -s 8M "$TMPD/r$i.img" || err "could not create domstate replica $i disk"
+done
+R9_MESH_DOMSTATE_DISKS="$TMPD/r0.img:$TMPD/r1.img:$TMPD/r2.img"
+export R9_MESH_DOMSTATE_DISKS
+"$R9_DRIVER_FIXTURES" image "$STAGE_SEED" \
     "$KEYS/driver" "$TMPD/bootfs.paq" || err "fixture image assembly failed"
 INITRD="$TMPD/bootfs.paq"
 SIZE=$(wc -c < "$INITRD" | tr -d ' ')

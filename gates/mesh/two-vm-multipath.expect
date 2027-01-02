@@ -88,6 +88,34 @@ expect_before -re {rc: [^\r\n]*syntax error|mesh: certified export refused|mesh:
     exit 1
 }
 
+proc launch_ds {node} {
+    send "/arm64/bin/domstate serve --fixture /mesh/domstate --node $node --disk '#S/sdF$node/data' --incarnation 10$node --init &\r"
+    set saw_marker 0
+    set saw_prompt 0
+    while {!$saw_marker || !$saw_prompt} {
+        expect {
+            -re "domstate: serving node=$node pid=" { set saw_marker 1 }
+            -re {\n% } { set saw_prompt 1 }
+            -re {domstate-live: ERROR ([^\r\n]+)} {
+                puts stderr "A: domstate$node error: $expect_out(1,string)"
+                cleanup
+                exit 1
+            }
+            timeout {
+                puts stderr "A: TIMEOUT domstate$node"
+                cleanup
+                exit 1
+            }
+            eof {
+                puts stderr "A: EOF domstate$node"
+                cleanup
+                exit 1
+            }
+        }
+    }
+    puts stderr "A: ok ds$node"
+}
+
 if {$role eq "a"} {
     stage A banner {r9 from the Internet}
     stage A bulkpage {mesh: bulkpage pager selftest ok faults=1 drained=1}
@@ -110,7 +138,13 @@ if {$role eq "a"} {
     send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $aip 255.255.0.0; echo add $aip2 255.255.0.0 > /net/ipifc/0/ctl; cat /net/ipselftab; echo NET-OK\r"
     stage A net {\nNET-OK\r}
     stage A net-prompt {\n% }
-    send "rc /mesh/export.rc 564 &\r"
+    send "cat /net/ipifc/clone >/dev/null; echo 'bind loopback' >/net/ipifc/1/ctl; echo 'add 127.0.0.11 255.0.0.0' >/net/ipifc/1/ctl; echo 'add 127.0.0.12 255.0.0.0' >/net/ipifc/1/ctl; echo 'add 127.0.0.13 255.0.0.0' >/net/ipifc/1/ctl; echo LOOP-OK\r"
+    stage A loop-bound {\nLOOP-OK\r}
+    stage A loop-prompt {\n% }
+    launch_ds 0
+    launch_ds 1
+    launch_ds 2
+    send "rc /mesh/export.rc 564 'quota=/mesh/quota-a.cfg' &\r"
     stage A announce {mesh: announce ok}
     exec touch $env(R9_A_READY)
     wait_marker $env(R9_A_LOG) {mesh: multipath offer=0x27 routes=2} A "two authenticated routes"
@@ -147,14 +181,32 @@ send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 
 stage B net {\nNET-OK\r}
 stage B net-prompt {\n% }
 
-send "echo mount 564 mesh /mnt/factotum/rpc glenda $aip,$aip2 $target>'#m/ctl' && echo MOUNT-OK\r"
+# Trigger the serving node's on-demand allowance acquisition over a
+# single-path TCP mount first; this closes cleanly and leaves the UDP
+# multipath session below as the only datagram peer.
+send "echo mount 564 mesh /mnt/factotum/rpc glenda $aip $target>'#m/ctl' && echo WARM-MOUNT\r"
 expect {
-    -re {\nMOUNT-OK\r} { }
-    -re {\n% |mesh: mount did not complete} { puts stderr "B: mount failed"; cleanup; exit 1 }
-    timeout { puts stderr "B: TIMEOUT mount"; cleanup; exit 1 }
-    eof { puts stderr "B: EOF mount"; exit 1 }
+    -re {\nWARM-MOUNT\r} { stage B warm-prompt {\n% } }
+    -re {\n% |mesh: mount did not complete} { }
+    timeout { puts stderr "B: TIMEOUT warm mount"; cleanup; exit 1 }
+    eof { puts stderr "B: EOF warm mount"; exit 1 }
 }
+wait_marker $env(R9_A_LOG) {quota-runtime: acquire owner=1:1001} B "quota allowance"
+set mounted 0
+for {set attempt 0} {$attempt < 5} {incr attempt} {
+    send "echo mount 564 mesh /mnt/factotum/rpc glenda $aip,$aip2 $target>'#m/ctl' && echo MOUNT-OK\r"
+    expect {
+        -re {\nMOUNT-OK\r} { set mounted 1 }
+        -re {\n% |mesh: mount did not complete} { }
+        timeout { puts stderr "B: TIMEOUT mount"; cleanup; exit 1 }
+        eof { puts stderr "B: EOF mount"; exit 1 }
+    }
+    if {$mounted} { break }
+    after 400
+}
+if {!$mounted} { puts stderr "B: mount failed"; cleanup; exit 1 }
 stage B mounted {\n% }
+set log_pos 0
 wait_marker $env(R9_B_LOG) {mesh: multipath offer=0x27 routes=2} B "two authenticated client routes"
 
 set bin $env(R9_BIN)
