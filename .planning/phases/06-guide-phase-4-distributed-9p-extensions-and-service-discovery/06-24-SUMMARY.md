@@ -35,7 +35,7 @@ Details/captures in `06-24-EVIDENCE.md` §4; stdout logs under `.../v24-live/`, 
 
 - **DIST-17, DIST-18, DIST-19, DIST-21:** proposed ticked in REQUIREMENTS.md with evidence links and actual limits (host/model + recorded a64/x86_64 QEMU where applicable; integrated live driver skipped; no physical/minimega/TCP-multipath claim; live kernel op-ID assertions host-only; live serving-node quota guests use native `quotanode` over shared `port`, kernel `#I` listener host/build-tested).
 - **DIST-20 (certified LIVE_SWAP through domstate):** **left OPEN.** Host/model ticket/transaction/fencing/accounting/rollback evidence is green, but the live certified migration venue is failed pre-check/not claimed and production `migd --migrate` remains the classic transport path; blocker named at owner stop.
-- **DIST-15**, `06-08`, `06-15` and unrelated open items unchanged; Phase 6 is **not** marked complete. Owner Stop 5 written at `06-OWNER-STOP-5.md`; no push.
+- **DIST-15**, `06-08`, and unrelated open items unchanged; `06-15` was already completed on the x86_64 KVM venue and landed on `main` 2026-12-31 (`06-15-SUMMARY.md`, `d9db2a35`) and is not an open item (the 06-24 plan's set-aside note was stale); Phase 6 is **not** marked complete. Owner Stop 5 written at `06-OWNER-STOP-5.md`; no push.
 
 ## Cumulative `port/src` diff
 
