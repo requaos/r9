@@ -53,7 +53,15 @@
 | `06-20` | 9 | `06-19` | `DIST-17`, `DIST-19` | Kernel allowance quotas incl. FID headroom/open count, crash liability, anonymous children, congestion | Two-node aggregate quota and outage/shaping tests |
 | `06-21` | 9 | `06-17`, `06-19` | `DIST-18` | Operation IDs, durable intent/completion journal, backend reconciliation, replay, compound preflight, burst/forward recovery | Full crash matrix; no duplicate mutation |
 | `06-22` | 10 | `06-19`, `06-21` | `DIST-20` | Certified LIVE_SWAP through `domstate` and live `migd` | Valid handoff, old-writer fencing, CRL abort, rollback |
-| `06-24` | 11 | `06-20`..`06-23` | `DIST-17`..`DIST-21` | Integrated multi-node gates, docs/requirements/roadmap/state closure and cumulative `port/src` review | **NEW OWNER STOP**; available live gates twice |
+| `06-24` | 11 | `06-20`..`06-23` | `DIST-17`..`DIST-21` | Integrated multi-node gates, docs/requirements/roadmap/state closure and cumulative `port/src` review | **EXECUTED 2027-01-01 at verified head `30608310` — NEW OWNER STOP AWAITING REVIEW (`06-OWNER-STOP-5.md`)**; host/build/docs twice; a64 HVF durability/domstate/quota/stream/multipath live twice; integrated live driver SKIPPED, x86_64 KVM/physical/minimega/live certified migration skipped or failed pre-check; `DIST-17`/`18`/`19`/`21` proposed closed and `DIST-20` left open; no push |
+
+---
+
+## Follow-up execution status (2027-01-01 / 2027-01-02)
+
+- **Wave 5–10 (`06-16`..`06-23`):** executed and recorded/landed (contract freeze; durability; multipath; replicated consensus; domain-state service; kernel quota/durable mutation; certified migration host/model). ROADMAP checkboxes updated for these plans; historical execution records and the dated `06-16` freeze remain preserved.
+- **Wave 11 (`06-24`):** executed at verified code head `30608310` on branch `fix/06-24-closure`; host/build/docs matrix green twice, a64 HVF live gates green twice (multipath after harness fix in `30608310`), integrated live driver SKIPPED exit 2, x86_64 KVM venues unavailable on this host, physical/minimega unclaimed, legacy `mig-two-vm-a64` failed pre-check twice and is not a migration pass. Owner stop record: `06-OWNER-STOP-5.md`; evidence: `06-24-EVIDENCE.md`; summary: `06-24-SUMMARY.md`; cumulative diff: `06-WAVE-5-11-PORT-DIFF.patch` (38 files, +12,633/−718 from `ea148c8a`). **Awaiting owner review; 06-24 checkbox remains open; no push.**
+- **Requirement disposition:** `DIST-17`, `DIST-18`, `DIST-19`, `DIST-21` proposed ticked with actual limits in `REQUIREMENTS.md`; `DIST-20` remains open (host/model ticketed LIVE_SWAP green; live certified migration venue absent; production `migd --migrate` still classic transport). `DIST-15`/`06-08` open, `06-15` set aside, Phase 6 not marked complete. Counts: original 13/14 executed + 1 set aside; follow-up 9/9 executed with 1 owner-review pending; no unrelated requirement/phase statuses changed.
 
 ---
 
