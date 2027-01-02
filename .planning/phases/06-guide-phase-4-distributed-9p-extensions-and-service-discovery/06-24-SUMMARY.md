@@ -1,6 +1,6 @@
 # Plan 06-24 — Integrated Multi-Node Gates, Documentation and Follow-Up Closure (`DIST-17`..`DIST-21`)
 
-**Status (2027-01-02): EXECUTED — AWAITING OWNER REVIEW (`autonomous: false`); no push.**
+**Status (2027-01-02): OWNER APPROVED; landed on `main` and pushed to `origin/main` at code/evidence head `aaccbd9f` (landing record follows); `DIST-20` remains open.**
 **Branch/worktree:** `fix/06-24-closure` in `/Users/neilskinner/code/r9-06-24-closure`.
 **Verified code head:** `30608310` (harness fix over `27b96b0a` integrated gate/docs sync; baseline `ea148c8a`).
 **Evidence:** `06-24-EVIDENCE.md`, `06-24-RED.log`, `06-OWNER-STOP-5.md`, `06-WAVE-5-11-PORT-DIFF.patch`.

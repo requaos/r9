@@ -1,6 +1,6 @@
 # Phase 6 — Owner Stop 5 (final follow-up closure review)
 
-**Date:** 2027-01-02. **Status: EXECUTED — AWAITING OWNER REVIEW / not self-approved; no push.**
+**Date:** 2027-01-02. **Status: OWNER APPROVED 2027-01-02 — merged to `main` and pushed to `origin/main` at code/evidence head `aaccbd9f`; `DIST-20` remains open.**
 **Scope:** Plan `06-24` closure of follow-up `DIST-17`..`DIST-21` (integrated multi-node gates, documentation sync, requirements/roadmap/state closure, cumulative `port/src` review).
 **Branch:** `fix/06-24-closure` in `/Users/neilskinner/code/r9-06-24-closure`.
 **Verified code head:** `30608310` (harness fix over `27b96b0a`; baseline `ea148c8a`).
@@ -36,7 +36,8 @@ Cumulative follow-up diff from `ea148c8a` to `30608310` is in `06-WAVE-5-11-PORT
 1. **Review and approve or reject Plan 06-24** and the proposed `DIST-17`/`18`/`19`/`21` closure ticks with their recorded limits.
 2. **Decide `DIST-20`:** wire production `migd` and a three-replica domstate + certified-export live fixture, run it twice on an available venue, and record fresh captures before ticking; keep open meanwhile.
 3. **Decide whether the integrated three-replica/two-serving-node live driver** must be built before final closure or whether the explicit `SKIPPED` host/model complement is accepted for this follow-up.
-4. **No push has been performed.** Stop for owner direction; no AI/Claude attribution trailers were added.
+4. **No AI/Claude attribution trailers were added.**
+5. **Owner approval (2027-01-02):** owner approved Plan 06-24 and the proposed `DIST-17`/`18`/`19`/`21` closure ticks; branch merged fast-forward to `main` and pushed to `origin/main`. `DIST-20` and the integrated live driver follow-up remain open directions recorded below.
 
 ---
 
