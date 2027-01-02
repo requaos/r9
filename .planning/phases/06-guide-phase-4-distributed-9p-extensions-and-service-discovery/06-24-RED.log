@@ -1,0 +1,80 @@
+# Plan 06-24 RED evidence — integrated multi-node gate, mutation selftests and docs assertions
+
+Baseline commit: `f3033b28` (branch `fix/06-24-closure`).
+Captured before any documentation or gate-wiring updates. The integrated
+implementation landed in 06-17..06-23, so the newly added integrated host/model
+scenarios execute green on that inherited code; RED is proved by (a) the
+harness selftest deliberate mutations, each required to produce a named failure,
+and (b) the pre-update documentation assertions failing on stale wording.
+No pre-existing assertion or feature pin was weakened.
+
+## 1. New integrated host/model targets
+
+$ cargo test -p port --test domstate_integration
+2371 | fn read_exact(io: &mut dyn MntIo, buf: &mut [u8]) -> Result<()> {
+     |    ^^^^^^^^^^
+
+warning: function `write_frame` is never used
+    --> port/src/mesh.rs:2383:4
+     |
+2383 | fn write_frame(io: &mut dyn MntIo, frame: &[u8]) -> Result<()> {
+     |    ^^^^^^^^^^^
+
+warning: `port` (lib) generated 15 warnings (run `cargo fix --lib -p port` to apply 2 suggestions)
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.06s
+     Running tests/domstate_integration.rs (target/debug/deps/domstate_integration-6dca40b889f010ed)
+
+running 8 tests
+test ALLOWANCE_QUOTA_REASONS_FID_HEADROOM_AND_CONTROL_EXEMPTION_POLICY ... ok
+test ANON_DOMAIN_CHILDREN_AND_CONGESTION_POLICY ... ok
+test MULTIPATH_CERTIFIED_OFFER_EXPLICIT_DATAGRAM_AND_SINGLE_PATH_METADATA ... ok
+test COMPOUND_BURST_FORWARD_WHOLE_SCRIPT_AND_RECOVERY_BOUNDARIES ... ok
+test CERTIFIED_LIVE_SWAP_TICKET_FENCE_ROLLBACK_AND_REVOKES_POLICY ... ok
+test OPID_MUTATION_RECOVERY_BOUNDARIES ... ok
+test RECOVERY_DETACHED_SESSION_REGISTRY_BOUND_EXPIRY_ROTATION_AND_FENCING ... ok
+test HOST_DURABILITY_BARRIER_TORN_RECORD_AND_UNSUPPORTED_REFUSAL ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+$ cargo test --manifest-path sys/src/libstd_r9/examples/domstate/Cargo.toml --test multinode
+    Finished `test` profile [optimized] target(s) in 0.05s
+     Running tests/multinode.rs (sys/src/libstd_r9/examples/domstate/target/debug/deps/multinode-787a9a2a0c0a3d80)
+
+running 5 tests
+test ALLOWANCE_STALE_CHECKPOINT_RESTORE_CHARGES_LIABILITY_WINDOW ... ok
+test ALLOWANCE_FID_ACCOUNTING_ATOMIC_MOVE_TOTAL_CONSTANT ... ok
+test RAFT_OFFLINE_REPLACEMENT_REQUIRES_SIGNED_CONFIG_AND_SNAPSHOT ... ok
+test RAFT_FOLLOWER_SNAPSHOT_RECOVERY_AND_SERVING_NODE_ISOLATION ... ok
+test INTEGRATED_THREE_REPLICA_TWO_SERVER_CLIENT ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+## 2. Harness mutation selftests (deliberate mutations must fail with named errors)
+
+$ python3 gates/mesh/domstate-multinode.py --selftest
+selftest: PASS unsupported_flush_reports_durable_success -> MUTATION_UNSUPPORTED_FLUSH_DURABLE_SUCCESS
+selftest: PASS torn_record_accepted -> MUTATION_TORN_RECORD_ACCEPTED
+selftest: PASS quorum_less_write_accepted -> MUTATION_QUORUMLESS_WRITE_ACCEPTED
+selftest: PASS stale_checkpoint_respends_credit -> MUTATION_STALE_CHECKPOINT_RESPEADS_CREDIT
+selftest: PASS used_fid_count_drops_or_doubles -> MUTATION_USED_FID_TOTAL_CHANGED
+selftest: PASS unresolved_intent_discarded -> MUTATION_UNRESOLVED_INTENT_DISCARDED
+selftest: PASS unticketed_live_swap_commits -> MUTATION_UNTICKETED_LIVE_SWAP_COMMITS
+selftest: PASS lease_revoke_emitted -> MUTATION_LEASE_REVOKE_EMITTED
+selftest: PASS metadata_changes_route -> MUTATION_METADATA_ROUTE_CHANGED
+selftest: PASS required_multipath_downgrades_to_tcp -> MUTATION_MULTIPATH_TCP_DOWNGRADE
+selftest: PASS all 10 deliberate mutations
+
+## 3. Documentation assertions before updates (expected pre-update failures)
+
+$ python3 gates/mesh/domstate-multinode.py --check-docs
+check-docs: FAIL STALE_UNCONDITIONAL_CERTIFIED_LIVE_SWAP_REJECTION /Users/neilskinner/code/r9-06-24-closure/docs/protocols/9p2000-aead.md:799
+check-docs: FAIL MISSING_EXT_MIGRATION_TICKET_DOC
+check-docs rc=1
+
+Pre-update failures captured: stale unconditional certified LIVE_SWAP rejection
+at `docs/protocols/9p2000-aead.md:799` and missing `EXT_MIGRATION_TICKET`
+documentation. The `--check-docs` assertions also check positive unticketed
+acceptance wording, Metadata/Control multipath claims, and negotiation-only
+UDP claims; each is independently exercised by the named doc-check branches.

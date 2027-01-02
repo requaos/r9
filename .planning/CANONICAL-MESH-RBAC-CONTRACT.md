@@ -7,6 +7,8 @@ dual decoders, auto-detection, fallback paths, or conversion tools. Old legacy a
 `v2`/`v3`-named encodings are rejected. Any deviation requires updating this contract and
 all downstream impacts first.
 
+> **2027-01-01 implementation status (06-22/06-24):** the ticketed certified `LIVE_SWAP` path described in the 2026-12-31 addendum is implemented in `sys/src/lib/r9-domstate`, `sys/src/libstd_r9/examples/domstate`, `port/src/reclaim_batch.rs`, `port/src/exportfs.rs`, `port/src/mesh/certified.rs`, `sys/src/libstd_r9/examples/migd/src/{domstate,engine}.rs`, and `factotum/src/proto/migration.rs` (`EXT_MIGRATION_TICKET`, bit 15, exact 385-byte `R9DSMIG\0`, old-source fencing, atomic used-FID move, unchanged lease generations with zero unrelated revokes, no raw capability tokens or secret service records). Host/model evidence is recorded in `06-22-SUMMARY.md` and `06-24-EVIDENCE.md`; the live certified migration venue is skipped/not claimed. All prior execution records and the historical blanket certified-export `LIVE_SWAP` rejection remain factual for their dated scope and are not rewritten.
+
 **Conflict resolution record:** where research outputs disagreed, this contract is the sole
 authority: `R9BEACON`/`r9 mesh beacon sig\0` with the 136-byte header and 984-byte maximum set
 (not `R9MSH\0`/`r9 mesh beacon\0` or 1,032-byte set); unified RBAC is `.planning/wp0/rbac.md`

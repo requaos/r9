@@ -60,7 +60,7 @@ The capability is explicit; returning from a write does not imply that the bytes
 
 ## 3. Exact barrier sequences
 
-The frozen 06-16 contract is normative; these sequences restate the ordering obligations without introducing new record formats.
+The frozen 06-16 contract is normative; these sequences restate the ordering obligations without introducing new record formats. They are implemented by `06-17` (fd-based durability/barriers), `06-18`/`06-19` (Raft/domstate storage), and `06-21` (operation WAL/semantic reply); host crash-model tests and the QEMU forced-cut gates below exercise the ordering and refusal rules. Physical-media power loss remains explicitly unclaimed.
 
 ### 3.1 Atomic replacement
 
@@ -145,9 +145,10 @@ Ordinary `fstest` has no write permission over a host or boot disk: the probe is
 
 ### Evidence boundary
 
-- **Host model tests:** crash-store ordering, refusal propagation, torn/uncommitted record rejection, and default FUA semantics. Not physical-power evidence.
-- **QEMU forced-cut gates:** evidence that the guest kernel, device drivers, file servers, and raw image recover from forced virtual power cuts at the covered barriers, with host-side captures and image hashes. QEMU's block cache emulation is not a physical medium.
+- **Host model tests:** crash-store ordering, refusal propagation, torn/uncommitted record rejection, and default FUA semantics (`durability_barrier`, `devsd_tests`, `venti blockdev`, plus `port/tests/domstate_integration.rs` and `domstate/tests/multinode.rs`). Not physical-power evidence. A host process kill is crash recovery only.
+- **QEMU forced-cut gates:** evidence that the guest kernel, device drivers, file servers, and raw image recover from forced virtual power cuts at the covered barriers, with host-side captures and matrix rows/hashes. The aarch64 and x86_64 gates are recorded in `06-17-SUMMARY.md`, `06-24-EVIDENCE.md` and the venue handoff record; QEMU's block cache emulation is not a physical medium.
 - **Host `sync_all` in `FileBlockDev`:** useful adapter semantics on the host, not physical-power evidence.
 - **Physical NVMe/SD hardware:** explicitly unclaimed. The NVMe host/model tests cover flush/FUA paths, and the raspi4b/riscv64 SD paths remain explicit `Unsupported` until a real controller cache barrier and physical venue evidence exist. No claim of physical-hardware power-loss proof follows from this page or from host/QEMU runs.
+- **Skipped/unavailable venues (06-24):** the integrated three-replica/two-serving-node live driver, physical power-cut/NVMe/SD, minimega, and live certified migration are recorded `SKIPPED`/not claimed in `06-24-EVIDENCE.md`; they are never inferred from host or QEMU results.
 
 See [security architecture](security.md) for authorization and capability boundaries around the same filesystem and export surfaces, and [live process migration](live-process-migration.md) for migration/handoff contracts that depend on these durable barriers.

@@ -42,6 +42,26 @@ permissions:
 
 jobs:
   # LB-3: the Fossil root gate (aarch64 guest under TCG on an x86_64 runner).
+  # Plan 06-24: deterministic integrated host/model domstate gate.  The
+  # architecture live venues stay explicit manual/venue jobs below (and are
+  # never reported as CI passes when unexecuted).
+  host-domstate-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: Integrated host/model domstate targets
+        run: |
+          nix develop -c cargo test -p port --test domstate_integration
+          nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/domstate/Cargo.toml --test multinode
+      - name: Integrated gate selftests and docs assertions
+        run: |
+          python3 gates/mesh/domstate-multinode.py --selftest
+          python3 gates/mesh/domstate-multinode.py --check-docs
   boot-r9-fossil-root:
     runs-on: ubuntu-latest
     timeout-minutes: 90 # TCG scale; the driver's per-stage timeouts localize failures

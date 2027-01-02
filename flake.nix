@@ -1749,6 +1749,13 @@ EARLY
               export R9_VDE_SWITCH="${pkgs.vde2}/bin/vde_switch"
             '' (bootR9RuntimeInputs ++ [ pkgs.vde2 ])}/bin/boot-r9-domstate-quota-a64";
           };
+          # Plan 06-24 (DIST-17..DIST-21): integrated multi-node venue driver.
+          boot-r9-domstate-multinode-a64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-domstate-multinode-a64" ./nix/gates/domstate-multinode-a64.sh ''
+              export R9_ROOT="$PWD"
+            '' (bootR9RuntimeInputs ++ [ pkgs.vde2 pkgs.python3 ])}/bin/boot-r9-domstate-multinode-a64";
+          };
           # Plan 06-17 (DIST-17/DIST-18): forced QEMU power-cut durability gate.
           boot-r9-durability-powerfail-a64 = {
             type = "app";
@@ -1912,6 +1919,13 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_VDE_SWITCH="${pkgs.vde2}/bin/vde_switch"
             '' (bootR9X64RuntimeInputs ++ [ pkgs.vde2 ])}/bin/boot-r9-domstate-quota-x64";
+          };
+          # Plan 06-24 (DIST-17..DIST-21): integrated multi-node venue driver.
+          boot-r9-domstate-multinode-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-domstate-multinode-x64" ./nix/gates/domstate-multinode-x64.sh ''
+              export R9_ROOT="$PWD"
+            '' (bootR9X64RuntimeInputs ++ [ pkgs.vde2 pkgs.python3 ])}/bin/boot-r9-domstate-multinode-x64";
           };
           # Plan 06-17 (DIST-17/DIST-18): forced QEMU power-cut durability gate.
           boot-r9-durability-powerfail-x64 = {

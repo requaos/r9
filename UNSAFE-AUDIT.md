@@ -2573,3 +2573,39 @@ capability/scope/fail-closed tests), and
 soak and network-overhead percentile budgeting). QEMU evidence in
 `docs/mesh-telemetry/VERIFICATION.md` §11 proves aarch64 HVF integration only;
 no physical, x86_64 QEMU, or fleet safety claim is made.
+
+## Follow-up durable quota, idempotent mutation, mobility, and gate delta (2026-12-31 / 2027-01-01)
+
+The `06-17`..`06-24` follow-up changes add **zero** new `unsafe` blocks,
+`unsafe fn` definitions, unsafe impls, unsafe extern blocks, unsafe traits,
+unsafe attributes, or function-pointer types. Every new or substantially
+expanded follow-up module remains under an existing `#![forbid(unsafe_code)]`
+crate or module boundary, verified by a direct source scan of the changed
+files and module declarations:
+
+- `port`: `operation.rs`, `operation_journal.rs`, `domain_quota.rs`,
+  `quota_transport.rs`, `quota_runtime.rs`, `migration_wire.rs`,
+  `reclaim_batch.rs`, and the certified/export migration lifecycle additions
+  stay under `port/src/lib.rs`'s module-level `#[forbid(unsafe_code)]`
+  declarations; no new `unsafe` token was added.
+- `sys/src/lib/r9-domstate` (`lib.rs` crate-level `#![forbid(unsafe_code)]`):
+  canonical records, digest helpers, client migration methods, and tests add
+  zero sites.
+- `sys/src/libstd_r9/examples/domstate` (`lib.rs`/`main.rs` crate-level
+  `#![forbid(unsafe_code)]`): consensus core, service/state machine, storage,
+  transport/wire, live gate entrypoints, and `tests/multinode.rs` add zero
+  sites.
+- `sys/src/libstd_r9/examples/migd/src/domstate.rs` and `lib.rs`/`main.rs`
+  (`#![forbid(unsafe_code)]`) and `factotum/src/proto/migration.rs`
+  (`#![forbid(unsafe_code)]`) add zero sites; the new ticketed engine and
+  transaction are safe code.
+- `port/tests/{domstate_integration,certified_live_swap,certified_multipath,
+  operation_journal,durability_barrier,compound_quota}.rs`, the standalone
+  domstate integration targets, `gates/mesh/domstate-multinode.py`, and the
+  shell/expect gate drivers are test/harness code only and add no production
+  unsafe sites. The Python and shell drivers add no Rust surface.
+
+This delta records a source scan, not a full regeneration of the
+tree-sitter inventory in this environment; the existing audited architecture/
+SIMD floors and their counts above are unchanged. No new unsafe-holding module
+is introduced, and no new safety claim is derived from host or QEMU gate runs.

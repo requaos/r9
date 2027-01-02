@@ -1,8 +1,8 @@
 # Live process migration
 
-> **Status:** Partial — general-purpose migration is implemented, with explicit transport, identity, descriptor, lease, and evidence boundaries.
-> **Verified against:** 2026-12-28 canonical source check.
-> **Frozen contract (documentation only):** certified ticketed `LIVE_SWAP` migration through `domstate` (`06-16`, D-26). It is not implemented or live-verified; the evidence status below is unchanged.
+> **Status:** Partial — general-purpose migration is implemented, with explicit transport, identity, descriptor, lease, and evidence boundaries. Certified ticketed `LIVE_SWAP` through `domstate` is implemented at the canonical record/service/export/`migd`-engine layer by `06-22` (host/model evidence); the live certified migration venue is skipped/not claimed and the classic `migd --migrate` transport remains separate.
+> **Verified against:** 2026-12-28 canonical source check plus the dated `06-22`/`06-24` implementation and evidence records.
+> **Contract status (2026-12-31 / 2027-01-01):** certified ticketed `LIVE_SWAP` migration through `domstate` (`06-16`, D-26) is implemented and host/model-tested; no live certified migration pass is recorded.
 > **Scope:** Native `libstd_r9` processes on `aarch64` and `x86_64`. The ARM64 register-only certified-session protocol is covered separately below. This page does not claim complete GPU, VM, production cluster, or physical-hardware migration.
 
 The current implementation has two related but distinct migration paths:
@@ -50,7 +50,7 @@ flowchart LR
     end
 
     FS -. session-local reclaim check only .-> OT
-    FS -. not wired into live migd path .- RECLAIM
+    FS -. classic live path; certified ticketed path separate .- RECLAIM
 ```
 
 **Reading the diagram:** left-to-right arrows are the live process's state. The dashed lines are deliberate negative evidence: the destination session validates reclaim metadata, but the live `migd` path does not call the server-side atomic lease engine. The classic TCP path is not the sealed `9P2000.aead` path.
@@ -275,11 +275,11 @@ flowchart TB
     E -. no call edge .- F
 ```
 
-**Evidence status:** the upper path is **current implementation and host evidence only for session gating**. The lower path has **host evidence** for atomic rollback, co-tenant reader retention, CRL rejection, generation preservation, and zero revokes. It is not wired into the general-purpose live migration flow and has no current two-node lease-handoff evidence. The lower algorithm's store supplies the lock discipline; validation completes before any mutation. The frozen ticketed contract below builds on this primitive; it does not change this evidence tier.
+**Evidence status:** the upper path is **current implementation and host evidence only for session gating** in the classic `migd --migrate` path. The lower `reclaim_batch` primitive has **host/model evidence** for atomic rollback, co-tenant reader retention, CRL rejection, generation preservation, and zero revokes; `06-22` adds the ticketed certified LIVE_SWAP lifecycle in `ExportSession` and the `migd` ticketed engine/transaction as host/model evidence. The classic `migd --migrate` path still does not call the authoritative atomic lease engine, and no live certified migration venue pass is claimed. The replicated-service and migration contract below is implemented by `06-19`/`06-22`; host/model evidence is not live migration evidence.
 
 ## Certified ticketed `LIVE_SWAP` contract (frozen by `06-16`, D-26)
 
-> **Contract status:** frozen documentation contract only; no production implementation exists and no live migration is claimed. This contract supersedes the blanket certified-export `LIVE_SWAP` rejection for the ticketed `domstate` migration transaction only, without rewriting prior evidence or turning the existing host-tested `port::reclaim_batch` path into live evidence.
+> **Contract status:** implemented by `06-22` in `sys/src/lib/r9-domstate`, `sys/src/libstd_r9/examples/domstate`, `port/src/reclaim_batch.rs`, `port/src/exportfs.rs`, `port/src/mesh/certified.rs`, `sys/src/libstd_r9/examples/migd/src/{domstate,engine}.rs`, and `factotum/src/proto/migration.rs`; host/model evidence is recorded in `06-22-SUMMARY.md`/`06-24-EVIDENCE.md`. No live certified migration venue pass is claimed. This contract supersedes the blanket certified-export `LIVE_SWAP` rejection for the ticketed `domstate` migration transaction only, without rewriting prior evidence or turning host/model evidence into live evidence.
 
 Certified exports accept a magic-tagged `LIVE_SWAP` batch only inside a current `domstate` migration transaction, with full authenticated caller context, fresh canonical CRL/publication checks, matching source/destination/session identity, the expected operation-journal high-water mark, and a valid migration ticket. Unticketed, stale, wrong-node, wrong-principal, revoked, active, or ambiguous batches remain rejected. Plain detached-session rebind is not `LIVE_SWAP` and remains ordinary same-session recovery.
 
@@ -291,7 +291,7 @@ The transaction is `MigrationPrepare`/`MigrationCommit`/`MigrationAbort` in the 
 
 Migration preserves writable FIDs, formats, offsets, streams, leases, quota debt, and operation replay state. FID accounting moves without a release/reacquire window. The service and destination userland never receive the raw capability token.
 
-**Evidence honesty:** existing host tests for `reclaim_batch` cover only the local validate/commit primitive and do not prove live migration. The frozen checks `CERTIFIED_LIVE_SWAP_VALID`, `CERTIFIED_LIVE_SWAP_NEGATIVE_CRL_TICKET`, and `CERTIFIED_LIVE_SWAP_RETRY_ABORT` are owned by `06-22`; their venues (`two serving nodes + service/live guest`, `host + live guest`, and `crash-injection migration`) have not been run for this contract, and this page makes no live migration claim.
+**Evidence status (`06-22` / `06-24`):** host/model tests for `reclaim_batch` and `ExportSession` cover the local validate/commit primitive, ticket validation (including `EXT_MIGRATION_TICKET` bit 15 exact 385-byte `R9DSMIG\0` value), rollback/duplicate replay, old-source fencing, unchanged lease generations, zero unrelated revokes, and exact-once session-version adoption; the named `CERTIFIED_LIVE_SWAP_VALID`, `CERTIFIED_LIVE_SWAP_NEGATIVE_CRL_TICKET`, and `CERTIFIED_LIVE_SWAP_RETRY_ABORT` checks run as host/userland evidence in `port/tests/certified_live_swap.rs` and the domstate/migd suites. They do not prove live migration. The live certified migration venue (`migd`/three-replica certified-export fixture on a64/x64) is **SKIPPED / not claimed**: production `migd --migrate` still uses the separate classic transport and the harness has not been extended/run; `DIST-20` remains open.
 
 ## `#p` operator interface
 
@@ -384,8 +384,8 @@ This page was checked against the current canonical source; no migration or gues
 | Plaintext live transport | Classic `9P2000`, plaintext `mem` writes | Loopback transport tests; not rerun here | Same as above | Same as above | Pending | None | Sealed transport and actual sealed staging are not integrated into live OS backends |
 | Sealed AEAD staging | `#p/aead_stage`, pager tickets, lazy decrypt paths | Host pager tests cover overwrite, rekey drain, and abort drain; not rerun here | No live general-purpose selection | No live general-purpose selection | Pending | None | Wire `OsTarget`/`RemoteTarget` to sealed records and authenticated transport |
 | Session-local reclaim | Proof, snapshot membership, committed-count commit gate | Included in `migd` and VFS tests; not rerun here | No independent lease proof | No independent lease proof | Pending | None | Preserve actual lease modes and connect to authoritative servers |
-| Authoritative `Treclaim(LIVE_SWAP)` | Two-phase FID/lease algorithm in `port::reclaim_batch` with full canonical CRL references | Host tests cover atomicity, CRL, reader cohorts, proof, and generation; not rerun here | No live handoff evidence | No live handoff evidence | Pending | None | Integrate with real FID/lease stores and live `migd`; test zero revokes on wire; blanket certified-export rejection is superseded for the frozen ticketed `domstate` transaction only, while unticketed batches remain rejected |
-| Certified ticketed `LIVE_SWAP` via `domstate` | Frozen `06-16` contract only (this page); no production implementation | No host or model evidence for the ticketed path; prior `reclaim_batch` host tests do not prove live migration | `CERTIFIED_LIVE_SWAP_VALID` not run | `CERTIFIED_LIVE_SWAP_VALID` not run | Pending | None | Owned by `06-22`; run `CERTIFIED_LIVE_SWAP_VALID`, `CERTIFIED_LIVE_SWAP_NEGATIVE_CRL_TICKET`, and `CERTIFIED_LIVE_SWAP_RETRY_ABORT`; no live claim until run |
+| Authoritative `Treclaim(LIVE_SWAP)` | Two-phase FID/lease algorithm in `port::reclaim_batch` with full canonical CRL references and ticketed certified path in `ExportSession`/`domstate` | Host/model `reclaim_batch_test`, `certified_live_swap`, `domstate` and `migd` ticketed suites cover atomicity, CRL, reader cohorts, proof, generation, old-source fencing, zero unrelated revokes, and exact-once version adoption; not rerun here | Live certified venue skipped; no pass claimed | x64 live venue skipped | Pending/not claimed | None claimed | Live certified migration through `migd`/three-replica certified export remains unrun; unticketed batches remain rejected |
+| Certified ticketed `LIVE_SWAP` via `domstate` | Implemented by `06-22`: `R9DSMIG\0` transaction/prepare-commit-abort, `EXT_MIGRATION_TICKET`, `domstate` atomic used-FID move, `migd` ticketed engine/transaction | Host/model evidence includes host+live-guest-targeted checks run as host tests only: `CERTIFIED_LIVE_SWAP_VALID`, `CERTIFIED_LIVE_SWAP_NEGATIVE_CRL_TICKET`, `CERTIFIED_LIVE_SWAP_RETRY_ABORT`; prior `reclaim_batch` tests do not prove live migration | Live venue skipped; no pass claimed | x64 live venue skipped | Pending/not claimed | None claimed | Live three-replica certified migration venue not wired/run; live migration remains open (`DIST-20`) |
 | Certified ARM64 register-only handoff | Sealed `migd --send`/`--receive` `migsum` path with migration profiles, policy, one-use grant, heartbeat | Identity/admission tests; not rerun here | Recorded ARM64 HVF evidence in the [certified handoff record](../../.planning/desktop-milestone/IS5-HANDOFF.md) | Not supported by this backend | Not claimed | None | Keep separate from general-purpose claims; ARM64 only |
 | `#G` / `#V` migration | Wire types and separate coordinators exist | `r9sl` migration host tests; not rerun here | No full guest/Wayland migration claim | No full guest/Wayland migration claim | Pending | None | End-to-end GPU/VM + Wayland continuity and evidence |
 | `riscv64` | No process migration hook registration | Not applicable | Not applicable | Not applicable | Not claimed | Not claimed | Unsupported, not a hidden third architecture target |
@@ -400,6 +400,6 @@ Host test entry points include `cargo test --manifest-path sys/src/libstd_r9/exa
 - [Virtualization and inference](virtualization-and-inference.md) — `#V`, `r9sl`, Wayland, and distributed inference boundaries.
 - [Minimega verification ledger](../minimega-experiments/VERIFICATION.md) — the pending cluster evidence class.
 
-## Plan 06-19 replicated migration records (host evidence)
+## 06-19/06-22 replicated migration records (host/model evidence)
 
-The canonical `R9DSMIG\0` codec and deterministic prepare/commit/abort state transitions (including session-version, fingerprint, node-incarnation, high-water, fencing, and retry checks) are implemented in `sys/src/lib/r9-domstate` and `sys/src/libstd_r9/examples/domstate/src/state.rs`. This is replicated transaction-record state only; certified `LIVE_SWAP` acceptance and live `migd` wiring remain `06-22` work.
+The canonical `R9DSMIG\0` codec and deterministic prepare/commit/abort state transitions (including session-version, fingerprint, node-incarnation, high-water, fencing, and retry checks) are implemented in `sys/src/lib/r9-domstate` and `sys/src/libstd_r9/examples/domstate/src/state.rs`; the ticketed certified `LIVE_SWAP` acceptance, export lifecycle/rollback/adoption, and `migd` ticketed transaction/engine are implemented by `06-22` (host/model evidence only). The live certified migration venue remains skipped/not claimed and is recorded in `06-24-EVIDENCE.md`.

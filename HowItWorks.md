@@ -1510,8 +1510,14 @@ without triggering session renegotiation or reclaim. There is deliberately no
 metadata multipath, no reliable-ordered TCP multipath, no multiple outstanding
 frames per stream, no same-stream reorder buffer, and no latency-weighted
 scheduling. Host gates (five pins plus supporting integration/unit pins in
-`port/tests/aead_p2_multipath.rs` and `mesh_route.rs`) cover the default and
-scalar backends; q35/boot-to-rio venue evidence remains outstanding.
+`port/tests/aead_p2_multipath.rs`, `certified_multipath.rs`, and
+`mesh_route.rs`) cover the default and scalar backends; follow-up `06-23`
+adds the certified `0x27` offer/policy, explicit `datagram_mesh` refusal, and
+the production headers-mode UDP carrier. The recorded aarch64 HVF and x86_64
+KVM live multipath gates passed twice with two authenticated routes,
+round-robin/affinity, failover carrying identical sealed inner bytes, and
+Metadata/Control remaining on the primary route (`06-23-SUMMARY.md`,
+`06-24-EVIDENCE.md`). No TCP multipath or physical-network claim is made.
 
 ## Pager integrity manifests and recovery (2026-12-23)
 
@@ -2412,7 +2418,14 @@ rebind `Tattach`; it is distinct from the capability token, rotates on every
 adoption, and requires full export/origin/mapped/leaf/parent/peer matching.
 Up to 32 detached sessions are retained for 300,000 ms; adoption preserves the
 same session, VFS, writable FIDs, streams, leases and debt while fencing the
-old writer before any new effect. `TRECLAIM(LIVE_SWAP)` remains rejected, and
+old writer before any new effect. A magic-tagged `TRECLAIM(LIVE_SWAP)` batch is
+rejected on a certified export session unless it carries a current
+`EXT_MIGRATION_TICKET` bound to a current `domstate` migration transaction
+(`06-22`, host/model evidence); unticketed/stale/wrong-node/wrong-principal/
+revoked/active/ambiguous/session-mismatched batches remain rejected, the old
+source is fenced before destination effects, used-FID accounting moves
+atomically, lease generations stay unchanged with zero unrelated revokes, and
+no raw capability token or secret service record enters the service or ticket.
 `#M` remains a separate loopback test seam.
 
 `rx` and `rexexec` are canonical protected-profile commands: `rx [-l user]
@@ -2474,11 +2487,13 @@ matching active session and never transfers a display reservation.
 page writes with a session-local reclaim gate; it is a separate path from the
 sealed ARM64 register-only certified `migd --send`/`--receive` `migsum` handoff,
 which uses dedicated migration profiles, current policy, and a one-use
-destination grant burned on attempt. The authoritative `Treclaim(LIVE_SWAP)`
-server algorithm exists and is host-tested but is not wired into the
-general-purpose `migd` live path. General migration captures and restores
-identity-bearing snapshots only; anonymous or unbound migration is rejected.
-See [live process migration](docs/architecture/live-process-migration.md).
+destination grant burned on attempt. The ticketed `Treclaim(LIVE_SWAP)`
+lifecycle is implemented at the `domstate` record/service, `ExportSession` and
+`migd` transaction/engine layer (`06-22`, host/model evidence); the production
+`migd --migrate` command path still uses the separate classic transport and no
+live certified migration venue pass is claimed. General migration captures and
+restores identity-bearing snapshots only; anonymous or unbound migration is
+rejected. See [live process migration](docs/architecture/live-process-migration.md).
 
 ### Evidence boundaries
 
@@ -2496,7 +2511,16 @@ The canonical export/rexec host loopback gate also passed on 2026-12-28,
 including fresh canonical fixtures, every selected suite, and the final
 `ALL STAGES PASS` marker.
 Those are host results; they do not demonstrate a booted guest, minimega, or
-physical venue. The new canonical export/rexec two-guest gate
+physical venue. The 2026-12-31/2027-01-01 follow-up adds deterministic
+host/model targets (`port/tests/domstate_integration.rs`,
+`domstate/tests/multinode.rs`), the integrated gate ledger/selftest/docs
+validator (`gates/mesh/domstate-multinode.py` plus
+`nix/gates/domstate-multinode-{a64,x64}.sh`), and recorded QEMU durability,
+four-guest domstate, six-guest quota, multipath and stream gates. The new Rust
+modules remain under their existing `#![forbid(unsafe_code)]` crate/module
+boundaries (`UNSAFE-AUDIT.md`); the integrated live driver, live certified
+migration, minimega, and physical venues are skipped/unclaimed and recorded
+with exact evidence in `06-24-EVIDENCE.md`. The new canonical export/rexec two-guest gate
 `nix run .#boot-r9-canonical-export-rexec-x64` is created but its QEMU venue is
 unrun. Composed full image and acceptance flows, canonical two-guest QEMU
 discovery/telemetry/export-rexec gates, x86_64 QEMU, native minimega suites,

@@ -5,6 +5,8 @@ Status: owner-approved direction; implementation not started
 Audit baseline: `6e8fe628fb0417704bebccdf46eb5da057343e1c`  
 Execution model: dependency-gated work packages suitable for a smaller orchestration model
 
+> **2027-01-01 implementation status (06-22/06-24):** the ticketed certified `LIVE_SWAP` path described in the 2026-12-31 addendum is implemented in `sys/src/lib/r9-domstate`, `sys/src/libstd_r9/examples/domstate`, `port/src/reclaim_batch.rs`, `port/src/exportfs.rs`, `port/src/mesh/certified.rs`, `sys/src/libstd_r9/examples/migd/src/{domstate,engine}.rs`, and `factotum/src/proto/migration.rs` (`EXT_MIGRATION_TICKET`, bit 15, exact 385-byte `R9DSMIG\0`, old-source fencing, atomic used-FID move, unchanged lease generations with zero unrelated revokes, no raw capability tokens or secret service records). Host/model evidence is recorded in `06-22-SUMMARY.md` and `06-24-EVIDENCE.md`; the live certified migration venue is skipped/not claimed. All prior execution records and the historical blanket certified-export `LIVE_SWAP` rejection remain factual for their dated scope and are not rewritten.
+
 ## 1. Purpose and owner decisions
 
 Replace the parallel legacy/improved mesh and RBAC implementations with one canonical pre-beta implementation. Rename `MeshBeaconV1` to `MeshBeacon`, promote the improved identity/enrollment/Noise and quota/full-width RBAC work, and make the canonical documentation explain the resulting system without depending on project-planning shorthand.
