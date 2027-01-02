@@ -232,6 +232,9 @@ Plans:
 **Wave 11 — Integrated verification and closure**
 - [x] 06-24-PLAN.md — Multi-node durability/quota/recovery/migration/multipath gates, documentation and requirements closure, cumulative `port/src` review and owner stop (`DIST-17`..`DIST-21`) — **OWNER APPROVED 2027-01-02; landed on `main` and pushed at code/evidence head `aaccbd9f` (`06-OWNER-STOP-5.md`); `DIST-17`/`18`/`19`/`21` closed, `DIST-20` remains open; Phase 6 remains open on independent items**
 
+**Wave 12 — DIST-20 live certified migration closure**
+- [ ] 06-25-PLAN.md — Production authenticated `migd` authority, three-replica/source/destination certified-export live fixture, and DIST-20 closure after valid/negative/abort/retry evidence plus a64 HVF and x86_64 KVM passes twice (`DIST-20`) — **DRAFTED 2027-01-01, not started; requirement remains open**
+
 **Open questions**: *Original 2026-11-29 notes settled by `06-CONTEXT.md` D-01..D-15 and Phase 9 (`STD-K02`..`STD-K06`), then realigned 2026-12-10 with the December 2026 RFC (`.planning/rfc-9p2000-aead.md`, commit `d5ebd728`) and `docs/` mesh specifications (`factotum-mesh-bringup.md`, `meshcerts_roaringbitmap_crl_integration.md`, `domctl_domain_authority_cli_libstd_r9.md`, `r9-mesh-service-discovery.md`, `r9-mesh-permissions-and-test-plan.md`):*
 - **Settled 2026-11-29 (`06-CONTEXT.md` D-01..D-15) & Phase 9:** three waves with an owner stop after each (network first, then semantics, then discovery; D-01); `segattach`/`segdetach`/`segfree` (`STD-K03`), x86_64 wall clock + `#c/bintime` (`STD-K02`), IPv6 TCP/UDP (`STD-K04`), and native static ELF64 (`STD-K06`) are already landed on `main`; `port/src` diff-first rule waived per wave with cumulative review at each owner stop (D-15); geometric chunk spine taken for leases/union routes (D-14).
 - **Aligned 2026-12-10 (December 2026 RFC & `docs/` specs):**

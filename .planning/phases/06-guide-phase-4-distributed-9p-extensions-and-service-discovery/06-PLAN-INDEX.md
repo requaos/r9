@@ -1,7 +1,7 @@
 # Phase 6 Execution Plan Index — Handoff Guide
 
 **Phase:** 6 — Guide Phase 4: Distributed `9P2000.aead` Mesh Extensions & Service Discovery
-**Prepared:** 2026-12-10 (on `main` at `8ea8c29a`, Phase 9 closed 20/20, Phase 6 aligned with Dec 2026 RFC & `docs/`); **follow-up split:** 2026-12-31 (D-17..D-31, `06-16`..`06-24`)
+**Prepared:** 2026-12-10 (on `main` at `8ea8c29a`, Phase 9 closed 20/20, Phase 6 aligned with Dec 2026 RFC & `docs/`); **follow-up split:** 2026-12-31 (D-17..D-31, `06-16`..`06-24`; DIST-20 venue closure `06-25` drafted 2027-01-01)
 **Requirements:** `DIST-01`..`DIST-21` + `USER-05` (22 requirements; `06-01` x86_64 Rust `factotum` already landed; `DIST-17`..`DIST-21` are the D-17..D-31 follow-up)
 
 ---
@@ -54,6 +54,7 @@
 | `06-21` | 9 | `06-17`, `06-19` | `DIST-18` | Operation IDs, durable intent/completion journal, backend reconciliation, replay, compound preflight, burst/forward recovery | Full crash matrix; no duplicate mutation |
 | `06-22` | 10 | `06-19`, `06-21` | `DIST-20` | Certified LIVE_SWAP through `domstate` and live `migd` | Valid handoff, old-writer fencing, CRL abort, rollback |
 | `06-24` | 11 | `06-20`..`06-23` | `DIST-17`..`DIST-21` | Integrated multi-node gates, docs/requirements/roadmap/state closure and cumulative `port/src` review | **OWNER APPROVED 2027-01-02; landed on `main` and pushed at code/evidence head `aaccbd9f` (`06-OWNER-STOP-5.md`)**; host/build/docs twice; a64 HVF durability/domstate/quota/stream/multipath live twice; integrated live driver SKIPPED, x86_64 KVM/physical/minimega/live certified migration skipped or failed pre-check; `DIST-17`/`18`/`19`/`21` closed and `DIST-20` left open |
+| `06-25` | 12 | `06-24` | `DIST-20` | Production authenticated `migd` authority, state/outcome hardening and three-replica certified-export live migration venue | **DRAFTED, not started** — production `MigrationAuthority`, valid/negative/abort/retry live matrix, a64 HVF and x86_64 KVM twice; `06-OWNER-STOP-6.md` |
 
 ---
 
@@ -62,6 +63,7 @@
 - **Wave 5–10 (`06-16`..`06-23`):** executed and recorded/landed (contract freeze; durability; multipath; replicated consensus; domain-state service; kernel quota/durable mutation; certified migration host/model). ROADMAP checkboxes updated for these plans; historical execution records and the dated `06-16` freeze remain preserved.
 - **Wave 11 (`06-24`):** executed at verified code head `30608310` on branch `fix/06-24-closure`; host/build/docs matrix green twice, a64 HVF live gates green twice (multipath after harness fix in `30608310`), integrated live driver SKIPPED exit 2, x86_64 KVM venues unavailable on this host, physical/minimega unclaimed, legacy `mig-two-vm-a64` failed pre-check twice and is not a migration pass. Owner stop record: `06-OWNER-STOP-5.md`; evidence: `06-24-EVIDENCE.md`; summary: `06-24-SUMMARY.md`; cumulative diff: `06-WAVE-5-11-PORT-DIFF.patch` (38 files, +12,633/−718 from `ea148c8a`). **Owner approved 2027-01-02; merged fast-forward to `main` and pushed to `origin/main` at code/evidence head `aaccbd9f`; 06-24 checked; `DIST-20` remains open and Phase 6 remains incomplete on independent items.**
 - **Requirement disposition:** `DIST-17`, `DIST-18`, `DIST-19`, `DIST-21` proposed ticked with actual limits in `REQUIREMENTS.md`; `DIST-20` remains open (host/model ticketed LIVE_SWAP green; live certified migration venue absent; production `migd --migrate` still classic transport). `DIST-15`/`06-08` open, Phase 6 not marked complete; `06-15` is complete on x86_64 KVM and landed 2026-12-31 (the earlier set-aside note was stale). Counts: original 13/14 executed + `06-15` complete; follow-up 9/9 executed; no unrelated requirement/phase statuses changed.
+- **Wave 12 (`06-25`):** drafted on `origin/main` `84a1d154` to close only the named DIST-20 gap: production authenticated `MigrationAuthority` wiring and a live three-replica/source/destination certified-export fixture, with valid/negative/abort/retry evidence and fresh a64 HVF plus x86_64 KVM runs twice. It is not started and changes no requirement status by drafting.
 
 ---
 
