@@ -1,6 +1,6 @@
 # Plan 06-25 — Production Certified LIVE_SWAP Venue and DIST-20 Closure
 
-**Status (2027-01-02): OWNER APPROVED; merged to `main` and pushed to `origin/main` at code/evidence head `92d8b693` (landing record follows); `DIST-20` remains OPEN (aarch64 HVF live venue passed twice; native x86_64 Linux KVM venue unavailable on this host).**
+**Status (2027-01-02): OWNER APPROVED; merged to `main` and pushed to `origin/main` at code/evidence head `92d8b693`; `DIST-20` CLOSED after the required fresh native x86_64 Linux KVM runs passed twice (`/tmp/r9-cls-x1`, `/tmp/r9-cls-x2`; venue fixes at `720df829` on `fix/06-25-x64-kvm`).**
 **Branch/worktree:** `fix/06-25-certified-live-swap` in `/Users/neilskinner/code/r9-06-25-closure`.
 **Base:** plan commit `040302ca5094d9b86b6b7f2fd9449dad2dbc7c1d` over `origin/main` `84a1d154`.
 **Verified code head:** `33a116326e19d9ca42eb32e7c0a91024ead256d3` (implementation/docs commit; this records commit follows on the branch; no push).
@@ -125,35 +125,42 @@ Named markers and leg results verified in both runs:
 - **Leg 6 consensus failure/recovery:** live `domstate-live: follower-redirect ok` and forbidden-scope refusal; definite `NoQuorum` before quorum acceptance, leader redirect, fixed-request-ID reconciliation, and stored-result recovery are covered by `migd/tests/production_certified.rs`, `port/tests/certified_live_swap.rs`, and existing four-/six-guest domstate gates; live `NoQuorum` was not re-injected in this five-guest venue (named limit).
 - **Leg 7 production boundary:** production path printed `MIGD-BACKEND=certified`; `migd --migrate` accepts only the authenticated certified path (`--legacy` rejected/removed); `--selftest-certified` rejects classic-as-certified mutation; the pre-certified engine remains a host-test seam and is not counted as certified evidence.
 
-## x86_64 KVM required venue — unavailable (DIST-20 remains open)
+## x86_64 KVM required venue — PASSED twice (2027-01-02, native x86_64 Linux KVM host)
 
-Commands attempted (exact plan paths):
+Commands run from the clean branch checkout (`fix/06-25-x64-kvm` at `720df829`, native x86_64 Linux with `/dev/kvm`, `R9_ACCEL=kvm`):
 
     R9_ACCEL=kvm R9_GATE_OUT=/tmp/r9-cls-x1 nix run .#boot-r9-certified-live-swap-x64
     R9_ACCEL=kvm R9_GATE_OUT=/tmp/r9-cls-x2 nix run .#boot-r9-certified-live-swap-x64
 
-Host: `Darwin KD0WJ6FQR0 27.3.0 Darwin Kernel Version 27.3.0: Sat Nov 14 16:59:30 PST 2026; root:xnu-13432.61.2~6/RELEASE_ARM64_T6050 arm64 arm Darwin`. Exact command output retained at `/private/var/folders/b_/d_zl68v16258dhmmjqgfqd2w0000gn/T/opencode/v25-x64.txt`:
+Both fresh captures exited 0 with `certified-live-swap-x64 PASS (kvm)` and retained every guest log/transcript plus `SHA256SUMS` under `/tmp/r9-cls-x1` and `/tmp/r9-cls-x2`. Selected hashes (full lists in each `SHA256SUMS`):
 
-```
-Darwin KD0WJ6FQR0 27.3.0 Darwin Kernel Version 27.3.0: Sat Nov 14 16:59:30 PST 2026; root:xnu-13432.61.2~6/RELEASE_ARM64_T6050 arm64 arm Darwin
-ls: cannot access '/dev/kvm': No such file or directory
-== x1 ==
-warning: Git tree '/Users/neilskinner/code/r9-06-25-closure' has uncommitted changes
-error: flake 'git+file:///Users/neilskinner/code/r9-06-25-closure' does not provide attribute 'apps.aarch64-darwin.boot-r9-certified-live-swap-x64', 'defaultApp.aarch64-darwin.boot-r9-certified-live-swap-x64', 'packages.aarch64-darwin.boot-r9-certified-live-swap-x64', 'defaultPackage.aarch64-darwin.boot-r9-certified-live-swap-x64', 'legacyPackages.aarch64-darwin.boot-r9-certified-live-swap-x64' or 'boot-r9-certified-live-swap-x64'
-       Did you mean boot-r9-certified-live-swap-a64?
-x1_rc=1
-== x2 ==
-warning: Git tree '/Users/neilskinner/code/r9-06-25-closure' has uncommitted changes
-error: flake 'git+file:///Users/neilskinner/code/r9-06-25-closure' does not provide attribute 'apps.aarch64-darwin.boot-r9-certified-live-swap-x64', 'defaultApp.aarch64-darwin.boot-r9-certified-live-swap-x64', 'packages.aarch64-darwin.boot-r9-certified-live-swap-x64', 'defaultPackage.aarch64-darwin.boot-r9-certified-live-swap-x64', 'legacyPackages.aarch64-darwin.boot-r9-certified-live-swap-x64' or 'boot-r9-certified-live-swap-x64'
-       Did you mean boot-r9-certified-live-swap-a64?
-x2_rc=1
-```
+| Artifact | Run 1 `/tmp/r9-cls-x1` | Run 2 `/tmp/r9-cls-x2` |
+|---|---|---|
+| `source.log` | `e48eb0dbab19d75d77ebbc6d8af562109dab54fa0e0ab72e3a0f5e1c484a7a86` | `2ac4d8c2698dd716325559f53a616085cde9738379aa4b295ec5edf14263a72f` |
+| `dest.log` | `b693567feca012dcb18ccce001fefc28af2444ee3f11301957a027544545e828` | `6ba222b1c297f94180c28b589355a5ffa890bf10d2c791c9884ba236c1486d41` |
+| `source.expect.out` | `7eccdf88608083804d930ddf09bda909e96cef20b2fb5fff1dfbe86bd1ba02c2` | `9c9a7d2fe5de90dbbf90c04d0bf88aed7fa5a5364d2d2b62ca1322fefca4cbbd` |
+| `dest.expect.out` | `243a8f76a344f574ea86a3d08d0f7b130a1317b8f0387570c2f85ca3dc3f2f64` | `da981375bf82ec77e9332f0305f5415bcf4928f01a36839d919868b19e1f14f0` |
 
-No TCG, host/model, or older run was substituted. The x64 script mirrors the a64 five-guest venue; `DIST-20` remains open until fresh native x86_64 Linux `/dev/kvm` runs twice pass. `06-X64-KVM-HANDOFF.md` carries the handoff command and blocker.
+Markers in both runs:
+- `certified-workload: pre ... leases=2 lease_gens=2:11,3:11 used_fids=3 quota_bytes=4160 quota_ops=11 replay_hwm=6 session_version=1 unrelated_revokes=0`
+- `MIGRATED-CERTIFIED src_pid=45 dst_pid=29 rounds=4 source_reaped=true`
+- `certified-workload: post rw_fid=2 ro_fid=3 content_ok=true ro_ok=true write_ok=true stream_ok=true leases=2 lease_gens=2:11,3:11 used_fids=3 quota_bytes=4193 quota_ops=13 replay_hwm=8 migrated_quota_bytes=4160 migrated_quota_ops=11 migrated_replay_hwm=6 session_version=2 unrelated_revokes=0`
+- `certified-workload: old-source-refused ok`, `retry-check ok`
+- `migd: target: ROLLBACK-INJECTED` and `THAWED-OK` for the rollback leg
+- the 13 named refusal markers plus `zero-effects ok`, and domstate `detached-adoption ok` / `migration-retry ok` / `PASS`
+
+Venue fixes committed on `fix/06-25-x64-kvm` at `720df829`:
+- `nix/gates/certified-live-swap-x64.sh`: add the shellcheck SC2329 annotation for the EXIT-trap `cleanup` (the flake app build refused the script without it).
+- `x86_64/src/proc_mig.rs`: resolve a console-device fd's recorded namespace path directly instead of prefixing `#c` (`/dev/null` became `#c/dev/null`, failing destination snapshot install with `proc_mig: namespace path resolution failed`); matches the aarch64 restore.
+- `gates/mig/certified-live-swap.expect`: drain guest output while waiting for a host file (the destination's console log lost what it printed during the wait), and anchor the `MIGPID ([0-9]+)` match at end-of-line (a partial read once yielded pid `3` instead of `34`).
+
+Observed intermittent (reported, not fixed): one capture attempt hung in the real migration and hit the 300 s expect timeout with no guest error printed (source migd still running); the same tree passed on rerun and in both final captures. Evidence: `/tmp/r9-cls-x1-failed-timeout/` (hang) and `/tmp/r9-cls-x1-failed-pid3/` (partial-pid parse, fixed by the anchored regex).
+
+Historical note: the original aarch64-darwin host had no `/dev/kvm` and no x64 flake app, so the first handoff could not run these; that blocker record is retained in `06-X64-KVM-HANDOFF.md`.
 
 ## Requirements / planning disposition
 
-- **`DIST-20` remains OPEN** (not ticked): production wiring, state/outcome hardening, host/build/docs matrix, and aarch64 HVF live venue are complete twice; native x86_64 Linux KVM is unavailable on this `aarch64-darwin` host (`/dev/kvm` absent), so the required x64 live passes are outstanding. Named limits: live fixture's certified export uses userland `migd --certified-export` hosting real `ExportSession` state (not kernel `#m` export serving); CRL-abort, live lost-reply injection, live NoQuorum, and active/ambiguous refusal are host/model or existing domstate-gate evidence rather than separately injected in this five-guest transcript; no physical/minimega claim.
+- **`DIST-20` CLOSED (ticked 2027-01-02):** production wiring, state/outcome hardening, host/build/docs matrix, aarch64 HVF live venue, and the required fresh native x86_64 Linux KVM five-guest venue (passed twice, captures `/tmp/r9-cls-x1`, `/tmp/r9-cls-x2`; venue fixes `720df829`) are complete. Named limits: live fixture's certified export uses userland `migd --certified-export` hosting real `ExportSession` state (not kernel `#m` export serving); CRL-abort, live lost-reply injection, live NoQuorum, and active/ambiguous refusal are host/model or existing domstate-gate evidence rather than separately injected in this five-guest transcript; no physical/minimega claim; the intermittent migration hang above is reported and not diagnosed.
 - `docs/architecture/live-process-migration.md` and `docs/development/testing-and-ci.md` updated for the production certified path, five-guest venue, explicit venue limits, and owner-removed `--legacy` flag; `06-X64-KVM-HANDOFF.md` updated with fresh x64 handoff/blocker.
 - `REQUIREMENTS.md`, `ROADMAP.md`, `STATE.md`, and `06-PLAN-INDEX.md` updated to record 06-25 pending owner review while leaving `DIST-20` open; `DIST-15`/`06-08`, integrated multinode driver, and Phase 6 remain open/untouched.
 - No push was performed; no AI/Claude attribution trailer was added.

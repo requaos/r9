@@ -179,3 +179,43 @@ retry/conflict/no-version/abort-after-commit markers, and old-source refusal.
 Report the two logs/hashes back; after both fresh x64 runs pass, update the
 06-25 evidence records and only then tick `DIST-20`. No TCG, host/model, or
 historical run should be substituted.
+
+### Results (2027-01-02, native x86_64 Linux KVM host)
+
+Both required fresh captures passed twice consecutively from the clean branch
+checkout at `720df829` (`R9_ACCEL=kvm`, captures `/tmp/r9-cls-x1` and
+`/tmp/r9-cls-x2`, each with `SHA256SUMS`):
+
+- run 1: `source.log` `e48eb0dbab19d75d77ebbc6d8af562109dab54fa0e0ab72e3a0f5e1c484a7a86`,
+  `dest.log` `b693567feca012dcb18ccce001fefc28af2444ee3f11301957a027544545e828`,
+  `source.expect.out` `7eccdf88608083804d930ddf09bda909e96cef20b2fb5fff1dfbe86bd1ba02c2`
+- run 2: `source.log` `2ac4d8c2698dd716325559f53a616085cde9738379aa4b295ec5edf14263a72f`,
+  `dest.log` `6ba222b1c297f94180c28b589355a5ffa890bf10d2c791c9884ba236c1486d41`,
+  `source.expect.out` `9c9a7d2fe5de90dbbf90c04d0bf88aed7fa5a5364d2d2b62ca1322fefca4cbbd`
+
+Both runs emitted `MIGRATED-CERTIFIED src_pid=45 dst_pid=29 rounds=4
+source_reaped=true`, the continuity/quota/replay/lease/session-version markers
+(`content_ok=true ro_ok=true write_ok=true stream_ok=true`, `leases=2
+lease_gens=2:11,3:11 used_fids=3`, `migrated_quota_bytes=4160
+migrated_quota_ops=11 migrated_replay_hwm=6`, `session_version=2`,
+`unrelated_revokes=0`), the 13 refusal markers + `zero-effects ok`,
+`ROLLBACK-INJECTED` + `THAWED-OK`, `old-source-refused ok`, `retry-check ok`,
+and domstate `detached-adoption ok` / `migration-retry ok` / `PASS`.
+
+Venue fixes committed at `720df829`:
+- `nix/gates/certified-live-swap-x64.sh`: shellcheck SC2329 annotation for the
+  EXIT-trap `cleanup` (the flake app build refused it).
+- `x86_64/src/proc_mig.rs`: restore resolves a console-device fd's recorded
+  namespace path directly instead of prefixing `#c` (`/dev/null` became
+  `#c/dev/null`, failing destination snapshot install).
+- `gates/mig/certified-live-swap.expect`: drains guest output while waiting
+  for a host file, and anchors the `MIGPID ([0-9]+)` match at end-of-line
+  (a partial read once yielded pid `3` instead of `34`).
+
+Observed intermittent (reported, not fixed): one capture hung in the real
+migration until the 300 s timeout with no guest error printed (source `migd`
+still running); a rerun and both final captures passed. Evidence:
+`/tmp/r9-cls-x1-failed-timeout/` and `/tmp/r9-cls-x1-failed-pid3/`.
+
+`DIST-20` is ticked; `06-25-SUMMARY.md` and `REQUIREMENTS.md` carry the
+closure.
