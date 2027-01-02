@@ -455,7 +455,7 @@ pub trait MigrationAuthority {
     }
 }
 
-/// Run the five phases against a source and target (legacy uncertified path).
+/// Run the pre-certified five-phase engine path. Production `migd` exposes only `migrate_ticketed`; this function remains a host-test seam.
 pub fn migrate<S: MigSource, T: MigTarget>(
     source: &mut S,
     target: &mut T,

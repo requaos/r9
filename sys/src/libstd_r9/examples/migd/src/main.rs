@@ -14,7 +14,7 @@ use r9_domstate::client::ServiceTransport;
 use r9_domstate::record::{
     Id, Owner, ReplyStatus, ServiceCommand, ServiceReply, ServiceRequest,
 };
-use migd::engine::{MigTarget, MigrationConfig, migrate, migrate_ticketed};
+use migd::engine::{MigTarget, MigrationConfig, migrate_ticketed};
 use migd::os_backend::{OsSource, OsTarget, RemoteTarget, local_arch};
 use migd::sim::SimTarget;
 use migd::vfs::MigFs;
@@ -30,7 +30,6 @@ fn usage() {
   migd --serve [--live | --sim] [--listen <addr:port>] [--certified-config <path>]
   migd --certified-export --config <path> --listen <addr:port>
   migd --migrate <pid> --to <ip:port> --config <path> [--fail-before-commit]
-  migd --migrate <pid> --to <ip:port> --legacy [--fail-before-commit]
   migd --send IP:PORT /client-profile          (r9 ARM64 migsum)
   migd --receive IP:PORT /server-profile       (r9 ARM64 migsum)
   migd --version
@@ -86,31 +85,9 @@ fn run_migrate(args: &[String]) -> ExitCode {
         }
     };
     let fail_before_commit = args.iter().any(|a| a == "--fail-before-commit");
-    let legacy = args.iter().any(|a| a == "--legacy");
-    if legacy {
-        println!("MIGD-BACKEND=classic (explicit uncertified compatibility path)");
-        let result = (|| -> Result<migd::MigrationOutcome, String> {
-            let mut source = OsSource::open(pid).map_err(|e| e.to_string())?;
-            let mut target = RemoteTarget::connect(&to).map_err(|e| e.to_string())?;
-            let cfg = MigrationConfig {
-                fail_before_commit,
-                ..MigrationConfig::default()
-            };
-            migrate(&mut source, &mut target, &cfg).map_err(|e| e.to_string())
-        })();
-        return match result {
-            Ok(outcome) => {
-                println!(
-                    "MIGRATED src_pid={pid} dst_pid={} rounds={}",
-                    outcome.target_pid, outcome.rounds
-                );
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("migd: {e}");
-                ExitCode::FAILURE
-            }
-        };
+    if args.iter().any(|a| a == "--legacy") {
+        eprintln!("migd: --legacy is not supported; certified LIVE_SWAP is the only migration path");
+        return ExitCode::FAILURE;
     }
     let config_path = match arg_value(args, "--config") {
         Ok(Some(path)) => Some(path),
@@ -121,7 +98,7 @@ fn run_migrate(args: &[String]) -> ExitCode {
     };
     let Some(config_path) = config_path else {
         eprintln!(
-            "migd: production --migrate requires --config <certified-serving-config>; use --legacy only for the explicit classic compatibility path"
+            "migd: --migrate requires --config <certified-serving-config>"
         );
         return ExitCode::FAILURE;
     };
